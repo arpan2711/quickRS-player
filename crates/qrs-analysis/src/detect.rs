@@ -90,6 +90,20 @@ pub struct NoteGroup {
     pub ringing: Vec<i32>,
     /// Each pitch's bend (semitones, rounded; 0 unbent), beside `midis`: the note may be heard anywhere on its way.
     pub bends: Vec<i32>,
+    /// When its longest note stops sounding (chart time: its time plus its sustain).
+    pub end: f64,
+    /// Whether a note's pitch moves while it sounds: a bend, a slide or vibrato.
+    pub moves: bool,
+}
+
+/// Seconds after a moving note's sustain that its pitch may still be off (a bend let down, a slide's ring).
+pub const MOVING_TAIL: f64 = 0.3;
+
+/// Whether a note whose pitch moves (`NoteGroup::moves`) is sounding at chart time `now`, or ended under
+/// `MOVING_TAIL` ago: the tuner's reading then isn't the guitar's tuning (the out-of-tune warning skips it).
+pub fn pitch_moving(groups: &[NoteGroup], now: f64) -> bool {
+    let b = groups.partition_point(|g| g.t <= now);
+    groups[..b].iter().any(|g| g.moves && g.end + MOVING_TAIL >= now)
 }
 
 /// A note's bend in semitones (rounded), its pre-bend included.
@@ -152,11 +166,22 @@ pub fn build_groups(arr: &Arrangement) -> Vec<NoteGroup> {
                 repeats: HashSet::new(),
                 ringing: vec![],
                 bends: vec![],
+                end: t,
+                moves: false,
             });
         }
         let g = groups.last_mut().unwrap();
         for n in notes {
             let tech = n.techniques | techs;
+            g.end = g.end.max(n.time + n.sustain);
+            if tech.has(Techs::BEND)
+                || tech.has(Techs::SLIDE)
+                || tech.has(Techs::UNPITCHED_SLIDE)
+                || tech.has(Techs::VIBRATO)
+                || n.bend > 0.0
+            {
+                g.moves = true;
+            }
             if !tech.has(Techs::FRET_HAND_MUTE) {
                 g.muted = false;
                 g.midis.push(midi(n));
@@ -1729,6 +1754,27 @@ mod tests {
     }
 
     #[test]
+    fn a_bent_note_moves_the_pitch_while_it_sounds() {
+        // a bend held 2 s from 1.0 s, a slide and a vibrato note later, a plain note between
+        let mut a = arr(&[(1.0, 2, 7), (4.0, 2, 5), (6.0, 3, 5), (8.0, 1, 5)]);
+        a.notes[0].techniques = Techs::BEND;
+        a.notes[0].bend = 1.0;
+        a.notes[0].sustain = 2.0;
+        a.notes[1].sustain = 1.0;
+        a.notes[2].techniques = Techs::SLIDE;
+        a.notes[2].slide_to = 7;
+        a.notes[2].sustain = 0.5;
+        a.notes[3].techniques = Techs::VIBRATO;
+        a.notes[3].sustain = 1.0;
+        let g = build_groups(&a);
+        assert_eq!(g.iter().map(|g| g.moves).collect::<Vec<_>>(), [true, false, true, true]);
+        assert_eq!(g[0].end, 3.0);
+        for (now, moving) in [(0.5, false), (2.5, true), (3.2, true), (3.4, false), (4.5, false), (6.6, true), (7.0, false), (8.5, true)] {
+            assert_eq!(pitch_moving(&g, now), moving, "at {now}");
+        }
+    }
+
+    #[test]
     fn a_soft_note_under_a_ringing_harmonic_got_louder() {
         // C4 still ringing (its 3rd harmonic is G4's 2nd, 785 Hz), then G4 plucked softly: G4's own fundamental rose
         let rate = 48000;
@@ -2455,6 +2501,8 @@ mod tests {
                 repeats: HashSet::new(),
                 ringing: vec![],
                 bends: vec![0],
+                end: 0.0,
+                moves: false,
             };
             assert!(explain_bass(&mag, binhz, &g(m), None).ok, "{m}");
             assert!(!explain_bass(&mag, binhz, &g(m + 1), None).ok, "{m} + 1");
