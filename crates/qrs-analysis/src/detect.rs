@@ -418,8 +418,44 @@ pub fn foreign_share_in(mag: &[f64], binhz: f64, midis: &[i32], ringing: &[i32])
     foreign_impl(mag, binhz, midis, ringing, None)
 }
 
+/// Bin `j`'s peak position in bins, refined by a parabola through the log magnitudes of it and its neighbours (a
+/// Hann window's peak is close to a parabola in dB): the bin grid alone is up to 30 cents out on a low string.
+fn refined_bin(mag: &[f64], j: usize) -> f64 {
+    if j == 0 || j + 1 >= mag.len() {
+        return j as f64;
+    }
+    let (a, b, c) = (mag[j - 1].max(1e-30).ln(), mag[j].max(1e-30).ln(), mag[j + 1].max(1e-30).ln());
+    let den = a - 2.0 * b + c;
+    if den < 0.0 { j as f64 + (0.5 * (a - c) / den).clamp(-0.5, 0.5) } else { j as f64 }
+}
+
+/// Where note `f0`'s harmonic series really is: from the loudest true peak within 3% of its fundamental, or of its
+/// 2nd harmonic (halved), whichever is louder; `f0` itself if neither has one. A guitar 30-40 cents out, or a note
+/// struck hard and still sharp, has its upper harmonics outside `HARMONIC_TOL` of the in-tune ones.
+fn tuned_f0(mag: &[f64], binhz: f64, f0: f64) -> f64 {
+    let at = |f: f64| -> Option<(f64, f64)> {
+        let lo = band_lo(binhz, f, 0.03).max(2);
+        let hi = (f * 1.03 / binhz) as usize;
+        if hi + 1 >= mag.len() || lo >= hi {
+            return None;
+        }
+        let i = (lo..=hi).max_by(|&a, &b| mag[a].total_cmp(&mag[b]))?;
+        if i == lo || i == hi || mag[i] <= mag[i - 1] || mag[i] < mag[i + 1] {
+            return None; // the band's edge: the skirt of a note outside it
+        }
+        Some((refined_bin(mag, i) * binhz / f, mag[i]))
+    };
+    let r = match (at(f0), at(2.0 * f0)) {
+        (Some(x), Some(y)) => if x.1 >= y.1 { x.0 } else { y.0 },
+        (Some(x), None) | (None, Some(x)) => x.0,
+        _ => 1.0,
+    };
+    f0 * r.clamp(0.97, 1.03)
+}
+
 /// The foreign share; with `prev` (the spectrum before the pluck), a peak that only a ringing note explains counts
 /// as foreign if it got louder at the pluck (it was struck again: the previous chord played instead of this one).
+/// Each note's harmonics are placed from where it really sounds (`tuned_f0`), and each peak at its refined frequency.
 fn foreign_impl(mag: &[f64], binhz: f64, midis: &[i32], ringing: &[i32], prev: Option<&[f64]>) -> f64 {
     let lo = (60.0 / binhz) as usize;
     let hi = ((FOREIGN_TOP / binhz) as usize).min(mag.len());
@@ -446,7 +482,7 @@ fn foreign_impl(mag: &[f64], binhz: f64, midis: &[i32], ringing: &[i32], prev: O
     let base: Vec<f64> = midis
         .iter()
         .chain(ringing)
-        .map(|&m| midi_to_hz(m as f64))
+        .map(|&m| tuned_f0(mag, binhz, midi_to_hz(m as f64)))
         .collect();
     // (centre, tolerance, made only by ringing notes)
     let mut centres: Vec<(f64, f64, bool)> = Vec::new();
@@ -464,7 +500,7 @@ fn foreign_impl(mag: &[f64], binhz: f64, midis: &[i32], ringing: &[i32], prev: O
     }
     let (mut total, mut foreign) = (0.0, 0.0);
     for &i in &idx {
-        let f = (i + lo) as f64 * binhz;
+        let f = refined_bin(mag, i + lo) * binhz;
         let w = band[i];
         total += w;
         let mut by_own = false;
@@ -1615,6 +1651,22 @@ mod tests {
             mag[hz + 1] = h * 0.3;
         }
         mag
+    }
+
+    #[test]
+    fn an_out_of_tune_note_is_its_own_harmonics() {
+        // A2 played 40 cents out (the whole guitar out, or a hard attack): its partials sit outside HARMONIC_TOL
+        // of the in-tune A2's, but they are its own, not foreign
+        let rate = 48000;
+        let mut sp = Spectra::new();
+        for cents in [-40.0, 40.0] {
+            let x = testsig::additive_pluck(45.0 + cents / 100.0, rate, 0.5, 0.5, &[1.0, 0.8, 0.6, 0.5, 0.4, 0.3], 0.005, 1.0);
+            let w = &x[(0.02 * rate as f64) as usize..(0.105 * rate as f64) as usize];
+            let share = foreign_share(&mut sp, w, rate, &[45], &[]);
+            assert!(share < FOREIGN_MAX, "{cents:+} c: foreign share {share:.2}");
+            // a semitone off is still another note
+            assert!(foreign_share(&mut sp, w, rate, &[45 + cents.signum() as i32 * 2], &[]) > FOREIGN_MAX);
+        }
     }
 
     #[test]
