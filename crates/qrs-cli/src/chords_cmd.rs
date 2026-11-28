@@ -50,6 +50,10 @@ pub struct Args {
     /// with --take and no .json beside it: the chart time of the WAV's first sample
     #[arg(long)]
     pub start: Option<f64>,
+    /// with --take: a null test. Every charted pitch is moved this many semitones (1: a fret off, 5: a string
+    /// over), so what the player played is now wrong, and every note or chord still credited is a false accept
+    #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
+    pub transpose: i32,
 }
 
 pub(crate) const RATE: u32 = 48000;
@@ -861,6 +865,16 @@ impl SampleSource for Rec<'_> {
 /// Score a take live: the pluck detector in 128-sample blocks, the scorer every 10 ms. Returns each group's
 /// judgement and the plucks found.
 pub(crate) fn score(arr: &Arrangement, x: &[f32], oracle: Option<Vec<u64>>) -> (Vec<Option<Judgement>>, Vec<u64>) {
+    score_moved(arr, x, oracle, 0)
+}
+
+/// `score` with every expected pitch moved `semitones` (`Scorer::transpose`): a null test of `--transpose`.
+fn score_moved(
+    arr: &Arrangement,
+    x: &[f32],
+    oracle: Option<Vec<u64>>,
+    semitones: i32,
+) -> (Vec<Option<Judgement>>, Vec<u64>) {
     let mut plucks = Vec::new();
     if let Some(o) = oracle {
         plucks = o;
@@ -871,6 +885,7 @@ pub(crate) fn score(arr: &Arrangement, x: &[f32], oracle: Option<Vec<u64>>) -> (
         }
     }
     let mut s = Scorer::new(arr);
+    s.transpose(semitones);
     let step = (0.01 * RATE as f64) as usize;
     let mut fed = 0;
     let mut now = 0;
@@ -1199,12 +1214,18 @@ fn run_take(arr: &Arrangement, path: &std::path::Path, args: &Args) -> anyhow::R
     let inside: Vec<usize> = (0..groups.len())
         .filter(|&i| groups[i].t >= from + 0.2 && groups[i].t <= to - 0.3)
         .collect();
-    let (live, plucks) = score(arr, &y, None);
+    if args.transpose != 0 {
+        println!(
+            "null test: every charted pitch moved {:+} semitones, so each note or chord credited below is a false accept",
+            args.transpose
+        );
+    }
+    let (live, plucks) = score_moved(arr, &y, None, args.transpose);
     let oracle: Vec<u64> = inside
         .iter()
         .map(|&i| (groups[i].t * RATE as f64) as u64)
         .collect();
-    let (ideal, _) = score(arr, &y, Some(oracle));
+    let (ideal, _) = score_moved(arr, &y, Some(oracle), args.transpose);
     let counted = |st: &Option<Judgement>| !matches!(st, Some(Judgement::Miss) | None);
     let name = |t: f64| {
         arr.chords
@@ -1280,7 +1301,7 @@ fn run_take(arr: &Arrangement, path: &std::path::Path, args: &Args) -> anyhow::R
         plucks.iter().filter(|&&p| p as f64 / RATE as f64 >= from).count(),
         inside.len()
     );
-    if args.why {
+    if args.why && args.transpose == 0 {
         for &i in &inside {
             if counted(&live[i]) {
                 continue;
