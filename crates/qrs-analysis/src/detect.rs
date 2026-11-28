@@ -597,7 +597,7 @@ fn heard_in(mag: &[f64], binhz: f64, g: &NoteGroup, prev: Option<&[f64]>) -> boo
         return false;
     }
     let grown: Vec<f64> = mag.iter().zip(prev).map(|(a, b)| (a - b).max(0.0)).collect();
-    foreign_share_in(&grown, binhz, &g.midis, &g.ringing) <= FOREIGN_MAX
+    foreign_share_in(&grown, binhz, &g.midis, &g.ringing) <= FOREIGN_MAX && beats_neighbours(mag, binhz, g)
 }
 
 /// What `group_matches_in` saw (and the chord bench prints: `quickrs-cli chords --why`).
@@ -712,7 +712,11 @@ fn local_peak(mag: &[f64], binhz: f64, f: f64, tol: f64) -> f64 {
 /// Note `m`'s harmonics up to 1.5 kHz, compressed (sqrt) and weighted down the series: a low note's own fundamental
 /// sits in the window's main lobe, but its 8th harmonic is a semitone from the next note's by far more.
 fn salience(mag: &[f64], binhz: f64, m: f64) -> f64 {
-    let f = midi_to_hz(m);
+    salience_at(mag, binhz, midi_to_hz(m))
+}
+
+/// `salience` of the note whose fundamental is `f` Hz.
+fn salience_at(mag: &[f64], binhz: f64, f: f64) -> f64 {
     let (mut s, mut w) = (0.0, 0.0);
     for h in 1..=24 {
         let fh = h as f64 * f;
@@ -757,13 +761,44 @@ fn explain_as(mag: &[f64], binhz: f64, g: &NoteGroup, prev: Option<&[f64]>, stri
     } else {
         foreign_share_in(mag, binhz, &g.midis, &g.ringing)
     };
+    let ok = enough(g, &present)
+        && foreign <= FOREIGN_MAX
+        && (strict || g.midis.len() >= 2 || beats_neighbours(mag, binhz, g));
     Verdict {
         expected: g.midis.len(),
         need: need(g),
         present: present.len(),
         foreign,
-        ok: enough(g, &present) && foreign <= FOREIGN_MAX,
+        ok,
     }
+}
+
+/// How much of a single note's own series of true peaks (`salience`) it must show against the note a fret or two
+/// either way. A neighbour's skirt passes the presence test on a low string (an 85 ms window's main lobe spans five
+/// semitones at E2), and the wrong-peak test can't see a note a fret off once the notes still ringing explain every
+/// peak; the bass's `harmonic_contest` (D177) compares the series' true peaks instead. Measured on real takes with the
+/// chart moved a fret (`chords --take --transpose`): wrong single notes credited 239 -> 191 of 420 (Back in Black),
+/// for 8 of 1070 right single notes. 0.6 lost 7 and caught 36; 0.8 lost 10 and caught 56.
+pub const NEIGHBOUR_MIN: f64 = 0.7;
+
+/// Whether a single note's series beats its neighbours' a fret or two away (`NEIGHBOUR_MIN`), those still ringing or
+/// struck again aside (they are sounding: a chromatic run, a bend's steps). The neighbours are placed at the tuning
+/// the note's own series is strongest at: where `tuned_f0` finds the note, or up to 45 cents either way when another
+/// note's peak hides it (`salience` looks 21 cents either side of each partial; a fret is 100).
+fn beats_neighbours(mag: &[f64], binhz: f64, g: &NoteGroup) -> bool {
+    let m = g.midis[0];
+    let f = midi_to_hz(m as f64);
+    let (r, own) = std::iter::once(tuned_f0(mag, binhz, f) / f)
+        .chain([-45.0, -30.0, -15.0, 0.0, 15.0, 30.0, 45.0].map(|c: f64| (c / 1200.0).exp2()))
+        .map(|r| (r, salience_at(mag, binhz, f * r)))
+        .fold((1.0, -1.0), |b, x| if x.1 > b.1 { x } else { b });
+    let best = [-2, -1, 1, 2]
+        .iter()
+        .map(|d| m + d)
+        .filter(|n| !g.ringing.contains(n) && !g.repeats.contains(n))
+        .map(|n| salience_at(mag, binhz, midi_to_hz(n as f64) * r))
+        .fold(0.0, f64::max);
+    own >= NEIGHBOUR_MIN * best
 }
 
 /// Samples to analyse after a pluck (bass needs a longer window, a chord a little longer).
@@ -1683,6 +1718,27 @@ mod tests {
             assert!(share < FOREIGN_MAX, "{cents:+} c: foreign share {share:.2}");
             // a semitone off is still another note
             assert!(foreign_share(&mut sp, w, rate, &[45 + cents.signum() as i32 * 2], &[]) > FOREIGN_MAX);
+        }
+    }
+
+    #[test]
+    fn a_single_note_must_beat_its_neighbours() {
+        // the low E string open: E2 beats F2 and Eb2 (a fret either way), F2 doesn't beat it; tuned 35 cents flat too
+        let rate = 48000;
+        let mut sp = Spectra::new();
+        for cents in [0.0, -35.0] {
+            let x = testsig::additive_pluck(40.0 + cents / 100.0, rate, 0.5, 0.5, &[1.0, 0.8, 0.6, 0.5, 0.4, 0.3], 0.005, 1.0);
+            let (mag, binhz) = sp.spectrum(&x[(0.015 * rate as f64) as usize..(0.1 * rate as f64) as usize], rate);
+            let group = |fret| build_groups(&arr(&[(1.0, 0, fret)])).remove(0);
+            assert!(beats_neighbours(&mag, binhz, &group(0)), "E2, {cents} c");
+            assert!(!beats_neighbours(&mag, binhz, &group(1)), "F2 for E2, {cents} c");
+            // F2 played with E2 (the note before) still ringing louder: E2 is sounding, so it doesn't count against F2
+            let mut y = testsig::additive_pluck(41.0 + cents / 100.0, rate, 0.5, 0.3, &[1.0, 0.8, 0.6, 0.5, 0.4, 0.3], 0.005, 1.0);
+            testsig::mix_at(&mut y, 0, &x);
+            let (mag, binhz) = sp.spectrum(&y[(0.015 * rate as f64) as usize..(0.1 * rate as f64) as usize], rate);
+            let mut g = group(1);
+            g.ringing = vec![40];
+            assert!(beats_neighbours(&mag, binhz, &g), "F2 with E2 ringing, {cents} c");
         }
     }
 
