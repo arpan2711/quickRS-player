@@ -201,12 +201,15 @@ pub fn build_groups(arr: &Arrangement) -> Vec<NoteGroup> {
     groups
 }
 
-/// Whether `b` follows `a` as the next note of a rake (see `RAKE`).
+/// Whether `b` follows `a` as the next note of a rake (see `RAKE`). A rake's strings may be muted (charted
+/// fret-hand mutes raked into the note): those have a string but no pitch.
 fn raked(a: &NoteGroup, b: &NoteGroup) -> bool {
-    b.t - a.t < RAKE
-        && a.midis.len() == 1
-        && b.midis.len() == 1
-        && !b.strings.iter().any(|s| a.strings.contains(s))
+    b.t - a.t < RAKE && one_string(a) && one_string(b) && !b.strings.iter().any(|s| a.strings.contains(s))
+}
+
+/// A single note, or a single muted string.
+fn one_string(g: &NoteGroup) -> bool {
+    g.strings.len() == 1 && g.midis.len() <= 1
 }
 
 /// The first bin of the band `f` ± `tol`: rounded up, so the band starts inside it. Rounded down, it reached a
@@ -1429,10 +1432,10 @@ impl Scorer {
         out
     }
 
-    /// After group `gi` was played by pluck `p`: the single notes that follow it on other strings closer than `RAKE`
-    /// each get `p` moved on to its own time (they can't have a pluck of their own).
+    /// After group `gi` was played by pluck `p`: the single notes (or muted strings) that follow it on other strings
+    /// closer than `RAKE` each get `p` moved on to its own time (they can't have a pluck of their own).
     fn rake_on(&mut self, gi: usize, p: Pluck, rate: u32) {
-        if self.groups[gi].midis.len() != 1 {
+        if !one_string(&self.groups[gi]) {
             return;
         }
         let mut j = gi + 1;
@@ -1453,6 +1456,19 @@ impl Scorer {
             j += 1;
         }
         self.pending.sort_by_key(|p| p.index);
+    }
+
+    /// After group `gi` was played: the muted strings raked into it just before (no pitch to hear, and any pluck
+    /// plays a muted one) are played too, when the pluck went to the note they lead to.
+    fn rake_back(&mut self, gi: usize, dt: f64, now_wall: f64) {
+        let mut j = gi;
+        while j > 0 && raked(&self.groups[j - 1], &self.groups[j]) && self.groups[j - 1].muted {
+            j -= 1;
+            if self.groups[j].state.is_none() {
+                let dt = dt + self.groups[gi].t - self.groups[j].t; // the pluck against this string's own time
+                self.judge(j, dt, now_wall);
+            }
+        }
     }
 
     fn place(&mut self, p: Pluck, src: &dyn SampleSource, now_wall: f64) -> Place {
@@ -1503,6 +1519,7 @@ impl Scorer {
                     let dt = p.song_time - self.groups[gi].t;
                     self.judge(gi, dt, now_wall);
                     self.plucked.insert(gi, p.index);
+                    self.rake_back(gi, dt, now_wall);
                     self.rake_on(gi, p, src.rate());
                     return Place::Judged;
                 }
@@ -2023,6 +2040,29 @@ mod tests {
             add_note(&mut x, rate, t, m, 0.15);
         }
         assert_eq!(score_strums(&a, x, &[1.0]), vec![hit, hit, Some(Judgement::Miss)]);
+    }
+
+    /// A rake of muted strings into a note: one pluck, at the first muted string or at the note, plays all three;
+    /// the note must still be the right one.
+    #[test]
+    fn muted_strings_raked_into_a_note_share_its_pluck() {
+        let rate = 48000;
+        let mut a = arr(&[(1.0, 0, 0), (1.047, 1, 0), (1.094, 2, 7)]);
+        a.notes[0].techniques = Techs::FRET_HAND_MUTE;
+        a.notes[1].techniques = Techs::FRET_HAND_MUTE;
+        let hit = Some(Judgement::Hit);
+        for m in [57, 58] {
+            let mut x = vec![0.0f32; rate as usize * 3];
+            add_note(&mut x, rate, 1.094, m, 0.15);
+            for at in [1.0, 1.094] {
+                let got = score_strums(&a, x.clone(), &[at]);
+                if m == 57 {
+                    assert_eq!(got, vec![hit; 3], "pluck at {at}");
+                } else {
+                    assert_eq!(got[2], Some(Judgement::Miss), "a wrong note, pluck at {at}");
+                }
+            }
+        }
     }
 
     /// A down-up-down stab: the upstroke between two heard downstrokes counts though no pluck was found for it; a
