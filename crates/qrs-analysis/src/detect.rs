@@ -380,7 +380,14 @@ impl Level {
             } else {
                 peak(prev, binhz, f, 0.03).max(h2(prev))
             };
-            if p < 1.2 * q {
+            // the fundamental and the 2nd harmonic may each show the rise on its own: a note still ringing can fill
+            // one band before the pluck (a C4's 3rd harmonic is a G4's 2nd), hiding a soft note's rise in the other
+            let band = |v: &[f64], f: f64, sh: bool| if sh { sharp_peak(v, binhz, f, 0.03) } else { peak(v, binhz, f, 0.03) };
+            let rose = |f: f64| {
+                let (a, b) = (band(mag, f, sharp), band(prev, f, sharp_before));
+                a >= 1.2 * b && a >= 0.5 * p
+            };
+            if p < 1.2 * q && !rose(f) && !(second && rose(2.0 * f)) {
                 return false;
             }
         }
@@ -1719,6 +1726,24 @@ mod tests {
             // a semitone off is still another note
             assert!(foreign_share(&mut sp, w, rate, &[45 + cents.signum() as i32 * 2], &[]) > FOREIGN_MAX);
         }
+    }
+
+    #[test]
+    fn a_soft_note_under_a_ringing_harmonic_got_louder() {
+        // C4 still ringing (its 3rd harmonic is G4's 2nd, 785 Hz), then G4 plucked softly: G4's own fundamental rose
+        let rate = 48000;
+        let mut sp = Spectra::new();
+        let c4 = testsig::additive_pluck(60.0, rate, 1.0, 0.5, &[1.0, 0.6, 0.9, 0.3, 0.2], 0.005, 0.3);
+        let mut y = c4.clone();
+        let g4 = testsig::additive_pluck(67.0, rate, 0.5, 0.10, &[1.0, 0.4, 0.2], 0.005, 1.0);
+        testsig::mix_at(&mut y, (0.5 * rate as f64) as usize, &g4);
+        let at = |_: &[f32], t: f64| (t * rate as f64) as usize;
+        let (before, _) = sp.spectrum(&y[at(&y, 0.40)..at(&y, 0.485)], rate);
+        let (after, binhz) = sp.spectrum(&y[at(&y, 0.515)..at(&y, 0.60)], rate);
+        assert!(note_present_in(&after, binhz, 67, Some(&before), false));
+        // nothing plucked: the C4 alone, later, isn't a G4
+        let (alone, _) = sp.spectrum(&c4[at(&c4, 0.515)..at(&c4, 0.60)], rate);
+        assert!(!note_present_in(&alone, binhz, 67, Some(&before), false));
     }
 
     #[test]
