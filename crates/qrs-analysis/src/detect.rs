@@ -31,6 +31,8 @@ use crate::spectrum::{Spectra, median};
 pub const EARLY: f64 = 0.20;
 pub const LATE: f64 = 0.35;
 pub const PERFECT: f64 = 0.10;
+/// Seconds past `LATE` a note's miss waits for a pluck in its window whose audio hasn't arrived yet.
+pub const IN_FLIGHT: f64 = 0.25;
 /// Seconds after the pluck before analysing (skips the pick noise).
 pub const ATTACK_SKIP: f64 = 0.015;
 
@@ -207,8 +209,14 @@ fn raked(a: &NoteGroup, b: &NoteGroup) -> bool {
         && !b.strings.iter().any(|s| a.strings.contains(s))
 }
 
+/// The first bin of the band `f` ± `tol`: rounded up, so the band starts inside it. Rounded down, it reached a
+/// whole bin under the band: 70-90 cents under a low string's note, onto the peak of the note a fret lower.
+fn band_lo(binhz: f64, f: f64, tol: f64) -> usize {
+    ((f * (1.0 - tol) / binhz).ceil() as usize).min((f / binhz).round() as usize)
+}
+
 fn peak(mag: &[f64], binhz: f64, f: f64, tol: f64) -> f64 {
-    let lo = (f * (1.0 - tol) / binhz) as usize;
+    let lo = band_lo(binhz, f, tol);
     let hi = (f * (1.0 + tol) / binhz) as usize + 1;
     if hi >= mag.len() || lo < 1 {
         return 0.0;
@@ -220,7 +228,7 @@ fn peak(mag: &[f64], binhz: f64, f: f64, tol: f64) -> f64 {
 /// it, even outside the band): a louder note a semitone away has a skirt reaching into the band (an 85 ms window's
 /// main lobe is +-24 Hz, more than a semitone below 400 Hz), a skirt that `peak` alone takes for the note.
 fn sharp_peak(mag: &[f64], binhz: f64, f: f64, tol: f64) -> f64 {
-    let lo = (f * (1.0 - tol) / binhz) as usize;
+    let lo = band_lo(binhz, f, tol);
     let hi = (f * (1.0 + tol) / binhz) as usize + 1;
     if hi + 1 >= mag.len() || lo < 2 {
         return 0.0;
@@ -651,7 +659,7 @@ pub const CONTEST_MIN: f64 = 0.9;
 
 /// The loudest local maximum within `tol` of `f`.
 fn local_peak(mag: &[f64], binhz: f64, f: f64, tol: f64) -> f64 {
-    let lo = ((f * (1.0 - tol) / binhz) as usize).max(2);
+    let lo = band_lo(binhz, f, tol).max(2);
     let hi = (f * (1.0 + tol) / binhz) as usize + 1;
     if hi + 1 >= mag.len() {
         return 0.0;
@@ -1264,7 +1272,15 @@ impl Scorer {
         }
         let mut i = self.ptr;
         while i < self.groups.len() && self.groups[i].t + LATE < now {
-            if self.groups[i].state.is_none() {
+            // not while a pluck in its window is still waiting for its audio (`Place::Wait`): a late strike would
+            // be missed before it was heard, and its pluck then taken by the next strike of the same shape
+            let t = self.groups[i].t;
+            let waiting = t + LATE + IN_FLIGHT >= now
+                && self
+                    .pending
+                    .iter()
+                    .any(|p| p.song_time >= t - EARLY && p.song_time <= t + LATE && !self.used.contains(&p.index));
+            if self.groups[i].state.is_none() && !waiting {
                 self.miss(i, now_wall);
             }
             i += 1;
@@ -1298,13 +1314,15 @@ impl Scorer {
                 && n.t - g.t <= QUICK
                 && shape(p) == shape(g)
                 && shape(g) == shape(n);
-            if between && let (Some(&a), Some(&b)) = (self.plucked.get(&(i - 1)), self.plucked.get(&(i + 1)))
+            if between
+                && let (Some(&a), Some(&b)) = (self.plucked.get(&(i - 1)), self.plucked.get(&(i + 1)))
+                && b > a
             {
                 let at = a + ((g.t - p.t) / (n.t - p.t) * (b - a) as f64) as u64;
                 let span = ((0.4 * (b - a) as f64) as u64).min((0.06 * src.rate() as f64) as u64);
-                let midis: Vec<i32> = g.midis.iter().map(|m| m + self.shift).collect();
+                // `g.midis` already carries the song's pitch shift (`transpose` moves them in place)
                 let struck = treble_rise(src, at, span).is_some_and(|r| r >= UPSTROKE_RISE)
-                    || string_rise(src, at, span, &midis).is_some_and(|r| r >= RESTRUCK_RISE);
+                    || string_rise(src, at, span, &g.midis).is_some_and(|r| r >= RESTRUCK_RISE);
                 if struck {
                     self.judge(i, 0.0, now_wall);
                 }
@@ -1597,6 +1615,21 @@ mod tests {
             mag[hz + 1] = h * 0.3;
         }
         mag
+    }
+
+    #[test]
+    fn a_note_a_fret_lower_is_outside_the_band() {
+        // a single note's spectrum (16384 bins at 48 kHz): G2 sounding, peaking in bin 34 (99.6 Hz), nothing at G#2
+        let binhz = 48000.0 / 16384.0;
+        let mut mag = vec![0.01; 2000];
+        for (k, v) in [(32, 20.0), (33, 80.0), (34, 100.0), (35, 30.0), (36, 5.0)] {
+            mag[k] = v;
+        }
+        let gs2 = midi_to_hz(44.0);
+        // G#2's band (-3%) starts at 100.7 Hz: bin 34 is outside it, so G2's peak isn't taken for G#2's
+        assert_eq!(sharp_peak(&mag, binhz, gs2, 0.03), 0.0);
+        assert!(peak(&mag, binhz, gs2, 0.03) < 50.0);
+        assert_eq!(sharp_peak(&mag, binhz, midi_to_hz(43.0), 0.03), 100.0);
     }
 
     #[test]
