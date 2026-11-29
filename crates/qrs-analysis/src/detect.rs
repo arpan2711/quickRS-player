@@ -592,13 +592,13 @@ pub fn group_matches_in(mag: &[f64], binhz: f64, g: &NoteGroup, prev: Option<&[f
     explain(mag, binhz, g, prev).ok
 }
 
-/// The live test of a guitar's group: `group_matches_in`, else for a single note (with the sound before) the note
-/// there and the foreign peaks judged on what got louder at the pluck (a note let ring from before isn't foreign:
-/// the take report's test; on chords it let more wrong shapes through on the bench), else a bent note anywhere on
-/// its way up (pre-bends too). On a perfect synth take of a lead part with bends, rakes and let-ring (Boston's
-/// Feelin' Satisfied) single notes went 283 -> 312 of 318 with these, the rakes (`RAKE`) and linked notes.
+/// The live test of a guitar's group: `group_matches_in`, else a bent note anywhere on its way up (pre-bends too).
+/// On a perfect synth take of a lead part with bends, rakes and let-ring (Boston's Feelin' Satisfied) single notes
+/// went 283 -> 312 of 318 with these, the rakes (`RAKE`) and linked notes. A retest of single notes on what got
+/// louder at the pluck (the take report's test) was dropped in the 2026-11-28 audit: on the players' takes it earned
+/// 4 right notes for 39 wrong ones in the null tests (the chart a fret off), with `again` (see `enough`).
 pub fn live_matches_in(mag: &[f64], binhz: f64, g: &NoteGroup, prev: Option<&[f64]>) -> bool {
-    if heard_in(mag, binhz, g, prev) {
+    if group_matches_in(mag, binhz, g, prev) {
         return true;
     }
     let top = g.bends.iter().copied().max().unwrap_or(0);
@@ -614,22 +614,8 @@ pub fn live_matches_in(mag: &[f64], binhz: f64, g: &NoteGroup, prev: Option<&[f6
             b.ringing
                 .extend((0..=bend).map(|j| m + j).filter(|&p| p != b.midis[i]));
         }
-        heard_in(mag, binhz, &b, prev)
+        group_matches_in(mag, binhz, &b, prev)
     })
-}
-
-fn heard_in(mag: &[f64], binhz: f64, g: &NoteGroup, prev: Option<&[f64]>) -> bool {
-    if group_matches_in(mag, binhz, g, prev) {
-        return true;
-    }
-    let Some(prev) = prev.filter(|_| g.midis.len() == 1) else {
-        return false;
-    };
-    if !enough(g, &group_present_in(mag, binhz, g, Some(prev))) {
-        return false;
-    }
-    let grown: Vec<f64> = mag.iter().zip(prev).map(|(a, b)| (a - b).max(0.0)).collect();
-    foreign_share_in(&grown, binhz, &g.midis, &g.ringing) <= FOREIGN_MAX && beats_neighbours(mag, binhz, g)
 }
 
 /// What `group_matches_in` saw (and the chord bench prints: `quickrs-cli chords --why`).
@@ -694,14 +680,13 @@ fn group_present_as(
 }
 
 /// Whether `present` (of `group_present_in`) is enough of the group: `need` of its pitches, and for a chord of
-/// two or more pitch classes, two of them (a power chord's root and its octave alone are one note, not the chord),
-/// unless it's the same chord struck again (every pitch a repeat): then its root and octave are enough. On a player's
-/// song takes the repeats' fifth often showed no peak of its own (+9 of 326 chords live); on the synthetic bench only
-/// "shape a string over" accepts more (16% -> 19%).
+/// two or more pitch classes, two of them (a power chord's root and its octave alone are one note, not the chord).
+/// The same chord struck again needs that too: letting its root and octave do (`again`, for repeats whose fifth
+/// showed no peak of its own) was dropped in the 2026-11-28 audit, as on the players' takes it earned 2 right chords
+/// for 16 wrong ones in the null tests (the chart a fret off).
 pub fn enough(g: &NoteGroup, present: &[i32]) -> bool {
     let classes = |v: &[i32]| v.iter().map(|m| m.rem_euclid(12)).collect::<BTreeSet<_>>().len();
-    let again = g.midis.len() >= 2 && g.midis.iter().all(|m| g.repeats.contains(m));
-    present.len() >= need(g) && (again || classes(present) >= classes(&g.midis).min(2))
+    present.len() >= need(g) && classes(present) >= classes(&g.midis).min(2)
 }
 
 pub fn explain(mag: &[f64], binhz: f64, g: &NoteGroup, prev: Option<&[f64]>) -> Verdict {
@@ -2326,14 +2311,13 @@ mod tests {
         assert!(enough(g, &[45, 52]));
     }
 
-    /// The same power chord struck again (a quick repeat): its root and octave are enough, as its fifth's own peak
-    /// is often too weak to show on the strikes after the first. The first strike still needs two pitch classes.
+    /// A power chord's root and octave alone are one note, not the chord, on the first strike and on a quick repeat.
     #[test]
-    fn a_repeated_power_chord_counts_by_its_root_and_octave() {
+    fn a_repeated_power_chord_needs_two_pitch_classes() {
         let gs = build_groups(&chords(&[(1.0, &A5), (1.157, &A5)]));
         assert!(!enough(&gs[0], &[45, 57]));
-        assert!(enough(&gs[1], &[45, 57]));
-        assert!(!enough(&gs[1], &[45]));
+        assert!(!enough(&gs[1], &[45, 57]));
+        assert!(enough(&gs[1], &[45, 52]));
         // another chord after it isn't a repeat: it needs two of its own pitch classes
         let e5: [(i32, i32); 3] = [(0, 0), (1, 2), (2, 2)];
         let gs = build_groups(&chords(&[(1.0, &A5), (1.157, &e5)]));
