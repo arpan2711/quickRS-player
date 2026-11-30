@@ -798,21 +798,53 @@ fn explain_as(mag: &[f64], binhz: f64, g: &NoteGroup, prev: Option<&[f64]>, stri
 /// for 8 of 1070 right single notes. 0.6 lost 7 and caught 36; 0.8 lost 10 and caught 56.
 pub const NEIGHBOUR_MIN: f64 = 0.7;
 
+/// How far (cents) a note may sit from the guitar's learned tuning in `beats_neighbours`, the note and its
+/// neighbours alike: an open string under fretted notes' sharpness (fretted notes read 10-16 cents over the open
+/// strings), a hard attack. Measured on real takes with the chart moved a fret, each take's tuning as learned from
+/// its own playing: wrong single notes credited 597 -> 412 of 2114, for 3 of 1192 right ones (15 cents: 393, for
+/// 8); the synth with the whole guitar 35 flat to 35 sharp kept 299-315 of 318 single notes.
+pub const TUNE_LEEWAY: f64 = 25.0;
+/// Credited single notes the guitar's tuning is the median of (`Scorer::learned_tuning`), and how many it needs.
+pub const TUNE_KEEP: usize = 21;
+pub const TUNE_MIN: usize = 6;
+
+thread_local! {
+    /// The guitar's tuning (cents) the scorer has learned, while it judges a pluck (`Scorer::matches`).
+    static LEARNED: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether a single note's series beats its neighbours' a fret or two away (`NEIGHBOUR_MIN`), those still ringing or
-/// struck again aside (they are sounding: a chromatic run, a bend's steps). The neighbours are placed at the tuning
-/// the note's own series is strongest at: where `tuned_f0` finds the note, or up to 45 cents either way when another
-/// note's peak hides it (`salience` looks 21 cents either side of each partial; a fret is 100).
+/// struck again aside (they are sounding: a chromatic run, a bend's steps). Once the guitar's tuning is learned
+/// (`LEARNED`), the note and each neighbour are taken at their best within `TUNE_LEEWAY` of it. Before that, the
+/// neighbours are placed at the tuning the note's own series is strongest at: where `tuned_f0` finds the note, or up
+/// to 45 cents either way when another note's peak hides it (`salience` looks 21 cents either side of each partial; a
+/// fret is 100). That search let a wrong note take the tuning halfway to the right one a fret away, and on a
+/// hammer-on, looked for many times over, it often did.
 fn beats_neighbours(mag: &[f64], binhz: f64, g: &NoteGroup) -> bool {
     let m = g.midis[0];
+    let others = [-2, -1, 1, 2]
+        .iter()
+        .map(|d| m + d)
+        .filter(|n| !g.ringing.contains(n) && !g.repeats.contains(n));
+    if let Some(c) = LEARNED.get() {
+        let sal = |n: i32| {
+            let f = midi_to_hz(n as f64);
+            let own = tuned_f0(mag, binhz, f) / f;
+            std::iter::once(own)
+                .filter(|r| (1200.0 * r.log2() - c).abs() <= TUNE_LEEWAY)
+                .chain([-TUNE_LEEWAY, 0.0, TUNE_LEEWAY].map(|d| ((c + d) / 1200.0).exp2()))
+                .map(|r| salience_at(mag, binhz, f * r))
+                .fold(0.0, f64::max)
+        };
+        let best = others.map(sal).fold(0.0, f64::max);
+        return sal(m) >= NEIGHBOUR_MIN * best;
+    }
     let f = midi_to_hz(m as f64);
     let (r, own) = std::iter::once(tuned_f0(mag, binhz, f) / f)
         .chain([-45.0, -30.0, -15.0, 0.0, 15.0, 30.0, 45.0].map(|c: f64| (c / 1200.0).exp2()))
         .map(|r| (r, salience_at(mag, binhz, f * r)))
         .fold((1.0, -1.0), |b, x| if x.1 > b.1 { x } else { b });
-    let best = [-2, -1, 1, 2]
-        .iter()
-        .map(|d| m + d)
-        .filter(|n| !g.ringing.contains(n) && !g.repeats.contains(n))
+    let best = others
         .map(|n| salience_at(mag, binhz, midi_to_hz(n as f64) * r))
         .fold(0.0, f64::max);
     own >= NEIGHBOUR_MIN * best
@@ -918,6 +950,8 @@ pub struct Scorer {
     raked: HashMap<u64, usize>,
     /// The pluck each group was heard at (group -> capture index), for `between_hits`.
     plucked: HashMap<usize, u64>,
+    /// Where the latest credited single notes sounded (cents off their pitch): `learned_tuning`.
+    readings: std::collections::VecDeque<f64>,
 }
 
 /// Seconds after a chord's pluck that further plucks are taken as the same strum.
@@ -1086,7 +1120,19 @@ impl Scorer {
             octave_down: false,
             raked: HashMap::new(),
             plucked: HashMap::new(),
+            readings: std::collections::VecDeque::new(),
         }
+    }
+
+    /// The guitar's tuning (cents) as heard so far: the median of where the latest `TUNE_KEEP` credited single notes
+    /// sounded (not bent or slid), once there are `TUNE_MIN`. A wrong note or a slip doesn't move it.
+    pub fn learned_tuning(&self) -> Option<f64> {
+        if self.readings.len() < TUNE_MIN {
+            return None;
+        }
+        let mut v: Vec<f64> = self.readings.iter().copied().collect();
+        v.sort_by(f64::total_cmp);
+        Some(v[v.len() / 2])
     }
 
     /// The instrument the input plays (P32.3, a guitar by default): a bass's notes are read over its own window,
@@ -1143,7 +1189,25 @@ impl Scorer {
             let prev = before
                 .filter(|b| b.len() == x.len())
                 .map(|b| self.sp.spectrum(b, rate).0);
-            return live_matches_in(&mag, binhz, g, prev.as_deref());
+            LEARNED.set(self.learned_tuning());
+            let ok = live_matches_in(&mag, binhz, g, prev.as_deref());
+            LEARNED.set(None);
+            // a single note heard tells the guitar's tuning, unless its pitch moves (a bend, a slide, vibrato)
+            if let [m] = g.midis[..]
+                && ok
+                && !g.moves
+                && g.bends.iter().all(|&b| b == 0)
+            {
+                let f = midi_to_hz(m as f64);
+                let r = tuned_f0(&mag, binhz, f) / f;
+                if r != 1.0 {
+                    if self.readings.len() == TUNE_KEEP {
+                        self.readings.pop_front();
+                    }
+                    self.readings.push_back(1200.0 * r.log2());
+                }
+            }
+            return ok;
         }
         let (mag, binhz) = self.sp.spectrum(x, rate);
         let prev = before
@@ -1796,6 +1860,56 @@ mod tests {
             g.ringing = vec![40];
             assert!(beats_neighbours(&mag, binhz, &g), "F2 with E2 ringing, {cents} c");
         }
+    }
+
+    /// Once the guitar's tuning is learned, a note and its neighbours get the same leeway around it: a wrong note a
+    /// fret off can't take a tuning halfway to the note really played (the search before learning let it), and a
+    /// guitar 35 cents out still has its right notes.
+    #[test]
+    fn a_learned_tuning_judges_a_note_and_its_neighbours_alike() {
+        let rate = 48000;
+        let mut sp = Spectra::new();
+        let group = |fret| build_groups(&arr(&[(1.0, 2, fret)])).remove(0);
+        for cents in [0.0, -35.0, 35.0] {
+            // D string, fret 2 (E3) played; E3 and F3 (fret 3, a fret off) expected
+            let x = testsig::additive_pluck(52.0 + cents / 100.0, rate, 0.5, 0.5, &[1.0, 0.8, 0.6, 0.5, 0.4, 0.3], 0.005, 1.0);
+            let (mag, binhz) = sp.spectrum(&x[(0.015 * rate as f64) as usize..(0.1 * rate as f64) as usize], rate);
+            LEARNED.set(Some(cents));
+            let right = beats_neighbours(&mag, binhz, &group(2));
+            let wrong = beats_neighbours(&mag, binhz, &group(3));
+            LEARNED.set(None);
+            assert!(right, "E3 at {cents:+} c");
+            assert!(!wrong, "F3 for E3 at {cents:+} c");
+        }
+    }
+
+    /// The scorer learns the guitar's tuning from the single notes it credits: a guitar 30 cents sharp reads so.
+    #[test]
+    fn the_scorer_learns_the_guitars_tuning() {
+        let rate = 48000;
+        let frets = [2, 4, 5, 7, 5, 4, 2, 0];
+        let notes: Vec<(f64, i32, i32)> = frets.iter().enumerate().map(|(i, &f)| (1.0 + 0.5 * i as f64, 2, f)).collect();
+        let mut x = vec![0.0f32; rate as usize * 7];
+        for &(t, _, f) in &notes {
+            let y = testsig::additive_pluck(50.0 + f as f64 + 0.3, rate, 0.45, 0.4, &[1.0, 0.8, 0.6, 0.5, 0.4, 0.3], 0.005, 1.0);
+            testsig::mix_at(&mut x, (t * rate as f64) as usize, &y);
+        }
+        let mut s = Scorer::new(&arr(&notes));
+        assert_eq!(s.learned_tuning(), None);
+        s.feed(notes.iter().map(|&(t, _, _)| Pluck {
+            index: (t * rate as f64) as u64,
+            song_time: t,
+        }));
+        let src = Rec { rate, x };
+        let live = Live {
+            source: &src,
+            level: 0.1,
+            latency: 0.0,
+        };
+        s.update(6.0, Some(&live), 6.0);
+        assert!(s.groups.iter().all(|g| g.state == Some(Judgement::Hit)));
+        let c = s.learned_tuning().expect("learned");
+        assert!((c - 30.0).abs() < 6.0, "learned {c:.1} c");
     }
 
     #[test]
