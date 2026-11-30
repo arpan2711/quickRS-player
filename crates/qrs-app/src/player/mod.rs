@@ -2798,7 +2798,9 @@ impl PlayerView {
                     })
                 }));
                 let meters = e.meters();
-                let latency = e.status().input.as_ref().map(|i| i.latency).unwrap_or(0.0);
+                // the input as played, in chart time: its latency, and the timing calibration as plucks get it
+                // (`timing_cal::chart_pluck`)
+                let latency = e.status().input.as_ref().map(|i| i.latency).unwrap_or(0.0) + av - io;
                 let live = qrs_analysis::detect::Live {
                     source: e.capture(),
                     level: meters.level,

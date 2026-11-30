@@ -30,6 +30,11 @@ use crate::spectrum::{Spectra, median};
 
 pub const EARLY: f64 = 0.20;
 pub const LATE: f64 = 0.35;
+/// How long after its time (s, of the input as played) a hammer-on, pull-off, tap or slide's target is listened for
+/// without a pluck. Looked for every 20 ms, a note a fret off was found more the longer it was looked for: on real
+/// takes with the chart moved a fret, wrong single notes credited 412 -> 358 of 2114 against `LATE` (0.35), for 4 of
+/// 1192 right ones, none held-out (before that tuning was learned, 0.25 blocked 18 for none, 0.15 102 for 13).
+pub const LEGATO_LATE: f64 = 0.2;
 pub const PERFECT: f64 = 0.10;
 /// Seconds past `LATE` a note's miss waits for a pluck in its window whose audio hasn't arrived yet.
 pub const IN_FLIGHT: f64 = 0.25;
@@ -919,7 +924,8 @@ pub struct Live<'a> {
     pub source: &'a dyn SampleSource,
     /// The guitar's level (RMS), 0..1.
     pub level: f32,
-    /// Input latency (seconds) to subtract from "now" for legato notes.
+    /// Seconds the latest input lags "now" in chart time, for legato notes: the input latency, and the player's
+    /// timing calibration as plucks get it (the app's audio offset less its input offset, `timing_cal::chart_pluck`).
     pub latency: f64,
 }
 
@@ -1425,16 +1431,20 @@ impl Scorer {
         if let Some(live) = live {
             self.between_hits(now, live.source, now_wall);
         }
+        let heard = live.map(|l| now - l.latency);
         let mut i = self.ptr;
         while i < self.groups.len() && self.groups[i].t + LATE < now {
             // not while a pluck in its window is still waiting for its audio (`Place::Wait`): a late strike would
-            // be missed before it was heard, and its pluck then taken by the next strike of the same shape
-            let t = self.groups[i].t;
-            let waiting = t + LATE + IN_FLIGHT >= now
+            // be missed before it was heard, and its pluck then taken by the next strike of the same shape; nor a
+            // legato note while it's still listened for (the input far enough behind: `Live::latency`)
+            let g = &self.groups[i];
+            let t = g.t;
+            let waiting = (t + LATE + IN_FLIGHT >= now
                 && self
                     .pending
                     .iter()
-                    .any(|p| p.song_time >= t - EARLY && p.song_time <= t + LATE && !self.used.contains(&p.index));
+                    .any(|p| p.song_time >= t - EARLY && p.song_time <= t + LATE && !self.used.contains(&p.index)))
+                || (g.legato && !g.muted && heard.is_some_and(|h| h <= t + LEGATO_LATE));
             if self.groups[i].state.is_none() && !waiting {
                 self.miss(i, now_wall);
             }
@@ -1741,12 +1751,14 @@ impl Scorer {
 
     fn legato(&mut self, now: f64, live: &Live, now_wall: f64) {
         let rate = live.source.rate();
+        // the chart time the latest input was played at
+        let heard = now - live.latency;
         let mut i = self.ptr;
-        while i < self.groups.len() && self.groups[i].t - 0.05 <= now {
+        while i < self.groups.len() && self.groups[i].t - 0.05 <= heard {
             let gi = i;
             i += 1;
             let g = &self.groups[gi];
-            if g.state.is_some() || !g.legato || g.muted || now > g.t + LATE || now - g.last_check < 0.02 {
+            if g.state.is_some() || !g.legato || g.muted || heard > g.t + LEGATO_LATE || now - g.last_check < 0.02 {
                 continue;
             }
             self.groups[gi].last_check = now;
@@ -1758,7 +1770,7 @@ impl Scorer {
                 let ok = self.matches(&x, rate, &g, None);
                 self.buf = x;
                 if ok {
-                    let heard_at = now - live.latency - n as f64 / rate as f64 / 2.0;
+                    let heard_at = heard - n as f64 / rate as f64 / 2.0;
                     self.judge(gi, (heard_at - g.t).max(-PERFECT), now_wall);
                 }
             }
@@ -2233,6 +2245,32 @@ mod tests {
         let a = arr(&[(1.0, 0, 3), (1.5, 0, 5)]);
         let mut s = Scorer::new(&a);
         assert_eq!(s.wait_on(1, 0, &live, 1.4), Held::Waiting);
+    }
+
+    /// The live legato window is the input's time, not the song clock's: with the input arriving 0.1 s behind (its
+    /// latency, or the player's timing calibration), a hammer-on played 0.1 s after its time is still heard, and one
+    /// played after `LEGATO_LATE` isn't; 0.25 s behind, it isn't missed before it's heard.
+    #[test]
+    fn a_hammer_on_is_listened_for_in_the_inputs_time() {
+        let rate = 48000;
+        let mut a = arr(&[(0.5, 0, 3), (1.0, 0, 5)]);
+        a.notes[1].techniques = Techs::HAMMER_ON;
+        for (latency, played, heard, ok) in [(0.1, 1.1, 1.18, true), (0.1, 1.25, 1.33, false), (0.25, 1.1, 1.18, true)] {
+            let mut x = vec![0.0f32; (heard * rate as f64) as usize];
+            add_note(&mut x, rate, played, 45, 0.3);
+            let src = Rec { rate, x };
+            let live = Live {
+                source: &src,
+                level: 0.1,
+                latency,
+            };
+            let mut s = Scorer::new(&a);
+            // (with the input 0.25 s behind, past `LATE` on the song clock: not missed before it's heard)
+            s.update(heard + latency, Some(&live), heard + latency);
+            let st = s.groups[1].state;
+            let credited = matches!(st, Some(Judgement::Hit | Judgement::Late));
+            assert!(credited == ok && st.is_some(), "{latency} s behind, played at {played}: {st:?}");
+        }
     }
 
     /// A bent note is heard anywhere on its way up (here held at the top, a pre-bend); unbent, that pitch is wrong.
