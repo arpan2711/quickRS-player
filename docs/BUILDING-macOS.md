@@ -12,7 +12,7 @@ curl https://sh.rustup.rs -sSf | sh          # Rust; then open a new Terminal wi
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 ```
 
-Full Xcode works too, but isn't needed. The repo's `rust-toolchain.toml` picks stable Rust (1.90 or later) and
+Full Xcode works too, but isn't needed. The repo's `rust-toolchain.toml` picks stable Rust (1.95 or later: egui 0.36 needs it) and
 installs rustfmt and clippy. Nothing from Homebrew is required.
 
 ## Get the source
@@ -25,7 +25,12 @@ cd quickRS-player
 ## Try it (your Mac's own architecture, quick)
 
 ```sh
-export LIBCLANG_PATH="$(xcode-select -p)/usr/lib"    # bindgen (the time stretcher's C++ binding) needs libclang
+# bindgen (the time stretcher's C++ binding) needs libclang: with full Xcode selected it is in the toolchain
+# folder, with the Command Line Tools in usr/lib
+dev="$(xcode-select -p)"
+for d in "$dev/Toolchains/XcodeDefault.xctoolchain/usr/lib" "$dev/usr/lib"; do
+  [ -f "$d/libclang.dylib" ] && export LIBCLANG_PATH="$d" && break
+done
 cargo test --workspace                                # about 480 tests; a few minutes the first time
 cargo run --release -p qrs-app                        # starts quickRS
 ```
@@ -81,7 +86,10 @@ release's `SHA256SUMS.txt`.
 
 ## Troubleshooting
 
-- **`libclang.dylib not found`**: install the Command Line Tools (`xcode-select --install`), or set
-  `LIBCLANG_PATH` to a folder holding `libclang.dylib`.
+- **`libclang.dylib not found`** (or `Unable to find libclang`): install the Command Line Tools
+  (`xcode-select --install`), or set `LIBCLANG_PATH` to a folder holding `libclang.dylib`. With full Xcode selected
+  (`xcode-select -p` prints `/Applications/Xcode.app/Contents/Developer`) that folder is
+  `/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib`.
+- **`rustc 1.9x is not supported by the following packages`**: `rustup update stable` (1.95 or later).
 - **`can't find crate for std` for `x86_64-apple-darwin`**: `rustup target add x86_64-apple-darwin`.
 - **The guitar is silent**: the microphone permission (above), then Settings (F2) > Audio input / output.
