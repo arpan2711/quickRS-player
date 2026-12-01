@@ -2,6 +2,12 @@
 
 Branch `chord-detection-repeats`. Every change below but the last is to the **live scorer** (`qrs-analysis/src/detect.rs`), which judges notes on the highway while you play. The last is a warning in the player (`qrs-app/src/player/tuning.rs`). The branch's two earlier take-report fixes (a quiet low string in a repeated chord, a low note struck again) are in the PR description.
 
+> **Since changed (branch `detection-accuracy`, 2026-11-28 to 2026-12-01).** Measured with null tests (the chart moved a fret, so every credit is a wrong note) on real takes:
+> - the **let-ring retest** for single notes and the **repeated power chord by root and octave** were removed: they gained 4 and 2 right notes for 39 and 16 wrong ones;
+> - **chords no longer use the wrong-peak limit**: a chord must sound stronger than its own shape moved a fret or two or a string over (`chord_beats_neighbours`);
+> - single notes are judged at the **guitar's tuning as learned** from the notes it credits, so "following the player's tuning" below is now done;
+> - what counts as **still ringing** no longer includes notes on a string the next note plays, and on the other strings now includes the lower notes each played in the last second (a finger left on a lower fret drops the string back to it).
+
 ## Summary
 
 - **Overall: about +6 points of notes judged right on real playing (87% → 93%), so roughly half the misses are gone.**

@@ -212,20 +212,36 @@ pub fn build_groups(arr: &Arrangement) -> Vec<NoteGroup> {
         }
     }
     // ringing: the notes of the two groups before, but not on a string this group plays (picking or fretting it
-    // stops the note it had); repeats: this group's pitches among them, on any string
+    // stops the note it had), and on the other strings the lower notes each played in the last `DROP_BACK` s;
+    // repeats: this group's pitches among the two groups', on any string
     for i in 0..groups.len() {
         let before = &pitched[i.saturating_sub(2)..i];
         let recent: BTreeSet<i32> = before.iter().flatten().map(|&(m, _)| m).collect();
         let own: HashSet<i32> = groups[i].midis.iter().copied().collect();
-        let mine = &groups[i].strings;
-        groups[i].ringing = before
+        let mine = groups[i].strings.clone();
+        let mut ringing: BTreeSet<i32> = before
             .iter()
             .flatten()
             .filter(|(m, s)| !own.contains(m) && !mine.contains(s))
             .map(|&(m, _)| m)
-            .collect::<BTreeSet<i32>>()
-            .into_iter()
             .collect();
+        // each other string's notes in the window, newest first (None: a fret-hand mute, which stops the string)
+        let mut by_string: HashMap<i32, Vec<Option<i32>>> = HashMap::new();
+        let mut j = i;
+        while j > 0 && groups[i].t - groups[j - 1].t <= DROP_BACK {
+            j -= 1;
+            for &st in groups[j].strings.iter().filter(|st| !mine.contains(st)) {
+                let m = pitched[j].iter().find(|&&(_, s2)| s2 == st).map(|&(m, _)| m);
+                by_string.entry(st).or_default().push(m);
+            }
+        }
+        for notes in by_string.values() {
+            let Some(&Some(last)) = notes.first() else { continue };
+            for m in notes[1..].iter().map_while(|&m| m).filter(|&m| m < last && !own.contains(&m)) {
+                ringing.insert(m);
+            }
+        }
+        groups[i].ringing = ringing.into_iter().collect();
         groups[i].repeats = if i == 0 {
             HashSet::new()
         } else {
@@ -247,6 +263,15 @@ pub fn build_groups(arr: &Arrangement) -> Vec<NoteGroup> {
     }
     groups
 }
+
+/// How far back (s) a string's lower notes may still sound at a note on another string: a finger left on a lower
+/// fret drops the string back to that note, unpicked, when the higher finger lifts to move on (Rush's The Camera
+/// Eye: the A string's F#3 fell to the F3 under it at each pick of the D string, and the F3 failed the D string's
+/// note as a wrong one; 17 right notes of 211 there). Measured on real takes with the chart a fret off: wrong single
+/// notes credited +7 of 2114, right ones +4 of 919 on four songs never tuned on (+4 wrong of 1691); 0.6 s caught
+/// none of the 17, 1.5 s only more wrong ones. A string's own earlier notes higher than its last, or all of them
+/// (+10 wrong), weren't worth it.
+pub const DROP_BACK: f64 = 1.0;
 
 /// Whether `b` follows `a` as the next note of a rake (see `RAKE`). A rake's strings may be muted (charted
 /// fret-hand mutes raked into the note): those have a string but no pitch.
@@ -2108,6 +2133,18 @@ mod tests {
             })
             .collect();
         a
+    }
+
+    /// On the other strings, a string's lower notes from the last second may still sound (a finger left on a lower
+    /// fret): F3 under the A string's F#3 rings at the D string's Ab3 after it, a higher note before it doesn't.
+    #[test]
+    fn a_string_may_drop_back_to_a_lower_fret() {
+        let g = build_groups(&arr(&[(0.9, 1, 10), (1.0, 1, 8), (1.2, 2, 6), (1.4, 3, 6), (1.6, 1, 9), (1.95, 2, 6)]));
+        assert_eq!(g[5].midis, vec![56]);
+        assert!(g[5].ringing.contains(&53), "{:?}", g[5].ringing);
+        assert!(!g[5].ringing.contains(&55), "{:?}", g[5].ringing);
+        let late = build_groups(&arr(&[(1.0, 1, 8), (1.6, 1, 9), (1.8, 3, 6), (2.3, 2, 6)]));
+        assert!(!late[3].ringing.contains(&53), "{:?}", late[3].ringing);
     }
 
     /// A note can't still ring on a string the next note plays: F3 (A string, 8th fret) isn't ringing at the F#3 on
