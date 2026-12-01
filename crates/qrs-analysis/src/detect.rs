@@ -149,6 +149,8 @@ pub fn build_groups(arr: &Arrangement) -> Vec<NoteGroup> {
     // each string's last note: its time, and whether it links on to the next (a slide's or a bend's held note: the
     // next one on the string isn't picked)
     let mut last: HashMap<i32, (f64, bool)> = HashMap::new();
+    // each group's pitched notes with their strings, for what can still be ringing at the next ones
+    let mut pitched: Vec<Vec<(i32, i32)>> = Vec::new();
     for (t, notes, techs) in events {
         let notes: Vec<&Note> = notes.into_iter().filter(|n| !n.has(Techs::IGNORE)).collect();
         if notes.is_empty() || techs.has(Techs::IGNORE) {
@@ -174,8 +176,10 @@ pub fn build_groups(arr: &Arrangement) -> Vec<NoteGroup> {
                 end: t,
                 moves: false,
             });
+            pitched.push(vec![]);
         }
         let g = groups.last_mut().unwrap();
+        let on = pitched.last_mut().unwrap();
         for n in notes {
             let tech = n.techniques | techs;
             g.end = g.end.max(n.time + n.sustain);
@@ -190,6 +194,7 @@ pub fn build_groups(arr: &Arrangement) -> Vec<NoteGroup> {
             if !tech.has(Techs::FRET_HAND_MUTE) {
                 g.muted = false;
                 g.midis.push(midi(n));
+                on.push((midi(n), n.string));
                 g.bends.push(if tech.has(Techs::BEND) || n.bend > 0.0 {
                     bend_steps(n)
                 } else {
@@ -206,23 +211,35 @@ pub fn build_groups(arr: &Arrangement) -> Vec<NoteGroup> {
             g.strings.push(n.string);
         }
     }
+    // ringing: the notes of the two groups before, but not on a string this group plays (picking or fretting it
+    // stops the note it had); repeats: this group's pitches among them, on any string
     for i in 0..groups.len() {
-        let recent: BTreeSet<i32> = groups[i.saturating_sub(2)..i]
-            .iter()
-            .flat_map(|r| r.midis.iter().copied())
-            .collect();
+        let before = &pitched[i.saturating_sub(2)..i];
+        let recent: BTreeSet<i32> = before.iter().flatten().map(|&(m, _)| m).collect();
         let own: HashSet<i32> = groups[i].midis.iter().copied().collect();
-        groups[i].ringing = recent.iter().filter(|m| !own.contains(m)).copied().collect();
+        let mine = &groups[i].strings;
+        groups[i].ringing = before
+            .iter()
+            .flatten()
+            .filter(|(m, s)| !own.contains(m) && !mine.contains(s))
+            .map(|&(m, _)| m)
+            .collect::<BTreeSet<i32>>()
+            .into_iter()
+            .collect();
         groups[i].repeats = if i == 0 {
             HashSet::new()
         } else {
             own.iter().filter(|m| recent.contains(m)).copied().collect()
         };
     }
-    // a rake's notes after a note sound in its window too (see `RAKE`): they aren't foreign to it
+    // a rake's notes after a note sound in its window too (see `RAKE`), and so do a quick hammer-on's or pull-off's:
+    // they aren't foreign to it
     for i in 0..groups.len() {
         let mut j = i + 1;
-        while j < groups.len() && raked(&groups[j - 1], &groups[j]) && groups[j].t - groups[i].t < 0.1 {
+        while j < groups.len()
+            && (raked(&groups[j - 1], &groups[j]) || groups[j].legato)
+            && groups[j].t - groups[i].t < 0.1
+        {
             let next = groups[j].midis.clone();
             groups[i].ringing.extend(next);
             j += 1;
@@ -2091,6 +2108,20 @@ mod tests {
             })
             .collect();
         a
+    }
+
+    /// A note can't still ring on a string the next note plays: F3 (A string, 8th fret) isn't ringing at the F#3 on
+    /// the same string after it, where the Ab3 on the D string still is (Rush's The Camera Eye: an F3 played for the
+    /// F#3 passed as the note before ringing). A hammer-on right after a note sounds in its window.
+    #[test]
+    fn a_note_on_the_same_string_is_not_ringing() {
+        let g = build_groups(&arr(&[(1.0, 1, 8), (1.2, 2, 6), (1.4, 1, 9), (2.0, 1, 7), (2.06, 1, 9)]));
+        assert_eq!(g[2].midis, vec![54]);
+        assert_eq!(g[2].ringing, vec![56]);
+        let mut a = arr(&[(2.0, 1, 7), (2.06, 1, 9)]);
+        a.notes[1].techniques = Techs::HAMMER_ON;
+        assert!(build_groups(&a)[0].ringing.contains(&54));
+        assert!(!g[3].ringing.contains(&54), "{:?}", g[3].ringing);
     }
 
     #[test]
