@@ -234,6 +234,8 @@ impl SettingsView {
                     + px(18.0)
                     + Self::h_switch("sm", false)
                     + px(12.0)
+                    + Self::h_switch("sm", false)
+                    + px(12.0)
                     + Self::h_switch("md", true)
                     + px(18.0)
                     + hh
@@ -299,6 +301,20 @@ impl SettingsView {
             "",
             st.config.bool("lyrics_next", true),
             "toggle:lyrics_next",
+            "sm",
+            "",
+            600,
+        ) + px(12.0);
+        // (new in this fork: each word under the note it is sung on, in the tab and the staff)
+        y2 += self.switch_row(
+            ui,
+            x2,
+            y2,
+            wd2,
+            "Lyrics: under the notes",
+            "",
+            st.config.bool("tab_lyrics", true),
+            "toggle:tab_lyrics",
             "sm",
             "",
             600,

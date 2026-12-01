@@ -499,6 +499,61 @@ pub struct TabCtx<'a> {
     pub numerals: Option<qrs_analysis::keyguess::Key>,
     /// Tab, standard notation, or both (P44.1).
     pub score: Score,
+    /// The song's lyrics, for the line of words under the notes (empty: none, or the line is switched off).
+    pub lyrics: &'a [qrs_formats::lyrics::Line],
+}
+
+/// One word (or part of one) of the lyric line: when it's sung, and what's written.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct LyricMark {
+    pub time: f64,
+    pub end: f64,
+    /// As written under the notes: a syllable that runs on into the next ends with a hyphen.
+    pub text: String,
+}
+
+/// The syllables sung in [t0, t1), in order, as the lyric line writes them.
+pub(super) fn lyric_marks(lines: &[qrs_formats::lyrics::Line], t0: f64, t1: f64) -> Vec<LyricMark> {
+    let mut out = Vec::new();
+    // (lines are in order: the first that hasn't ended before t0, on to the first that starts after t1)
+    let from = lines.partition_point(|l| l.end() < t0);
+    for l in &lines[from..] {
+        if l.start() >= t1 {
+            break;
+        }
+        for s in l.syllables.iter().filter(|s| s.time >= t0 && s.time < t1) {
+            let word = s.text.trim_end();
+            if word.is_empty() {
+                continue;
+            }
+            // a word's end has its space in `text`; a syllable without one runs on into the next
+            let joins = !s.text.ends_with(' ');
+            out.push(LyricMark {
+                time: s.time,
+                end: s.end,
+                text: if joins {
+                    format!("{word}-")
+                } else {
+                    word.to_string()
+                },
+            });
+        }
+    }
+    out
+}
+
+/// Where each word of a row's lyric line starts (its left edge), given where its note is (`x`, the word centred
+/// under it) and how wide it is: a word that would run into the one before it is moved right, `gap` clear of it.
+pub(super) fn place_words(words: &[(f64, f64)], gap: f64) -> Vec<f64> {
+    let mut right = f64::NEG_INFINITY;
+    words
+        .iter()
+        .map(|&(x, w)| {
+            let left = (x - w / 2.0).max(right + gap);
+            right = left + w;
+            left
+        })
+        .collect()
 }
 
 pub struct TabView {
@@ -555,6 +610,8 @@ pub struct TabView {
     fret_size: f32,
     chip_h: f64,
     chip_pad: f64,
+    /// The lyric line's height (0: none): under the staff when there is one, else under the tab.
+    lyric_h: f64,
     /// The staff (P44.1): its band's height above the tab (0: tab only), the room above its top line, its staff
     /// space, and the clef and key signature's width (pixels).
     stave_h: f64,
@@ -604,6 +661,7 @@ impl Default for TabView {
             fret_size: 15.0,
             chip_h: 22.0,
             chip_pad: 10.0,
+            lyric_h: 0.0,
             stave_h: 0.0,
             stave_above: 0.0,
             sp: 9.0,
@@ -752,7 +810,11 @@ impl TabView {
             content.w.to_bits(),
             s.to_bits(),
             self.zoom.to_bits(),
-            (c.notation as u32) | (c.snap as u32) << 1 | (self.compact as u32) << 2 | (c.score as u32) << 3,
+            (c.notation as u32)
+                | (c.snap as u32) << 1
+                | (self.compact as u32) << 2
+                | (c.score as u32) << 3
+                | (!c.lyrics.is_empty() as u32) << 8,
             chart.rhythm_id,
             (self.width_k.to_bits(), self.height_k.to_bits()),
         );
@@ -771,6 +833,15 @@ impl TabView {
         if !c.score.tab() {
             self.staff_h = 0.0;
         }
+        // the lyric line: a line of words under the staff (between it and the tab), or under the tab alone
+        self.lyric_h = if c.lyrics.is_empty() {
+            0.0
+        } else {
+            ipx(if self.compact { 20.0 } else { 24.0 })
+        };
+        if c.score.staff() {
+            self.stave_h += self.lyric_h;
+        }
         self.left = content.x + ipx(40.0) + self.clef_w;
         self.names_x = self.left - ipx(28.0); // string names, centred in the margin
         self.row_w = content.right() - self.left - ipx(6.0);
@@ -784,7 +855,9 @@ impl TabView {
         } else {
             0.0
         };
-        let bot_m = ipx(if self.compact { 18.0 } else { 26.0 }) + lane_h;
+        let bot_m = ipx(if self.compact { 18.0 } else { 26.0 })
+            + lane_h
+            + if c.score.staff() { 0.0 } else { self.lyric_h };
         self.row_h = self.top_m + self.stave_h + self.staff_h + bot_m;
         self.pad = ipx(12.0);
         // the fret numbers (on chips) shrink a little when zoomed out, with the strings (never below 80%)
@@ -936,6 +1009,38 @@ impl TabView {
 
     pub fn measure_index(&self, time: f64) -> usize {
         (upper_bound(&self.mstarts, time) as i64 - 1).max(0) as usize
+    }
+
+    /// The lyric line of one row (owner request, new in this fork): each word under the note it is sung on, the one
+    /// being sung in the accent, those sung already bright and those to come dim, as the Lyrics tile has them. `y`
+    /// is the line's middle (pixels).
+    fn draw_lyric_line(&self, p: &Painter, c: &TabCtx, y: f64, row: &[usize]) {
+        let (Some(&first), Some(&last)) = (row.first(), row.last()) else {
+            return;
+        };
+        let th = t();
+        let (t0, t1) = (self.measures[first].start, self.measures[last].end);
+        let marks = lyric_marks(c.lyrics, t0, t1);
+        if marks.is_empty() {
+            return;
+        }
+        let size = if self.compact { 12.0 } else { 13.0 };
+        let plain = Style::new(size, 600, th.text_2);
+        let ctx = p.ctx();
+        let words: Vec<(f64, f64)> = marks
+            .iter()
+            .map(|m| (self.x_of(m.time, None), tw(ctx, &m.text, plain)))
+            .collect();
+        for (m, left) in marks.iter().zip(place_words(&words, ipx(5.0))) {
+            let st = if m.time <= c.now && c.now < m.end {
+                Style::new(size, 800, th.accent_ink)
+            } else if m.time <= c.now {
+                Style::new(size, 600, th.text)
+            } else {
+                plain
+            };
+            put(p, &m.text, left, y, Align2::LEFT_CENTER, st, None);
+        }
     }
 
     pub fn measure_at(&self, time: f64) -> Option<&Measure> {
@@ -1477,6 +1582,15 @@ impl TabView {
             }
             if c.score.staff() {
                 self.draw_staff(&pc, c, y0 - self.stave_h, row, r == 0);
+            }
+            if self.lyric_h > 0.0 {
+                // under the staff: the band's last line, just above the tab; with the tab alone, the row's last line
+                let y = if c.score.staff() {
+                    y0 - if c.score.tab() { ipx(14.0) } else { 0.0 } - self.lyric_h / 2.0
+                } else {
+                    top + self.row_h - self.lyric_h / 2.0 - ipx(4.0)
+                };
+                self.draw_lyric_line(&pc, c, y, row);
             }
             // strings and their names
             for st in 0..n_strings * c.score.tab() as i32 {
@@ -2243,6 +2357,53 @@ fn rest(pix: &mut Pix, x: f64, ym: f64, flags: i32) {
 
 #[cfg(test)]
 mod tests {
+    fn line(words: &[(f64, &str)]) -> qrs_formats::lyrics::Line {
+        qrs_formats::lyrics::Line {
+            syllables: words
+                .iter()
+                .map(|&(time, text)| qrs_formats::lyrics::Syllable {
+                    time,
+                    end: time + 0.3,
+                    text: text.into(),
+                    pitch: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn the_lyric_line_has_the_words_of_its_row_and_hyphens_inside_a_word() {
+        // "Hel-lo world" then, on the next line, "good-bye": syllables keep their own times
+        let lines = [
+            line(&[(1.0, "Hel"), (1.5, "lo "), (2.0, "world ")]),
+            line(&[(6.0, "good"), (6.5, "bye ")]),
+        ];
+        let words = |t0: f64, t1: f64| -> Vec<String> {
+            super::lyric_marks(&lines, t0, t1)
+                .into_iter()
+                .map(|m| m.text)
+                .collect()
+        };
+        assert_eq!(words(0.0, 4.0), ["Hel-", "lo", "world"]);
+        // a row that starts inside a line takes only what is sung in it
+        assert_eq!(words(1.5, 6.25), ["lo", "world", "good-"]);
+        assert_eq!(words(6.25, 10.0), ["bye"]);
+        assert!(words(2.5, 5.9).is_empty() && words(20.0, 30.0).is_empty());
+        let m = &super::lyric_marks(&lines, 0.0, 1.2)[0];
+        assert_eq!((m.time, m.end), (1.0, 1.3));
+    }
+
+    #[test]
+    fn words_sit_under_their_notes_and_never_run_into_each_other() {
+        // (where the note is, how wide the word is)
+        let lefts = super::place_words(&[(100.0, 40.0), (200.0, 40.0)], 5.0);
+        assert_eq!(lefts, [80.0, 180.0], "room enough: each centred under its note");
+        // fast notes: the second word is moved right, clear of the first, and the third clear of that
+        let lefts = super::place_words(&[(100.0, 60.0), (110.0, 40.0), (120.0, 40.0)], 5.0);
+        assert_eq!(lefts, [70.0, 135.0, 180.0]);
+        assert!(super::place_words(&[], 5.0).is_empty());
+    }
+
     use super::*;
 
     fn lit(pix: &Pix) -> std::collections::BTreeSet<(i32, i32)> {
@@ -2364,6 +2525,7 @@ mod tests {
                     held: None,
                     numerals: None,
                     score: Score::Tab,
+                    lyrics: &[],
                 };
                 let well = Rect::from_min_size(egui::pos2(28.0, 143.0), egui::vec2(960.0, 400.0));
                 let groove = Rect::from_min_size(egui::pos2(1002.0, 143.0), egui::vec2(10.0, 400.0));
@@ -2429,6 +2591,7 @@ mod tests {
                     held: None,
                     numerals: None,
                     score: Score::Tab,
+                    lyrics: &[],
                 };
                 tv.layout(ctx, &c, content);
                 (tv.row_h, tv.line_gap, tv.rows.len(), tv.chip_h)
