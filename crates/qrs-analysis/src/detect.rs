@@ -437,7 +437,8 @@ impl Level {
     }
 }
 
-/// Share of the strong peaks the expected notes may fail to explain. 0.25 (was 0.2): a player's song takes had right
+/// Share of the strong peaks the expected notes may fail to explain (a single note; a bass's chords; a guitar's chords
+/// by `chord_beats_neighbours` since 2026-12-01). 0.25 (was 0.2): a player's song takes had right
 /// chords at 0.2-0.25 (+6 of 326 live); "shape a string over" false accepts 11% -> 16% on the bench. 0.3 and up let
 /// clearly different chords through.
 pub const FOREIGN_MAX: f64 = 0.25;
@@ -589,10 +590,10 @@ pub fn need(g: &NoteGroup) -> usize {
 }
 
 /// `group_matches` on spectra already made. A single note (port of rsplay/detect.py): present (and got louder),
-/// and no more than `FOREIGN_MAX` of the strong peaks unexplained. A chord (D46): `need` of its pitches present
-/// (and got louder, unless the chord before had them), each a real peak rather than the skirt of a note a semitone
-/// away, and no more than `FOREIGN_MAX` of the strong peaks unexplained, where a note of the chords before only
-/// explains a peak that didn't get louder at the strum.
+/// no more than `FOREIGN_MAX` of the strong peaks unexplained, and stronger than its neighbours (`beats_neighbours`).
+/// A chord (D46): `need` of its pitches present (and got louder, unless the chord before had them), each a real peak
+/// rather than the skirt of a note a semitone away, and its shape stronger than the same shape moved
+/// (`chord_beats_neighbours`).
 pub fn group_matches_in(mag: &[f64], binhz: f64, g: &NoteGroup, prev: Option<&[f64]>) -> bool {
     explain(mag, binhz, g, prev).ok
 }
@@ -784,8 +785,13 @@ fn explain_as(mag: &[f64], binhz: f64, g: &NoteGroup, prev: Option<&[f64]>, stri
         foreign_share_in(mag, binhz, &g.midis, &g.ringing)
     };
     let ok = enough(g, &present)
-        && foreign <= FOREIGN_MAX
-        && (strict || g.midis.len() >= 2 || beats_neighbours(mag, binhz, g));
+        && if strict {
+            foreign <= FOREIGN_MAX
+        } else if g.midis.len() >= 2 {
+            chord_beats_neighbours(mag, binhz, g)
+        } else {
+            foreign <= FOREIGN_MAX && beats_neighbours(mag, binhz, g)
+        };
     Verdict {
         expected: g.midis.len(),
         need: need(g),
@@ -832,15 +838,7 @@ fn beats_neighbours(mag: &[f64], binhz: f64, g: &NoteGroup) -> bool {
         .map(|d| m + d)
         .filter(|n| !g.ringing.contains(n) && !g.repeats.contains(n));
     if let Some(c) = LEARNED.get() {
-        let sal = |n: i32| {
-            let f = midi_to_hz(n as f64);
-            let own = tuned_f0(mag, binhz, f) / f;
-            std::iter::once(own)
-                .filter(|r| (1200.0 * r.log2() - c).abs() <= TUNE_LEEWAY)
-                .chain([-TUNE_LEEWAY, 0.0, TUNE_LEEWAY].map(|d| ((c + d) / 1200.0).exp2()))
-                .map(|r| salience_at(mag, binhz, f * r))
-                .fold(0.0, f64::max)
-        };
+        let sal = |n: i32| salience_learned(mag, binhz, n, c);
         let best = others.map(sal).fold(0.0, f64::max);
         return sal(m) >= NEIGHBOUR_MIN * best;
     }
@@ -853,6 +851,53 @@ fn beats_neighbours(mag: &[f64], binhz: f64, g: &NoteGroup) -> bool {
         .map(|n| salience_at(mag, binhz, midi_to_hz(n as f64) * r))
         .fold(0.0, f64::max);
     own >= NEIGHBOUR_MIN * best
+}
+
+/// Note `n`'s salience at the learned tuning `c` (cents): at its own true peak if that is within `TUNE_LEEWAY` of
+/// `c`, else at `c` or `TUNE_LEEWAY` either side, whichever is strongest.
+fn salience_learned(mag: &[f64], binhz: f64, n: i32, c: f64) -> f64 {
+    let f = midi_to_hz(n as f64);
+    let own = tuned_f0(mag, binhz, f) / f;
+    std::iter::once(own)
+        .filter(|r| (1200.0 * r.log2() - c).abs() <= TUNE_LEEWAY)
+        .chain([-TUNE_LEEWAY, 0.0, TUNE_LEEWAY].map(|d| ((c + d) / 1200.0).exp2()))
+        .map(|r| salience_at(mag, binhz, f * r))
+        .fold(0.0, f64::max)
+}
+
+/// The shapes a chord is played wrong as most often: a fret or two off, a string over (semitones).
+const CHORD_NEIGHBOURS: [i32; 6] = [-2, -1, 1, 2, -5, 5];
+
+/// Whether a chord's shape beats the same shape moved (`CHORD_NEIGHBOURS`): the mean salience of its notes against
+/// each moved shape's, at the guitar's learned tuning (`LEARNED`), else at the tuning the shape is strongest at. It
+/// replaced the wrong-peak limit (`FOREIGN_MAX`) for chords: measured on real takes, right chords 635 -> 638 of 678,
+/// wrong ones credited with the chart moved a fret 74 -> 13 of 1252; on three songs never tuned on, right 91 -> 92 of
+/// 107, wrong 50 -> 19 of 209; the bench's wrong strums 12.8% -> 8.2% (a string over 28% -> 12.5%, a muted strum
+/// 32% -> 12.5%, another chord 13% -> 5.6%), its hits unchanged. A lenient margin (0.85 of the moved shape) caught
+/// 39 for 3 more right chords. A shape is only as strong as its notes, so a root alone still needs `enough`.
+fn chord_beats_neighbours(mag: &[f64], binhz: f64, g: &NoteGroup) -> bool {
+    let learned = LEARNED.get();
+    let shape = |d: i32, r: f64| -> f64 {
+        g.midis
+            .iter()
+            .map(|&m| match learned {
+                Some(c) => salience_learned(mag, binhz, m + d, c),
+                None => salience_at(mag, binhz, midi_to_hz((m + d) as f64) * r),
+            })
+            .sum::<f64>()
+            / g.midis.len() as f64
+    };
+    let r = match learned {
+        Some(_) => 1.0,
+        None => [-45.0, -30.0, -15.0, 0.0, 15.0, 30.0, 45.0]
+            .map(|c: f64| (c / 1200.0).exp2())
+            .into_iter()
+            .map(|r| (r, shape(0, r)))
+            .fold((1.0, -1.0), |b, x| if x.1 > b.1 { x } else { b })
+            .0,
+    };
+    let best = CHORD_NEIGHBOURS.map(|d| shape(d, r)).into_iter().fold(0.0, f64::max);
+    shape(0, r) >= best
 }
 
 /// Samples to analyse after a pluck (bass needs a longer window, a chord a little longer).
@@ -1870,6 +1915,26 @@ mod tests {
             let mut g = group(1);
             g.ringing = vec![40];
             assert!(beats_neighbours(&mag, binhz, &g), "F2 with E2 ringing, {cents} c");
+        }
+    }
+
+    /// A power chord (A5 at the 5th fret: A2 E3 A3) beats its shape a fret up and a string over; in tune and 35
+    /// cents flat.
+    #[test]
+    fn a_chord_must_beat_its_shape_moved() {
+        let rate = 48000;
+        let mut sp = Spectra::new();
+        let shape = |s0: i32, f0: i32| build_groups(&arr(&[(1.0, s0, f0), (1.0, s0 + 1, f0 + 2), (1.0, s0 + 2, f0 + 2)])).remove(0);
+        for cents in [0.0, -35.0] {
+            let mut x = vec![0.0f32; rate as usize / 2];
+            for m in [45.0, 52.0, 57.0] {
+                let n = testsig::additive_pluck(m + cents / 100.0, rate, 0.5, 0.3, &[1.0, 0.8, 0.6, 0.5, 0.4, 0.3], 0.005, 1.0);
+                testsig::mix_at(&mut x, 0, &n);
+            }
+            let (mag, binhz) = sp.spectrum(&x[(0.015 * rate as f64) as usize..(0.1 * rate as f64) as usize], rate);
+            assert!(chord_beats_neighbours(&mag, binhz, &shape(0, 5)), "A5, {cents} c");
+            assert!(!chord_beats_neighbours(&mag, binhz, &shape(0, 6)), "A#5 for A5, {cents} c");
+            assert!(!chord_beats_neighbours(&mag, binhz, &shape(1, 5)), "D5 a string over for A5, {cents} c");
         }
     }
 
