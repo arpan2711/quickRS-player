@@ -867,6 +867,11 @@ fn salience_learned(mag: &[f64], binhz: f64, n: i32, c: f64) -> f64 {
 
 /// The shapes a chord is played wrong as most often: a fret or two off, a string over (semitones).
 const CHORD_NEIGHBOURS: [i32; 6] = [-2, -1, 1, 2, -5, 5];
+/// How much of a string-over shape's salience a chord must beat. A power chord a string up shares its octave and
+/// much of its series (B5 up a string is E3 B3), and the two can come out level: a played B5 on Rush's 2112 lost to
+/// it by 3%. 0.9: right chords +2 of 678 (and +3 of 213 on four songs never tuned on), wrong ones +3 of 1252 with the
+/// chart a fret off (+2 of 407); the bench's wrong strums 8.2% -> 9.7%. 0.85 and none gained one more right chord.
+const STRING_OVER: f64 = 0.9;
 
 /// Whether a chord's shape beats the same shape moved (`CHORD_NEIGHBOURS`): the mean salience of its notes against
 /// each moved shape's, at the guitar's learned tuning (`LEARNED`), else at the tuning the shape is strongest at. It
@@ -896,7 +901,10 @@ fn chord_beats_neighbours(mag: &[f64], binhz: f64, g: &NoteGroup) -> bool {
             .fold((1.0, -1.0), |b, x| if x.1 > b.1 { x } else { b })
             .0,
     };
-    let best = CHORD_NEIGHBOURS.map(|d| shape(d, r)).into_iter().fold(0.0, f64::max);
+    let best = CHORD_NEIGHBOURS
+        .map(|d| shape(d, r) * if d.abs() == 5 { STRING_OVER } else { 1.0 })
+        .into_iter()
+        .fold(0.0, f64::max);
     shape(0, r) >= best
 }
 
