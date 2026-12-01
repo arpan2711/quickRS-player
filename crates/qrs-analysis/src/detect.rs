@@ -1166,13 +1166,12 @@ impl Scorer {
         n.min(room)
     }
 
-    /// A bass (D176): a group already called early that this pluck is closer to than the one that judged it. A false
-    /// pluck (or a pluck meant for the note before) took it, and the real pluck then took the next note early too,
-    /// and so on down the riff: the closer pluck has it back.
+    /// A group already called early that this pluck is closer to than the one that judged it (D176, first for a bass;
+    /// a guitar too since a fast run of chugs or single notes does the same). A false pluck (or a pluck meant for the
+    /// note before) took it, and the real pluck then took the next note early too, and so on down the riff: the
+    /// closer pluck has it back. On real takes, notes called early 310 -> 90 (on the three newest 134 -> 40, where the
+    /// recordings say 16 were), for 9 of about 1,600 right notes and no more wrong ones in the null tests.
     fn early_to_retake(&self, st: f64, nearest: Option<usize>) -> Option<usize> {
-        if !self.inst.is_bass() {
-            return None;
-        }
         let lo = self.times.partition_point(|&t| t < st - PERFECT);
         let hi = self.times.partition_point(|&t| t <= st + PERFECT);
         let gi = (lo..hi)
@@ -2647,16 +2646,27 @@ mod tests {
     }
 
     /// D176: a false pluck before a repeated note calls it early; the real pluck has it back, not the next note
-    /// early and so on down the riff. A guitar's judgements stay as they were.
+    /// early and so on down the riff. On a bass (E1) and on a guitar (A2, the low string's 5th fret).
     #[test]
     fn a_false_pluck_does_not_push_a_riff_early() {
+        for (a, inst, midi, fret) in [
+            (bass_part(&[], 0), Instrument::Bass, 28.0, 0),
+            (arr(&[]), Instrument::Guitar, 45.0, 5),
+        ] {
+            let c = false_pluck_riff(a, inst, midi, fret);
+            assert_eq!((c.hit, c.early, c.miss), (8, 0, 0), "{inst:?} {c:?}");
+        }
+    }
+
+    /// Eight repeated notes 0.3 s apart on the lowest string with a false pluck 0.15 s before the third: the counts.
+    fn false_pluck_riff(mut a: Arrangement, inst: Instrument, midi: f64, fret: i32) -> Counts {
         let rate = 48000;
-        let chart: Vec<(f64, i32, i32)> = (0..8).map(|k| (1.0 + 0.3 * k as f64, 0, 0)).collect();
-        let a = bass_part(&chart, 0);
+        let chart: Vec<(f64, i32, i32)> = (0..8).map(|k| (1.0 + 0.3 * k as f64, 0, fret)).collect();
+        a.notes = arr(&chart).notes;
         let mut x = testsig::hiss(rate as usize * 6, 0.0002, 4);
         for k in 0..8 {
             let at = ((1.0 + 0.3 * k as f64) * rate as f64) as usize;
-            testsig::mix_at(&mut x, at, &testsig::ks_pluck(28.0, rate, 1.0, 0.1, 0.75, k));
+            testsig::mix_at(&mut x, at, &testsig::ks_pluck(midi, rate, 1.0, 0.1, 0.75, k));
         }
         let mut plucks: Vec<f64> = chart.iter().map(|c| c.0).collect();
         plucks.push(1.0 + 0.3 * 2.0 - 0.15);
@@ -2685,8 +2695,7 @@ mod tests {
             s.update(6.0, Some(&live), 6.0);
             s.counts()
         };
-        let c = play(Instrument::Bass);
-        assert_eq!((c.hit, c.early, c.miss), (8, 0, 0), "{c:?}");
+        play(inst)
     }
 
     /// A guitar can play a bass part (an octave up, on its low strings): hits, as before. A bass on a guitar part
