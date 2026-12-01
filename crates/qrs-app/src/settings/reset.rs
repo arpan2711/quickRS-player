@@ -28,6 +28,7 @@ pub fn keys(page: &str) -> &'static [&'static str] {
             "notation",
             "tiles",
             "lyrics_next",
+            "tab_lyrics",
             "note_widget",
             "tuner_face",
         ],
@@ -112,7 +113,13 @@ pub fn reset_all(cfg: &mut Config) {
 fn default_of(key: &str) -> Option<Value> {
     Some(match key {
         "volume" | "guitar_volume" => json!(0.8),
-        "monitor" | "lyrics_next" | "note_widget" | "select_preview" | "countdown" | update::KEY_CHECK => {
+        "monitor"
+        | "lyrics_next"
+        | "tab_lyrics"
+        | "note_widget"
+        | "select_preview"
+        | "countdown"
+        | update::KEY_CHECK => {
             json!(true)
         }
         "monitor_mic" | "string_colors" => json!(false),

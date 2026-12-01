@@ -645,6 +645,8 @@ pub struct PlayerView {
     pub lyrics: Vec<Line>,
     lyric_starts: Vec<f64>,
     pub lyrics_next: bool,
+    /// The lyric line under the notes of the tab and staff (config.json `tab_lyrics`; on unless switched off).
+    pub tab_lyrics: bool,
     pub show_controls: bool,
     ctrl_scroll: f32,
     ctrl_max: f32,
@@ -910,6 +912,7 @@ impl PlayerView {
             lyrics,
             lyric_starts,
             lyrics_next: st.config.bool("lyrics_next", true),
+            tab_lyrics: st.config.bool("tab_lyrics", true),
             show_controls: false,
             ctrl_scroll: 0.0,
             ctrl_max: 0.0,
@@ -1563,6 +1566,7 @@ impl PlayerView {
     /// Pick up changes made on the settings page.
     pub fn reload_settings(&mut self, st: &AppState) {
         self.lyrics_next = st.config.bool("lyrics_next", true);
+        self.tab_lyrics = st.config.bool("tab_lyrics", true);
         self.countdown_on = st.config.bool("countdown", true);
         self.auto_level = st.config.bool("auto_level", true);
         self.offset = st.config.f64("av_offset", 0.0);
@@ -2071,6 +2075,14 @@ impl PlayerView {
             "lyrics_next" => {
                 self.lyrics_next = !self.lyrics_next;
                 st.config.set("lyrics_next", self.lyrics_next);
+            }
+            "tab_lyrics" => {
+                self.tab_lyrics = !self.tab_lyrics;
+                st.config.set("tab_lyrics", self.tab_lyrics);
+                self.say(
+                    "Lyrics under the notes: ",
+                    if self.tab_lyrics { "on" } else { "off" },
+                );
             }
             "ear" => {
                 self.set_ear(!self.ear);
@@ -2881,7 +2893,9 @@ impl PlayerView {
         let shift = self.scorer.shift();
         let opens = &self.chart.opens; // (what the scorer's groups were built from)
         let open = |g: &qrs_analysis::detect::NoteGroup, m: i32| {
-            g.strings.iter().any(|&s| opens.get(s.max(0) as usize) == Some(&m))
+            g.strings
+                .iter()
+                .any(|&s| opens.get(s.max(0) as usize) == Some(&m))
         };
         let expected: Vec<(usize, i32, bool)> = near
             .iter()
@@ -3613,6 +3627,7 @@ impl PlayerView {
             held: self.nbn_tab(),
             numerals,
             score: self.tab_score,
+            lyrics: if self.tab_lyrics { &self.lyrics } else { &[] },
         };
         let tab_acts = if self.hw_on {
             self.highway.full = self.tab_full;
