@@ -2798,7 +2798,9 @@ impl PlayerView {
                     })
                 }));
                 let meters = e.meters();
-                let latency = e.status().input.as_ref().map(|i| i.latency).unwrap_or(0.0);
+                // the input as played, in chart time: its latency, and the timing calibration as plucks get it
+                // (`timing_cal::chart_pluck`)
+                let latency = e.status().input.as_ref().map(|i| i.latency).unwrap_or(0.0) + av - io;
                 let live = qrs_analysis::detect::Live {
                     source: e.capture(),
                     level: meters.level,
@@ -2873,9 +2875,12 @@ impl PlayerView {
         let a = groups.partition_point(|g| g.t < now - 1.0);
         let b = groups.partition_point(|g| g.t <= now + 0.2);
         let near = &groups[a..b];
-        let plain =
-            |g: &qrs_analysis::detect::NoteGroup| !g.muted && !g.legato && g.bends.iter().all(|&s| s == 0);
-        if near.is_empty() || !near.iter().all(plain) {
+        let plain = |g: &qrs_analysis::detect::NoteGroup| {
+            !g.muted && !g.legato && !g.moves && g.bends.iter().all(|&s| s == 0)
+        };
+        // (and not while a bent, slid or vibrato note still sounds, however long ago it was struck: a held bend
+        // pushed a little too far read as the guitar being sharp)
+        if near.is_empty() || !near.iter().all(plain) || qrs_analysis::detect::pitch_moving(groups, now) {
             return;
         }
         let shift = self.scorer.shift();

@@ -425,6 +425,51 @@ pub fn exercises() -> Vec<Exercise> {
         about: "Open chords strummed on four eighth notes each (down, down, up, up if you like).",
         events: ev,
     });
+
+    // 9. single notes left ringing where the chart asks for them again: an open string struck again or not, and
+    // across three strings a note left ringing while another string is picked in its place
+    let mut ev = Vec::new();
+    for (i, (string, name, pat)) in [(1, "open A", "RNRN"), (1, "open A", "RRNN"), (2, "open D", "RNNR"), (0, "open low E", "RNRR")]
+        .iter()
+        .enumerate()
+    {
+        for (k, c) in pat.chars().enumerate() {
+            let beat = 4.0 + i as f64 * 4.0 + k as f64;
+            let label = format!("{name} string");
+            if c == 'R' {
+                ev.push(right(beat, &label, &[(*string, 0)], if k == 0 { "single" } else { "single-repeat" }));
+            } else {
+                ev.push(held(beat, &label, &[(*string, 0)]));
+            }
+        }
+    }
+    for (bar, last) in [(4.0, 'W'), (5.0, 'N')] {
+        let notes = [(1, 7, "A string, fret 7"), (2, 5, "D string, fret 5"), (3, 5, "G string, fret 5")];
+        for (k, (string, fret, label)) in notes.iter().enumerate() {
+            ev.push(right(4.0 + bar * 4.0 + k as f64, label, &[(*string, *fret)], "single"));
+        }
+        let beat = 4.0 + bar * 4.0 + 3.0;
+        let want = [(2, 5)];
+        if last == 'W' {
+            ev.push(wrong(
+                beat,
+                "D string, fret 5",
+                &want,
+                "letring-other-string",
+                Played::Shape(vec![(3, 5)]),
+                "pick the G string, fret 5 again INSTEAD, and let the D string ring (wrong on purpose)".into(),
+            ));
+        } else {
+            ev.push(held(beat, "D string, fret 5", &want));
+        }
+    }
+    v.push(Exercise {
+        name: "single-letring",
+        sub: 1,
+        bpm: 70.0,
+        about: "Single notes where the card sometimes says \"do NOT strike\": let the last note ring instead of picking it again. Then three strings picked in turn (A, D, G), where the D string note comes back and is left ringing, or another string is picked in its place: the game must not give credit for a note that was not picked again.",
+        events: ev,
+    });
     v
 }
 

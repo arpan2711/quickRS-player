@@ -50,6 +50,10 @@ pub struct Args {
     /// with --take and no .json beside it: the chart time of the WAV's first sample
     #[arg(long)]
     pub start: Option<f64>,
+    /// with --take: a null test. Every charted pitch is moved this many semitones (1: a fret off, 5: a string
+    /// over), so what the player played is now wrong, and every note or chord still credited is a false accept
+    #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
+    pub transpose: i32,
 }
 
 pub(crate) const RATE: u32 = 48000;
@@ -861,6 +865,16 @@ impl SampleSource for Rec<'_> {
 /// Score a take live: the pluck detector in 128-sample blocks, the scorer every 10 ms. Returns each group's
 /// judgement and the plucks found.
 pub(crate) fn score(arr: &Arrangement, x: &[f32], oracle: Option<Vec<u64>>) -> (Vec<Option<Judgement>>, Vec<u64>) {
+    score_moved(arr, x, oracle, 0)
+}
+
+/// `score` with every expected pitch moved `semitones` (`Scorer::transpose`): a null test of `--transpose`.
+fn score_moved(
+    arr: &Arrangement,
+    x: &[f32],
+    oracle: Option<Vec<u64>>,
+    semitones: i32,
+) -> (Vec<Option<Judgement>>, Vec<u64>) {
     let mut plucks = Vec::new();
     if let Some(o) = oracle {
         plucks = o;
@@ -871,6 +885,7 @@ pub(crate) fn score(arr: &Arrangement, x: &[f32], oracle: Option<Vec<u64>>) -> (
         }
     }
     let mut s = Scorer::new(arr);
+    s.transpose(semitones);
     let step = (0.01 * RATE as f64) as usize;
     let mut fed = 0;
     let mut now = 0;
@@ -1157,6 +1172,9 @@ pub fn run_bench(song: Option<Arrangement>, args: &Args) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Seconds either side of a group in which the chart playing one of its moved pitches leaves it out of a null test.
+const NULL_NEAR: f64 = 0.5;
+
 /// A real take scored the way the app scores it live, on the chart's own times. Twice: with the plucks the input's
 /// detector finds, and with a pluck put at every chart group's time (as if every strum were found right on time), so
 /// a miss can be told apart as "the strum wasn't heard" or "the chord test said no".
@@ -1196,15 +1214,31 @@ fn run_take(arr: &Arrangement, path: &std::path::Path, args: &Args) -> anyhow::R
         if peak > 0.98 { " (clipping)" } else { "" }
     );
     let groups = detect::build_groups(arr);
-    let inside: Vec<usize> = (0..groups.len())
+    let mut inside: Vec<usize> = (0..groups.len())
         .filter(|&i| groups[i].t >= from + 0.2 && groups[i].t <= to - 0.3)
         .collect();
-    let (live, plucks) = score(arr, &y, None);
+    if args.transpose != 0 {
+        // a moved pitch that a chart note nearby really has is played, not wrong (a chromatic run's next note is
+        // the one before moved a fret): only the groups none of whose moved pitches the chart has within 0.5 s count
+        let d = args.transpose;
+        let all = inside.len();
+        inside.retain(|&i| {
+            !groups.iter().any(|o| {
+                (o.t - groups[i].t).abs() <= NULL_NEAR && groups[i].midis.iter().any(|m| o.midis.contains(&(m + d)))
+            })
+        });
+        println!(
+            "null test: every charted pitch moved {d:+} semitones, so each note or chord credited below is a false \
+             accept ({} of {all} groups; the rest have a moved pitch the chart plays within {NULL_NEAR} s)",
+            inside.len()
+        );
+    }
+    let (live, plucks) = score_moved(arr, &y, None, args.transpose);
     let oracle: Vec<u64> = inside
         .iter()
         .map(|&i| (groups[i].t * RATE as f64) as u64)
         .collect();
-    let (ideal, _) = score(arr, &y, Some(oracle));
+    let (ideal, _) = score_moved(arr, &y, Some(oracle), args.transpose);
     let counted = |st: &Option<Judgement>| !matches!(st, Some(Judgement::Miss) | None);
     let name = |t: f64| {
         arr.chords
@@ -1280,7 +1314,7 @@ fn run_take(arr: &Arrangement, path: &std::path::Path, args: &Args) -> anyhow::R
         plucks.iter().filter(|&&p| p as f64 / RATE as f64 >= from).count(),
         inside.len()
     );
-    if args.why {
+    if args.why && args.transpose == 0 {
         for &i in &inside {
             if counted(&live[i]) {
                 continue;
