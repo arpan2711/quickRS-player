@@ -70,6 +70,11 @@ pub struct Recording {
 }
 
 impl Recording {
+    /// Another file just saved (P54.22, the tab's PDF): the same notice, its button opening the file.
+    pub fn show_saved(&mut self, file: PathBuf) {
+        self.saved = Some((file, 0.0, Instant::now()));
+    }
+
     pub fn status(&self) -> Option<Status> {
         if let Some(s) = self.shot {
             return Some(s);
@@ -84,22 +89,26 @@ impl Recording {
         self.active.as_ref().map(|a| a.page)
     }
 
+    #[cfg(feature = "shots")]
     /// Screenshots: the "Saved" notice for a made-up file.
     pub fn shot_saved(&mut self, path: PathBuf, seconds: f64) {
         self.saved = Some((path, seconds, Instant::now()));
     }
 
+    #[cfg(feature = "shots")]
     /// Screenshots: what a shot staged goes (before the next is staged).
     pub fn clear_shot(&mut self) {
         self.shot = None;
         self.saved = None;
     }
 
+    #[cfg(feature = "shots")]
     /// Screenshots: a recording `what` (recording, paused, saved: see `stage_for`) of 12:34 in the song player.
     pub fn stage(&mut self, st_dir: &Path, what: &str, name: &str) {
         self.stage_for(Page::Player, st_dir, what, name);
     }
 
+    #[cfg(feature = "shots")]
     /// Screenshots: a recording `what` (recording, paused, saved) of 12:34 on `page`.
     pub fn stage_for(&mut self, page: Page, st_dir: &Path, what: &str, name: &str) {
         let seconds = 754.0;
@@ -601,7 +610,15 @@ pub fn reveal(file: &Path) {
     }
 }
 
-/// Open a folder (made first if it isn't there yet, so the Directories row's Open shows the recordings folder
+/// Open a file in the program the system has for it (a PDF in the reader).
+pub fn open_file(file: &Path) {
+    let file = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
+    if let Err(e) = spawn(&open_cmd(Os::HERE, &file, false)) {
+        crate::applog::write(&format!("couldn't open {}: {e}", file.display()));
+    }
+}
+
+/// Open a folder (made first if it isn't there yet, so the Library page's Open shows the recordings folder
 /// itself, not the one it would be made in).
 pub fn open_dir(dir: &Path) {
     let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
@@ -619,6 +636,10 @@ pub fn badge(ui: &Ui, left: Pos2, s: Status) -> Response {
     badge_sized(ui, left, s, false)
 }
 
+/// The badge's height and its lamp's halo (points; the row's band test reads them, P54.34).
+pub const BADGE_H: f32 = 26.0;
+pub const LAMP_HALO: f32 = 10.0;
+
 /// `badge`, or (`short`) its lamp, word and time alone, where the row has no room for the keys (P37.4b).
 pub fn badge_sized(ui: &Ui, left: Pos2, s: Status, short: bool) -> Response {
     let th = t();
@@ -630,10 +651,10 @@ pub fn badge_sized(ui: &Ui, left: Pos2, s: Status, short: bool) -> Response {
     let time = Style::new(15.0, 800, th.text);
     let hint = Style::new(12.0, 600, th.caption);
     let ww = text::width(ctx, word, label);
-    let h = px(26.0);
+    let h = px(BADGE_H);
     let lamp_d = 12.0;
     let second = if s.paused { "resume" } else { "pause" };
-    let hints: [(&[&str], &str); 2] = [(&["R"], second), (&["Shift", "R"], "stop and save")];
+    let hints: [(&str, &str); 2] = [("R", second), ("Shift R", "stop and save")];
     let (main_w, whole) = widths(ctx, s);
     let w = if short { main_w } else { whole };
     let r = Rect::from_min_size(pos2(left.x, left.y - h / 2.0), vec2(w, h));
@@ -668,7 +689,7 @@ pub fn badge_sized(ui: &Ui, left: Pos2, s: Status, short: bool) -> Response {
             p,
             Rect::from_center_size(lc, vec2(px(lamp_d), px(lamp_d))),
             col,
-            10.0,
+            LAMP_HALO,
             Some(0.5),
             None,
         );
@@ -696,10 +717,8 @@ pub fn badge_sized(ui: &Ui, left: Pos2, s: Status, short: bool) -> Response {
             let d = text::draw(p, "\u{b7}", pos2(x, cy), Align2::LEFT_CENTER, hint, None);
             x = d.max.x + px(8.0);
         }
-        for k in keys.iter() {
-            let kr = keycap(p, k, pos2(x, cy), Align2::LEFT_CENTER, 10.0, CapOn::Material);
-            x = kr.max.x + px(3.0);
-        }
+        let kr = keycap(p, keys, pos2(x, cy), Align2::LEFT_CENTER, 10.0, CapOn::Material);
+        x = kr.max.x + px(3.0);
         let d = text::draw(p, what, pos2(x + px(3.0), cy), Align2::LEFT_CENTER, hint, None);
         x = d.max.x;
     }
@@ -735,8 +754,7 @@ fn widths(ctx: &egui::Context, s: Status) -> (f32, f32) {
         + px(8.0)
         + text::width(ctx, "\u{b7}", hint)
         + px(8.0)
-        + cap("Shift")
-        + cap("R")
+        + cap("Shift R")
         + px(3.0)
         + text::width(ctx, "stop and save", hint);
     let main_w = px(12.0)
@@ -764,7 +782,10 @@ pub fn saved_notice(ui: &Ui, st: &mut AppState, area: Rect, bottom_gap: f32) {
     let dir = path.parent().map(|d| d.display().to_string()).unwrap_or_default();
     let title = Style::new(15.0, 800, th.text);
     let cap = Style::new(12.0, 500, th.caption);
-    let bw = widgets::button_width(&ctx, "Open folder", "", 13.0, false);
+    // (a document, the tab's PDF: Open opens it; a click elsewhere on the card still shows its folder)
+    let doc = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+    let open_label = if doc { "Open" } else { "Open folder" };
+    let bw = widgets::button_width(&ctx, open_label, "", 13.0, false);
     let text_w = text::width(&ctx, &format!("Saved: {name}"), title)
         .max(text::width(&ctx, &dir, cap) + px(60.0))
         .min(area.width() - px(160.0) - bw);
@@ -812,7 +833,7 @@ pub fn saved_notice(ui: &Ui, st: &mut AppState, area: Rect, bottom_gap: f32) {
         ui,
         b,
         "rec-open",
-        "Open folder",
+        open_label,
         "",
         ButtonStyle {
             primary: true,
@@ -824,7 +845,10 @@ pub fn saved_notice(ui: &Ui, st: &mut AppState, area: Rect, bottom_gap: f32) {
     if card.hovered() {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    if open.clicked() || card.clicked() {
+    if doc && open.clicked() {
+        open_file(&path);
+        st.rec.saved = None;
+    } else if open.clicked() || card.clicked() {
         reveal(&path);
         st.rec.saved = None;
     }

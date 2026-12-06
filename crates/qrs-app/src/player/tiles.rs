@@ -1,5 +1,6 @@
 //! The tiles in the console (port of the tile half of rsplay/app.py `PlayerView`): Note & chord (with a piano or
-//! the guitar neck, and a chord diagram), Lyrics, Score and Tuner, each a screen sunk into the console. They're
+//! the guitar neck, and a chord diagram), Teacher (new in quickRS, P54.28: `teacher.rs`), Lyrics, Score and Tuner,
+//! each a screen sunk into the console. They're
 //! ordered in Settings > Display or by dragging their top edge; none can be deleted (P35.2): beside
 //! its grab bar, a key that folds it to a slim strip (a click on the strip opens it again).
 //! Every layout number is the Python app's, in its whole pixels (`qrs_ui::units`).
@@ -17,34 +18,23 @@ use qrs_ui::raster::mix;
 use qrs_ui::text::{self, Style};
 use qrs_ui::theme::{STRING_PALETTE, string_color, string_colors_on, string_highlight, t};
 use qrs_ui::units::{pixels, px, pxr, scale, to_px};
-#[cfg(feature = "nux")]
-use qrs_ui::widgets;
 use qrs_ui::widgets::interact;
 use serde_json::{Value, json};
 
+use super::tab::lyrics;
 use super::{PlayerView, TileDrag};
 use crate::state::AppState;
 use qrs_library::Config;
 
-#[cfg(feature = "nux")]
 pub const TILES: &[(&str, &str)] = &[
     ("board", "Rig"),
     ("note", "Note & chord"),
-    ("lyrics", "Lyrics"),
-    ("score", "Score"),
-    ("tuner", "Tuner"),
-    ("mg300", "MG-300"),
-];
-/// Without the NUX MG-300 support (the shared build): no MG-300 tile, so the pedal is never looked for.
-#[cfg(not(feature = "nux"))]
-pub const TILES: &[(&str, &str)] = &[
-    ("board", "Rig"),
-    ("note", "Note & chord"),
+    ("teacher", "Teacher"),
+    (super::shapes_tile::KEY, "Shapes"),
     ("lyrics", "Lyrics"),
     ("score", "Score"),
     ("tuner", "Tuner"),
 ];
-const OFF_BY_DEFAULT: [&str; 1] = ["mg300"];
 const TILE_GAP: f32 = 12.0;
 /// The top right of every tile, kept free (it held the close key until P35.2; the tiles' layouts keep the slot).
 pub const CLOSE_SLOT: f32 = 40.0;
@@ -119,7 +109,7 @@ pub(super) fn at(p: Pos2) -> Pos2 {
 }
 
 /// `blit_text`: a line of text with its `anchor` point at `pos`.
-fn txt(
+pub(super) fn txt(
     p: &Painter,
     s: &str,
     pos: Pos2,
@@ -133,7 +123,7 @@ fn txt(
 }
 
 /// `caps`: a small-caps title in the caption colour.
-fn caps(p: &Painter, s: &str, pos: Pos2, size: f32, anchor: Align2, max_w: Option<f32>) -> Rect {
+pub(super) fn caps(p: &Painter, s: &str, pos: Pos2, size: f32, anchor: Align2, max_w: Option<f32>) -> Rect {
     text::caps(p, s, at(pos), size, t().caption, anchor, max_w)
 }
 
@@ -157,14 +147,6 @@ fn ascent(ctx: &egui::Context, size: f32) -> f32 {
     pixels((em * 2132.0 / 2000.0 - 1e-9).ceil() as f32)
 }
 
-/// `pygame.draw.line` across, on whole pixels: the row at `y` from x0 to x1, both ends in, `w` pixels thick
-/// (pygame grows it up first).
-fn hline(p: &Painter, x0: f32, x1: f32, y: f32, w: f64, color: Color32) {
-    let y0 = pixels((ipx(y) - ((w - 1.0) / 2.0).floor()) as f32);
-    let r = Rect::from_min_max(pos2(x0, y0), pos2(x1 + pixels(1.0), y0 + pixels(w as f32)));
-    p.rect_filled(r, 0.0, color);
-}
-
 /// `pygame.draw.line` upright, on whole pixels: the column at `x` from y0 to y1, both ends in, `w` pixels thick.
 fn vline(p: &Painter, x: f32, y0: f32, y1: f32, w: f64, color: Color32) {
     let x0 = pixels((ipx(x) - ((w - 1.0) / 2.0).floor()) as f32);
@@ -181,18 +163,15 @@ fn static_key(k: &str) -> Option<&'static str> {
     TILES.iter().map(|t| t.0).find(|x| *x == k)
 }
 
-/// Tiles whose on/off is a device's (shown only when the device is used: Settings > Display turns it on); every other
-/// tile is always in the column, open or folded (P35.2: a tile can't be deleted).
-const DEVICE_TILES: [&str; 1] = ["mg300"];
-
 /// The tiles in order, with their saved on/off bit ("tiles", the Python app's shape); tiles added in later versions
-/// go in their default place. Off means folded for every tile but a device's (`tile_collapsed`).
+/// go in their default place. Off means folded (`tile_collapsed`); every tile is always in the column (P35.2).
 pub fn tile_order(st: &AppState) -> Vec<(&'static str, bool)> {
     order_in(&st.config)
 }
 
 fn order_in(cfg: &Config) -> Vec<(&'static str, bool)> {
     let mut order: Vec<(&'static str, bool)> = Vec::new();
+    let saved_order = matches!(cfg.get("tiles"), Some(Value::Array(_)));
     if let Some(Value::Array(saved)) = cfg.get("tiles") {
         for item in saved {
             let (Some(k), Some(on)) = (
@@ -218,22 +197,20 @@ fn order_in(cfg: &Config) -> Vec<(&'static str, bool)> {
             .rev()
             .find_map(|prev| order.iter().position(|o| o.0 == *prev).map(|p| p + 1))
             .unwrap_or(0);
-        order.insert(pos, (k, !OFF_BY_DEFAULT.contains(k)));
+        // (a tile new since the column was arranged comes folded, a strip in its place: P54.30, D490; any tile but
+        // the ones that came open before P54.39c, D601)
+        order.insert(pos, (k, !(saved_order && !OPEN_WHEN_NEW.contains(k))));
     }
     order
 }
 
+/// Tiles that come in open even in a column arranged before they existed: the ones that did so before P54.39c
+/// (kept, so no one's column changes). Every tile added from now on comes folded in an arranged column by itself
+/// (D601; it was a list of the folded ones, D490, which each new tile had to remember to join).
+const OPEN_WHEN_NEW: &[&str] = &["board", "note", "teacher", "lyrics", "score", "tuner"];
+
 fn bit_in(cfg: &Config, key: &str) -> bool {
     order_in(cfg).iter().any(|(k, on)| *k == key && *on)
-}
-
-/// Whether a tile is in the column (open or folded): every tile, but a device's only while it's on.
-pub fn tile_on(st: &AppState, key: &str) -> bool {
-    on_in(&st.config, key)
-}
-
-fn on_in(cfg: &Config, key: &str) -> bool {
-    !DEVICE_TILES.contains(&key) || bit_in(cfg, key)
 }
 
 pub fn set_tiles(st: &mut AppState, order: &[(&'static str, bool)]) {
@@ -261,7 +238,6 @@ fn action_in(cfg: &mut Config, name: &str) {
         return;
     };
     match verb {
-        "tile" if DEVICE_TILES.contains(&key) => order[i].1 = !order[i].1,
         "tile" => {
             let folded = collapsed_in(cfg, key);
             set_collapsed_in(cfg, key, !folded);
@@ -283,7 +259,24 @@ pub fn tile_collapsed(st: &AppState, key: &str) -> bool {
 
 fn collapsed_in(cfg: &Config, key: &str) -> bool {
     let listed = matches!(cfg.get("tiles_collapsed"), Some(Value::Array(a)) if a.iter().any(|v| v.as_str() == Some(key)));
-    listed || (!DEVICE_TILES.contains(&key) && !bit_in(cfg, key))
+    listed || !bit_in(cfg, key) || (key == "lyrics" && lyrics_auto_folded(cfg))
+}
+
+/// config.json: false once the Lyrics tile has been folded or opened by hand (P54.37, D551).
+pub const LYRICS_TILE_AUTO: &str = "lyrics_tile_auto";
+
+/// The Lyrics tile starts folded while the lyrics show with the notes (P54.37, D551: the tab's lyric line, or the
+/// highway's band in the highway): the words are there already, and the song card took the column's room. A
+/// default only: folding or opening it by hand (its key, its strip, Y) is remembered from then on.
+fn lyrics_auto_folded(cfg: &Config) -> bool {
+    if !cfg.bool(LYRICS_TILE_AUTO, true) {
+        return false;
+    }
+    if cfg.bool("view_highway", false) {
+        cfg.bool(super::HW_LYRICS, true)
+    } else {
+        cfg.bool(super::TAB_LYRICS, true)
+    }
 }
 
 pub fn set_tile_collapsed(st: &mut AppState, key: &str, on: bool) {
@@ -291,6 +284,9 @@ pub fn set_tile_collapsed(st: &mut AppState, key: &str, on: bool) {
 }
 
 fn set_collapsed_in(cfg: &mut Config, key: &str, on: bool) {
+    if key == "lyrics" {
+        cfg.set(LYRICS_TILE_AUTO, false); // (set by hand: the default no longer applies, D551)
+    }
     let mut keys: Vec<String> = match cfg.get("tiles_collapsed") {
         Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
         _ => Vec::new(),
@@ -298,7 +294,7 @@ fn set_collapsed_in(cfg: &mut Config, key: &str, on: bool) {
     keys.retain(|k| k != key);
     if on {
         keys.push(key.to_string());
-    } else if !DEVICE_TILES.contains(&key) && !bit_in(cfg, key) {
+    } else if !bit_in(cfg, key) {
         // opened: an old "off" goes too
         let order: Vec<(&'static str, bool)> = order_in(cfg)
             .into_iter()
@@ -311,7 +307,7 @@ fn set_collapsed_in(cfg: &mut Config, key: &str, on: bool) {
 
 /// Whether a tile shows open in the column (in it, and not folded to a strip).
 pub fn tile_open(st: &AppState, key: &str) -> bool {
-    on_in(&st.config, key) && !collapsed_in(&st.config, key)
+    !collapsed_in(&st.config, key)
 }
 /// A folded tile's height.
 const STRIP_H: f32 = 34.0;
@@ -358,6 +354,53 @@ impl PlayerView {
         note.map(|(ni, on)| Target::Note(ni, on))
     }
 
+    /// A hand shape's name as the chord tile shows it (P54.9): the chart's, or when it has none or names a root
+    /// the shape doesn't play, the chord its notes make (in flats for a flat tuning); "" for no chord.
+    pub(super) fn shape_name(&self, sh: &HandShape) -> String {
+        let held: Vec<(usize, i32)> = sh
+            .frets
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| **f >= 0)
+            .map(|(s, &f)| (s, f))
+            .collect();
+        super::chord_label(&sh.name, &held, &self.chart.opens, self.chart.arr.capo)
+    }
+
+    /// What a shape sounds as when it's named as the shape (frets from the capo): "F#m7"; None otherwise.
+    pub(super) fn shape_sounding(&self, sh: &HandShape) -> Option<String> {
+        let capo = self.chart.arr.capo;
+        if !super::from_capo() || capo <= 0 {
+            return None;
+        }
+        let midis: Vec<i32> = sh
+            .frets
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| **f >= 0)
+            .filter_map(|(s, &f)| {
+                self.chart
+                    .opens
+                    .get(s)
+                    .map(|o| o + qrs_formats::model::sounding_fret(capo, f))
+            })
+            .collect();
+        let flats = qrs_formats::model::prefers_flats(&self.chart.opens);
+        let n = qrs_analysis::chordname::shown_name(&sh.name, &midis, flats);
+        (!n.is_empty() && n != self.shape_name(sh)).then_some(n)
+    }
+
+    /// A note's name with its octave as the song spells it ("Db3" in a flat tuning, P54.9).
+    pub(super) fn note_here(&self, midi: f64) -> String {
+        let m = midi.round() as i32;
+        let flats = qrs_formats::model::prefers_flats(&self.chart.opens);
+        format!(
+            "{}{}",
+            qrs_formats::model::note_name_in(m, flats),
+            m.div_euclid(12) - 1
+        )
+    }
+
     /// "A string" in standard tuning, "A string (Ab)" when it's tuned to Ab.
     pub(super) fn string_label(&self, string: i32) -> String {
         let std = if self.chart.arr.is_bass {
@@ -389,11 +432,12 @@ impl PlayerView {
                 col,
             );
         }
+        // (as it sounds: with the song transposed, the tuner and the "you" chip name the shifted pitch, P53.3)
+        // (and under a capo, an open string sounds the capo's fret, P54.14)
         let midi = self
             .chart
-            .opens
-            .get(n.string as usize)
-            .map(|o| o + n.fret)
+            .midi_at(n.string, n.fret)
+            .map(|m| m + self.mixer.pitch)
             .unwrap_or(0);
         let tags: Vec<&str> = TECH_TAGS
             .iter()
@@ -404,7 +448,7 @@ impl PlayerView {
         if !tags.is_empty() {
             detail += &format!("  ·  {}", tags.join(" "));
         }
-        (qrs_analysis::pitch::note_label(midi as f64), detail, col)
+        (self.note_here(midi as f64), detail, col)
     }
 
     /// The instrument the tuner listens for and draws strings for (P48.1, owner: it works out guitar or bass by
@@ -479,7 +523,7 @@ impl PlayerView {
             .chart
             .glyphs
             .iter()
-            .filter_map(|g| self.chart.opens.get(g.string as usize).map(|o| o + g.fret))
+            .filter_map(|g| self.chart.midi_at(g.string, g.fret).map(|m| m + self.mixer.pitch))
             .collect();
         let (lo_m, hi_m) = if ms.is_empty() {
             (48, 72)
@@ -538,6 +582,50 @@ impl PlayerView {
                 },
             );
         }
+        // "more ↓" over the column's foot while tiles lie under it (P54.39a, D563: nothing showed that the column
+        // scrolls, round 3 H3); a click scrolls the rest into view
+        if self.panel_scroll < self.panel_max - 0.5 {
+            let words = "more";
+            let st = Style::new(11.0, 700, th.text_2);
+            let tw = text::width(ui.ctx(), words, st);
+            let size = vec2(whole(tw + px(34.0)), px(20.0));
+            // (at the column's right, over a tile's fold key rather than its name)
+            let r = Rect::from_min_size(
+                pos2(
+                    whole(clip.max.x - px(56.0) - size.x),
+                    whole(clip.max.y - px(23.0)),
+                ),
+                size,
+            );
+            let resp = interact(ui, r, "tiles-more", Sense::click());
+            p.rect_filled(r, r.height() / 2.0, th.base.gamma_multiply(0.92));
+            paint::ring(&p, r, Some(r.height() / 2.0), 1.0, th.tick, false);
+            text::draw(
+                &p,
+                words,
+                pos2(r.min.x + px(12.0), r.center().y),
+                Align2::LEFT_CENTER,
+                if resp.hovered() {
+                    Style::new(11.0, 700, th.text)
+                } else {
+                    st
+                },
+                None,
+            );
+            qrs_ui::icons::icon(
+                &p,
+                qrs_ui::icons::Icon::Down,
+                pos2(r.max.x - px(12.0), r.center().y),
+                10.0,
+                if resp.hovered() { th.text } else { th.caption },
+            );
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                self.panel_scroll = self.panel_max;
+            }
+        }
         if self.panel_max > 0.0 {
             let track = Rect::from_min_size(
                 pos2(aside.max.x - px(10.0), area.min.y + px(8.0)),
@@ -571,11 +659,11 @@ impl PlayerView {
         let ctx = ui.ctx().clone();
         let p = ui.painter().clone();
         let th = t();
-        // (the pedalboard steps aside on an amp modeller: the MG-300 has its own tone)
+        // (the pedalboard steps aside on an amp modeller: it has its own tone)
         let board = crate::calibrate::board_tile_wanted(st);
         let order: Vec<&'static str> = tile_order(st)
             .into_iter()
-            .filter(|(k, _)| tile_on(st, k) && (board || *k != "board"))
+            .filter(|(k, _)| board || *k != "board")
             .map(|(k, _)| k)
             .collect();
         let gap = px(TILE_GAP);
@@ -662,8 +750,7 @@ impl PlayerView {
                     let centre = d.y + self.tile_h.get(k).copied().unwrap_or(0.0) / 2.0;
                     // (the tiles in the column, reordered; each keeps its saved bit: an old "off" is a fold)
                     let all = tile_order(st);
-                    let shown: Vec<(&'static str, bool)> =
-                        all.iter().copied().filter(|(kk, _)| tile_on(st, kk)).collect();
+                    let shown = all;
                     let others: Vec<(&'static str, bool)> =
                         shown.iter().copied().filter(|o| o.0 != k).collect();
                     let idx = others
@@ -675,9 +762,7 @@ impl PlayerView {
                         new_shown.insert(idx.min(new_shown.len()), *mine);
                     }
                     if new_shown != shown {
-                        let mut order = new_shown;
-                        order.extend(all.iter().copied().filter(|(kk, _)| !tile_on(st, kk)));
-                        set_tiles(st, &order);
+                        set_tiles(st, &new_shown);
                     }
                 }
                 if gresp.drag_stopped() {
@@ -736,7 +821,7 @@ impl PlayerView {
                 ctx.set_cursor_icon(CursorIcon::Move);
             }
         }
-        if self.tile_drag.as_ref().is_some_and(|d| !tile_on(st, d.key)) || self.show_controls {
+        if self.show_controls {
             self.tile_drag = None;
         }
         cursor
@@ -757,12 +842,11 @@ impl PlayerView {
         match key {
             "board" => self.draw_board_tile(ui, st, x, y, w, lifting),
             "note" => self.draw_note_tile(ui, st, x, y, w, now, lifting),
+            "teacher" => self.draw_teacher_tile(ui, x, y, w, lifting),
+            super::shapes_tile::KEY => self.draw_shapes_tile(ui, st, x, y, w, now, lifting),
             "lyrics" => self.draw_lyrics_tile(ui, x, y, w, now, lifting),
             "score" => self.draw_score_tile(ui, st, x, y, w, lifting),
             "tuner" => self.draw_tuner_tile(ui, x, y, w, lifting),
-            #[cfg(feature = "nux")]
-            _ => self.draw_mg300_tile(ui, st, x, y, w, lifting),
-            #[cfg(not(feature = "nux"))]
             _ => y,
         }
     }
@@ -774,7 +858,7 @@ impl PlayerView {
         let card = Rect::from_min_size(pos2(x, y), vec2(w, px(STRIP_H)));
         self.tile_card(&p, card, lifting);
         let cy = card.center().y;
-        caps_in(
+        let nr = caps_in(
             &p,
             &tile_label(key).to_uppercase(),
             pos2(card.min.x + px(18.0), cy),
@@ -783,6 +867,21 @@ impl PlayerView {
             Align2::LEFT_CENTER,
             Some(w - px(90.0)),
         );
+        // (folded, the Teacher still says the song's level, P54.28)
+        if key == "teacher"
+            && let Some(d) = self.dd.as_ref().filter(|_| self.teacher_levels())
+        {
+            txt(
+                &p,
+                &format!("{}%", (d.level() * 100.0).round() as i64),
+                pos2(nr.max.x + px(10.0), cy),
+                13.0,
+                th.text,
+                700,
+                Align2::LEFT_CENTER,
+                Some(card.max.x - px(70.0) - nr.max.x - px(10.0)),
+            );
+        }
         icons::icon(&p, Icon::Down, pos2(card.max.x - px(54.0), cy), 12.0, th.caption);
         card.max.y
     }
@@ -810,7 +909,7 @@ pub(super) fn tile_card(p: &egui::Painter, card: Rect, lifting: bool) {
 
 impl PlayerView {
     /// Two or three small-caps options in a sunken track, the chosen one on a small ivory key.
-    fn mini_switch(&self, p: &egui::Painter, rect: Rect, labels: &[&str], sel: usize) {
+    pub(super) fn mini_switch(&self, p: &egui::Painter, rect: Rect, labels: &[&str], sel: usize) {
         let ctx = p.ctx();
         let th = t();
         paint::inset(p, rect, Some(10.0), 2.0, Fill::Base);
@@ -941,7 +1040,7 @@ impl PlayerView {
                 // ear mode (P13.1): only what you're playing; the song's notes would give it away
                 caps(
                     &p,
-                    "NOTE  ·  HIDDEN (EAR MODE)",
+                    "NOTE  ·  HIDDEN",
                     pos2(lx, hy),
                     12.0,
                     Align2::LEFT_CENTER,
@@ -980,7 +1079,7 @@ impl PlayerView {
                 );
                 txt(
                     &p,
-                    "the song's notes are hidden  ·  H shows them",
+                    "notes hidden  ·  H shows them",
                     pos2(dx, mid + px(11.0)),
                     12.0,
                     th.caption,
@@ -1009,45 +1108,95 @@ impl PlayerView {
                 let when = if on {
                     "NOW".to_string()
                 } else {
-                    format!("NEXT IN {:.1}s", (sh.start - now).max(0.0))
+                    format!("IN {:.1}s", (sh.start - now).max(0.0))
                 };
+                // (a narrow tile drops whole words: "NEW · IN 0.7s", "NEW · 0.7s", P54.36)
+                let head_col = if new { th.accent_ink } else { th.caption };
+                let forms = head_forms(if new { &["NEW SHAPE", "NEW"] } else { &["CHORD"] }, &when);
+                let head = text::first_fit(
+                    &ctx,
+                    &forms.iter().map(String::as_str).collect::<Vec<_>>(),
+                    Style::caps(12.0, head_col),
+                    title_w,
+                );
                 caps_in(
                     &p,
-                    &format!("{}{when}", if new { "NEW SHAPE  ·  " } else { "CHORD  ·  " }),
+                    &head,
                     pos2(lx, hy),
                     12.0,
-                    if new { th.accent_ink } else { th.caption },
+                    head_col,
                     Align2::LEFT_CENTER,
                     Some(title_w),
                 );
                 if new {
                     paint::ring(&p, card, Some(18.0), 2.0, th.accent, false);
                 }
-                let bx = Rect::from_min_size(
-                    pos2(card.max.x - pad_x - px(64.0), main_y),
-                    vec2(px(64.0), main_h),
-                );
-                draw_chord_box(&p, bx, &sh, self.chart.n_strings);
-                let name = if sh.name.is_empty() { "Chord" } else { &sh.name };
-                let nr = self.text_base(
-                    &p,
-                    name,
-                    lx,
-                    mid + px(12.0),
-                    34.0,
-                    th.accent_ink,
-                    800,
-                    Align2::LEFT_TOP,
-                    Some(pixels(((ipx(bx.min.x) - ipx(lx)) * 0.5).trunc() as f32)),
-                );
+                // the chord's box, as the Shapes tile draws it; none while the Shapes tile is open (it shows this
+                // shape large: one box for one chord, and the Teacher below comes nearer, P54.39b, D583)
+                let boxed = !tile_open(st, super::shapes_tile::KEY);
+                let box_w = if boxed { px(64.0) } else { 0.0 };
+                let bx = Rect::from_min_size(pos2(card.max.x - pad_x - box_w, main_y), vec2(box_w, main_h));
+                if boxed {
+                    super::shapes_tile::draw_hand_box(&p, bx, &sh, self.chart.n_strings, self.chart.arr.capo);
+                }
+                let shown = self.shape_name(&sh);
+                let name = if shown.is_empty() { "Chord" } else { &shown };
+                // (a long name gets smaller, then two lines, never cut: "A7sus4" at 125% text, P54.36)
+                let name_w = pixels(((ipx(bx.min.x) - ipx(lx)) * 0.5).trunc() as f32);
+                let name_st = Style::new(34.0, 800, th.accent_ink);
+                let (size, lines) = name_lines(&ctx, name, name_st, name_w, 22.0, 15.0);
+                let nr = if let [one] = lines.as_slice() {
+                    self.text_base(
+                        &p,
+                        one,
+                        lx,
+                        mid + px(12.0),
+                        size,
+                        th.accent_ink,
+                        800,
+                        Align2::LEFT_TOP,
+                        Some(name_w),
+                    )
+                } else {
+                    let st = Style { size, ..name_st };
+                    let lh = text::line_height(&ctx, st);
+                    let mut r = Rect::NOTHING;
+                    for (k, l) in lines.iter().enumerate() {
+                        let top = mid - lh + k as f32 * lh;
+                        r = r.union(text::draw(
+                            &p,
+                            l,
+                            at(pos2(lx, top)),
+                            Align2::LEFT_TOP,
+                            st,
+                            Some(name_w),
+                        ));
+                    }
+                    r
+                };
                 let dx = nr.max.x + px(12.0);
                 let dw = bx.min.x - px(10.0) - dx;
+                let capo = self.chart.arr.capo;
                 let shape: Vec<String> = sh
                     .frets
                     .iter()
                     .take(self.chart.n_strings)
-                    .map(|f| if *f < 0 { "x".into() } else { f.to_string() })
+                    .map(|f| {
+                        if *f < 0 {
+                            "x".into()
+                        } else {
+                            super::shown_fret(capo, *f).to_string()
+                        }
+                    })
                     .collect();
+                // (named as the shape, what it sounds as after it when it fits, P54.13)
+                let mut shape_line = shape.join(" ");
+                if let Some(snd) = self.shape_sounding(&sh) {
+                    let with = format!("{shape_line}  ·  sounds {snd}");
+                    if text::width(&ctx, &with, Style::new(14.0, 700, th.text_2)) <= dw {
+                        shape_line = with;
+                    }
+                }
                 let picked = self.chart.shape_picked[k];
                 let mut how = if picked {
                     "hold it, pick through".to_string()
@@ -1055,14 +1204,20 @@ impl PlayerView {
                     "strum".to_string()
                 };
                 if let Some(next) = self.chart.shapes.get(k + 1) {
-                    how += &format!(
-                        "  ·  then {}",
-                        if next.name.is_empty() { "chord" } else { &next.name }
+                    let next_name = self.shape_name(next);
+                    let then = format!(
+                        "{how}  ·  then {}",
+                        if next_name.is_empty() { "chord" } else { &next_name }
                     );
+                    // (the next chord only when it fits: cut short, the line lost its own point, P53.3)
+                    let st = Style::new(12.0, if picked { 600 } else { 500 }, th.text);
+                    if text::width(&ctx, &then, st) <= dw {
+                        how = then;
+                    }
                 }
                 txt(
                     &p,
-                    &shape.join(" "),
+                    &shape_line,
                     pos2(dx, mid - px(17.0)),
                     14.0,
                     th.text_2,
@@ -1105,16 +1260,16 @@ impl PlayerView {
                 let when = if on {
                     "NOW".to_string()
                 } else {
-                    format!("NEXT IN {:.1}s", (ev.time - now).max(0.0))
+                    format!("IN {:.1}s", (ev.time - now).max(0.0))
                 };
-                caps(
-                    &p,
-                    &format!("NOTE  ·  {when}"),
-                    pos2(lx, hy),
-                    12.0,
-                    Align2::LEFT_CENTER,
-                    Some(title_w),
+                let forms = head_forms(&["NOTE"], &when);
+                let head = text::first_fit(
+                    &ctx,
+                    &forms.iter().map(String::as_str).collect::<Vec<_>>(),
+                    Style::caps(12.0, th.caption),
+                    title_w,
                 );
+                caps(&p, &head, pos2(lx, hy), 12.0, Align2::LEFT_CENTER, Some(title_w));
                 // what you're playing, in a small sunken chip at the right
                 let yw = text::width(&ctx, "you", Style::new(12.0, 700, th.caption))
                     + px(6.0)
@@ -1159,6 +1314,19 @@ impl PlayerView {
                 );
                 let dx = nr.max.x + px(12.0);
                 let dw = chip.min.x - px(10.0) - dx;
+                // (narrow, the string by its short name: "e string (eb)  ·  fret 3" was cut to "e string (eb)  ·  fre…"
+                // at 980 wide, P54.13)
+                let detail = if text::width(&ctx, &detail, Style::new(14.0, 700, th.text_2)) > dw {
+                    let short = self
+                        .chart
+                        .string_names
+                        .get(ev.string as usize)
+                        .copied()
+                        .unwrap_or("?");
+                    detail.replacen(&self.string_label(ev.string), short, 1)
+                } else {
+                    detail
+                };
                 txt(
                     &p,
                     &detail,
@@ -1172,9 +1340,15 @@ impl PlayerView {
                 if let Some(a) = after {
                     let (ab, ad, _) = self.note_label(&a);
                     let first = ad.split("  ").next().unwrap_or("").to_string();
+                    let then = format!("then {ab}  ·  {first}");
+                    let then = if text::width(&ctx, &then, Style::new(12.0, 500, th.caption)) > dw {
+                        format!("then {ab}")
+                    } else {
+                        then
+                    };
                     txt(
                         &p,
-                        &format!("then {ab}  ·  {first}"),
+                        &then,
                         pos2(dx, mid + px(11.0)),
                         12.0,
                         th.caption,
@@ -1194,7 +1368,7 @@ impl PlayerView {
         if piano {
             let midis: Vec<i32> = spots
                 .iter()
-                .filter_map(|(s_, f)| self.chart.opens.get(*s_ as usize).map(|o| o + f))
+                .filter_map(|(s_, f)| self.chart.midi_at(*s_, *f).map(|m| m + self.mixer.pitch))
                 .collect();
             self.draw_piano(&p, strip, &midis, now_on, col);
         } else {
@@ -1254,11 +1428,25 @@ impl PlayerView {
             }
             if lit && !now_on {
                 p.rect_stroke(r, rad, Stroke::new(line, col), egui::StrokeKind::Inside);
+            } else if !lit && !qrs_ui::theme::is_dark() {
+                // (Daylight: a white key on the cream panel had no edge, the tile read as black bars, P54.13)
+                p.rect_stroke(
+                    r,
+                    bottom_round,
+                    Stroke::new(pixels(1.0), mix(th.key_white, th.key_black, 0.28)),
+                    egui::StrokeKind::Inside,
+                );
             }
-            if m.rem_euclid(12) == 0 && ww >= to_px(9.0) {
+            // (a C's name only where it fits its key: with the 10 px floor and the text size it spilled out of
+            // the keys of a small tile, P54.15)
+            let c_name = format!("C{}", m.div_euclid(12) - 1);
+            if m.rem_euclid(12) == 0
+                && ww >= to_px(9.0)
+                && text::width(p.ctx(), &c_name, Style::new(7.0, 800, label_col)) <= r.width() - px(1.0)
+            {
                 txt(
                     p,
-                    &format!("C{}", m.div_euclid(12) - 1),
+                    &c_name,
                     pos2(center(r).x, r.max.y - px(4.0)),
                     7.0,
                     label_col,
@@ -1490,105 +1678,18 @@ impl PlayerView {
             );
             return card.max.y;
         }
-        // a line shows just before it starts
-        let i = self.lyric_starts.partition_point(|&s| s <= now + 0.4) as i64 - 1;
-        let mut line = if i >= 0 {
-            Some(&self.lyrics[i as usize])
-        } else {
-            None
-        };
-        let nxt = self.lyrics.get((i + 1) as usize);
-        if let Some(l) = line
-            && now > l.end() + 2.0
-            && nxt.is_none_or(|n| n.start() - now > 2.0)
-        {
-            line = None; // a long instrumental gap, or the last line long gone
-        }
-        let main = line.or(nxt.filter(|n| n.start() - now < 8.0));
-        match main {
+        let sung = lyrics::sung_at(&self.lyrics, &self.lyric_starts, now);
+        let line = sung.line.map(|i| &self.lyrics[i]);
+        let nxt = sung.next.map(|i| &self.lyrics[i]);
+        match sung.main.map(|i| &self.lyrics[i]) {
             None => {
                 // intro, a long instrumental gap, or after the last line
                 icons::icon(&p, Icon::Note, pos2(cx, top + half(block_h)), 24.0, th.caption);
             }
             Some(m) => {
-                let st = Style::new(size, 800, th.text);
-                // syllables grouped into words, so lines wrap between words
-                let mut words: Vec<Vec<&qrs_formats::lyrics::Syllable>> = Vec::new();
-                let mut cur: Vec<&qrs_formats::lyrics::Syllable> = Vec::new();
-                for syl in &m.syllables {
-                    cur.push(syl);
-                    if syl.text.ends_with(' ') {
-                        words.push(std::mem::take(&mut cur));
-                    }
-                }
-                if !cur.is_empty() {
-                    words.push(cur);
-                }
-                // rows of (syllable, width in the Python app's pixels), filled word by word up to the tile's width
-                let tw_px = ipx(tw);
-                let mut rows: Vec<Vec<(&qrs_formats::lyrics::Syllable, f64)>> = Vec::new();
-                let mut row: Vec<(&qrs_formats::lyrics::Syllable, f64)> = Vec::new();
-                let mut row_w = 0.0;
-                for word in words {
-                    let parts: Vec<(&qrs_formats::lyrics::Syllable, f64)> = word
-                        .iter()
-                        .map(|s| (*s, ipx(text::width(&ctx, &s.text, st))))
-                        .collect();
-                    let total: f64 = parts.iter().map(|p| p.1).sum();
-                    let pieces: Vec<Vec<(&qrs_formats::lyrics::Syllable, f64)>> = if total <= tw_px {
-                        vec![parts]
-                    } else {
-                        parts.into_iter().map(|p| vec![p]).collect() // too wide: by syllable
-                    };
-                    for piece in pieces {
-                        let pw: f64 = piece.iter().map(|p| p.1).sum();
-                        if !row.is_empty() && row_w + pw > tw_px {
-                            rows.push(std::mem::take(&mut row));
-                            row_w = 0.0;
-                        }
-                        row.extend(piece);
-                        row_w += pw;
-                    }
-                }
-                if !row.is_empty() {
-                    rows.push(row);
-                }
-                if rows.len() > 2 {
-                    // a long line: keep the row being sung in view
-                    let cur_r = rows
-                        .iter()
-                        .position(|r| r.iter().any(|(s, _)| s.end > now))
-                        .unwrap_or(rows.len() - 1);
-                    let start = cur_r.min(rows.len() - 2);
-                    rows = rows[start..start + 2].to_vec();
-                }
-                let mut yy = top + half((2 - rows.len()) as f32 * line_h);
-                for r in &rows {
-                    let mut xx = ipx(cx) - r.iter().map(|p| p.1).sum::<f64>() / 2.0;
-                    for (syl, wd) in r {
-                        let col = if line.is_none() {
-                            th.caption // what's coming after a gap: all unsung
-                        } else if syl.time <= now && now < syl.end {
-                            th.accent_ink
-                        } else if syl.time <= now {
-                            th.text
-                        } else {
-                            th.caption
-                        };
-                        txt(
-                            &p,
-                            &syl.text,
-                            pos2(pixels(xx.trunc() as f32), yy),
-                            size,
-                            col,
-                            800,
-                            Align2::LEFT_TOP,
-                            Some(tw),
-                        );
-                        xx += wd;
-                    }
-                    yy += line_h;
-                }
+                let rows = karaoke_rows(&ctx, m, size, tw, 2, now);
+                let yy = top + half((2 - rows.len()) as f32 * line_h);
+                paint_karaoke(&p, m, &rows, line.is_some(), (cx, yy), (size, line_h), now, tw);
             }
         }
         if self.lyrics_next
@@ -1768,6 +1869,14 @@ impl PlayerView {
             }
             name_right = rk.min.x - px(8.0);
         }
+        // (the bracket goes before the name is cut: "Eb Standard (this s…" at 980 wide, P54.13)
+        let name_max = name_right - tt.max.x - px(12.0);
+        let name = match name.split_once(" (") {
+            Some((short, _)) if text::width(&ctx, &name, Style::new(13.0, 700, th.text_2)) > name_max => {
+                short.to_string()
+            }
+            _ => name,
+        };
         txt(
             &p,
             &name,
@@ -1776,7 +1885,7 @@ impl PlayerView {
             th.text_2,
             700,
             Align2::RIGHT_CENTER,
-            Some(name_right - tt.max.x - px(12.0)),
+            Some(name_max),
         );
         let m = self.tuner_midi;
         // (P37.6b, D136: measured as the header's readout, cents to the nearest note; a string more than half a
@@ -1799,7 +1908,10 @@ impl PlayerView {
         let row0 = card.min.y + pad_y + px(18.0) + px(10.0);
         let cy0 = if edit { row0 + arrow_h + px(3.0) } else { row0 };
         let mut step: Option<(usize, i32)> = None;
+        // (the strings spelled as one tuning: Eb Ab Db, not Eb Ab C#, P53.3)
+        let spelled = qrs_formats::model::open_names(&targets);
         for (i, tg) in targets.iter().enumerate() {
+            let tname = qrs_formats::model::spelled_label(spelled[i], *tg);
             let r = Rect::from_min_size(
                 pos2(whole(lx + i as f32 * (cw + gap)), cy0),
                 vec2(whole(cw), px(28.0)),
@@ -1823,7 +1935,7 @@ impl PlayerView {
             };
             txt(
                 &p,
-                &qrs_analysis::pitch::note_label(*tg as f64),
+                &tname,
                 center(r),
                 12.0,
                 tcol,
@@ -1839,10 +1951,7 @@ impl PlayerView {
                     if locked {
                         "Back to finding the string by itself".to_string()
                     } else {
-                        format!(
-                            "Tune this string ({})",
-                            qrs_analysis::pitch::note_label(*tg as f64)
-                        )
+                        format!("Tune this string ({tname})")
                     },
                     String::new(),
                     pos2(r.center().x, r.max.y + px(6.0) + if edit { arrow_h } else { 0.0 }),
@@ -1914,9 +2023,9 @@ impl PlayerView {
         let col = if reading.string.is_some() && reading.semis == 0 && cents.abs() <= 5.0 {
             th.hit
         } else {
-            th.late
+            th.warn
         };
-        let heard = qrs_analysis::pitch::note_label(m);
+        let heard = self.note_here(m);
         if face == super::tuner_face::Face::Digital {
             knobs::arc_gauge(&p, gauge, Some(cents as f32), col);
         } else {
@@ -2022,109 +2131,110 @@ impl PlayerView {
         }
     }
 
-    /// The score tile over the RS Highway's full screen (P47.1, owner request): at the top right under the highway's
-    /// toolbar, the console's own tile; its fold pill (as in the console, on hover) folds it to a slim strip with the
-    /// score and accuracy, a click on the strip opens it. Shown or folded is kept apart from the console's tile
-    /// (config `hw_full_score`).
-    pub(super) fn draw_hw_score(&mut self, ui: &Ui, st: &mut AppState, well: Rect) {
-        let th = t();
+    /// The highway's lyric band (P54.21, D356, owner request): RS's karaoke line over the stage at the top of the
+    /// highway, in the full screen too. The line being sung (sung syllables lit, the one being sung in the accent, two
+    /// rows at most) and the next line under it, smaller and dim, on a floating plate centred under the toolbar. It
+    /// keeps above the highway's far end (`sky`) and, in the full screen, left of the score, so it never covers a
+    /// lane, the hit line or the score. Nothing with the band off (`hw_lyrics`), in a song without lyrics, in an
+    /// instrumental gap or where there's no room for one row.
+    pub(super) fn draw_hw_lyrics(&mut self, ui: &Ui, well: Rect, sky: f32, now: f64, avoid: Option<Rect>) {
+        if !self.hw_lyrics || self.lyrics.is_empty() {
+            return;
+        }
+        let sung = lyrics::sung_at(&self.lyrics, &self.lyric_starts, now);
+        let Some(m) = sung.main.map(|i| &self.lyrics[i]) else {
+            return;
+        };
         let ctx = ui.ctx().clone();
-        let p = ui.painter().clone();
-        let open = st.config.bool("hw_full_score", true);
-        let w = px(360.0).min(well.width() * 0.45);
-        // (the toolbar plate: 12 below the well's top, a 26 key in 5 of padding)
-        let (x, y) = (well.max.x - px(16.0) - w, well.min.y + px(12.0 + 36.0 + 10.0));
-        let mouse = ctx.input(|i| i.pointer.hover_pos());
-        if !open {
-            self.hw_score_rect = Rect::NOTHING;
-            let card = Rect::from_min_size(pos2(x, y), vec2(w, px(STRIP_H)));
-            let resp = interact(ui, card, "hw-score-strip", Sense::click());
-            self.tile_card(&p, card, false);
-            let cy = card.center().y;
-            caps(
-                &p,
-                "SCORE",
-                pos2(card.min.x + px(18.0), cy),
-                11.0,
-                Align2::LEFT_CENTER,
-                None,
-            );
-            let c = self.scorer.counts();
-            let figures = if !self.has_input() {
-                "no input".to_string()
-            } else if c.judged() > 0 {
-                format!(
-                    "{}  ·  {}%",
-                    crate::home::group_digits(self.scorer.score() as usize),
-                    (self.scorer.accuracy() * 100.0).round_ties_even() as i64
-                )
-            } else {
-                "–".to_string()
-            };
+        let th = t();
+        let p = ui.painter().with_clip_rect(well);
+        let r = keep_right_of(
+            hw_lyric_room(well, sky, self.dock(super::dock::Page::Highway).rects()),
+            avoid,
+        );
+        let (pad_x, pad_y) = (px(18.0), px(7.0));
+        let avail_w = r.width().min(px(760.0)) - 2.0 * pad_x;
+        let (size, line_h) = if well.height() >= px(480.0) {
+            (22.0, px(30.0))
+        } else {
+            (18.0, px(25.0))
+        };
+        let (n_size, n_h) = (15.0, px(22.0));
+        let room = r.height() - 2.0 * pad_y;
+        if avail_w < px(160.0) || room < line_h {
+            return;
+        }
+        let max_rows = if room >= 2.0 * line_h + n_h { 2 } else { 1 };
+        let rows = karaoke_rows(&ctx, m, size, avail_w, max_rows, now);
+        let used = rows.len() as f32 * line_h;
+        let next = sung
+            .line
+            .and(sung.next)
+            .map(|n| self.lyrics[n].text().trim().to_string())
+            .filter(|n| !n.is_empty() && room >= used + n_h);
+        let n_st = Style::new(n_size, 600, th.caption);
+        let w = next.as_ref().map_or(karaoke_width(&rows), |n| {
+            karaoke_width(&rows).max(text::width(&ctx, n, n_st).ceil().min(avail_w))
+        });
+        let h = used + if next.is_some() { n_h } else { 0.0 } + 2.0 * pad_y;
+        let cx = snap_px(r.center().x);
+        let plate = Rect::from_min_size(
+            pos2(snap_px(cx - w / 2.0 - pad_x), r.min.y),
+            vec2(snap_px(w + 2.0 * pad_x), snap_px(h)),
+        );
+        paint::floating(&p, plate, Some(12.0));
+        let top = plate.min.y + pad_y + half(line_h - px(size + 4.0));
+        paint_karaoke(
+            &p,
+            m,
+            &rows,
+            sung.line.is_some(),
+            (cx, top),
+            (size, line_h),
+            now,
+            avail_w,
+        );
+        if let Some(n) = next {
             txt(
                 &p,
-                &figures,
-                pos2(card.min.x + px(86.0), cy),
-                13.0,
-                th.text,
-                700,
-                Align2::LEFT_CENTER,
-                Some(w - px(140.0)),
-            );
-            icons::icon(
-                &p,
-                Icon::Down,
-                pos2(card.max.x - px(24.0), cy),
-                12.0,
-                if resp.hovered() { th.text } else { th.caption },
-            );
-            if resp.hovered() {
-                ctx.set_cursor_icon(CursorIcon::PointingHand);
-                self.tip = Some((
-                    "Open the score".into(),
-                    String::new(),
-                    pos2(card.center().x, card.max.y + px(6.0)),
-                    Align2::CENTER_TOP,
-                ));
-            }
-            if resp.clicked() {
-                st.config.set("hw_full_score", true);
-            }
-            return;
-        }
-        // the tile's area takes the pointer, so a click on it doesn't reach the highway
-        let last = self.hw_score_rect;
-        let _ = interact(ui, last, "hw-score-card", Sense::click());
-        let bottom = self.draw_score_tile(ui, st, x, y, w, false);
-        let card = Rect::from_min_max(pos2(x, y), pos2(x + w, bottom));
-        self.hw_score_rect = card;
-        if !mouse.is_some_and(|m| card.contains(m)) {
-            return;
-        }
-        let fold = Rect::from_center_size(
-            pos2(card.center().x, card.min.y + px(8.0)),
-            vec2(px(26.0), px(13.0)),
-        );
-        let fresp = interact(ui, fold, "hw-score-fold", Sense::click());
-        paint::pill(&p, fold, if fresp.hovered() { th.caption } else { th.tick });
-        icons::icon(&p, Icon::Up, fold.center(), 9.0, th.base);
-        if fresp.hovered() {
-            ctx.set_cursor_icon(CursorIcon::PointingHand);
-            self.tip = Some((
-                "Fold the score away".into(),
-                String::new(),
-                pos2(fold.center().x, fold.max.y + px(6.0)),
+                &n,
+                pos2(cx, plate.min.y + pad_y + used + px(2.0)),
+                n_size,
+                th.caption,
+                600,
                 Align2::CENTER_TOP,
-            ));
+                Some(avail_w),
+            );
         }
-        if fresp.clicked() {
-            st.config.set("hw_full_score", false);
+    }
+
+    /// The folded score's few words (P54.21, the dock's pill since P54.33): "12,345 · 87%", "no input" or "–".
+    pub(super) fn score_summary(&self) -> String {
+        let c = self.scorer.counts();
+        if !self.has_input() {
+            "no input".to_string()
+        } else if c.judged() > 0 {
+            format!(
+                "{}  ·  {}%",
+                crate::home::group_digits(self.scorer.score() as usize),
+                (self.scorer.accuracy() * 100.0).round_ties_even() as i64
+            )
+        } else {
+            "–".to_string()
         }
     }
 
     /// Accuracy as a ring; the score with its multiplier and streak, the counts, and your best three runs along the
     /// bottom (a practice run says why it won't be saved).
-    fn draw_score_tile(&mut self, ui: &Ui, st: &AppState, x: f32, y: f32, w: f32, lifting: bool) -> f32 {
+    pub(super) fn draw_score_tile(
+        &mut self,
+        ui: &Ui,
+        st: &AppState,
+        x: f32,
+        y: f32,
+        w: f32,
+        lifting: bool,
+    ) -> f32 {
         let p = ui.painter().clone();
         let th = t();
         let ctx = ui.ctx().clone();
@@ -2165,6 +2275,7 @@ impl PlayerView {
         }
         let ring_d = px(96.0);
         let mut lines: Vec<String> = Vec::new();
+        let mut line_col = th.warn;
         let box_h = if practice {
             let why = if self.nbn {
                 "note by note"
@@ -2180,10 +2291,40 @@ impl PlayerView {
             } else {
                 "restart at 100% to score"
             };
+            // a whole run below 100% is kept as the best at its speed and difficulty (P54.9): said calmly
+            let kept = self.run_scored && !self.nbn;
+            let line = if kept {
+                let (sp, lv) = (
+                    (self.speed() * 100.0).round() as i64,
+                    (self.run_level() * 100.0).round() as i64,
+                );
+                let at = super::progress::setting(sp as u32, lv as u32);
+                let key = self.history_key();
+                let best = self
+                    .practice
+                    .bests(&key)
+                    .iter()
+                    .find(|b| b.speed as i64 == sp && b.level as i64 == lv)
+                    .map(|b| b.acc);
+                // ("kept as": the run's level rounded down to a tenth, D467, so it can read lower than the Teacher's
+                // level; said as what it's filed under, not as a second difficulty, round 3)
+                match best {
+                    Some(b) => format!(
+                        "Kept as a run at {at}: best there {}%",
+                        (b * 100.0).round() as i64
+                    ),
+                    None => format!("Kept as a run at {at}"),
+                }
+            } else {
+                format!("Practice run ({why}): not saved  ·  {then}")
+            };
+            if kept {
+                line_col = th.text_2;
+            }
             lines = text::wrap(
                 &ctx,
-                &format!("Practice run ({why}): not saved  ·  {then}"),
-                Style::new(12.0, 700, th.late),
+                &line,
+                Style::new(12.0, 700, if kept { th.text_2 } else { th.warn }),
                 w - 2.0 * pad_x - px(24.0),
             )
             .into_iter()
@@ -2201,22 +2342,18 @@ impl PlayerView {
         let acc = self.scorer.accuracy();
         let lit = if judged > 0 { acc as f32 } else { 0.0 };
         knobs::ring_gauge(&p, rc, 40.0, 8.0, lit, None);
-        // on a streak the lit arc comes alive and the STREAK count heats (P37.7; not in the classic look)
+        // on a streak the lit arc comes alive and the STREAK count heats (P37.7)
         let streak = self.shot_streak.unwrap_or(self.scorer.streak);
         let clock = crate::shotclock::shot_now().unwrap_or_else(|| ctx.input(|i| i.time));
         if self.shot_streak.is_some() {
             self.streak_fx.snap(streak);
         }
-        let heat = if qrs_ui::theme::classic() {
-            0.0
-        } else {
-            self.streak_fx.update(clock, streak)
-        };
+        let heat = self.streak_fx.update(clock, streak);
         if heat > 0.0 {
             let band = knobs::ring_band(ctx.pixels_per_point(), rc, 40.0, 8.0, lit);
             let dark = qrs_ui::theme::is_dark();
             qrs_ui::streak::draw(&p, &band, heat, clock, self.streak_fx.phase(), dark);
-            ctx.request_repaint();
+            crate::repaint::request_moving(&ctx);
         }
         let hot = |base| qrs_ui::streak::heat_color(heat, base, qrs_ui::theme::is_dark());
         txt(
@@ -2266,8 +2403,8 @@ impl PlayerView {
             );
             txt(
                 &p,
-                "streak ",
-                pos2(sr.min.x, ty + px(8.0)),
+                "streak",
+                pos2(sr.min.x - px(6.0), ty + px(8.0)),
                 12.0,
                 hot(th.caption),
                 500,
@@ -2314,7 +2451,16 @@ impl PlayerView {
         let col_max = whole(colw) - px(4.0);
         for (i, (val, col, label)) in [
             (c.hit, th.hit, "hit"),
-            (c.late + c.early, th.late, "late/early"),
+            // ("late/early" was cut to "late/ea…" at 980 wide: the short word when it doesn't fit, P54.13)
+            (
+                c.late + c.early,
+                th.late,
+                if text::width(&ctx, "late/early", Style::new(11.0, 500, th.caption)) <= col_max {
+                    "late/early"
+                } else {
+                    "late"
+                },
+            ),
             (c.miss, th.miss, "missed"),
         ]
         .iter()
@@ -2355,7 +2501,7 @@ impl PlayerView {
                     ln,
                     pos2(bx.min.x + px(12.0), yy),
                     12.0,
-                    th.late,
+                    line_col,
                     700,
                     Align2::LEFT_TOP,
                     Some(bx.width() - px(24.0)),
@@ -2445,193 +2591,176 @@ impl PlayerView {
         }
         card.max.y
     }
+}
 
-    /// The MG-300 as a little pedal (crate::mg300::mini): its screen only shows; its keys, knobs and footswitches
-    /// work like the real ones. The expand key (or a click on its screen) opens the big pedal view.
-    #[cfg(feature = "nux")]
-    fn draw_mg300_tile(&mut self, ui: &Ui, st: &mut AppState, x: f32, y: f32, w: f32, lifting: bool) -> f32 {
-        let p = ui.painter().clone();
-        let th = t();
-        let snap = st.pedal().state();
-        let (pad_x, pad_y) = (px(10.0), px(12.0));
-        let pw = w - 2.0 * pad_x;
-        let ph = crate::mg300::mini::MiniPedal::height_for(pw);
-        let card = Rect::from_min_size(pos2(x, y), vec2(w, pad_y + px(24.0) + px(8.0) + ph + pad_y));
-        self.tile_card(&p, card, lifting);
-        let hy = card.min.y + pad_y + px(12.0);
-        let tt = caps(
-            &p,
-            "MG-300",
-            pos2(card.min.x + px(16.0), hy),
-            12.0,
-            Align2::LEFT_CENTER,
-            None,
-        );
-        // (left of the close key's slot)
-        let kd = px(26.0);
-        let key = Rect::from_min_size(
-            pos2(card.max.x - px(CLOSE_SLOT) - kd, hy - half(kd)),
-            vec2(kd, kd),
-        );
-        if widgets::round_button(
-            ui,
-            key,
-            "mg300-expand",
-            Icon::Expand,
-            12.0,
-            widgets::RoundKind::Ivory,
-            false,
-        )
-        .clicked()
-        {
-            self.acts.push("mg:open".into());
-        }
-        let id = qrs_mg300::preset_id(snap.program.unwrap_or(0) as usize);
-        let status = match (snap.connected, snap.name.is_empty()) {
-            (true, false) => format!("{id}  \u{b7}  {}", snap.name),
-            (true, true) => id,
-            _ => "not connected".into(),
+/// A tile header's forms, longest first, for `text::first_fit` (P54.36, D546): each of `kinds` ("NEW SHAPE", "NEW")
+/// with `when` ("IN 0.7s"), then the shortest kind with the time alone ("NEW  ·  0.7s"), then the time alone.
+pub fn head_forms(kinds: &[&str], when: &str) -> Vec<String> {
+    let mut out: Vec<String> = kinds.iter().map(|k| format!("{k}  ·  {when}")).collect();
+    let bare = when
+        .strip_prefix("IN ")
+        .or_else(|| when.strip_prefix("in "))
+        .unwrap_or(when);
+    if bare != when
+        && let Some(k) = kinds.last()
+    {
+        out.push(format!("{k}  ·  {bare}"));
+    }
+    out.push(bare.to_string());
+    out
+}
+
+/// Where a chord name breaks onto two lines (P54.36, D545): before its bass ("Dsus4" / "/F#"), else before a word-like
+/// suffix ("A7" / "sus4", "C" / "maj7"), else at a space ("Position" / "12"); None for a name that has no such place.
+pub fn name_break(name: &str) -> Option<(&str, &str)> {
+    let at = name.find('/').filter(|&i| i > 0).or_else(|| {
+        ["sus", "add", "maj", "dim", "aug", "no", "("]
+            .iter()
+            .filter_map(|w| name.find(w).filter(|&i| i > 0))
+            .min()
+    });
+    if let Some(i) = at {
+        return Some((&name[..i], &name[i..]));
+    }
+    name.split_once(' ').map(|(a, b)| (a, b.trim_start()))
+}
+
+/// How a chord name is shown in `max_w` (P54.36, D545): at `st`'s size if it fits, else smaller down to `min_one`,
+/// else on two lines (at `name_break`) at the largest size from `min_one` down to `min_two` they fit, else at `min_one`
+/// cut. Returns the size and the lines.
+pub fn name_lines(
+    ctx: &egui::Context,
+    name: &str,
+    st: Style,
+    max_w: f32,
+    min_one: f32,
+    min_two: f32,
+) -> (f32, Vec<String>) {
+    if let Some(size) = text::fit_size(ctx, name, st, max_w, min_one) {
+        return (size, vec![name.to_string()]);
+    }
+    if let Some((a, b)) = name_break(name) {
+        let wide = if text::width(ctx, a, st) >= text::width(ctx, b, st) {
+            a
+        } else {
+            b
         };
-        txt(
-            &p,
-            &status,
-            pos2(tt.max.x + px(10.0), hy),
-            13.0,
-            if snap.connected { th.accent_ink } else { th.caption },
-            800,
-            Align2::LEFT_CENTER,
-            Some(key.min.x - px(10.0) - tt.max.x - px(10.0)),
-        );
-        let rect = Rect::from_min_size(pos2(card.min.x + pad_x, hy + px(12.0) + px(8.0)), vec2(pw, ph));
-        let pedal = st.pedal();
-        if let Some(crate::mg300::mini::MiniAct::Open) =
-            self.mg_mini.ui(ui, rect, &snap, pedal, &mut self.mg_lcd)
-        {
-            self.acts.push("mg:open".into());
+        let two = Style { size: min_one, ..st };
+        if let Some(size) = text::fit_size(ctx, wide, two, max_w, min_two) {
+            return (size, vec![a.to_string(), b.to_string()]);
         }
-        card.max.y
+    }
+    let one = Style { size: min_one, ..st };
+    (min_one, vec![text::fit(ctx, name, one, max_w)])
+}
+
+/// A lyric line laid out in at most `max` rows `width` wide at `size` (the rows holding the syllable being sung):
+/// each row's syllables with their widths, in the Python app's pixels.
+fn karaoke_rows(
+    ctx: &egui::Context,
+    line: &qrs_formats::lyrics::Line,
+    size: f32,
+    width: f32,
+    max: usize,
+    now: f64,
+) -> Vec<Vec<(usize, f64)>> {
+    let st = Style::new(size, 800, t().text);
+    let widths: Vec<f64> = line
+        .syllables
+        .iter()
+        .map(|s| ipx(text::width(ctx, &s.text, st)))
+        .collect();
+    let rows = lyrics::wrap_syllables(line, &widths, ipx(width));
+    let shown = lyrics::rows_in_view(line, &rows, max, now);
+    rows[shown]
+        .iter()
+        .map(|r| r.clone().map(|i| (i, widths[i])).collect())
+        .collect()
+}
+
+/// The widest of `rows` (pixels).
+fn karaoke_width(rows: &[Vec<(usize, f64)>]) -> f32 {
+    pixels(
+        rows.iter()
+            .map(|r| r.iter().map(|p| p.1).sum::<f64>())
+            .fold(0.0, f64::max) as f32,
+    )
+}
+
+/// Paints `rows` of a lyric line, each centred on `cx`, the first's top at `top`, `line_h` apart: syllables sung
+/// lit, the one being sung in the accent, those to come dim (`sung` false, the line after a gap: all dim).
+#[allow(clippy::too_many_arguments)]
+fn paint_karaoke(
+    p: &Painter,
+    line: &qrs_formats::lyrics::Line,
+    rows: &[Vec<(usize, f64)>],
+    sung: bool,
+    (cx, top): (f32, f32),
+    (size, line_h): (f32, f32),
+    now: f64,
+    clip_w: f32,
+) {
+    let th = t();
+    let mut yy = top;
+    for r in rows {
+        let mut xx = ipx(cx) - r.iter().map(|p| p.1).sum::<f64>() / 2.0;
+        for &(i, wd) in r {
+            let syl = &line.syllables[i];
+            let col = if !sung {
+                th.caption
+            } else if syl.time <= now && now < syl.end {
+                th.accent_ink
+            } else if syl.time <= now {
+                th.text
+            } else {
+                th.caption
+            };
+            txt(
+                p,
+                &syl.text,
+                pos2(pixels(xx.trunc() as f32), yy),
+                size,
+                col,
+                800,
+                Align2::LEFT_TOP,
+                Some(clip_w),
+            );
+            xx += wd;
+        }
+        yy += line_h;
     }
 }
 
-/// A chord diagram in a small sunken box: strings run top to bottom (low string on the left), frets across, finger
-/// numbers in the dots, x / o above muted / open strings, and a bar for barre fingers.
-pub fn draw_chord_box(p: &egui::Painter, rect: Rect, sh: &HandShape, n_strings: usize) {
-    let th = t();
-    paint::inset(p, rect, Some(12.0), 3.0, Fill::Base);
-    let n = n_strings.max(2);
-    let frets: Vec<i32> = (0..n).map(|i| sh.frets.get(i).copied().unwrap_or(-1)).collect();
-    let fingers: Vec<i32> = (0..n).map(|i| sh.fingers.get(i).copied().unwrap_or(-1)).collect();
-    let fretted: Vec<i32> = frets.iter().copied().filter(|f| *f > 0).collect();
-    let (lo, hi) = if fretted.is_empty() {
-        (1, 1)
-    } else {
-        (*fretted.iter().min().unwrap(), *fretted.iter().max().unwrap())
-    };
-    let base = if hi <= 4 { 1 } else { lo };
-    let rows = (hi - base + 1).max(4);
-    let top = rect.min.y + px(18.0);
-    let left = rect.min.x + px(16.0);
-    let (gw, gh) = (rect.width() - px(28.0), rect.max.y - px(10.0) - top);
-    let (dx, dy) = (gw / (n - 1) as f32, gh / rows as f32);
-    let lw = line_px(1.0, 1.0);
-    for i in 0..n {
-        vline(p, whole(left + i as f32 * dx), top, top + gh, lw, th.tick);
-    }
-    for r in 0..=rows {
-        let y = whole(top + r as f32 * dy);
-        let nut = r == 0 && base == 1;
-        hline(
-            p,
-            left,
-            left + gw,
-            y,
-            if nut { line_px(3.0, 2.0) } else { lw },
-            if nut {
-                th.text_2
-            } else {
-                Color32::from_rgb(74, 79, 87)
-            },
-        );
-    }
-    if base > 1 {
-        txt(
-            p,
-            &format!("{base}fr"),
-            pos2(left - px(5.0), top + dy / 2.0),
-            9.0,
-            th.caption,
-            700,
-            Align2::RIGHT_CENTER,
-            None,
-        );
-    }
-    for (i, f) in frets.iter().enumerate() {
-        let x = left + i as f32 * dx;
-        if *f < 0 {
-            txt(
-                p,
-                "×",
-                pos2(x, top - px(3.0)),
-                10.0,
-                th.caption,
-                800,
-                Align2::CENTER_BOTTOM,
-                None,
-            );
-        } else if *f == 0 {
-            // pygame.draw.circle: a ring max(1, int(s)) px thick inside radius max(2, int(3 s)), round the whole
-            // pixel (int(x), int(top - 8 s))
-            let (ro, wd) = (px(3.0).max(pixels(2.0)), pixels(lw as f32));
-            p.circle_stroke(
-                pos2(whole(x), whole(top - 8.0)),
-                ro - wd / 2.0,
-                Stroke::new(wd, th.text_2),
-            );
+/// Where the highway's lyric band may go (P54.21, D356): under the toolbar (12 + 36 + 10 from the well's top), above
+/// the highway's far end (`sky`, 10 clear of it), 16 in from the well's sides and, in the full screen, left of the
+/// dock's cards along the top (`dock`, P54.33).
+pub(super) fn hw_lyric_room(well: Rect, sky: f32, dock: impl Iterator<Item = Rect>) -> Rect {
+    let top = well.min.y + px(12.0 + 36.0 + 10.0);
+    let right = dock
+        .filter(|r| r.min.y < sky)
+        .map(|r| r.min.x - px(16.0))
+        .fold(well.max.x - px(16.0), f32::min);
+    Rect::from_min_max(
+        pos2(well.min.x + px(16.0), top),
+        pos2(right.max(well.min.x + px(16.0)), (sky - px(10.0)).max(top)),
+    )
+}
+
+/// The lyric band's room with a card at its left (the highway's marks card, paused) kept out: it starts right of
+/// the card where they share rows (0.6.0 QA: the card covered the start of the line).
+pub(super) fn keep_right_of(room: Rect, card: Option<Rect>) -> Rect {
+    match card {
+        Some(c) if c.min.y < room.max.y && c.max.y > room.min.y => {
+            let left = (c.max.x + px(16.0)).min(room.max.x);
+            Rect::from_min_max(pos2(left.max(room.min.x), room.min.y), room.max)
         }
+        _ => room,
     }
-    let r = (dx.min(dy) * 0.46).max(pixels(3.0));
-    let mut by_finger: std::collections::BTreeMap<(i32, i32), Vec<usize>> = Default::default();
-    for (i, f) in frets.iter().enumerate() {
-        if *f > 0 && fingers[i] > 0 {
-            by_finger.entry((fingers[i], *f)).or_default().push(i);
-        }
-    }
-    for ((_, f), strings) in &by_finger {
-        if strings.len() > 1 {
-            // a barre: one finger holding several strings at the same fret
-            let y = top + ((*f - base) as f32 + 0.5) * dy;
-            let (x1, x2) = (
-                left + *strings.iter().min().unwrap() as f32 * dx,
-                left + *strings.iter().max().unwrap() as f32 * dx,
-            );
-            paint::pill(
-                p,
-                Rect::from_min_size(
-                    pos2(whole(x1 - r), whole(y - r)),
-                    vec2(whole(x2 - x1 + 2.0 * r), whole(2.0 * r)),
-                ),
-                th.accent,
-            );
-        }
-    }
-    for (i, f) in frets.iter().enumerate() {
-        if *f > 0 {
-            let (x, y) = (left + i as f32 * dx, top + ((*f - base) as f32 + 0.5) * dy);
-            paint::dot(p, pos2(x, y), r, th.accent);
-            if fingers[i] > 0 && r >= 5.0 {
-                txt(
-                    p,
-                    &fingers[i].to_string(),
-                    pos2(x, y),
-                    9.0,
-                    th.base,
-                    800,
-                    Align2::CENTER_CENTER,
-                    None,
-                );
-            }
-        }
-    }
+}
+
+/// A length or position (points) on a whole pixel.
+fn snap_px(v: f32) -> f32 {
+    pixels(to_px(v).round() as f32)
 }
 
 #[cfg(test)]
@@ -2646,10 +2775,29 @@ mod tests {
     }
 
     #[test]
+    fn the_lyric_band_keeps_right_of_the_marks_card() {
+        let well = Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 750.0));
+        let room = hw_lyric_room(well, 400.0, std::iter::empty());
+        // the paused highway's marks card: top left, down past the band's top
+        let card = Rect::from_min_size(pos2(16.0, 16.0), vec2(360.0, 160.0));
+        let r = keep_right_of(room, Some(card));
+        assert!(r.min.x >= card.max.x + 16.0, "starts right of the card: {r:?}");
+        assert_eq!((r.max.x, r.min.y, r.max.y), (room.max.x, room.min.y, room.max.y));
+        assert!(!r.intersects(card));
+        // no card, or one that ends above the band: the band keeps its room
+        assert_eq!(keep_right_of(room, None), room);
+        let high = Rect::from_min_size(pos2(16.0, 0.0), vec2(360.0, room.min.y - 1.0));
+        assert_eq!(keep_right_of(room, Some(high)), room);
+        // a card as wide as the well leaves an empty room (the band then stays hidden), never an inverted one
+        let wide = Rect::from_min_size(pos2(0.0, 16.0), vec2(1100.0, 160.0));
+        let r = keep_right_of(room, Some(wide));
+        assert!(r.width() >= 0.0 && r.width() < 1.0);
+    }
+
+    #[test]
     fn a_tile_hidden_before_shows_folded() {
         // (hidden with the old close key: off in "tiles")
         let mut c = cfg(json!([["lyrics", false], ["note", true]]), json!([]));
-        assert!(on_in(&c, "lyrics"), "still in the column");
         assert!(collapsed_in(&c, "lyrics"), "folded");
         assert!(!collapsed_in(&c, "note"));
         // opening it clears the old off for good
@@ -2665,9 +2813,9 @@ mod tests {
     fn the_tile_switch_folds_and_opens() {
         let mut c = cfg(json!([["score", true]]), json!([]));
         action_in(&mut c, "tile:score");
-        assert!(collapsed_in(&c, "score") && on_in(&c, "score"));
+        assert!(collapsed_in(&c, "score"));
         action_in(&mut c, "tile:score");
-        assert!(!collapsed_in(&c, "score") && on_in(&c, "score"));
+        assert!(!collapsed_in(&c, "score"));
         // an old off opens with it
         let mut c = cfg(json!([["tuner", false]]), json!([]));
         action_in(&mut c, "tile:tuner");
@@ -2680,11 +2828,89 @@ mod tests {
         assert!(!o[i].1 && o[i - 1].0 == "score");
     }
 
+    /// D490: the Shapes tile after Note & chord (the Teacher between the two, D471), open for a new user, folded
+    /// where the column was already arranged (opening it then keeps it open).
     #[test]
-    fn every_tile_is_in_the_column() {
-        let c = Config::default();
-        for (k, _) in TILES {
-            assert_eq!(on_in(&c, k), !DEVICE_TILES.contains(k), "{k}");
-        }
+    fn the_shapes_tile_is_open_for_new_users_and_folded_in_an_arranged_column() {
+        let fresh = Config::default();
+        let o = order_in(&fresh);
+        let i = o.iter().position(|x| x.0 == "shapes").unwrap();
+        assert_eq!((o[i - 2].0, o[i - 1].0), ("note", "teacher"));
+        assert!(!collapsed_in(&fresh, "shapes"));
+        let mut old = cfg(json!([["note", true], ["score", true]]), json!([]));
+        assert!(collapsed_in(&old, "shapes"));
+        let o = order_in(&old);
+        let i = o.iter().position(|x| x.0 == "shapes").unwrap();
+        assert_eq!((o[i - 2].0, o[i - 1].0), ("note", "teacher"));
+        set_collapsed_in(&mut old, "shapes", false);
+        assert!(!collapsed_in(&old, "shapes"));
+        // the tiles that came open before keep doing so; a tile added later would come folded (D601)
+        let old = cfg(json!([["score", true]]), json!([]));
+        assert!(!collapsed_in(&old, "teacher") && !collapsed_in(&old, "tuner"));
+        assert!(!OPEN_WHEN_NEW.contains(&"shapes"));
+    }
+}
+
+#[cfg(test)]
+mod name_fit_tests {
+    use super::*;
+
+    #[test]
+    fn a_chord_name_breaks_before_its_bass_or_suffix() {
+        assert_eq!(name_break("A7sus4"), Some(("A7", "sus4")));
+        assert_eq!(name_break("Dsus4/F#"), Some(("Dsus4", "/F#")));
+        assert_eq!(name_break("Cmaj7"), Some(("C", "maj7")));
+        assert_eq!(name_break("Gadd9"), Some(("G", "add9")));
+        assert_eq!(name_break("Position 12"), Some(("Position", "12")));
+        assert_eq!(name_break("Em7"), None);
+        assert_eq!(name_break("/E"), None, "a bass alone has nothing before it");
+    }
+
+    #[test]
+    fn a_long_chord_name_shrinks_then_takes_two_lines_never_cut() {
+        let ctx = egui::Context::default();
+        qrs_ui::text::install(&ctx);
+        let st = Style::new(34.0, 800, Color32::WHITE);
+        let w = |s: &str, size: f32| text::width(&ctx, s, Style { size, ..st });
+        // room for it: as it is
+        assert_eq!(
+            name_lines(&ctx, "A7sus4", st, 999.0, 22.0, 15.0),
+            (34.0, vec!["A7sus4".to_string()])
+        );
+        // a little short: smaller, one line, whole
+        let (size, lines) = name_lines(&ctx, "A7sus4", st, w("A7sus4", 28.0), 22.0, 15.0);
+        assert_eq!(lines, ["A7sus4"]);
+        assert!((22.0..34.0).contains(&size));
+        // too narrow for one line at the floor: two lines, each whole in the room
+        let room = w("sus4", 20.0) + 0.5;
+        assert!(w("A7sus4", 22.0) > room);
+        let (size, lines) = name_lines(&ctx, "A7sus4", st, room, 22.0, 15.0);
+        assert_eq!(lines, ["A7", "sus4"]);
+        assert!((15.0..=22.0).contains(&size));
+        assert!(lines.iter().all(|l| w(l, size) <= room + 1e-3));
+        // no room at all: cut at the floor (the last resort)
+        let (size, lines) = name_lines(&ctx, "A7sus4", st, 10.0, 22.0, 15.0);
+        assert_eq!(size, 22.0);
+        assert!(lines[0].ends_with('…'));
+    }
+
+    #[test]
+    fn a_tile_header_drops_whole_words() {
+        assert_eq!(
+            head_forms(&["NEW SHAPE", "NEW"], "IN 0.7s"),
+            ["NEW SHAPE  ·  IN 0.7s", "NEW  ·  IN 0.7s", "NEW  ·  0.7s", "0.7s"]
+        );
+        assert_eq!(
+            head_forms(&["NEXT SHAPE", "NEXT"], "AT 1:05"),
+            ["NEXT SHAPE  ·  AT 1:05", "NEXT  ·  AT 1:05", "AT 1:05"]
+        );
+        assert_eq!(head_forms(&["SHAPE"], "NOW"), ["SHAPE  ·  NOW", "NOW"]);
+        let ctx = egui::Context::default();
+        qrs_ui::text::install(&ctx);
+        let st = Style::caps(12.0, Color32::WHITE);
+        let forms = head_forms(&["NEXT SHAPE", "NEXT"], "IN 0.7 S");
+        let refs: Vec<&str> = forms.iter().map(String::as_str).collect();
+        let room = text::width(&ctx, "NEXT  ·  IN 0.7 S", st) + 0.5;
+        assert_eq!(text::first_fit(&ctx, &refs, st, room), "NEXT  ·  IN 0.7 S");
     }
 }

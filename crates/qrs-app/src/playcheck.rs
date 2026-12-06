@@ -781,7 +781,10 @@ mod tests {
         assert_eq!(o.problem, Some(tc::Problem::TooFar), "{o:?}");
         assert!(!o.ok());
         let w = timing_words(&o, Instrument::Guitar, "");
-        assert!(w.contains("ahead of the beat") && w.contains("left as it was"), "{w}");
+        assert!(
+            w.contains("ahead of the beat") && w.contains("left as it was"),
+            "{w}"
+        );
         // a slow output's limit lets it through
         let played: Vec<Played> = o.played.clone();
         assert!(assess_for(played, 0, tc::GUITAR_RANGE.1).ok());

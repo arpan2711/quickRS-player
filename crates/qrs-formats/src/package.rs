@@ -13,6 +13,7 @@ use serde_json::Value;
 use crate::error::{Error, Result};
 use crate::feedpak::{self, FeedpakPackage};
 use crate::keys::Keys;
+use crate::ladder::Ladder;
 use crate::lyrics::{Line, RawSyllable, build_lines};
 use crate::model::Arrangement;
 use crate::psarc::{Platform, Psarc};
@@ -20,6 +21,29 @@ use crate::sng::{self, ArrMeta};
 use crate::xml;
 
 pub const NON_INSTRUMENT: [&str; 3] = ["vocals", "jvocals", "showlights"];
+
+/// The tag in `ArrangementInfo::props` for an alternate part: one RS doesn't show as the main part of its path, and
+/// not a bonus part either (the manifest's `represent` 0, `bonusArr` 0: "Alt. Lead").
+pub const ALTERNATE: &str = "alternate";
+
+/// RS's ArrangementProperties that are on (1), by their manifest names (`bends`, `pathLead`, `fingerPicking`, ...),
+/// sorted; [`ALTERNATE`] added for an alternate part.
+pub fn arrangement_props(props: &serde_json::Map<String, Value>) -> Vec<String> {
+    let on = |v: &Value| {
+        v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)) == Some(1) || v.as_bool() == Some(true)
+    };
+    let mut out: Vec<String> = props
+        .iter()
+        .filter(|(_, v)| on(v))
+        .map(|(k, _)| k.clone())
+        .collect();
+    if !props.is_empty() && !props.get("represent").is_some_and(on) && !props.get("bonusArr").is_some_and(on)
+    {
+        out.push(ALTERNATE.into());
+    }
+    out.sort();
+    out
+}
 
 fn arrangement_order(name: &str) -> u32 {
     match name.to_lowercase().as_str() {
@@ -94,9 +118,24 @@ pub struct ArrangementInfo {
     pub source_chart: String,
     /// RS's DynamicVisualDensity per level (manifest), easiest first; empty if not given.
     pub visual_density: Vec<f32>,
+    /// How far the recording sits off A440, in cents (the manifest's `CentOffset`; 0 when not given). The SNG
+    /// doesn't carry it, so a psarc part gets it from here (P54.1).
+    pub cent_offset: f64,
+    /// RS's ArrangementProperties that are on ([`arrangement_props`]; a converted feedpak keeps them under
+    /// `rocksmith.properties`): techniques, path, picking style. Empty when the source doesn't say.
+    pub props: Vec<String>,
+    /// A custom song (CDLC): the psarc carries the Custom Song Toolkit's `toolkit.version` (a feedpak converted from
+    /// one: `rocksmith.custom`). Its properties often miss techniques the chart has, so the library's technique tags
+    /// add the chart's own for it (P54.13, D440).
+    pub custom: bool,
 }
 
 impl ArrangementInfo {
+    /// Whether RS's ArrangementProperties has `name` on.
+    pub fn has_prop(&self, name: &str) -> bool {
+        self.props.iter().any(|p| p == name)
+    }
+
     pub fn tuning_name(&self) -> String {
         crate::model::tuning_name(&self.tuning, self.is_bass)
     }
@@ -120,6 +159,15 @@ pub struct Package {
     pub song_key: String,
     pub arrangements: Vec<ArrangementInfo>,
     kind: Kind,
+    /// A psarc's parts before one song was picked, and its songs' years: a pack's other songs are picked from it
+    /// without reading the manifests again (`select_song`, P54.39f).
+    discovered: Option<Discovered>,
+}
+
+#[derive(Clone, Default)]
+struct Discovered {
+    found: Vec<ArrangementInfo>,
+    years: Vec<(String, i32)>,
 }
 
 impl std::fmt::Debug for Package {
@@ -180,6 +228,7 @@ impl Package {
                 song_key: String::new(),
                 arrangements,
                 kind: Kind::Feedpak(Box::new(fp)),
+                discovered: None,
             });
         }
         let archive = Psarc::open(path, keys.psarc.as_ref())?;
@@ -189,6 +238,7 @@ impl Package {
             song_key: song_key.unwrap_or("").to_lowercase(),
             arrangements: Vec::new(),
             kind: Kind::Psarc(Box::new(archive)),
+            discovered: None,
         };
         p.arrangements = p.discover_psarc()?;
         Ok(p)
@@ -208,6 +258,7 @@ impl Package {
             song_key: song_key.unwrap_or("").to_lowercase(),
             arrangements: Vec::new(),
             kind: Kind::Psarc(Box::new(archive)),
+            discovered: None,
         };
         p.arrangements = p.discover_psarc()?;
         Ok(p)
@@ -272,6 +323,8 @@ impl Package {
             xmls.insert(stem(&e.name), e.name.clone());
         }
         let mut found: Vec<ArrangementInfo> = Vec::new();
+        // (the toolkit's marker file: a custom song, D440)
+        let custom = !archive.find("*toolkit.version").is_empty();
         let mut years: Vec<(String, i32)> = Vec::new();
         for entry in archive.find("manifests/*.json") {
             let Ok(bytes) = archive.read_entry(&entry) else {
@@ -354,6 +407,9 @@ impl Package {
                     rig: crate::rig::parse_tones(attrs.get("Tones")),
                     source_chart: String::new(),
                     visual_density: crate::feedpak::densities(attrs.get("DynamicVisualDensity")),
+                    cent_offset: num(attrs.get("CentOffset")),
+                    props: arrangement_props(props),
+                    custom,
                 });
             }
         }
@@ -374,40 +430,62 @@ impl Package {
                     },
                     is_bass: suffix.starts_with("bass"),
                     tuning: vec![0; 6],
+                    custom,
                     ..Default::default()
                 });
             }
         }
         found.retain(|a| matches!(&a.chart, ChartRef::Psarc { sng, xml } if sng.is_some() || xml.is_some()));
-        if !want_key.is_empty() {
-            found.retain(|a| a.song_key.to_lowercase() == want_key);
-        }
-        found.sort_by(|a, b| {
-            let sa = match &a.chart {
-                ChartRef::Psarc { sng, .. } => sng.clone().unwrap_or_default(),
-                _ => String::new(),
-            };
-            let sb = match &b.chart {
-                ChartRef::Psarc { sng, .. } => sng.clone().unwrap_or_default(),
-                _ => String::new(),
-            };
-            (arrangement_order(&a.name), a.bonus, sa).cmp(&(arrangement_order(&b.name), b.bonus, sb))
-        });
-        assign_keys(&mut found);
-        // the song's year: from this song's manifests (any arrangement, vocals included)
-        let year = years
-            .iter()
-            .find(|(k, _)| want_key.is_empty() || *k == want_key)
-            .map(|(_, y)| *y)
-            .unwrap_or(0);
-        for a in &mut found {
-            if a.year == 0 {
-                a.year = year;
-            }
-        }
-        Ok(found)
+        let d = Discovered { found, years };
+        let out = select(&d, &want_key);
+        self.discovered = Some(d);
+        Ok(out)
     }
 
+    /// One song of a multi-song pack, picked from what `open` read (the same parts and keys as opening the pack
+    /// with that song key, without reading its table and manifests again: a pack of 143 songs read them 144 times,
+    /// P54.39f, D635).
+    pub fn select_song(&mut self, song_key: &str) {
+        let Some(d) = &self.discovered else { return };
+        self.song_key = song_key.to_lowercase();
+        self.arrangements = select(d, &self.song_key);
+    }
+}
+
+/// The parts of one song (all when `want_key` is empty), sorted and keyed, with the song's year.
+fn select(d: &Discovered, want_key: &str) -> Vec<ArrangementInfo> {
+    let mut found = d.found.clone();
+    let years = &d.years;
+    if !want_key.is_empty() {
+        found.retain(|a| a.song_key.to_lowercase() == want_key);
+    }
+    found.sort_by(|a, b| {
+        let sa = match &a.chart {
+            ChartRef::Psarc { sng, .. } => sng.clone().unwrap_or_default(),
+            _ => String::new(),
+        };
+        let sb = match &b.chart {
+            ChartRef::Psarc { sng, .. } => sng.clone().unwrap_or_default(),
+            _ => String::new(),
+        };
+        (arrangement_order(&a.name), a.bonus, sa).cmp(&(arrangement_order(&b.name), b.bonus, sb))
+    });
+    assign_keys(&mut found);
+    // the song's year: from this song's manifests (any arrangement, vocals included)
+    let year = years
+        .iter()
+        .find(|(k, _)| want_key.is_empty() || *k == want_key)
+        .map(|(_, y)| *y)
+        .unwrap_or(0);
+    for a in &mut found {
+        if a.year == 0 {
+            a.year = year;
+        }
+    }
+    found
+}
+
+impl Package {
     // -- selection ---------------------------------------------------------------------------------------
     pub fn find(&self, query: Option<&str>) -> Result<&ArrangementInfo> {
         find_arrangement(&self.arrangements, query, &self.display_name())
@@ -491,17 +569,42 @@ impl Package {
     }
 
     pub fn load_info(&mut self, info: &ArrangementInfo, mastery: f64) -> Result<Arrangement> {
+        Ok(self.load_with(info, mastery, false)?.0)
+    }
+
+    /// A part at a mastery with its difficulty ladder (P54.28): every phrase at each of its levels, for a chart
+    /// shown at a level per phrase (`Ladder::arrangement`). None for a chart with one level.
+    pub fn load_ladder(
+        &mut self,
+        query: Option<&str>,
+        mastery: f64,
+    ) -> Result<(Arrangement, Option<Ladder>)> {
+        let info = self.find(query)?.clone();
+        self.load_with(&info, mastery, true)
+    }
+
+    fn load_with(
+        &mut self,
+        info: &ArrangementInfo,
+        mastery: f64,
+        want_ladder: bool,
+    ) -> Result<(Arrangement, Option<Ladder>)> {
         let keys = self.keys.clone();
         match &mut self.kind {
-            Kind::Feedpak(f) => f.load(info, mastery),
+            Kind::Feedpak(f) if want_ladder => f.load_ladder(info, mastery),
+            Kind::Feedpak(f) => Ok((f.load(info, mastery)?, None)),
             Kind::Psarc(archive) => {
                 let ChartRef::Psarc { sng, xml: xml_path } = &info.chart else {
                     return Err(Error::Arrangement("not a psarc part".into()));
                 };
                 let platform = archive.platform;
+                let mut ladder = None;
                 let mut arr = if let Some(sng_path) = sng {
                     let data = archive.read(sng_path)?;
                     let chart = sng::load_sng(&data, &keys, platform)?;
+                    if want_ladder {
+                        ladder = sng::sng_ladder(&chart)?;
+                    }
                     sng::sng_to_arrangement(
                         &chart,
                         &ArrMeta {
@@ -514,7 +617,8 @@ impl Package {
                         mastery,
                     )?
                 } else if let Some(x) = xml_path {
-                    let mut a = xml::parse_xml(&archive.read(x)?, mastery)?;
+                    let (mut a, l) = xml::parse_xml_ladder(&archive.read(x)?, mastery)?;
+                    ladder = l.filter(|_| want_ladder);
                     a.name = info.name.clone();
                     a.is_bass = info.is_bass;
                     if a.title.is_empty() {
@@ -546,8 +650,23 @@ impl Package {
                 if arr.visual_density.is_empty() {
                     arr.visual_density = info.visual_density.clone();
                 }
-                Ok(arr)
+                // the song's light show (P54.29): optional, a broken one is left out
+                arr.showlights = psarc_showlights(archive, &info.song_key);
+                // (an XML chart carries its own centOffset; an SNG doesn't, the manifest does)
+                if arr.cent_offset == 0.0 {
+                    arr.cent_offset = info.cent_offset;
+                }
+                Ok((arr, ladder))
             }
+        }
+    }
+
+    /// The song's light show (P54.29; empty when it has none): a psarc's `songs/arr/<key>_showlights.xml`, a
+    /// feedpak's `showlights.json`.
+    pub fn load_showlights(&mut self, song_key: &str) -> Vec<crate::stage::ShowLight> {
+        match &mut self.kind {
+            Kind::Feedpak(f) => f.showlights(),
+            Kind::Psarc(archive) => psarc_showlights(archive, song_key),
         }
     }
 
@@ -609,6 +728,24 @@ impl Package {
             }
         }
     }
+}
+
+/// A psarc's light show for a song (`songs/arr/<key>_showlights.xml`; in a one-song file the only one there).
+fn psarc_showlights(archive: &mut Psarc, song_key: &str) -> Vec<crate::stage::ShowLight> {
+    let found = archive.find("songs/arr/*showlights.xml");
+    let want = format!("{}_showlights", song_key.to_lowercase());
+    let entry = found
+        .iter()
+        .find(|e| stem(&e.name).to_lowercase() == want)
+        .or_else(|| (found.len() == 1).then(|| &found[0]));
+    let Some(e) = entry.cloned() else {
+        return Vec::new();
+    };
+    archive
+        .read_entry(&e)
+        .ok()
+        .and_then(|d| crate::stage::parse_showlights_xml(&d).ok())
+        .unwrap_or_default()
 }
 
 pub fn assign_keys(found: &mut [ArrangementInfo]) {

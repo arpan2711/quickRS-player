@@ -15,6 +15,9 @@ use crate::lessons::RiffProgress;
 
 use crate::paths::write_atomic;
 
+/// Days since a song was last played before it's "due again" (`due_again`).
+pub const DUE_DAYS: f64 = 14.0;
+
 /// Best runs kept per arrangement, with when they were played.
 pub const TOP_N: usize = 3;
 
@@ -232,6 +235,9 @@ pub struct UserData {
     pub other: Map<String, Value>,
     /// Goes up with every change, so views can cache what they count.
     pub version: u64,
+    /// Why userdata.json couldn't be read at start (locked by a sync or antivirus tool): while set, `save` doesn't
+    /// write, so the empty state never replaces the scores on disk (P54.1).
+    pub unreadable: Option<String>,
 }
 
 /// "file name|song key", the Python app's id.
@@ -241,6 +247,26 @@ pub fn song_id(path: &std::path::Path, song_key: &str) -> String {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
     format!("{name}|{song_key}")
+}
+
+/// A song file's name without its extension, platform (`_p`, `_m`) and version (`_v1_2`), lower case: a CDLC
+/// downloaded again under a newer version keeps this.
+fn file_stem_bare(file: &str) -> String {
+    let f = file.to_lowercase();
+    let mut s = f.rsplit_once('.').map_or(f.as_str(), |x| x.0).to_string();
+    for suffix in ["_p", "_m"] {
+        if let Some(t) = s.strip_suffix(suffix) {
+            s = t.to_string();
+        }
+    }
+    // "_v1", "_v1_2", "_v2.0.1" at the end
+    if let Some(i) = s.rfind("_v") {
+        let tail = &s[i + 2..];
+        if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit() || c == '_' || c == '.') {
+            s.truncate(i);
+        }
+    }
+    s
 }
 
 fn now() -> f64 {
@@ -263,11 +289,13 @@ impl UserData {
             path: path.clone(),
             ..Default::default()
         };
-        let Some(Value::Object(mut d)) = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-        else {
-            return u;
+        let mut d = match crate::paths::read_json_file(&path) {
+            crate::paths::JsonFile::Object(d) => d,
+            crate::paths::JsonFile::Unreadable(why) => {
+                u.unreadable = Some(why);
+                return u;
+            }
+            _ => return u,
         };
         if let Some(Value::Array(f)) = d.remove("favorites") {
             u.favorites = f.iter().filter_map(|v| v.as_str().map(String::from)).collect();
@@ -376,12 +404,15 @@ impl UserData {
 
     pub fn save(&mut self) {
         self.version += 1;
+        if self.unreadable.is_some() {
+            return; // the file on disk couldn't be read: never replace it with what this session holds
+        }
         // the Python app writes indent=1
         let mut buf = Vec::new();
         let fmt = serde_json::ser::PrettyFormatter::with_indent(b" ");
         let mut ser = serde_json::Serializer::with_formatter(&mut buf, fmt);
         if serde::Serialize::serialize(&self.to_json(), &mut ser).is_ok() {
-            let _ = write_atomic(&self.path, &String::from_utf8_lossy(&buf));
+            let _ = write_atomic(&self.path, &buf);
         }
     }
 
@@ -413,6 +444,89 @@ impl UserData {
             }
         }
         out
+    }
+
+    /// After a complete scan (P54.39c, round-3 review #9, D600): history kept under a file name that has changed
+    /// (a CDLC downloaded again as `..._v1_2_p.psarc`) found again. `songs` is the library: (id, canonical id,
+    /// song key) per file. Each library id that has history is recorded as its song's alias, so a later rename
+    /// still finds it; an id with history that's in no library file and no alias goes to the one song with the same
+    /// song key, or else the same file name without its version and platform ("song_v1_p.psarc" and
+    /// "song_v1_2_p.psarc"), when exactly one song matches. Saves once when anything was added; returns how many.
+    pub fn recover_ids(&mut self, songs: &[(String, String, String)]) -> usize {
+        let mut had: BTreeSet<&str> = BTreeSet::new();
+        had.extend(self.favorites.iter().map(String::as_str));
+        had.extend(
+            self.playlists
+                .iter()
+                .flat_map(|(_, ids)| ids.iter().map(String::as_str)),
+        );
+        had.extend(self.scores.keys().map(String::as_str));
+        had.extend(self.recent.keys().map(String::as_str));
+        had.extend(self.song_audio.keys().map(String::as_str));
+        let present: BTreeSet<&str> = songs.iter().map(|s| s.0.as_str()).collect();
+        let aliased: BTreeSet<&str> = self.aliases.values().flatten().map(String::as_str).collect();
+        let mut add: Vec<(String, String)> = Vec::new();
+        for (id, canon, _) in songs {
+            if !canon.is_empty() && had.contains(id.as_str()) && !aliased.contains(id.as_str()) {
+                add.push((canon.clone(), id.clone()));
+            }
+        }
+        // one canonical id for a key, or None when none or several songs have it
+        fn only<'a>(it: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+            let mut one: Option<&str> = None;
+            for c in it {
+                match one {
+                    None => one = Some(c),
+                    Some(o) if o == c => {}
+                    Some(_) => return None,
+                }
+            }
+            one
+        }
+        for orphan in had
+            .iter()
+            .filter(|i| !present.contains(*i) && !aliased.contains(*i))
+        {
+            let (file, key) = orphan.rsplit_once('|').unwrap_or((orphan, ""));
+            let by_key = (!key.is_empty())
+                .then(|| {
+                    only(
+                        songs
+                            .iter()
+                            .filter(|s| s.2 == key && !s.1.is_empty())
+                            .map(|s| s.1.as_str()),
+                    )
+                })
+                .flatten();
+            let stem = file_stem_bare(file);
+            let found = by_key.or_else(|| {
+                (!stem.is_empty())
+                    .then(|| {
+                        only(
+                            songs
+                                .iter()
+                                .filter(|s| {
+                                    !s.1.is_empty()
+                                        && file_stem_bare(s.0.rsplit_once('|').map_or(s.0.as_str(), |x| x.0))
+                                            == stem
+                                })
+                                .map(|s| s.1.as_str()),
+                        )
+                    })
+                    .flatten()
+            });
+            if let Some(c) = found {
+                add.push((c.to_string(), orphan.to_string()));
+            }
+        }
+        let mut n = 0;
+        for (canon, id) in add {
+            n += self.aliases.entry(canon).or_default().insert(id) as usize;
+        }
+        if n > 0 {
+            self.save();
+        }
+        n
     }
 
     // -- favourites and playlists ---------------------------------------------------------------------------
@@ -602,18 +716,19 @@ impl UserData {
     // -- history and scores -----------------------------------------------------------------------------------
 
     fn record(&mut self, sid: &str, part: &str) -> &mut Map<String, Value> {
-        self.scores
+        let rec = self
+            .scores
             .entry(sid.to_string())
             .or_default()
             .entry(part.to_lowercase())
             .or_insert_with(|| Value::Object(Map::new()));
-        match self
-            .scores
-            .get_mut(sid)
-            .and_then(|m| m.get_mut(&part.to_lowercase()))
-        {
-            Some(Value::Object(m)) => m,
-            _ => unreachable!("just inserted an object"),
+        if !rec.is_object() {
+            // (a hand-edited or foreign file's null or number: started afresh)
+            *rec = Value::Object(Map::new());
+        }
+        match rec {
+            Value::Object(m) => m,
+            _ => unreachable!("made an object"),
         }
     }
 
@@ -772,6 +887,14 @@ impl UserData {
     }
 
     /// When the song was last played (any id).
+    /// "Due again" (P54.39c, round-3 review #8, D599): played before, not for `DUE_DAYS`, and not yet at 90% at
+    /// full speed. `now` in seconds since 1970. The library lists these oldest first, to rotate a repertoire.
+    pub fn due_again(&self, ids: &[String], now: f64) -> bool {
+        self.last_played(ids)
+            .is_some_and(|t| now - t > DUE_DAYS * 86_400.0)
+            && self.best_full_speed_acc(ids).is_none_or(|a| a < 0.9)
+    }
+
     pub fn last_played(&self, ids: &[String]) -> Option<f64> {
         ids.iter()
             .filter_map(|i| self.recent.get(i).copied())
@@ -817,6 +940,76 @@ mod tests {
         let f = d.join("userdata.json");
         let _ = std::fs::remove_file(&f);
         f
+    }
+
+    /// A userdata.json another program holds with no sharing (OneDrive, an antivirus) reads as unreadable, not
+    /// missing, and the next save leaves it alone (P54.1: it used to be replaced by an empty one).
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_file_is_never_saved_over() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let p = tmp("locked");
+        let held = r#"{"favorites": ["a|"], "scores": {"a|": {"lead": {"best": 9}}}}"#;
+        std::fs::write(&p, held).unwrap();
+        let mut u = {
+            let _lock = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&p)
+                .unwrap();
+            UserData::load(&p)
+        };
+        assert!(u.unreadable.is_some() && u.favorites.is_empty());
+        u.favorites.insert("b|".into());
+        u.save();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), held);
+        // with the lock gone it reads as usual
+        assert!(UserData::load(&p).favorites.contains("a|"));
+    }
+
+    #[test]
+    fn an_unreadable_one_doesnt_save() {
+        let p = tmp("unreadable");
+        std::fs::write(&p, "{}").unwrap();
+        let mut u = UserData::load(&p);
+        u.unreadable = Some("in use".into());
+        u.favorites.insert("b|".into());
+        u.save();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{}");
+    }
+
+    #[test]
+    fn a_part_record_that_isnt_an_object_starts_afresh() {
+        let p = tmp("nullpart");
+        std::fs::write(&p, r#"{"scores": {"a|": {"lead": null, "bass": 3}}}"#).unwrap();
+        let mut u = UserData::load(&p);
+        u.started("a|", "Lead");
+        u.started("a|", "bass");
+        assert_eq!(u.scores["a|"]["lead"]["plays"], json!(1));
+        assert_eq!(u.scores["a|"]["bass"]["plays"], json!(1));
+    }
+
+    /// A file that doesn't parse (cut short by a power cut) is kept as userdata.json.bad before the next save
+    /// writes over it.
+    #[test]
+    fn a_broken_file_is_kept_aside() {
+        let p = tmp("broken");
+        let bad = p.with_extension("json.bad");
+        let _ = std::fs::remove_file(&bad);
+        std::fs::write(&p, r#"{"favorites": ["a|"], "scores": {"#).unwrap();
+        let mut u = UserData::load(&p);
+        assert!(u.favorites.is_empty());
+        u.started("b|", "lead");
+        assert_eq!(
+            std::fs::read_to_string(&bad).unwrap(),
+            r#"{"favorites": ["a|"], "scores": {"#
+        );
+        assert!(UserData::load(&p).scores.contains_key("b|"));
+        // a missing file is just empty: nothing set aside
+        let _ = std::fs::remove_file(&bad);
+        let q = tmp("missing");
+        let _ = UserData::load(&q);
+        assert!(!q.with_extension("json.bad").exists());
     }
 
     #[test]
@@ -992,6 +1185,79 @@ mod tests {
             UserData::load(&p).riff_progress("by-ear-1", "smoke"),
             RiffProgress::default()
         );
+    }
+
+    #[test]
+    fn due_again_is_played_a_while_ago_and_not_mastered() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut u = UserData::load(dir.path().join("userdata.json"));
+        let day = 86_400.0;
+        let now = 100.0 * day;
+        u.recent.insert("old|".into(), now - 20.0 * day);
+        u.recent.insert("new|".into(), now - 2.0 * day);
+        u.recent.insert("done|".into(), now - 30.0 * day);
+        u.completed("done|", "Lead", 50_000, 0.95, 1.0);
+        u.recent.insert("done|".into(), now - 30.0 * day);
+        let ids = |s: &str| vec![s.to_string()];
+        assert!(u.due_again(&ids("old|"), now));
+        assert!(!u.due_again(&ids("new|"), now), "played lately");
+        assert!(!u.due_again(&ids("done|"), now), "90% at full speed");
+        assert!(!u.due_again(&ids("never|"), now), "never played");
+    }
+
+    #[test]
+    fn renamed_files_find_their_history_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut u = UserData::load(dir.path().join("userdata.json"));
+        u.favorites.insert("Song_v1_p.psarc|MySong".into());
+        u.playlists.push((
+            "Gig".into(),
+            vec!["Other_v1_p.psarc|".into(), "Gone_p.psarc|Gone".into()],
+        ));
+        u.recent.insert("Here_p.psarc|Here".into(), 1.0);
+        u.recent.insert("Twice_p.psarc|Dup".into(), 1.0);
+        let songs = vec![
+            // the same song key in a new file name
+            (
+                "Song_v1_2_p.psarc|MySong".to_string(),
+                "artist|my song".to_string(),
+                "MySong".to_string(),
+            ),
+            // no song key: the file name without its version
+            (
+                "Other_v2_p.psarc|".to_string(),
+                "artist|other".to_string(),
+                String::new(),
+            ),
+            // played from this file: recorded as an alias for a later rename
+            (
+                "Here_p.psarc|Here".to_string(),
+                "artist|here".to_string(),
+                "Here".to_string(),
+            ),
+            // two songs share the key: nothing is guessed
+            ("A_p.psarc|Dup".to_string(), "x|a".to_string(), "Dup".to_string()),
+            ("B_p.psarc|Dup".to_string(), "x|b".to_string(), "Dup".to_string()),
+        ];
+        assert_eq!(u.recover_ids(&songs), 3);
+        let ids = u.ids_for("artist|my song", &["Song_v1_2_p.psarc|MySong".into()]);
+        assert!(u.is_favorite(&ids));
+        let ids = u.ids_for("artist|other", &["Other_v2_p.psarc|".into()]);
+        assert!(u.in_playlist("Gig", &ids));
+        assert!(u.aliases["artist|here"].contains("Here_p.psarc|Here"));
+        assert!(
+            !u.aliases
+                .values()
+                .flatten()
+                .any(|i| i.contains("Dup") || i.contains("Gone"))
+        );
+        assert_eq!(u.recover_ids(&songs), 0, "once");
+        assert!(
+            UserData::load(dir.path().join("userdata.json")).aliases.len() == 3,
+            "saved"
+        );
+        assert_eq!(file_stem_bare("Song_v1_2_p.psarc"), "song");
+        assert_eq!(file_stem_bare("Some_vibe_p.psarc"), "some_vibe");
     }
 
     #[test]

@@ -30,6 +30,17 @@ pub struct PartEntry {
     /// How hard the part is (P37.6b, D137); None when its chart couldn't be read.
     #[serde(default)]
     pub level: Option<crate::difficulty::PartLevel>,
+    /// The capo's fret, 0 for none (P54.14; RS's CapoFret, a feedpak's `capo`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub capo: i32,
+    /// What the part has, for the library's technique filters (`parttags::TAGS` ids: "bends", "tapping", "bonus"...;
+    /// P54.10, worked out with the level, so `LEVEL_VERSION` 2 reads songs indexed before it again).
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+fn is_zero(v: &i32) -> bool {
+    *v == 0
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -201,16 +212,17 @@ fn entry_of(pkg: &mut Package, path: &Path, size: u64, mtime: f64, song_key: &st
     let infos = pkg.arrangements.clone();
     for a in &infos {
         // the part's level from its full chart (D137: read once here, kept in the index)
-        let level = pkg
-            .load_info(a, 1.0)
-            .ok()
-            .map(|arr| crate::difficulty::part_level(&arr));
+        let chart = pkg.load_info(a, 1.0).ok();
+        let level = chart.as_ref().map(crate::difficulty::part_level);
+        let tags = crate::parttags::part_tags(&a.props, chart.as_ref(), a.bonus, a.custom);
         e.arrangements.push(PartEntry {
             key: a.key.clone(),
             name: a.name.clone(),
             tuning: a.tuning_name(),
             bonus: a.bonus,
             level,
+            capo: a.capo.max(0),
+            tags,
         });
     }
     e.level_v = crate::difficulty::LEVEL_VERSION;
@@ -251,15 +263,47 @@ pub fn read_entries(path: &Path, keys: &Keys) -> Vec<SongEntry> {
     if song_keys.len() <= 1 {
         return vec![entry_of(&mut pkg, path, size, mtime, "")];
     }
-    let mut out = Vec::new();
-    for k in song_keys {
-        match Package::open(path, keys, Some(&k)) {
-            Ok(mut sub) => out.push(entry_of(&mut sub, path, size, mtime, &k)),
-            Err(e) => out.extend(failed(e)),
+    // (the pack opened once: each song picked from it, not the file opened again per song, D635)
+    song_keys
+        .iter()
+        .map(|k| {
+            pkg.select_song(k);
+            entry_of(&mut pkg, path, size, mtime, k)
+        })
+        .collect()
+}
+
+/// `read_entries` with a reader's panic caught: one damaged file becomes an error row instead of ending the scan
+/// (whose `scanning` flag would then stay up for good).
+pub fn read_guarded(path: &Path, read: impl FnOnce() -> Vec<SongEntry>) -> Vec<SongEntry> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)) {
+        Ok(rows) => rows,
+        Err(why) => {
+            let why = why
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| why.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            let (size, mtime) = stamp(path).unwrap_or_default();
+            vec![SongEntry {
+                path: path.to_string_lossy().into_owned(),
+                size,
+                mtime,
+                error: format!("couldn't read this file (the reader failed: {why})"),
+                format: if ext_of(path) == "psarc" {
+                    "psarc"
+                } else {
+                    "feedpak"
+                }
+                .into(),
+                ..Default::default()
+            }]
         }
     }
-    out
 }
+
+/// A scan to run: keys, folders, index, and whether the index is forgotten first (a rescan).
+type ScanJob = (Keys, Vec<PathBuf>, PathBuf, bool);
 
 #[derive(Serialize, Deserialize)]
 struct IndexFile {
@@ -303,8 +347,13 @@ pub struct Library {
     pub total: AtomicUsize,
     pub done: AtomicUsize,
     pub scanning: AtomicBool,
+    /// The last scan ran to its end (false after one that panicked part-way: its list may be partial, so nothing
+    /// that trusts a whole list, such as pruning covers, runs; P54.13).
+    pub complete: AtomicBool,
     /// Goes up whenever `songs` changes.
     pub version: AtomicU64,
+    /// A rescan asked for while a scan ran: run when it ends (the lock also guards `scanning` going down).
+    rescan_next: Mutex<Option<ScanJob>>,
 }
 
 impl Library {
@@ -329,22 +378,51 @@ impl Library {
         if self.scanning.swap(true, Ordering::AcqRel) {
             return;
         }
-        let lib = self.clone();
-        std::thread::Builder::new()
-            .name("qrs-library-scan".into())
-            .spawn(move || {
-                lib.scan(&keys, &dirs, &index);
-                // the new songs first: whoever sees the scan finished sees them too
-                lib.version.fetch_add(1, Ordering::Release);
-                lib.scanning.store(false, Ordering::Release);
-            })
-            .ok();
+        self.run((keys, dirs, index, false));
     }
 
-    /// Forget the index and scan everything again.
+    /// Forget the index and scan everything again; during a scan, once it ends (it would save its own index).
     pub fn rescan(self: &Arc<Self>, keys: Keys, dirs: Vec<PathBuf>, index: PathBuf) {
-        let _ = std::fs::remove_file(&index);
-        self.start_scan(keys, dirs, index);
+        let job = (keys, dirs, index, true);
+        {
+            let mut next = self.rescan_next.lock().unwrap_or_else(|e| e.into_inner());
+            if self.scanning.swap(true, Ordering::AcqRel) {
+                *next = Some(job);
+                return;
+            }
+        }
+        self.run(job);
+    }
+
+    /// The scan thread (`scanning` already up): this job, then any rescan asked for meanwhile.
+    fn run(self: &Arc<Self>, job: ScanJob) {
+        let lib = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("qrs-library-scan".into())
+            .spawn(move || {
+                let mut job = Some(job);
+                while let Some((keys, dirs, index, fresh)) = job.take() {
+                    if fresh {
+                        let _ = std::fs::remove_file(&index);
+                    }
+                    // a panic outside the readers (they're guarded per file) still lets the scan end
+                    let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        lib.scan(&keys, &dirs, &index)
+                    }))
+                    .is_ok();
+                    lib.complete.store(ok, Ordering::Release);
+                    // the new songs first: whoever sees the scan finished sees them too
+                    lib.version.fetch_add(1, Ordering::Release);
+                    let mut next = lib.rescan_next.lock().unwrap_or_else(|e| e.into_inner());
+                    job = next.take();
+                    if job.is_none() {
+                        lib.scanning.store(false, Ordering::Release);
+                    }
+                }
+            });
+        if spawned.is_err() {
+            self.scanning.store(false, Ordering::Release);
+        }
     }
 
     /// The scan itself (blocking).
@@ -386,6 +464,9 @@ impl Library {
             }
             return;
         }
+        // the biggest files first (a pack of a hundred songs is a long read): they overlap the small ones instead of
+        // finishing alone at the end (D635)
+        stale.sort_by_cached_key(|f| std::cmp::Reverse(stamp(f).map_or(0, |(size, _)| size)));
         let next = AtomicUsize::new(0);
         let results: Mutex<Vec<SongEntry>> = Mutex::new(fresh);
         let workers = std::thread::available_parallelism()
@@ -399,7 +480,7 @@ impl Library {
                     loop {
                         let i = next.fetch_add(1, Ordering::AcqRel);
                         let Some(f) = stale.get(i) else { break };
-                        let entries = read_entries(f, keys);
+                        let entries = read_guarded(f, || read_entries(f, keys));
                         self.done.fetch_add(1, Ordering::AcqRel);
                         let mut r = results.lock().unwrap_or_else(|e| e.into_inner());
                         let key = f.to_string_lossy();
@@ -427,6 +508,39 @@ impl Library {
 mod tests {
     use super::*;
     use qrs_formats::testutil::{TEST_PSARC_KEY, demo_psarc, test_keys};
+
+    #[test]
+    fn a_reader_panic_is_an_error_row() {
+        let rows = read_guarded(Path::new("x/broken.psarc"), || panic!("capacity overflow"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path, Path::new("x/broken.psarc").to_string_lossy());
+        assert!(rows[0].error.contains("capacity overflow"), "{}", rows[0].error);
+        assert!(!rows[0].playable());
+    }
+
+    /// F5 during a scan isn't lost: the from-scratch scan runs when the first ends, and `scanning` comes down.
+    #[test]
+    fn a_rescan_during_a_scan_runs_after_it() {
+        let dir = std::env::temp_dir().join(format!("qrs-scan-rescan-{}", std::process::id()));
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        for d in [&a, &b] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(b.join("demo_p.psarc"), demo_psarc(Some(&TEST_PSARC_KEY))).unwrap();
+        let index = dir.join("library.json");
+        let lib = Library::new();
+        lib.start_scan(test_keys(), vec![a], index.clone());
+        lib.rescan(test_keys(), vec![b], index.clone());
+        let t0 = std::time::Instant::now();
+        while lib.scanning.load(Ordering::Acquire) {
+            assert!(t0.elapsed().as_secs() < 30, "the scan never ended");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!lib.snapshot().is_empty(), "the rescan's folder was read");
+        assert!(lib.rescan_next.lock().unwrap().is_none());
+        assert!(index.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn songs_that_needed_keys_are_read_again_once_there_are_keys() {

@@ -10,7 +10,11 @@ rust-version.workspace = true
 workspace = true
 
 [features]
-default = []
+default = ["dev"]
+# the developer commands (board, chords, chordname, corpus: research benches and listening sets), on for every local
+# build and `cargo run`; the release zips build without it (tools/package.ps1, ../quickRS-public/package.ps1, the Mac
+# and Linux bundles: --no-default-features), D202
+dev = []
 # the `lessons check` command (off by default with the app's Lessons page, D152)
 lessons = []
 # the pedalboard's real brand names (off in the shared build, D58)
@@ -28,6 +32,7 @@ serde.workspace = true
 serde_json.workspace = true
 realfft.workspace = true
 sha2.workspace = true
+ring.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 qrs-audio = { workspace = true, features = ["asio"] }

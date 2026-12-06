@@ -6,12 +6,17 @@
 //! brightness of both boards, CPU per board, and the tones that stand out: clipping, silence, far louder or
 //! quieter than ours), picks.csv, and WAVs of the first tones (ours and NAM, for listening).
 
+#[cfg(feature = "shots")]
 use std::fmt::Write as _;
+#[cfg(feature = "shots")]
 use std::path::Path;
 use std::time::Instant;
 
-use qrs_audio::board::{Board, BoardProcessor, Kind, rs_gear};
+use qrs_audio::board::{Board, BoardProcessor};
+#[cfg(feature = "shots")]
+use qrs_audio::board::{Kind, rs_gear};
 use qrs_audio::rt::ToneProcessor;
+#[cfg(feature = "shots")]
 use qrs_formats::Package;
 
 const RATE: u32 = 48000;
@@ -37,6 +42,7 @@ fn riff(bass: bool) -> Vec<f32> {
     out
 }
 
+#[cfg_attr(not(feature = "shots"), allow(dead_code))]
 struct Heard {
     rms_db: f32,
     peak_db: f32,
@@ -74,11 +80,13 @@ fn hear(board: &Board, x: &[f32]) -> Heard {
     }
 }
 
+#[cfg(feature = "shots")]
 fn wav(path: &Path, y: &[f32]) {
     let pcm: Vec<i16> = y.iter().map(|v| (v.clamp(-1.0, 1.0) * 32767.0) as i16).collect();
     let _ = qrs_audio::decode::write_wav_i16(path, RATE, 1, &pcm);
 }
 
+#[cfg(feature = "shots")]
 pub fn run(out: &Path, n: usize) -> anyhow::Result<()> {
     std::fs::create_dir_all(out)?;
     let data = qrs_library::paths::DataDir::locate();

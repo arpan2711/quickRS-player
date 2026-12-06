@@ -114,8 +114,68 @@ pub struct CaptureInfo {
 }
 
 enum Loaded {
-    Nam { model: Arc<NamModel>, info: CaptureInfo },
-    Ir { samples: Arc<Vec<f32>>, rate: u32 },
+    Nam {
+        model: Arc<NamModel>,
+        info: CaptureInfo,
+    },
+    /// Known by its metadata, the model read from its file the first time a board uses it (P54.39c, D602): a
+    /// library of hundreds of captures was parsed and kept whole at every start.
+    NamFile {
+        path: std::path::PathBuf,
+        info: CaptureInfo,
+    },
+    Ir {
+        samples: Arc<Vec<f32>>,
+        rate: u32,
+    },
+}
+
+/// Models read from their files (`Loaded::NamFile`), the most recently used last; at most `MODELS_KEPT`.
+fn models() -> &'static std::sync::Mutex<VecDeque<(u32, Arc<NamModel>)>> {
+    static M: OnceLock<std::sync::Mutex<VecDeque<(u32, Arc<NamModel>)>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// File captures' models kept in memory (a board uses a few; the gain ladder's steps a few more).
+pub const MODELS_KEPT: usize = 12;
+
+fn forget_model(id: u32) {
+    models()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(i, _)| *i != id);
+}
+
+/// A capture's model and metadata: kept, or read from its file now (and kept, the least recently used going).
+fn model_of(id: u32) -> Option<(Arc<NamModel>, CaptureInfo)> {
+    let (path, info) = match registry().read().unwrap_or_else(|e| e.into_inner()).get(&id) {
+        Some(Loaded::Nam { model, info }) => return Some((model.clone(), info.clone())),
+        Some(Loaded::NamFile { path, info }) => (path.clone(), info.clone()),
+        _ => return None,
+    };
+    {
+        let mut m = models().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = m.iter().position(|(k, _)| *k == id) {
+            let hit = m.remove(i)?;
+            let model = hit.1.clone();
+            m.push_back(hit);
+            return Some((model, info));
+        }
+    }
+    let json = std::fs::read_to_string(&path).ok()?;
+    let model = Arc::new(NamModel::from_json_str(&json).ok()?);
+    let mut m = models().lock().unwrap_or_else(|e| e.into_inner());
+    m.retain(|(k, _)| *k != id);
+    m.push_back((id, model.clone()));
+    while m.len() > MODELS_KEPT {
+        m.pop_front();
+    }
+    Some((model, info))
+}
+
+/// How many file captures' models are in memory now (tests, measurements).
+pub fn models_in_memory() -> usize {
+    models().lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
 /// A file's level trim (dB), measured against the model of ours it stands in for (P33: the app's library keeps it):
@@ -263,11 +323,38 @@ pub fn register_nam(id: u32, json: &str) -> Result<CaptureInfo, String> {
     let m = NamModel::from_json_str(json).map_err(|e| format!("not a NAM capture: {e}"))?;
     Model::from_nam(&m).map_err(|e| format!("this capture can't be run: {e}"))?;
     let info = info_of(&m);
+    forget_model(id);
     let mut r = registry().write().unwrap_or_else(|e| e.into_inner());
     r.insert(
         id,
         Loaded::Nam {
             model: Arc::new(m),
+            info: info.clone(),
+        },
+    );
+    drop(r);
+    bump();
+    Ok(info)
+}
+
+/// Keep the capture in the file at `path` under `id` by its metadata only, its model read when a board first uses
+/// it (P54.39c, D602). `info`: its metadata as cached (None: the file is read and checked now, as `inspect`, and the
+/// model dropped). Returns the metadata.
+pub fn register_nam_file(
+    id: u32,
+    path: &std::path::Path,
+    info: Option<CaptureInfo>,
+) -> Result<CaptureInfo, String> {
+    let info = match info {
+        Some(i) => i,
+        None => inspect(&std::fs::read_to_string(path).map_err(|e| e.to_string())?)?,
+    };
+    forget_model(id);
+    let mut r = registry().write().unwrap_or_else(|e| e.into_inner());
+    r.insert(
+        id,
+        Loaded::NamFile {
+            path: path.to_path_buf(),
             info: info.clone(),
         },
     );
@@ -287,6 +374,14 @@ pub fn register_ir(id: u32, wav: &[u8]) -> Result<f32, String> {
         return Err("the impulse response is empty".into());
     }
     let secs = mono.len() as f32 / pcm.rate.max(1) as f32;
+    // (only what `prepare_ir` uses is kept, with a little over for the resampler: a long WAV isn't held whole, nor
+    // resampled whole every time the cab is made, P54.13)
+    let mut mono = mono;
+    let keep = (IR_MAX_S * pcm.rate.max(1) as f32) as usize + pcm.rate as usize / 20;
+    if mono.len() > keep {
+        mono.truncate(keep);
+        mono.shrink_to_fit();
+    }
     let mut r = registry().write().unwrap_or_else(|e| e.into_inner());
     r.insert(
         id,
@@ -302,6 +397,7 @@ pub fn register_ir(id: u32, wav: &[u8]) -> Result<f32, String> {
 
 pub fn unregister(id: u32) {
     registry().write().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    forget_model(id);
     bump();
 }
 
@@ -315,7 +411,7 @@ pub fn is_registered(id: u32) -> bool {
 /// A registered capture's metadata.
 pub fn capture_info(id: u32) -> Option<CaptureInfo> {
     match registry().read().unwrap_or_else(|e| e.into_inner()).get(&id) {
-        Some(Loaded::Nam { info, .. }) => Some(info.clone()),
+        Some(Loaded::Nam { info, .. } | Loaded::NamFile { info, .. }) => Some(info.clone()),
         _ => None,
     }
 }
@@ -336,7 +432,7 @@ pub fn picture(asset: u32) -> Option<super::picture::Picture> {
         return Some(p.clone());
     }
     let what = match registry().read().unwrap_or_else(|e| e.into_inner()).get(&asset) {
-        Some(Loaded::Nam { .. }) => true,
+        Some(Loaded::Nam { .. } | Loaded::NamFile { .. }) => true,
         Some(Loaded::Ir { .. }) => false,
         None => return None,
     };
@@ -709,10 +805,7 @@ pub fn pedal_nam(rate: f32) -> Box<dyn Pedal> {
 }
 
 fn make_capture(asset: u32, rate: f32, normalise: bool) -> Box<dyn Pedal> {
-    let loaded = match registry().read().unwrap_or_else(|e| e.into_inner()).get(&asset) {
-        Some(Loaded::Nam { model, info }) => Some((model.clone(), info.clone())),
-        _ => None,
-    };
+    let loaded = model_of(asset);
     let mut amp = NamAmp {
         run: Runner::Through,
         pedal: !normalise,
@@ -1104,6 +1197,44 @@ pub(crate) mod tests {
         let e1: f32 = y[3000..].iter().map(|v| v * v).sum();
         assert!(e2 < e1 * 0.05, "{e2} vs {e1}");
         unregister(9001);
+    }
+
+    #[test]
+    fn a_file_capture_is_read_when_a_board_first_uses_it() {
+        let dir = std::env::temp_dir().join(format!("qrs-nam-lazy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.nam");
+        std::fs::write(&path, tiny_capture(r#", "sample_rate": 48000"#)).unwrap();
+        // by its metadata: as cached, nothing read
+        let eager = inspect(&tiny_capture(r#", "sample_rate": 48000"#)).unwrap();
+        let info = register_nam_file(9011, &path, Some(eager.clone())).unwrap();
+        assert_eq!(info, eager);
+        assert_eq!(capture_info(9011), Some(eager.clone()));
+        assert!(
+            !models().lock().unwrap().iter().any(|(k, _)| *k == 9011),
+            "not read yet"
+        );
+        // a board using it reads it, and it plays as the eager one does
+        register_nam(9012, &tiny_capture(r#", "sample_rate": 48000"#)).unwrap();
+        let x: Vec<f32> = (0..4800).map(|i| 0.3 * (i as f32 * 0.05).sin()).collect();
+        let (mut a, mut b) = (make_amp(9011, 48000.0), make_amp(9012, 48000.0));
+        let v = [0.0; MAX_KNOBS];
+        a.set(&v);
+        b.set(&v);
+        assert_eq!(run(&mut a, &x), run(&mut b, &x));
+        assert!(
+            models().lock().unwrap().iter().any(|(k, _)| *k == 9011),
+            "kept for the next board"
+        );
+        // without metadata it's read and checked now; a file that isn't a capture is refused
+        std::fs::write(dir.join("bad.nam"), "{}").unwrap();
+        assert!(register_nam_file(9013, &dir.join("bad.nam"), None).is_err());
+        assert_eq!(register_nam_file(9013, &path, None).unwrap(), eager);
+        unregister(9011);
+        unregister(9012);
+        unregister(9013);
+        assert!(!models().lock().unwrap().iter().any(|(k, _)| *k == 9011));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

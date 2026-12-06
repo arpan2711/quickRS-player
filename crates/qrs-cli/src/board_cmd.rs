@@ -545,6 +545,7 @@ fn live(a: &Args) -> anyhow::Result<()> {
         ..Default::default()
     };
     let audio = Audio::start(prefs, crate::audio_cmds::library_dirs(None));
+    audio.wait_ready(Duration::from_secs(60));
     let e = &audio.engine;
     e.settle(Duration::from_secs(4));
     e.set_guitar_gain(a.guitar_volume);

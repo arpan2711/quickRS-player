@@ -358,6 +358,7 @@ pub fn board_tile_wanted(st: &AppState) -> bool {
         .is_some_and(|a| crate::tones::name_of(&a.engine.tone()) == "board")
 }
 
+/// Amplitude to dB (silence floors at -140 dB): the app's one `db` (P54.3).
 pub fn db(v: f32) -> f32 {
     20.0 * v.max(1e-7).log10()
 }

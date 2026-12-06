@@ -1,7 +1,7 @@
 //! The amp room's sounds and scenes (PLAN.md P22.2, D47). New code (no Python source).
 //!
 //! - userdata.json `room_rigs`: the sounds you saved, a list of {name, tags, color, slot, based_on, board, scenes,
-//!   saved}. (`rigs` is a song's tones as you changed them, D26.) Kept with the playlists, so it goes where they go.
+//!   scene_names, saved}. (`rigs` is a song's tones as you changed them, D26.) Kept with the playlists, so it goes where they go.
 //! - config.json `tone_board` is the rig in the room (your own board: the player's MINE is the same board), and
 //!   `room` = {rig, based_on, scene, scenes} what the room had when you left it: the saved sound it is (its name),
 //!   what it was based on, the scene playing and the four scenes. The last rig reopens when you come back.
@@ -10,7 +10,7 @@
 //! the settings go onto the rig block by block, the uids stay, and the engine changes knobs and bypasses (no gap). A
 //! sound loaded into a scene brings its own chain; switching to it is a new board (the engine's 30 ms crossfade).
 
-use qrs_audio::board::{self, Board, Kind, MODELS};
+use qrs_audio::board::{self, Board};
 use qrs_library::{Config, UserData};
 use serde_json::{Map, Value, json};
 
@@ -60,6 +60,9 @@ pub struct Rig {
     pub based_on: String,
     pub board: Board,
     pub scenes: [Option<Board>; SCENES],
+    /// The scenes' names as the user gave them ("" = not named; P53.6: they were the room's, so every sound loaded
+    /// took the last one's).
+    pub names: [String; SCENES],
     pub saved: f64,
 }
 
@@ -73,6 +76,7 @@ impl Rig {
             "based_on": self.based_on,
             "board": self.board.to_json(),
             "scenes": scenes_json(&self.scenes),
+            "scene_names": self.names.to_vec(),
             "saved": self.saved,
         })
     }
@@ -106,6 +110,7 @@ impl Rig {
                 .to_string(),
             board: v.get("board").map(Board::from_json).unwrap_or_default(),
             scenes: scenes_from(v.get("scenes")),
+            names: names_from(v.get("scene_names")),
             saved: v.get("saved").and_then(Value::as_f64).unwrap_or(0.0),
         })
     }
@@ -136,6 +141,17 @@ pub fn scenes_json(s: &[Option<Board>; SCENES]) -> Value {
             .map(|b| b.as_ref().map(Board::to_json).unwrap_or(Value::Null))
             .collect(),
     )
+}
+
+/// Scene names from JSON (24 characters at most each).
+pub fn names_from(v: Option<&Value>) -> [String; SCENES] {
+    let mut n: [String; SCENES] = Default::default();
+    if let Some(a) = v.and_then(Value::as_array) {
+        for (i, x) in a.iter().take(SCENES).enumerate() {
+            n[i] = x.as_str().unwrap_or("").chars().take(24).collect();
+        }
+    }
+    n
 }
 
 pub fn scenes_from(v: Option<&Value>) -> [Option<Board>; SCENES] {
@@ -222,10 +238,26 @@ pub fn listed(list: &[Rig], query: &str) -> Vec<usize> {
 /// What a saved sound plays when it's put on: its board, its first scene's settings on it when it has one (as the
 /// room loads a sound).
 pub fn sound_board(r: &Rig) -> Board {
-    match &r.scenes[0] {
+    scene_sound(r, 0)
+}
+
+/// What a saved sound plays on scene `scene`: its board with that scene's settings on it, when it has the scene.
+pub fn scene_sound(r: &Rig, scene: usize) -> Board {
+    match r.scenes.get(scene).and_then(Option::as_ref) {
         Some(s) => scene_board(&r.board, s),
         None => r.board.clone(),
     }
+}
+
+/// The rig `now`, on scene `scene`, is the saved sound as saved (P53.6: the room's EDITED compared with the board of
+/// whichever scene it was saved on, so a sound saved on scene 2 read as edited when loaded on scene 1). A scene the
+/// sound doesn't have keeps what was playing, so any of its scenes counts there.
+pub fn unedited(r: &Rig, scene: usize, now: &Board) -> bool {
+    if same_sound(&scene_sound(r, scene), now) {
+        return true;
+    }
+    r.scenes.get(scene).is_some_and(Option::is_none)
+        && (0..SCENES).any(|i| r.scenes[i].is_some() && same_sound(&scene_sound(r, i), now))
 }
 
 /// The room's state with a saved sound put on (at its first scene).
@@ -235,8 +267,15 @@ pub fn state_for(r: &Rig) -> RoomState {
         based_on: r.based_on.clone(),
         scene: 0,
         scenes: r.scenes.clone(),
-        names: Default::default(),
+        names: r.names.clone(),
     }
+}
+
+/// The starting rigs (`board::presets`), built once (P53.6: the Sounds list built all 18 for every row it drew,
+/// every frame).
+pub fn starters() -> &'static [(&'static str, Board)] {
+    static S: std::sync::OnceLock<Vec<(&'static str, Board)>> = std::sync::OnceLock::new();
+    S.get_or_init(board::presets)
 }
 
 /// A name not taken yet ("Glass clean", "Glass clean 2", ...).
@@ -291,15 +330,7 @@ impl RoomState {
                 .map(|s| (s as usize).min(SCENES - 1))
                 .unwrap_or(0),
             scenes: scenes_from(v.get("scenes")),
-            names: {
-                let mut n: [String; SCENES] = Default::default();
-                if let Some(a) = v.get("scene_names").and_then(Value::as_array) {
-                    for (i, x) in a.iter().take(SCENES).enumerate() {
-                        n[i] = x.as_str().unwrap_or("").chars().take(24).collect();
-                    }
-                }
-                n
-            },
+            names: names_from(v.get("scene_names")),
         }
     }
 
@@ -357,125 +388,6 @@ pub fn apply_scene(rig: &Board, scene: &Board) -> Board {
     out
 }
 
-/// A small, fast random source (xorshift), seeded from the clock: Shuffle and Randomise need no more.
-pub struct Dice(u64);
-
-impl Dice {
-    pub fn new(seed: u64) -> Dice {
-        Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
-    }
-
-    pub fn from_clock() -> Dice {
-        let t = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(7);
-        Dice::new(t)
-    }
-
-    pub fn next(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.0 = x;
-        x
-    }
-
-    /// 0..1
-    pub fn unit(&mut self) -> f32 {
-        (self.next() >> 40) as f32 / (1u64 << 24) as f32
-    }
-
-    pub fn pick(&mut self, n: usize) -> usize {
-        (self.next() % n.max(1) as u64) as usize
-    }
-
-    pub fn chance(&mut self, p: f32) -> bool {
-        self.unit() < p
-    }
-}
-
-/// A block's knobs set at random around the middle (each between 25% and 75% of its travel; switches anywhere).
-pub fn randomise(b: &mut board::Block, dice: &mut Dice) {
-    let def = b.def();
-    for (k, kd) in def.knobs.iter().enumerate() {
-        if kd.back {
-            continue;
-        }
-        b.v[k] = match kd.unit {
-            board::Unit::Choice(c) => dice.pick(c.len()) as f32,
-            _ => kd.from_u(0.25 + 0.5 * dice.unit()),
-        };
-    }
-}
-
-/// A random rig that makes sense: maybe a compressor, a drive or fuzz, an amp and a cab, maybe modulation, a delay,
-/// a reverb; knobs around the middle.
-pub fn shuffle(dice: &mut Dice) -> Board {
-    let pick = |dice: &mut Dice, kind: Kind| -> board::Block {
-        let all: Vec<usize> = board::catalog::of_kind(kind).map(|(i, _)| i).collect();
-        let mut b = board::Block::new(all[dice.pick(all.len())]);
-        randomise(&mut b, dice);
-        b
-    };
-    let mut blocks = Vec::new();
-    if dice.chance(0.4) {
-        blocks.push(pick(dice, Kind::Dynamics));
-    }
-    if dice.chance(0.7) {
-        let k = if dice.chance(0.25) {
-            Kind::Fuzz
-        } else {
-            Kind::Drive
-        };
-        blocks.push(pick(dice, k));
-    }
-    blocks.push(pick(dice, Kind::Amp));
-    blocks.push(pick(dice, Kind::Cab));
-    if dice.chance(0.35) {
-        blocks.push(pick(dice, Kind::Modulation));
-    }
-    if dice.chance(0.55) {
-        blocks.push(pick(dice, Kind::Delay));
-    }
-    if dice.chance(0.75) {
-        blocks.push(pick(dice, Kind::Reverb));
-    }
-    // a reverb or delay that's subtle: their mix low
-    for b in blocks.iter_mut() {
-        if matches!(b.def().kind, Kind::Delay | Kind::Reverb)
-            && let Some(i) = b.def().knob_index("mix")
-        {
-            let kd = b.def().knobs[i];
-            b.v[i] = kd.from_u(0.15 + 0.2 * dice.unit());
-        }
-    }
-    Board::new(blocks)
-}
-
-/// A name for a shuffled rig from its amp and drive ("Perspex 100 + Mean Green").
-pub fn shuffle_name(b: &Board) -> String {
-    let amp = b.first(Kind::Amp).map(|i| b.blocks[i].def().name);
-    let drv = b
-        .blocks
-        .iter()
-        .find(|x| matches!(x.def().kind, Kind::Drive | Kind::Fuzz))
-        .map(|x| x.def().name);
-    match (amp, drv) {
-        (Some(a), Some(d)) => format!("{a} + {d}"),
-        (Some(a), None) => a.to_string(),
-        _ => "Shuffled".into(),
-    }
-}
-
-/// The models on the shelf for a kind (the catalogue's order).
-pub fn shelf(kind: Kind) -> Vec<usize> {
-    (0..MODELS.len())
-        .filter(|&i| MODELS[i].family() == kind && (!MODELS[i].file || crate::captures::ON))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -520,6 +432,7 @@ mod tests {
             based_on: "Reptilia · Lead".into(),
             board: b,
             scenes,
+            names: [String::new(), String::new(), "Solo".into(), String::new()],
             saved: 1_700_000_000.0,
         }
     }
@@ -661,9 +574,41 @@ mod tests {
         assert_eq!(b.blocks[0].on, s.blocks[0].on);
         assert_eq!(b.blocks.len(), r.board.blocks.len());
         let st = state_for(&with);
+        assert_eq!(st.names[2], "Solo", "the sound's own scene names");
         assert_eq!(st.rig.as_deref(), Some("Lead"));
         assert_eq!((st.scene, st.based_on.as_str()), (0, "Reptilia · Lead"));
         assert!(st.scenes[0].is_some() && st.scenes[2].is_some());
+    }
+
+    #[test]
+    fn a_sound_saved_on_another_scene_is_not_edited_when_loaded() {
+        // (saved on scene 2: its board is scene 2's; loaded, it plays scene 1)
+        let r0 = rig("Lead");
+        let mut s1 = r0.board.clone();
+        s1.blocks[1].v[0] = (s1.blocks[1].v[0] + 1.5).min(10.0);
+        let mut r = r0.clone();
+        r.scenes = [Some(s1.clone()), Some(r0.board.clone()), None, None];
+        let loaded = sound_board(&r);
+        assert!(!same_sound(&loaded, &r.board), "the scenes differ");
+        assert!(unedited(&r, 0, &loaded), "as loaded");
+        assert!(unedited(&r, 1, &r.board), "on the scene it was saved on");
+        // a scene it doesn't have keeps what was playing
+        assert!(unedited(&r, 2, &loaded));
+        let mut turned = loaded.clone();
+        turned.blocks[1].v[0] = (turned.blocks[1].v[0] - 3.0).max(0.0);
+        assert!(!unedited(&r, 0, &turned));
+        assert!(!unedited(&r, 2, &turned));
+    }
+
+    #[test]
+    fn scene_names_go_with_the_sound() {
+        let r = rig("Lead");
+        let back = Rig::from_json(&r.to_json()).unwrap();
+        assert_eq!(back.names, r.names);
+        // (a sound saved before names were kept: none)
+        let mut v = r.to_json();
+        v.as_object_mut().unwrap().remove("scene_names");
+        assert_eq!(Rig::from_json(&v).unwrap().names, <[String; SCENES]>::default());
     }
 
     #[test]
@@ -683,21 +628,5 @@ mod tests {
         assert_eq!(back.rig, s.rig);
         assert_eq!(back.scene, 2);
         assert!(back.scenes[1].is_some() && back.scenes[0].is_none());
-    }
-
-    #[test]
-    fn shuffle_makes_a_playable_rig() {
-        let mut d = Dice::new(42);
-        for _ in 0..50 {
-            let b = shuffle(&mut d);
-            assert!(b.first(Kind::Amp).is_some() && b.first(Kind::Cab).is_some());
-            assert!(b.blocks.len() <= board::MAX_BLOCKS);
-            for x in &b.blocks {
-                for (k, kd) in x.def().knobs.iter().enumerate() {
-                    assert_eq!(kd.clamp(x.v[k]), x.v[k]);
-                }
-            }
-            assert!(!shuffle_name(&b).is_empty());
-        }
     }
 }

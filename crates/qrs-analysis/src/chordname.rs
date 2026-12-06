@@ -417,6 +417,88 @@ pub struct Numeral {
     pub diatonic: bool,
 }
 
+/// The pitch class a chord name starts with ("F#5" 6, "Bbm7" 10), None when it doesn't start with a note.
+pub fn root_pc(name: &str) -> Option<u8> {
+    let mut c = name.trim().chars();
+    let base: u8 = match c.next()? {
+        'C' => 0,
+        'D' => 2,
+        'E' => 4,
+        'F' => 5,
+        'G' => 7,
+        'A' => 9,
+        'B' => 11,
+        _ => return None,
+    };
+    Some(match c.next() {
+        Some('#' | '♯') => (base + 1) % 12,
+        Some('b' | '♭') => (base + 11) % 12,
+        _ => base,
+    })
+}
+
+/// A name from [`Guess::name`] in flats ("C#m" "Dbm", "F#5/C#" "Gb5/Db"): for a flat tuning (P54.9).
+pub fn in_flats(name: &str) -> String {
+    name.replace("C#", "Db")
+        .replace("F#", "Gb")
+        .replace("D#", "Eb")
+        .replace("G#", "Ab")
+        .replace("A#", "Bb")
+}
+
+/// The name shown for a chart's chord (P54.9, the teacher's review: the chord tile said "Chord" when the chart
+/// had no name): the chart's own, unless it's empty or names a root the chord doesn't play (a charter's slip, a
+/// label like "x06xxx"); then the name its notes make (`midis`); "" when they make no chord (one note and its
+/// octaves). Every name, the chart's too, is spelled in flats for a flat tuning (D264), and three notes that make a
+/// sixth chord over their bass are that chord whatever the chart calls them (D425). The one naming rule the tab, the
+/// highway, the Shapes tile and the chord tile all go through (P54.39b, round 3: one chord had three names on one
+/// screen, the chart's names skipping both rules).
+pub fn shown_name(chart_name: &str, midis: &[i32], flats: bool) -> String {
+    let given = chart_name.trim();
+    let spell = |n: &str| if flats { in_flats(n) } else { n.to_string() };
+    let plays = |pc: u8| midis.iter().any(|&m| m.rem_euclid(12) as u8 == pc);
+    let mut pcs: Vec<i32> = midis.iter().map(|m| m.rem_euclid(12)).collect();
+    pcs.sort_unstable();
+    pcs.dedup();
+    // three notes over a bass that makes a sixth chord of them (bass, major third, sixth: Ab C F) are that chord,
+    // not a minor chord over its third ("Fm/Ab" over Pride and Joy's IV stabs, the teacher's review; P54.13, D425)
+    let low = midis.iter().min().copied().unwrap_or(0);
+    let mut rel: Vec<i32> = pcs.iter().map(|&p| (p - low).rem_euclid(12)).collect();
+    rel.sort_unstable();
+    if rel == [0, 4, 9] {
+        return spell(&format!("{}6", NOTE_NAMES[low.rem_euclid(12) as usize]));
+    }
+    if !given.is_empty() && root_pc(given).is_some_and(plays) {
+        return spell(given);
+    }
+    // (two notes are named only as a power chord: a lead part's double stops, a sixth or a third, aren't chords, and
+    // named they crowded the tab with "Fm/Ab" over every one)
+    let fifth = pcs.len() == 2 && { midis.iter().all(|&m| matches!((m - low).rem_euclid(12), 0 | 7)) };
+    let heard: Vec<HeardNote> = midis
+        .iter()
+        .map(|&midi| HeardNote { midi, strength: 1.0 })
+        .collect();
+    let named = if pcs.len() >= 3 || fifth {
+        name(&heard)
+    } else {
+        None
+    };
+    match named {
+        Some(g) if flats => in_flats(&g.name()),
+        Some(g) => g.name(),
+        // (no chord in the notes: a name the chart gave that we couldn't check stays)
+        None if root_pc(given).is_none() && !given.is_empty() && !looks_like_frets(given) => spell(given),
+        None => String::new(),
+    }
+}
+
+/// A chart "name" that's only a shape's frets ("x06xxx", "022000").
+fn looks_like_frets(s: &str) -> bool {
+    s.len() >= 4
+        && s.chars()
+            .all(|c| c.is_ascii_digit() || c == 'x' || c == 'X' || c == '-')
+}
+
 /// A chart's chord name ("F#5/C#", "Bbm7", "Dsus2") as a number in `key`: the root's numeral as `Guess::numeral`
 /// gives it (a quality it doesn't know keeps its own spelling, its case from a leading "m"), and a slash chord's
 /// bass as its degree ("I/5", "V/b7"). The name back unchanged when it doesn't start with a note.
@@ -849,6 +931,65 @@ mod tests {
 
     const OPENS: [i32; 6] = [40, 45, 50, 55, 59, 64];
     const RATE: u32 = 48000;
+
+    #[test]
+    fn a_chart_chord_is_named_from_its_notes_when_its_name_is_missing_or_wrong() {
+        // C5 in E standard: C3 G3 (x35xxx)
+        let c5 = [48, 55];
+        assert_eq!(shown_name("", &c5, false), "C5");
+        assert_eq!(
+            shown_name("C5", &c5, false),
+            "C5",
+            "the chart's own, when it fits"
+        );
+        assert_eq!(
+            shown_name("Csus2", &c5, false),
+            "Csus2",
+            "its root is played: kept"
+        );
+        assert_eq!(
+            shown_name("A", &c5, false),
+            "C5",
+            "a root the chord doesn't play: named from the notes"
+        );
+        assert_eq!(shown_name("x35xxx", &c5, false), "C5");
+        // a C# minor triad, in a flat tuning
+        let csm = [49, 52, 56];
+        assert_eq!(shown_name("", &csm, false), "C#m");
+        assert_eq!(shown_name("", &csm, true), "Dbm");
+        assert_eq!(in_flats("F#5/C#"), "Gb5/Db");
+        // two notes that aren't a fifth (a lead's double stop) aren't named
+        assert_eq!(shown_name("", &[56, 65], false), "");
+        // Ab C F over Ab: Ab6, not Fm/Ab (P54.13); Gb Bb Eb over Gb in flats: Gb6
+        assert_eq!(shown_name("", &[56, 60, 65], false), "Ab6");
+        assert_eq!(shown_name("", &[56, 60, 65], true), "Ab6");
+        assert_eq!(shown_name("", &[54, 58, 63], true), "Gb6");
+        // F Ab C over F stays Fm
+        assert_eq!(shown_name("", &[53, 56, 60], true), "Fm");
+        // one note: no chord; a name we can't check stays, frets don't
+        assert_eq!(shown_name("", &[48, 60], false), "");
+        assert_eq!(shown_name("Riff", &[48], false), "Riff");
+        assert_eq!(shown_name("x06xxx", &[48], false), "");
+        assert_eq!(
+            (root_pc("Bbm7"), root_pc("F#"), root_pc("riff")),
+            (Some(10), Some(6), None)
+        );
+    }
+
+    /// P54.39b (round 3): a chart's own name goes through the same rules as one made from the notes: flats in a flat
+    /// tuning, the sixth reading over the minor-over-its-third.
+    #[test]
+    fn a_chart_name_follows_the_flats_and_the_sixth_rule() {
+        // Pride and Joy in Eb: Gb Bb Eb over Gb, charted "Ebm/F#": Gb6 in flats, F#6 in sharps
+        assert_eq!(shown_name("Ebm/F#", &[54, 58, 63], true), "Gb6");
+        assert_eq!(shown_name("D#m/F#", &[54, 58, 63], false), "F#6");
+        // the chart's sharp spelling turns to flats in a flat tuning; its quality is kept
+        assert_eq!(shown_name("G#5", &[56, 63], true), "Ab5");
+        assert_eq!(shown_name("D#", &[51, 55, 58], true), "Eb");
+        assert_eq!(shown_name("F#6", &[54, 58, 63], true), "Gb6");
+        // in a sharp tuning the chart's spelling stays
+        assert_eq!(shown_name("Bb", &[46, 50, 53], false), "Bb");
+    }
 
     /// Plucked strings, roughly: each note 16 harmonics falling off as a guitar's, a little stretched, decaying;
     /// `frets` low string first (-1 = muted), struck 15 ms apart and heard 0.25 s after.

@@ -82,9 +82,7 @@ impl Sheet {
         let ctx = ui.ctx().clone();
         let mut act = Act::None;
         paint::dim(&p, area, Some(150));
-        let w = px(750.0).min(area.width() - px(40.0));
-        let h = px(712.0).min(area.height() - px(40.0));
-        let panel = Rect::from_center_size(area.center(), vec2(w, h));
+        let panel = panel_rect(area);
         // a click outside: nothing (it's a sheet, Esc or Cancel closes it)
         interact(ui, area, "room-save-back", Sense::click());
         // (opaque: the room mustn't show through a dialog)
@@ -501,4 +499,12 @@ pub fn tag_colour(tag: &str) -> Color32 {
         "bass" => rgb([0xb9, 0xa6, 0x84]),
         _ => rgb([0x9a, 0xa0, 0xaa]),
     }
+}
+
+/// The sheet's panel in the room's `area` (the tutorial's save step lights it: under its backdrop the sheet's name
+/// field and Save key took no clicks, 0.6.0 QA).
+pub fn panel_rect(area: Rect) -> Rect {
+    let w = px(750.0).min(area.width() - px(40.0));
+    let h = px(712.0).min(area.height() - px(40.0));
+    Rect::from_center_size(area.center(), vec2(w, h))
 }

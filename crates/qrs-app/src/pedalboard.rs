@@ -55,19 +55,6 @@ pub fn delete_saved(cfg: &mut Config, name: &str) {
     }
 }
 
-/// A name for a new saved board that isn't taken ("My board", "My board 2", ...).
-#[allow(dead_code)] // (P37.6c: the board view's Save as moved to the amp room, D142)
-pub fn fresh_name(cfg: &Config, base: &str) -> String {
-    let taken: Vec<String> = saved(cfg).into_iter().map(|(n, _)| n.to_lowercase()).collect();
-    if !taken.contains(&base.to_lowercase()) {
-        return base.to_string();
-    }
-    (2..)
-        .map(|i| format!("{base} {i}"))
-        .find(|n| !taken.contains(&n.to_lowercase()))
-        .unwrap_or_else(|| base.to_string())
-}
-
 /// Your own default for a model ("Save as my default" in the editor): config.json `board_model_defaults` =
 /// {model id: {knob key: value}}, the knob keys as a block's `knobs` (knobs it doesn't name keep the model's).
 pub fn model_default(cfg: &Config, id: &str) -> Option<[f32; board::MAX_KNOBS]> {

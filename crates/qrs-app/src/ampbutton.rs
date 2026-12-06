@@ -3,10 +3,8 @@
 //! the peak lamp in the meter glows with how hard you play, the room's rig is engraved under "Amp Room"; click it or
 //! press A for the amp room. New code (no Python source).
 
-use std::f32::consts::PI;
-
 use eframe::egui;
-use egui::{Align2, Color32, CursorIcon, Painter, Pos2, Rect, Response, Sense, Ui, pos2};
+use egui::{Align2, Color32, CursorIcon, Painter, Rect, Response, Sense, Ui, pos2};
 use qrs_ui::units::px;
 use qrs_ui::widgets::interact;
 use qrs_ui::{glass, paint};
@@ -24,48 +22,6 @@ pub fn rgb(c: [u8; 3]) -> Color32 {
     Color32::from_rgb(c[0], c[1], c[2])
 }
 
-pub fn rgba(r: u8, g: u8, b: u8, a: f32) -> Color32 {
-    Color32::from_rgba_unmultiplied(r, g, b, (a.clamp(0.0, 1.0) * 255.0) as u8)
-}
-
-/// A rounded rect's outline (corner arcs of `seg` steps each), clockwise from the top left.
-pub fn rounded_points(r: Rect, rad: f32, seg: usize) -> Vec<Pos2> {
-    let rad = rad.min(r.width() / 2.0).min(r.height() / 2.0).max(0.0);
-    let corners = [
-        (pos2(r.min.x + rad, r.min.y + rad), PI),
-        (pos2(r.max.x - rad, r.min.y + rad), 1.5 * PI),
-        (pos2(r.max.x - rad, r.max.y - rad), 0.0),
-        (pos2(r.min.x + rad, r.max.y - rad), 0.5 * PI),
-    ];
-    let mut out = Vec::with_capacity(4 * (seg + 1));
-    for (c, a0) in corners {
-        for i in 0..=seg {
-            let a = a0 + 0.5 * PI * i as f32 / seg as f32;
-            out.push(pos2(c.x + rad * a.cos(), c.y + rad * a.sin()));
-        }
-    }
-    out
-}
-
-/// A rounded rect shaded from `top` to `bottom`.
-pub fn rounded_vgrad(p: &Painter, r: Rect, rad: f32, top: Color32, bottom: Color32) {
-    let pts = rounded_points(r, rad, 6);
-    let mut m = egui::Mesh::default();
-    let lerp = |y: f32| {
-        let k = ((y - r.min.y) / r.height().max(1.0)).clamp(0.0, 1.0);
-        top.lerp_to_gamma(bottom, k)
-    };
-    m.colored_vertex(r.center(), lerp(r.center().y));
-    for q in &pts {
-        m.colored_vertex(*q, lerp(q.y));
-    }
-    let n = pts.len() as u32;
-    for i in 0..n {
-        m.add_triangle(0, 1 + i, 1 + (i + 1) % n);
-    }
-    p.add(m);
-}
-
 /// What the button shows under its label.
 pub struct Look<'a> {
     /// The rig ("Reptilia lead, warmer", or its chain).
@@ -80,7 +36,7 @@ pub fn button(ui: &Ui, r: Rect, listen: &Listen, look: &Look) -> Response {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     // on the dark themes a glass key lies over it; it stays still on hover, as the head does, and sinks when pressed
-    let glass = qrs_ui::glass::on().then(|| glass::State::of(false, resp.is_pointer_button_down_on()));
+    let glass = Some(glass::State::of(false, resp.is_pointer_button_down_on()));
     draw(ui.painter(), r, listen, look.rig, glass);
     resp
 }

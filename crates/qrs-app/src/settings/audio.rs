@@ -2,10 +2,10 @@
 //! app's page listed device names): the guided setup's status; [the instrument on this input, a slot for bass
 //! mode]; the guitar input and the output, each the chosen device ("Automatic" or one you picked, whether it's
 //! running) with Change… for the list; the guitar's channel, with a meter on each choice (found by itself from the
-//! first clear notes); hearing yourself and the volumes; the input level (Check level, the kind of input, the trim
-//! folded); folded under Advanced, the RS2014 setup it starts from and every device. Low-latency output and
-//! the buffer are Timing's (timing.rs), the note widget Display's. Every change is saved as config.json "audio"
-//! (`AudioPrefs`) and the device manager re-plans the route. Whole pixels, as the Python app's pages.
+//! first clear notes); a line on hearing yourself (a song's Controls hold it, P54.5); the input level (Check level,
+//! the kind of input, the trim folded); folded under Advanced, the RS2014 setup it starts from and every device. Low-latency output and
+//! the buffer are Timing's (timing.rs), the note widget Display's card (widget.rs). Every change is saved as
+//! config.json "audio" (`AudioPrefs`) and the device manager re-plans the route. Whole pixels, as the Python app's pages.
 
 use eframe::egui;
 use egui::{Align2, Rect, Ui, pos2, vec2};
@@ -31,15 +31,39 @@ pub(super) struct Row {
     choice: Choice,
 }
 
-fn kind_note(r: &RankedInput) -> &'static str {
-    match r.kind {
+/// How a device's sound goes, in plain words (P54.8, D232): ASIO talks to the device directly, Windows' shared
+/// sound mixes it with every other program's.
+fn way_note(d: &qrs_audio::backend::DeviceInfo) -> &'static str {
+    match d.id.backend {
+        Backend::Asio => "ASIO: lowest delay",
+        Backend::Wasapi => "Windows shared",
+        _ => "",
+    }
+}
+
+fn kind_note(r: &RankedInput) -> String {
+    let what = match r.kind {
         InputKind::RealToneCable => "Real Tone Cable",
-        InputKind::Interface if r.device.id.backend == Backend::Asio => "ASIO driver",
+        InputKind::Interface if r.device.id.backend == Backend::Asio => "",
         InputKind::Interface => "interface",
         InputKind::Microphone => "microphone",
-        InputKind::SystemDefault => "follows the system",
+        InputKind::SystemDefault => return "follows the system".into(),
         InputKind::Virtual => "virtual",
         _ => "",
+    };
+    match (what, way_note(&r.device)) {
+        ("", way) => way.into(),
+        (what, "") => what.into(),
+        (what, way) => format!("{what}, {way}"),
+    }
+}
+
+/// An output's note: how its sound goes, and whether it's the computer's default.
+fn out_note(d: &qrs_audio::backend::DeviceInfo) -> String {
+    match (way_note(d), d.is_default_output && d.id.backend != Backend::Asio) {
+        (way, true) if !way.is_empty() => format!("{way}, the default"),
+        (_, true) => "the default".into(),
+        (way, false) => way.into(),
     }
 }
 
@@ -78,7 +102,7 @@ pub(super) fn input_rows(audio: &Audio, prefs: &AudioPrefs) -> (Vec<Row>, Option
     {
         rows.push(Row {
             label: r.device.label(),
-            note: kind_note(&r).into(),
+            note: kind_note(&r),
             choice: Choice::Device(DevicePref::of(&r.device)),
         });
     }
@@ -111,20 +135,27 @@ pub(super) fn input_rows(audio: &Audio, prefs: &AudioPrefs) -> (Vec<Row>, Option
     (rows, current)
 }
 
-/// Automatic (the system's default output, followed when it changes), then the outputs.
+/// Automatic (the guitar's interface when it has an output, D232; else the system's default output, followed when
+/// it changes), then the outputs.
 pub(super) fn output_rows(audio: &Audio, prefs: &AudioPrefs) -> (Vec<Row>, Option<usize>) {
     let outs = audio.outputs();
     let chosen = match &prefs.output {
         Choice::Device(p) => Some(p.clone()),
         _ => None,
     };
-    let default = outs
-        .iter()
-        .find(|d| d.id.backend == Backend::Wasapi && d.is_default_output)
-        .or_else(|| outs.iter().find(|d| d.id.backend == Backend::System));
+    // (what Automatic plays on: as picked now, it follows the interface)
+    let auto = devices::plan(
+        &AudioPrefs {
+            output: Choice::Auto,
+            output_follows_input: true,
+            ..prefs.clone()
+        },
+        &audio.devices(),
+        audio.rs_setup().as_ref(),
+    );
     let mut rows = vec![Row {
         label: "Automatic".into(),
-        note: default.map(|d| d.label()).unwrap_or_default(),
+        note: auto.output.map(|d| d.label()).unwrap_or_default(),
         choice: Choice::Auto,
     }];
     for d in outs
@@ -135,13 +166,7 @@ pub(super) fn output_rows(audio: &Audio, prefs: &AudioPrefs) -> (Vec<Row>, Optio
     {
         rows.push(Row {
             label: d.label(),
-            note: if d.id.backend == Backend::Asio {
-                "ASIO driver".into()
-            } else if d.is_default_output {
-                "default".into()
-            } else {
-                String::new()
-            },
+            note: out_note(d),
             choice: Choice::Device(DevicePref::of(d)),
         });
     }
@@ -182,7 +207,7 @@ pub(super) fn rows_all(audio: &Audio, prefs: &AudioPrefs, input: bool) -> (Vec<R
         {
             rows.push(Row {
                 label: r.device.label(),
-                note: kind_note(&r).into(),
+                note: kind_note(&r),
                 choice: Choice::Device(DevicePref::of(&r.device)),
             });
         }
@@ -194,12 +219,10 @@ pub(super) fn rows_all(audio: &Audio, prefs: &AudioPrefs, input: bool) -> (Vec<R
         {
             rows.push(Row {
                 label: d.label(),
-                note: if d.id.backend == Backend::Asio {
-                    "ASIO driver".into()
-                } else if rank::is_virtual(d) {
+                note: if rank::is_virtual(d) {
                     "virtual".into()
                 } else {
-                    String::new()
+                    out_note(d)
                 },
                 choice: Choice::Device(DevicePref::of(d)),
             });
@@ -412,6 +435,7 @@ impl SettingsView {
         so.size = if opts.len() > 3 { 13.0 } else { 14.0 };
         so.gap = 6.0;
         so.extra = true;
+        let so = widgets::fit_segmented(ui.ctx(), seg.width(), so, None);
         let (rects, clicked) = widgets::segmented(ui, seg, "set-inch", &so);
         if let Some(i) = clicked
             && n_ch > 1
@@ -488,7 +512,7 @@ pub(super) fn level_meter(
         let col = if raw_db > -1.0 {
             th.miss
         } else if raw_db > -4.0 {
-            th.late
+            th.warn
         } else {
             th.accent
         };
@@ -634,8 +658,8 @@ impl SettingsView {
         }
         // the devices: each the chosen one, Change… for the list
         y = self.draw_devices(ui, st, body, y) + gap;
-        // hearing yourself: the monitor and the volumes (also in a song's Controls, and on the keys)
-        y = self.draw_hearing(ui, st, &engine, body, y) + gap;
+        // hearing yourself: a line pointing at the song's Controls (P54.5)
+        y = self.draw_hearing(ui, st, &engine, body, y - px(10.0)) + gap;
         // the input level: the meter, Check level, what kind of input; the trim folded
         y = self.draw_input_level(ui, st, body, y) + gap;
 
@@ -889,15 +913,17 @@ impl SettingsView {
                 );
                 self.draw_channel(ui, st, x, ly + line_h(&ctx, 14.0) + px(10.0), wd);
             } else {
-                caption_lines(
-                    &p,
-                    "A device that comes back is picked again by itself; Automatic follows the system's default.",
-                    x,
-                    yy + px(14.0),
-                    wd,
-                    13.0,
-                    2,
-                );
+                // the glitches heard so far, once there are any (P54.39f, D638)
+                let glitches = st.audio.as_ref().map_or(0, |a| a.engine.stats().glitches());
+                let words = if glitches > 0 {
+                    format!(
+                        "Audio glitches: {glitches} since quickRS started (the sound wasn't made in time); a bigger buffer helps."
+                    )
+                } else {
+                    "A device that comes back is picked again by itself; Automatic follows the system's default."
+                        .into()
+                };
+                caption_lines(&p, &words, x, yy + px(14.0), wd, 13.0, 2);
             }
         }
         self.inputs = inputs.into_iter().map(|r| r.choice).collect();
@@ -905,7 +931,8 @@ impl SettingsView {
         y + card_h
     }
 
-    /// HEARING YOURSELF: Hear guitar (M) at the left, the song's and the guitar's volumes (9 0, 7 8) at the right.
+    /// Hearing yourself and the volumes live in a song's Controls › Sound since P54.5 (D208; the keys M, 7 8, 9 0 work
+    /// here too): one quiet line says so where they were.
     fn draw_hearing(
         &mut self,
         ui: &mut Ui,
@@ -914,77 +941,22 @@ impl SettingsView {
         body: Rect,
         y: f32,
     ) -> f32 {
-        let th = t();
         let p = ui.painter().clone();
-        let ctx = ui.ctx().clone();
-        let (gap, pad) = (px(48.0), px(22.0));
-        let hh = Self::h_heading(&ctx);
-        let slider_h = line_h(&ctx, 15.0) + px(16.0) + px(12.0) + px(14.0);
-        let card = Rect::from_min_size(
-            pos2(body.min.x, y),
-            vec2(
-                body.width(),
-                2.0 * pad + (2.0 * slider_h + px(14.0)).max(hh + px(84.0)),
-            ),
-        );
-        paint::card(&p, card, 24.0, false);
-        let x = card.min.x + pad;
-        let colw = snap((card.width() - 2.0 * pad - gap) / 2.0);
-        let yy = self.heading(&p, "HEARING YOURSELF", x, card.min.y + pad, None, "", "");
-        let monitor = engine.monitor();
-        let h = self.switch_row(
-            ui,
-            x,
-            yy,
-            colw,
-            &st.instrument().say("Hear guitar"),
-            &if st.mic_input() {
-                "a microphone: off at first, it can feed back".to_string()
-            } else {
-                st.instrument().say("play your guitar through quickRS")
-            },
-            monitor,
-            "monitor",
-            "lg",
-            "M",
-            700,
+        let words = format!(
+            "{} {}  \u{b7}  M switches it, 7 8 and 9 0 set the {} and song volumes; in a song: Controls \u{203a} Sound.",
+            st.instrument().say("Hear guitar:"),
+            if engine.monitor() { "on" } else { "off" },
+            st.instrument().noun(),
         );
         caption_lines(
             &p,
-            "Also in a song's Controls, and on the keys.",
-            x,
-            yy + h + px(10.0),
-            colw,
+            &words,
+            body.min.x + px(4.0),
+            y,
+            body.width() - px(8.0),
             12.0,
             2,
-        );
-        let vol = engine.song_gain();
-        let gvol = engine.guitar_gain();
-        let sx = x + colw + gap;
-        self.slider_row(
-            ui,
-            sx,
-            card.min.y + pad,
-            colw,
-            "Song volume",
-            &format!("{}%", (vol * 100.0).round() as i64),
-            vol,
-            "vol",
-            "9 0",
-        );
-        self.slider_row(
-            ui,
-            sx,
-            card.min.y + pad + slider_h + px(14.0),
-            colw,
-            &st.instrument().say("Guitar volume"),
-            &format!("{}%", (gvol * 100.0).round() as i64),
-            gvol / 2.0,
-            "gvol",
-            "7 8",
-        );
-        let _ = th;
-        card.max.y
+        )
     }
 
     /// The RS2014 setup, folded: what was found, and the switch to start from it.
@@ -1161,11 +1133,14 @@ impl SettingsView {
             .as_ref()
             .map(|(id, _)| crate::calibrate::load(&st.config, id))
             .filter(|c| c.peak_db.is_some());
+        // ("Set up my guitar again", P54.8: the guided guitar setup on its own, any time)
+        let noun = st.instrument().noun();
         let label = if cal.is_some() {
-            "Guided setup again"
+            format!("Set up my {noun} again")
         } else {
-            "Guided setup"
+            format!("Set up my {noun}")
         };
+        let label = label.as_str();
         let bw = widgets::button_width(&ctx, label, "", 14.0, false).max(px(190.0));
         let br = Rect::from_min_size(
             pos2(card.max.x - pad - bw, centre_y(card) - px(23.0)),
@@ -1356,6 +1331,8 @@ impl SettingsView {
         so.pad = 4.0;
         so.r = 14.0;
         so.inner_r = 10.0;
+        // (options sized to their bold labels: equal quarters cut "Amp / modeller", P54.13)
+        let so = widgets::fit_segmented(ui.ctx(), seg.width(), so, None);
         let (_, clicked) = widgets::segmented(ui, seg, "set-calkind", &so);
         if let Some(i) = clicked {
             self.acts.push(format!(
@@ -1388,7 +1365,7 @@ impl SettingsView {
         let (msg, col) = if let Some(o) = &self.cal_out {
             (
                 format!("{}; {pluck}", o.message),
-                if o.ok { th.hit } else { th.late },
+                if o.ok { th.hit } else { th.warn },
             )
         } else if let (Some(pk), Some(fl)) = (cal.peak_db, cal.floor_db) {
             (
@@ -1637,6 +1614,10 @@ impl SettingsView {
                     prefs.input = choice;
                     self.say(format!("{} input: {what}", st.instrument().noun_cap()));
                 } else {
+                    // (Automatic picked: it follows the guitar's interface from now on, D232)
+                    if choice == Choice::Auto {
+                        prefs.output_follows_input = true;
+                    }
                     prefs.output = choice;
                     self.say(format!("Output: {what}"));
                 }

@@ -22,8 +22,9 @@ use super::{PlayerView, snap};
 use crate::home::group_digits;
 use crate::library::{caps, txt};
 
-/// Notes in a row for each step of the multiplier.
-pub const STEP: u32 = 8;
+/// Notes in a row for each step of the multiplier: 10, as in a song (`detect::multiplier`, D113; P54.39b, D586: it
+/// was 8 here, so the same streak read x2 in one mode and x1 in the other).
+pub const STEP: u32 = 10;
 /// The top multiplier.
 pub const MAX_MULT: u32 = 4;
 /// Perfect passes in a row count up to this for the bonus.
@@ -313,6 +314,7 @@ impl PlayerView {
         }
     }
 
+    #[cfg(feature = "shots")]
     /// Screenshot mode: a game under way, at 3x, a perfect pass just played.
     pub(super) fn arcade_stage(&mut self) {
         if let Some((a, b)) = self.loop_a.zip(self.loop_b) {
@@ -328,6 +330,7 @@ impl PlayerView {
         self.arcade.shown = self.arcade.total as f64;
         // (the notes staged as judged aren't news to the game)
         self.states = self.scorer.groups.iter().map(|g| g.state).collect();
+        self.judged_was.clone_from(&self.states);
         self.arcade.perfect_at = Some(Instant::now() - std::time::Duration::from_millis(350));
         self.arcade.flash_at = None;
     }
@@ -638,23 +641,27 @@ mod tests {
     #[test]
     fn the_multiplier_steps_every_eight_notes_up_to_four() {
         assert_eq!(multiplier(0), 1);
-        assert_eq!(multiplier(7), 1);
-        assert_eq!(multiplier(8), 2);
-        assert_eq!(multiplier(23), 3);
-        assert_eq!(multiplier(24), 4);
+        assert_eq!(multiplier(9), 1);
+        assert_eq!(multiplier(10), 2);
+        assert_eq!(multiplier(29), 3);
+        assert_eq!(multiplier(30), 4);
+        // the same as a song's
+        for n in [0, 9, 10, 25, 30, 99] {
+            assert_eq!(multiplier(n), qrs_analysis::detect::multiplier(n));
+        }
         assert_eq!(multiplier(500), 4);
     }
 
     #[test]
     fn a_note_scores_times_the_multiplier_and_a_miss_resets_it() {
         let mut a = Arcade::default();
-        for _ in 0..8 {
+        for _ in 0..10 {
             a.note(Judgement::Hit);
         }
-        assert_eq!(a.total, 800);
+        assert_eq!(a.total, 1000);
         assert_eq!(a.mult(), 2);
         a.note(Judgement::Late);
-        assert_eq!(a.total, 900); // 50 x 2
+        assert_eq!(a.total, 1100); // 50 x 2
         a.note(Judgement::Miss);
         assert_eq!((a.streak, a.mult()), (0, 1));
     }

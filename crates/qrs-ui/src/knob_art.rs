@@ -1,7 +1,7 @@
-//! The app-chrome knobs as real objects on the dark themes (P34.8, owner-approved; D100): Blender renders of
+//! The app-chrome knobs as real objects in every theme (P34.8, owner-approved; D100, D291): Blender renders of
 //! `knobs.rs`'s four styles (amp gold, pedal black, chrome, the vintage chicken-head) with the shared room
-//! (`crate::hall`) reflected in them by where each knob sits in the window. Daylight and the classic look keep
-//! `knobs.rs`'s own drawing. New in quickRS; the pack is the research folder's `mockups/ui-main/tiles/knobs/app_assets/`
+//! (`crate::hall`) reflected in them by where each knob sits in the window. New in quickRS; the pack is the research
+//! folder's `mockups/ui-main/tiles/knobs/app_assets/`
 //! = `assets/knobs/` (its README the method, its `manifest.json` the numbers).
 //!
 //! A knob `big_s` pixels across is drawn, centred on the tick ring's centre, as (after the ticks, which stay code):
@@ -31,41 +31,41 @@ use crate::knobs::KnobStyle;
 use crate::paint::key_of;
 use crate::theme::t;
 
-macro_rules! png {
+macro_rules! sprite {
     ($($part:expr),*) => {
-        include_bytes!(concat!("../../../assets/knobs/", $($part),*, ".png")).as_slice()
+        include_bytes!(concat!("../../../assets/knobs/", $($part),*, ".webp")).as_slice()
     };
 }
 
 macro_rules! pack {
     ($s:literal, $ind:literal) => {
         Pack {
-            body: png!($s, "_body"),
+            body: sprite!($s, "_body"),
             shadow: [
-                png!($s, "_shadow_normal"),
-                png!($s, "_shadow_hover"),
-                png!($s, "_shadow_pressed"),
+                sprite!($s, "_shadow_normal"),
+                sprite!($s, "_shadow_hover"),
+                sprite!($s, "_shadow_pressed"),
             ],
             frames: [
-                png!($s, "_", $ind, "_-135"),
-                png!($s, "_", $ind, "_-120"),
-                png!($s, "_", $ind, "_-105"),
-                png!($s, "_", $ind, "_-090"),
-                png!($s, "_", $ind, "_-075"),
-                png!($s, "_", $ind, "_-060"),
-                png!($s, "_", $ind, "_-045"),
-                png!($s, "_", $ind, "_-030"),
-                png!($s, "_", $ind, "_-015"),
-                png!($s, "_", $ind, "_+000"),
-                png!($s, "_", $ind, "_+015"),
-                png!($s, "_", $ind, "_+030"),
-                png!($s, "_", $ind, "_+045"),
-                png!($s, "_", $ind, "_+060"),
-                png!($s, "_", $ind, "_+075"),
-                png!($s, "_", $ind, "_+090"),
-                png!($s, "_", $ind, "_+105"),
-                png!($s, "_", $ind, "_+120"),
-                png!($s, "_", $ind, "_+135"),
+                sprite!($s, "_", $ind, "_-135"),
+                sprite!($s, "_", $ind, "_-120"),
+                sprite!($s, "_", $ind, "_-105"),
+                sprite!($s, "_", $ind, "_-090"),
+                sprite!($s, "_", $ind, "_-075"),
+                sprite!($s, "_", $ind, "_-060"),
+                sprite!($s, "_", $ind, "_-045"),
+                sprite!($s, "_", $ind, "_-030"),
+                sprite!($s, "_", $ind, "_-015"),
+                sprite!($s, "_", $ind, "_+000"),
+                sprite!($s, "_", $ind, "_+015"),
+                sprite!($s, "_", $ind, "_+030"),
+                sprite!($s, "_", $ind, "_+045"),
+                sprite!($s, "_", $ind, "_+060"),
+                sprite!($s, "_", $ind, "_+075"),
+                sprite!($s, "_", $ind, "_+090"),
+                sprite!($s, "_", $ind, "_+105"),
+                sprite!($s, "_", $ind, "_+120"),
+                sprite!($s, "_", $ind, "_+135"),
             ],
         }
     };
@@ -106,11 +106,6 @@ const BUDGET_BYTES: usize = 24 << 20;
 const BUDGET_COUNT: usize = 192;
 /// Decoded masters kept on the CPU (a resize remakes a knob's few textures without decoding again).
 const MASTERS_KEPT: usize = 12;
-
-/// The baked knobs are the dark themes' (as the glass keys); Daylight and the classic look keep `knobs.rs`'s.
-pub fn on() -> bool {
-    glass::on()
-}
 
 fn style_i(st: KnobStyle) -> usize {
     KnobStyle::ALL.iter().position(|k| *k == st).unwrap_or(0)

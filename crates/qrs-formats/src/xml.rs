@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use roxmltree::{Document, Node};
 
 use crate::error::{Error, Result};
+use crate::ladder::{Ladder, LadderLevel, LadderPhrase, cap_level};
 use crate::model::{Arrangement, Beat, Chord, Note, Section, Techs};
 use crate::sng::py_round;
 
@@ -108,11 +109,25 @@ fn parse_note(el: Node, extra: Techs) -> Note {
         slide_unpitch_to: i(el, "slideUnpitchTo", -1),
         bend: max_bend,
         bend_curve: curve,
+        finger: Some(i(el, "leftHand", -1))
+            .filter(|f| (0..=4).contains(f))
+            .unwrap_or(-1),
+        numbered: false,
     }
 }
 
 /// Parse an XML arrangement at a mastery (1.0 = full difficulty).
 pub fn parse_xml(source: &[u8], mastery: f64) -> Result<Arrangement> {
+    Ok(parse(source, mastery, false)?.0)
+}
+
+/// The arrangement at a mastery and its ladder (P54.28: every phrase iteration at each of its levels, hero levels,
+/// linked phrases); no ladder for a chart with one level or without phrase iterations.
+pub fn parse_xml_ladder(source: &[u8], mastery: f64) -> Result<(Arrangement, Option<Ladder>)> {
+    parse(source, mastery, true)
+}
+
+fn parse(source: &[u8], mastery: f64, want_ladder: bool) -> Result<(Arrangement, Option<Ladder>)> {
     let src = std::str::from_utf8(source)
         .map_err(|e| Error::Arrangement(format!("invalid XML: {e}")))?
         .trim_start_matches('\u{feff}');
@@ -163,6 +178,19 @@ pub fn parse_xml(source: &[u8], mastery: f64) -> Result<Arrangement> {
             measure: i(b, "measure", -1),
         })
         .collect();
+    // RS's DNA comes as events (dna_riff, dna_chord, dna_solo, dna_none)
+    arr.dna = crate::sng::dna_spans(path(root, "events", "event").into_iter().filter_map(|e| {
+        let code = e.attribute("code")?;
+        code.to_lowercase()
+            .starts_with("dna_")
+            .then(|| crate::model::Dna::from_code(code))
+            .flatten()
+            .map(|d| (f(e, "time", 0.0), d))
+    }));
+    arr.events = path(root, "events", "event")
+        .into_iter()
+        .filter_map(|e| Some((f(e, "time", 0.0), e.attribute("code")?.to_string())))
+        .collect();
     let section_els = path(root, "sections", "section");
     for (k, s) in section_els.iter().enumerate() {
         let start = f(*s, "startTime", 0.0);
@@ -197,13 +225,12 @@ pub fn parse_xml(source: &[u8], mastery: f64) -> Result<Arrangement> {
         })
         .collect();
 
-    let phrases: Vec<i32> = path(root, "phrases", "phrase")
-        .into_iter()
-        .map(|p| i(p, "maxDifficulty", 0))
-        .collect();
-    let iterations: Vec<(f64, i32)> = path(root, "phraseIterations", "phraseIteration")
-        .into_iter()
-        .map(|pi| (f(pi, "time", 0.0), i(pi, "phraseId", 0)))
+    let phrase_els = path(root, "phrases", "phrase");
+    let phrases: Vec<i32> = phrase_els.iter().map(|p| i(*p, "maxDifficulty", 0)).collect();
+    let iteration_els = path(root, "phraseIterations", "phraseIteration");
+    let iterations: Vec<(f64, i32)> = iteration_els
+        .iter()
+        .map(|pi| (f(*pi, "time", 0.0), i(*pi, "phraseId", 0)))
         .collect();
     arr.phrases = crate::model::sorted_times(iterations.iter().map(|it| it.0));
 
@@ -216,15 +243,14 @@ pub fn parse_xml(source: &[u8], mastery: f64) -> Result<Arrangement> {
     }
     arr.has_levels = levels.len() > 1;
     if levels.is_empty() {
-        return Ok(arr);
+        return Ok((arr, None));
     }
     let level_events = |max_diff: i32| -> &Vec<Node> {
-        for d in (0..=max_diff).rev() {
-            if let Some(ev) = levels.get(&d) {
-                return ev;
-            }
-        }
-        levels.values().next().unwrap()
+        // the hardest level at or under max_diff, else the first (a range, not a count down: round-3 E1)
+        let hit = (max_diff >= 0)
+            .then(|| levels.range(0..=max_diff).next_back())
+            .flatten();
+        hit.map_or_else(|| levels.values().next().unwrap(), |(_, ev)| ev)
     };
 
     let m = mastery.clamp(0.0, 1.0);
@@ -247,56 +273,123 @@ pub fn parse_xml(source: &[u8], mastery: f64) -> Result<Arrangement> {
         }
     }
 
-    for el in selected {
-        if el.has_tag_name("note") {
-            arr.notes.push(parse_note(el, Techs::NONE));
-            continue;
-        }
-        let chord_id = i(el, "chordId", 0);
-        let tpl = usize::try_from(chord_id).ok().and_then(|k| templates.get(k));
-        let mut chord_techs = Techs::NONE;
-        for (attr, t) in [
-            ("palmMute", Techs::PALM_MUTE),
-            ("fretHandMute", Techs::FRET_HAND_MUTE),
-            ("accent", Techs::ACCENT),
-            ("linkNext", Techs::LINK_NEXT),
-            ("ignore", Techs::IGNORE),
-        ] {
-            if i(el, attr, 0) > 0 {
-                chord_techs |= t;
+    // one level's elements as notes and chords
+    let to_events = |els: &[Node]| -> (Vec<Note>, Vec<Chord>) {
+        let (mut out_notes, mut out_chords) = (Vec::new(), Vec::new());
+        for &el in els {
+            if el.has_tag_name("note") {
+                out_notes.push(parse_note(el, Techs::NONE));
+                continue;
             }
-        }
-        let shared = chord_techs & (Techs::PALM_MUTE | Techs::FRET_HAND_MUTE);
-        let time = f(el, "time", 0.0);
-        let mut notes: Vec<Note> = children(el, "chordNote")
-            .map(|cn| parse_note(cn, shared))
-            .collect();
-        if notes.is_empty() {
-            let frets = tpl.map(|t| t.frets.clone()).unwrap_or_else(|| vec![-1; 6]);
-            notes = frets
-                .iter()
-                .enumerate()
-                .filter(|(_, fr)| **fr >= 0)
-                .map(|(s, fr)| Note {
-                    techniques: shared,
-                    ..Note::new(time, s as i32, *fr)
+            let chord_id = i(el, "chordId", 0);
+            let tpl = usize::try_from(chord_id).ok().and_then(|k| templates.get(k));
+            let mut chord_techs = Techs::NONE;
+            for (attr, t) in [
+                ("palmMute", Techs::PALM_MUTE),
+                ("fretHandMute", Techs::FRET_HAND_MUTE),
+                ("accent", Techs::ACCENT),
+                ("linkNext", Techs::LINK_NEXT),
+                ("ignore", Techs::IGNORE),
+            ] {
+                if i(el, attr, 0) > 0 {
+                    chord_techs |= t;
+                }
+            }
+            let shared = chord_techs & (Techs::PALM_MUTE | Techs::FRET_HAND_MUTE);
+            let time = f(el, "time", 0.0);
+            let mut notes: Vec<Note> = children(el, "chordNote")
+                .map(|cn| Note {
+                    finger: -1, // (a chord's fingering is its template's)
+                    ..parse_note(cn, shared)
                 })
                 .collect();
+            if notes.is_empty() {
+                let frets = tpl.map(|t| t.frets.clone()).unwrap_or_else(|| vec![-1; 6]);
+                notes = frets
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, fr)| **fr >= 0)
+                    .map(|(s, fr)| Note {
+                        techniques: shared,
+                        ..Note::new(time, s as i32, *fr)
+                    })
+                    .collect();
+            }
+            let sustain = notes.iter().map(|n| n.sustain).fold(0.0, f64::max);
+            out_chords.push(Chord {
+                time,
+                chord_id,
+                name: tpl.map(|t| t.name.clone()).unwrap_or_default(),
+                notes,
+                techniques: chord_techs,
+                sustain,
+                frets: tpl.map(|t| t.frets.clone()).unwrap_or_default(),
+                fingers: tpl.map(|t| t.fingers.clone()).unwrap_or_default(),
+                high_density: i(el, "highDensity", 0) > 0,
+            });
         }
-        let sustain = notes.iter().map(|n| n.sustain).fold(0.0, f64::max);
-        arr.chords.push(Chord {
-            time,
-            chord_id,
-            name: tpl.map(|t| t.name.clone()).unwrap_or_default(),
-            notes,
-            techniques: chord_techs,
-            sustain,
-            frets: tpl.map(|t| t.frets.clone()).unwrap_or_default(),
-            fingers: tpl.map(|t| t.fingers.clone()).unwrap_or_default(),
-            high_density: i(el, "highDensity", 0) > 0,
-        });
-    }
+        (out_notes, out_chords)
+    };
+    (arr.notes, arr.chords) = to_events(&selected);
     arr.notes
         .sort_by(|a, b| a.time.total_cmp(&b.time).then(a.string.cmp(&b.string)));
-    Ok(arr)
+    if !want_ladder || iterations.is_empty() || levels.len() <= 1 {
+        return Ok((arr, None));
+    }
+    let mut ladder = Ladder::default();
+    for (k, &(start, phrase_id)) in iterations.iter().enumerate() {
+        let lo = if k == 0 { f64::NEG_INFINITY } else { start };
+        let next = iterations.get(k + 1).map(|x| x.0);
+        let hi = next.unwrap_or(f64::INFINITY);
+        let pidx = usize::try_from(phrase_id).ok();
+        let top = cap_level(pidx.and_then(|p| phrases.get(p)).copied().unwrap_or(0) as i64);
+        let mut hero = [0; 3];
+        for h in iteration_els
+            .get(k)
+            .and_then(|pi| child(*pi, "heroLevels"))
+            .into_iter()
+            .flat_map(|hl| children(hl, "heroLevel"))
+        {
+            if let Some(slot) = usize::try_from(i(h, "hero", 0) - 1).ok().filter(|s| *s < 3) {
+                hero[slot] = i(h, "difficulty", 0);
+            }
+        }
+        let levels = (0..=top)
+            .map(|d| {
+                let events = level_events(d);
+                let a = events.partition_point(|e| f(*e, "time", 0.0) < lo);
+                let b = events.partition_point(|e| f(*e, "time", 0.0) < hi);
+                let (notes, chords) = to_events(&events[a..b.max(a)]);
+                LadderLevel {
+                    notes,
+                    chords,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        ladder.phrases.push(LadderPhrase {
+            start,
+            end: next.unwrap_or(arr.song_length.max(start)),
+            phrase: phrase_id,
+            name: pidx
+                .and_then(|p| phrase_els.get(p))
+                .and_then(|p| p.attribute("name"))
+                .unwrap_or("")
+                .to_string(),
+            top,
+            hero,
+            group: 0,
+            link: None,
+            levels,
+        });
+    }
+    let linked: Vec<(i32, Vec<i32>)> = path(root, "newLinkedDiffs", "newLinkedDiff")
+        .into_iter()
+        .map(|l| {
+            let ids = children(l, "nld_phrase").map(|p| i(p, "id", -1)).collect();
+            (i(l, "levelBreak", -1), ids)
+        })
+        .collect();
+    ladder.link_with_breaks(&linked);
+    Ok((arr, Some(ladder)))
 }

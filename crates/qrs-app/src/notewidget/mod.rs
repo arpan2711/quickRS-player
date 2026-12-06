@@ -1,30 +1,30 @@
-//! The note widget (P7.3; port of rsplay/notewidget.py and notefeed.py): a small always-on-top window showing the
+//! The quickRS Widget (P7.3; port of rsplay/notewidget.py and notefeed.py): a small always-on-top window showing the
 //! note you're playing and the key you seem to be in. The Python app ran it as its own process fed over UDP; here
 //! it's a second window of the app (an egui viewport) fed directly: the pitch from the guitar input the engine
 //! captures (the tuner's McLeod method, the median of the last five readings, held for a second), the key from
 //! `qrs_analysis::keyguess` (a fading pitch-class histogram against the Krumhansl-Kessler profiles).
 //!
-//! Left box: the note, on a disc coloured by the note (each of the 12 its own colour). Right box: the key, on a
-//! disc coloured by which degree of the key the note is (1 to 7; grey outside the key). Third box (P11.2, not in
-//! the Python widget): the key's scale over the whole neck, nut to fret 24, in the open song's tuning (E standard
-//! when no song is open), each note a dot in its degree's colour and the note you're playing ringed; the menu
-//! hides or shows it (config "note_widget_scale"). A click on the scale box pops it up large (the window shows
-//! just the scale, 2.4 times the size); a click on it there puts it back (P11.3). Drag it to move it (it remembers
-//! where); right-click for its menu. Settings > Audio switches it on or off (config "note_widget"). The arrow at
-//! the top right rolls out a drawer under it (P24.3, chords.rs): the chord you're playing, named, on a neck; and
-//! under that (P25, heat.rs; D68) the notes just played on two necks, the tab's and yours, each fading away. The FAST / NORMAL
-//! pill by the title switches low-latency output (WASAPI exclusive, Settings > Audio's switch) on and off (D66).
-//! ALL / ROOT / OFF by the SCALE caption picks what the neck marks (D69, config "note_widget_scale_marks"): every note
-//! of the key in its degree's colour, only the roots in colour (the rest grey), or nothing but what you play (in its
-//! note's colour, named). The grip at the bottom right resizes the whole widget (config "note_widget_size", 0.6 to
-//! 2 times).
+//! NOTE box: the note, on a disc coloured by the note (each of the 12 its own colour), and under it a cents bar
+//! (flat / sharp in words, green when in tune, P54.25). KEY box: the key, on a disc coloured by which degree of the
+//! key the note is (1 to 7; grey outside the key). P54.25 (D400-D409, the round-2 review's standard): three views,
+//! NOTE | NECK | ALL by the title (and a double-click on the top; `layout.rs`): Note is the two boxes, Neck adds the
+//! scale on the neck (P11.2; config "note_widget_scale"), All the chord's name beside them and a strip each for the
+//! SCALE, the CHORD (chords.rs, D64), HOLD (hold.rs, D188) and HEAT (heat.rs, D68) (config "note_widget_more"). Every
+//! neck is one `neck::Neck` with a `12 | 24` pill: 12 frets following what matters (the chord's shape, the hand
+//! shape, the newest note, your hand), dragged or wheeled along the neck by hand, following again 4 s later; the
+//! necks share one fret window (config "note_widget_together"). A strip folds to one line from its caption; a screen
+//! too short folds them bottom-up before anything gets smaller. The whole widget has one size: the grip's (config
+//! "note_widget_size", 0.6 to 2) times the app's text size. The TURBO / NORMAL pill by the title switches low-latency
+//! output (WASAPI exclusive) on and off (D66). Right-click: the views, Size, Opacity, Lock (clicks go through;
+//! Ctrl+Shift+W or Settings › Display unlocks), necks together, Forget, Close. Settings › Display's quickRS Widget
+//! card switches it on or off (config "note_widget").
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 use egui::{
-    Align, Align2, Color32, CursorIcon, Pos2, Rect, Sense, Stroke, ViewportBuilder, ViewportCommand,
+    Align, Align2, Color32, CursorIcon, Pos2, Rect, Sense, Stroke, Vec2, ViewportBuilder, ViewportCommand,
     ViewportId, pos2, vec2,
 };
 use qrs_analysis::instrument::Instrument;
@@ -39,30 +39,33 @@ use crate::state::{AppState, AudioMode};
 
 mod chords;
 mod heat;
-use chords::{ChordStrip, DRAWER_H};
-use heat::{HEAT_H, HeatStrip};
+mod hold;
+mod layout;
+mod neck;
+use chords::ChordStrip;
+use heat::HeatStrip;
+pub use hold::Mode as HoldMode;
+use hold::{HoldStrip, Row};
+pub use layout::View;
+use layout::{
+    BOX_H, GAP, H, Layout, PAD, PILL_H, Part, StripBox, W, Want, box_rect, cents_bar, disc_box, fast_rect,
+    header_rect, neck_board, seg_w, view_rect,
+};
+use neck::{Neck, Span, TEXT_MIN, Window};
 
-const W: f32 = 272.0;
-const H: f32 = 196.0;
-const PAD: f32 = 14.0;
-const BOX_W: f32 = 116.0;
-const BOX_H: f32 = 140.0;
-const GAP: f32 = 12.0;
-const DISC: f32 = 72.0;
-/// The scale box: as tall as the others, wide enough for the nut and 24 frets.
-const NECK_W: f32 = 436.0;
-/// A scale note's dot on the neck (radius), and the open strings' column left of the nut (room for a dot).
-const SPOT: f32 = 5.5;
+/// The open strings' column left of the nut (room for a dot).
 const NUT_W: f32 = 18.0;
 /// The frets numbered under the neck (and inlaid; 12 and 24 twice), as the player's neck tile.
 const FRET_NUMBERS: [i32; 10] = [3, 5, 7, 9, 12, 15, 17, 19, 21, 24];
-/// The widget's size range (times its own).
+/// The grip's size range (times the widget's own, before the text size).
 const ZOOM: (f32, f32) = (0.6, 2.0);
-/// How much bigger the scale box is when it's popped up.
-const BIG: f32 = 2.4;
+/// The right-click menu's sizes and background opacities (P54.25).
+const SIZES: [(&str, f32); 4] = [("Small", 0.8), ("Medium", 1.0), ("Large", 1.4), ("Huge", 2.0)];
+const OPACITY: [u8; 4] = [100, 85, 70, 55];
 const EVERY: Duration = Duration::from_millis(50);
-/// A background drawn for (which discs are live, the scale box and the drawer, its pixel scale x 256).
-type BgKey = ((bool, bool), (bool, bool), u32);
+/// A background drawn for (which discs are live, the layout's fingerprint, its pixel scale x 256, its palette:
+/// `pal_id`, so one theme's drawing isn't taken for another's).
+type BgKey = ((bool, bool), u64, u32, u8);
 /// How many backgrounds are kept (P27.3): both disc states at the size it's at, and a size or two before.
 const BG_KEEP: usize = 4;
 /// Idle (no sound for `QUIET_AFTER`, nothing moving), how often it looks for sound (P27.1).
@@ -70,6 +73,9 @@ const IDLE_POLL: Duration = Duration::from_millis(250);
 const QUIET_AFTER: Duration = Duration::from_secs(3);
 /// Keep showing a note this long after the guitar goes quiet.
 const HOLD: f32 = 1.0;
+/// The cents bar: in tune within this many cents; a new verdict shows once it has held this long (no flicker).
+const IN_TUNE: f64 = 5.0;
+const TUNE_HOLD: Duration = Duration::from_millis(300);
 
 use qrs_formats::model::NOTE_NAMES;
 /// The scale degree of each semitone above the tonic; the ones outside the key named as raised / lowered degrees.
@@ -77,7 +83,6 @@ const DEG_MAJOR: [&str; 12] = ["1", "♭2", "2", "♭3", "3", "4", "♯4", "5", 
 const DEG_MINOR: [&str; 12] = ["1", "♭2", "2", "3", "♯3", "4", "♯4", "5", "6", "♯6", "7", "♯7"];
 const IN_MAJOR: [usize; 7] = [0, 2, 4, 5, 7, 9, 11];
 const IN_MINOR: [usize; 7] = [0, 2, 3, 5, 7, 8, 10];
-const OUT_OF_KEY: Color32 = Color32::from_rgb(0x5d, 0x5d, 0x6a);
 
 fn degree_color(d: &str) -> Color32 {
     match d {
@@ -88,7 +93,7 @@ fn degree_color(d: &str) -> Color32 {
         "5" => Color32::from_rgb(0xf0, 0x8c, 0x4a),
         "6" => Color32::from_rgb(0x4f, 0xd1, 0xc5),
         "7" => Color32::from_rgb(0xef, 0x6f, 0x8a),
-        _ => OUT_OF_KEY,
+        _ => pal().out_of_key,
     }
 }
 
@@ -103,14 +108,124 @@ fn scale_degree((tonic, mode): Key, midi: i32) -> Option<&'static str> {
     inside.then_some(degs[rel])
 }
 
-/// The window's width: the two boxes, or three with the scale (or the drawer, which is as wide).
-fn width(scale: bool, more: bool) -> f32 {
-    if scale || more { W + GAP + NECK_W } else { W }
+/// The All view's strips that are shown (Settings › Display's quickRS Widget card, P52.3): CHORD, HOLD's two rows,
+/// HEAT (off for a new user, P54.25, D408). A strip that isn't shown does no work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Strips {
+    pub chord: bool,
+    pub hold_rs: bool,
+    pub hold_ours: bool,
+    pub heat: bool,
 }
 
-/// The window's height: with the drawer (the chord and heat strips), the drawer's more.
-fn height(more: bool) -> f32 {
-    if more { H + DRAWER_H + HEAT_H } else { H }
+impl Strips {
+    pub const ALL: Strips = Strips {
+        chord: true,
+        hold_rs: true,
+        hold_ours: true,
+        heat: true,
+    };
+
+    /// As the config has them ("note_widget_chords", "note_widget_hold" with "note_widget_hold_rs" and
+    /// "note_widget_hold_qrs", "note_widget_heat").
+    pub fn read(cfg: &qrs_library::Config) -> Strips {
+        let hold = cfg.bool("note_widget_hold", true);
+        Strips {
+            chord: cfg.bool("note_widget_chords", true),
+            hold_rs: hold && cfg.bool("note_widget_hold_rs", true),
+            hold_ours: hold && cfg.bool("note_widget_hold_qrs", true),
+            heat: cfg.bool("note_widget_heat", HEAT_DEFAULT),
+        }
+    }
+
+    pub fn any(self) -> bool {
+        self.chord || self.heat || !self.rows().is_empty()
+    }
+
+    /// HOLD's rows shown, top to bottom.
+    fn rows(self) -> Vec<Row> {
+        [(self.hold_rs, Row::Rs), (self.hold_ours, Row::Ours)]
+            .into_iter()
+            .filter(|r| r.0)
+            .map(|r| r.1)
+            .collect()
+    }
+}
+
+/// HEAT for a user who never set it (D408): off (a config.json from before P54.25 is given its old `true` when
+/// loaded, `keep_note_widget`).
+pub const HEAT_DEFAULT: bool = false;
+
+/// The work the widget does each listen beyond the note and the key (P52.3): only what a strip that's shown needs,
+/// none of it outside the All view. The chord listener (the heaviest: a spectrum and a chord search 20 times a
+/// second) runs for CHORD, or for HEAT's YOU row (a chord's shape lights it); HOLD reads the chart only, once a part.
+/// A folded strip still works (its line says what it found).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Work {
+    /// The All view is on (with a strip to show).
+    pub drawer: bool,
+    pub chords: bool,
+    pub hold: bool,
+    pub heat: bool,
+}
+
+impl Work {
+    pub fn of(drawer: bool, s: Strips) -> Work {
+        Work {
+            drawer,
+            chords: drawer && (s.chord || s.heat),
+            hold: drawer && (s.hold_rs || s.hold_ours),
+            heat: drawer && s.heat,
+        }
+    }
+
+    /// As the config has it (Settings shows it): the widget on, the All view, the strips.
+    pub fn from_config(cfg: &qrs_library::Config) -> Option<Work> {
+        let s = Strips::read(cfg);
+        enabled(cfg).then(|| Work::of(cfg.bool("note_widget_more", false) && s.any(), s))
+    }
+}
+
+/// The widget window on (config `note_widget`). Off unless switched on (P54.6, D222: it floats over everything, so
+/// a new user opts in; a config.json from before keeps its value, and one without the key is given `true` when it's
+/// loaded, `keep_note_widget`, so the widget a user already had stays).
+pub fn enabled(cfg: &qrs_library::Config) -> bool {
+    cfg.bool("note_widget", false)
+}
+
+/// For a config.json that was already there when quickRS started (not a first run): the widget as it was before
+/// P54.6 made it off by default (on, unless switched off), and HEAT as it was before P54.25 (on). Once (the marker
+/// `note_widget_kept`: a reset that later clears the keys isn't undone at the next start). True when it set a key.
+///
+/// On a first run the widget is written off (P54.20, D342; saved with the first thing that saves the config), so a
+/// config.json from a quickRS without the marker doesn't take a new user's for one from before P54.6.
+pub fn keep_note_widget(cfg: &mut qrs_library::Config, first_run: bool) -> bool {
+    if cfg.get("note_widget_kept").is_some() {
+        return false;
+    }
+    cfg.set("note_widget_kept", true);
+    if first_run {
+        if cfg.get("note_widget").is_none() {
+            cfg.set("note_widget", false);
+        }
+        return false; // (kept with the config whenever it's first saved)
+    }
+    for key in ["note_widget", "note_widget_heat"] {
+        if cfg.get(key).is_none() {
+            cfg.set(key, true);
+        }
+    }
+    true
+}
+
+/// Ctrl+Shift+W in the app (P54.25, D407): the widget locked (clicks go through it to what's under it) or not.
+pub fn toggle_lock(st: &mut AppState) {
+    if !enabled(&st.config) {
+        return;
+    }
+    let lock = !st.config.bool("note_widget_lock", false);
+    st.config.set("note_widget_lock", lock);
+    st.save_config();
 }
 
 /// A key as the config keeps it ("9 minor"), and back; "auto" (or anything else) is None.
@@ -131,8 +246,8 @@ fn key_from_config(s: &str) -> Option<Key> {
     }
 }
 
-/// What the scale box's neck marks: the key's notes by degree, the roots only (the rest grey), or none (D69).
-#[derive(Clone, Copy, PartialEq, Debug)]
+/// What the scale's neck marks: the key's notes by degree, the roots only (the rest grey), or none (D69).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Marks {
     All,
     Roots,
@@ -174,79 +289,120 @@ impl Marks {
     }
 }
 
-/// The scale box's ALL / ROOT / OFF switch, segment `i`: after the SCALE caption.
-fn marks_rect(i: usize) -> Rect {
-    let b = box_rect(2);
-    Rect::from_min_size(
-        pos2(b.min.x + 60.0 + i as f32 * 33.0, b.min.y + 6.0),
-        vec2(33.0, 15.0),
-    )
-}
-
-/// The KEY box's YOU / SONG switch, segment `i` (only while a song is open): after the KEY caption.
-fn source_rect(i: usize) -> Rect {
-    let b = box_rect(1);
-    Rect::from_min_size(
-        pos2(b.min.x + 42.0 + i as f32 * 34.0, b.min.y + 6.0),
-        vec2(34.0, 15.0),
-    )
-}
-
 /// What the KEY switch's segments mean.
 const SOURCE_TIPS: [&str; 2] = [
     "YOU: the key you seem to be playing in (a guess, by ear)",
     "SONG: the open song's own key, from its notes",
 ];
 
-/// A switch of segments (ALL / ROOT / OFF, YOU / SONG): one rounded strip, the picked segment lit in the root's
-/// gold, the one under the pointer highlighted. `rects` in the widget's points, `size` the labels' size.
-#[allow(clippy::too_many_arguments)]
-fn draw_switch(
-    p: &egui::Painter,
-    u: f32,
-    at: &impl Fn(f32, f32) -> Pos2,
-    rects: &[Rect],
-    labels: &[&str],
-    on: usize,
-    hot: Option<usize>,
-    size: f32,
-) {
-    let (Some(first), Some(last)) = (rects.first(), rects.last()) else {
-        return;
-    };
-    let wr = Rect::from_min_max(at(first.min.x, first.min.y), at(last.max.x, last.max.y));
-    p.rect_filled(wr, wr.height() / 2.0, SHADE);
-    for (i, (r, label)) in rects.iter().zip(labels).enumerate() {
-        let r = r.shrink(1.5);
-        let sr = Rect::from_min_max(at(r.min.x, r.min.y), at(r.max.x, r.max.y));
-        let col = if i == on {
-            p.rect_filled(sr, sr.height() / 2.0, degree_color("1"));
-            ink(degree_color("1"))
-        } else if hot == Some(i) {
-            p.rect_filled(sr, sr.height() / 2.0, HILITE);
-            FG
-        } else {
-            DIM
-        };
-        pil_text(
-            p,
-            label,
-            sr.center(),
-            Align2::CENTER_CENTER,
-            Style::new(size * u, 800, col),
-        );
+/// Each strip's `12 | 24` (config): CHORD keeps its "note_widget_zoom" (true = 12 frets), the others are new.
+fn span_key(part: Part) -> &'static str {
+    match part {
+        Part::Scale => "note_widget_scale_24",
+        Part::Chord => "note_widget_zoom",
+        Part::Hold => "note_widget_hold_24",
+        Part::Heat => "note_widget_heat_24",
     }
 }
 
-/// The grey of the scale's other notes when only the roots are coloured.
-const GREY_NOTE: Color32 = Color32::from_rgb(0x6b, 0x71, 0x7b);
-
-/// The low-latency pill, right of the title.
-fn fast_rect() -> Rect {
-    Rect::from_min_size(pos2(PAD + 72.0, PAD + 1.0), vec2(52.0, 17.0))
+fn read_span(cfg: &qrs_library::Config, part: Part) -> Span {
+    let whole = match part {
+        Part::Chord => !cfg.bool(span_key(part), true),
+        _ => cfg.bool(span_key(part), false),
+    };
+    if whole { Span::Whole } else { Span::Follow }
 }
 
-/// Settings > Audio's FAST green.
+fn write_span(cfg: &mut qrs_library::Config, part: Part, s: Span) {
+    let whole = s == Span::Whole;
+    cfg.set(span_key(part), if part == Part::Chord { !whole } else { whole });
+}
+
+/// Something on the widget the pointer can work: a pill's segment, a strip's caption, a neck to drag along.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Zone {
+    Fast,
+    View(View),
+    /// YOU (0) / SONG (1): in the KEY box, and by the chord strip's key.
+    Source(u8),
+    StripSource(u8),
+    Marks(Marks),
+    Span(Part, Span),
+    HoldMode(HoldMode),
+    /// A HOLD row's ◀ (-1) / ▶ (1), the row on screen.
+    HoldStep(usize, i32),
+    Shapes,
+    KeyMenu,
+    Fold(Part),
+    /// A neck (its strip, its row) to drag or wheel along.
+    Board(Part, usize),
+}
+
+/// A control laid out: its zone and box (widget points), its label, lit (picked) or not, usable or not, the pill it
+/// belongs to (segments of one pill are drawn as one), its tooltip.
+#[derive(Clone, Debug)]
+struct Ctl {
+    zone: Zone,
+    rect: Rect,
+    label: String,
+    on: bool,
+    live: bool,
+    group: Option<u16>,
+    tip: String,
+}
+
+/// Lays pills left to right so the last ends at `right` (D405: `[12|24]` first, then the strip's own), at `y`.
+fn pill_row(
+    out: &mut Vec<Ctl>,
+    gid: &mut u16,
+    right: f32,
+    y: f32,
+    groups: Vec<Vec<(Zone, String, bool, String)>>,
+) {
+    let total: f32 = groups
+        .iter()
+        .map(|g| g.iter().map(|s| seg_w(&s.1)).sum::<f32>())
+        .sum::<f32>()
+        + 6.0 * groups.len().saturating_sub(1) as f32;
+    let mut x = right - total;
+    for g in groups {
+        *gid += 1;
+        for (zone, label, on, tip) in g {
+            let w = seg_w(&label);
+            out.push(Ctl {
+                zone,
+                rect: Rect::from_min_size(pos2(x, y), vec2(w, PILL_H)),
+                label,
+                on,
+                live: true,
+                group: Some(*gid),
+                tip,
+            });
+            x += w;
+        }
+        x += 6.0;
+    }
+}
+
+/// The `12 | 24` pill's segments for a strip.
+fn span_segs(part: Part, now: Span) -> Vec<(Zone, String, bool, String)> {
+    vec![
+        (
+            Zone::Span(part, Span::Follow),
+            "12".into(),
+            now == Span::Follow,
+            "12 frets that follow what you play; drag or scroll the neck to look along it".into(),
+        ),
+        (
+            Zone::Span(part, Span::Whole),
+            "24".into(),
+            now == Span::Whole,
+            "The whole neck, nut to fret 24".into(),
+        ),
+    ]
+}
+
+/// Settings › Audio's FAST green.
 const FAST: Color32 = Color32::from_rgb(52, 199, 123);
 
 /// The 12 notes round the colour wheel (C red, E yellow-green, G# blue...).
@@ -255,7 +411,7 @@ pub fn note_color(pc: usize) -> Color32 {
     Color32::from_rgb((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8)
 }
 
-/// Text that reads on a background colour: (main, secondary).
+/// Text that reads on a background colour.
 fn ink(c: Color32) -> Color32 {
     let light = 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32 > 150.0;
     if light {
@@ -307,10 +463,86 @@ impl Shown {
             (f, Some(t_)) => {
                 // (a disc that lights up glides from the panel's colour, as the Python widget's)
                 let k = 1.0 - 0.65f32.powf(dt / 0.03);
-                self.fill = Some(mix(f.unwrap_or(BASE), t_, k));
+                self.fill = Some(mix(f.unwrap_or(pal().base), t_, k));
             }
         }
     }
+}
+
+/// The cents bar's verdict (-1 flat, 0 in tune, 1 sharp) for `cents`.
+fn tune_of(cents: f64) -> i8 {
+    if cents.abs() <= IN_TUNE {
+        0
+    } else if cents < 0.0 {
+        -1
+    } else {
+        1
+    }
+}
+
+/// The verdict shown moves to a new one only once that has held `TUNE_HOLD` (D406: no flicker at the edge).
+fn settle_tune(shown: &mut i8, pending: &mut (i8, Instant), now_says: i8, now: Instant) {
+    if now_says == *shown || pending.0 != now_says {
+        *pending = (now_says, now);
+    } else if now.saturating_duration_since(pending.1) >= TUNE_HOLD {
+        *shown = now_says;
+    }
+}
+
+/// A staged widget for screenshot mode (`preview`): which view, strips and moment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "shots"))]
+pub enum Stage {
+    /// The Neck view (`41_note_widget`).
+    Neck,
+    /// The All view, every strip (`41b`), fitted to the shot.
+    All,
+    /// HOLD alone in the All view (`41c`, `41d`).
+    Hold(HoldMode),
+    /// The Note view (`41e`).
+    Note,
+    /// The All view as first opened, with its hint (`41f`).
+    First,
+    /// The All view on a 1080p screen at 150 % (`41g`: 720 points tall).
+    Short,
+    /// The All view at the largest text size (`41h`).
+    Large,
+    /// RS and quickRS agreeing, one HOLD row (`41i`).
+    Agree,
+    /// Every neck on 24 frets, SCALE and HEAT (`41j`).
+    Whole,
+}
+
+#[cfg(feature = "shots")]
+impl Stage {
+    pub fn from_name(s: &str) -> Stage {
+        match s {
+            "all" => Stage::All,
+            "hold_one" => Stage::Hold(HoldMode::One),
+            "hold_four" => Stage::Hold(HoldMode::Four),
+            "note" => Stage::Note,
+            "first" => Stage::First,
+            "short" => Stage::Short,
+            "large" => Stage::Large,
+            "agree" => Stage::Agree,
+            "whole" => Stage::Whole,
+            _ => Stage::Neck,
+        }
+    }
+}
+
+/// What a click or the menu asks for, done after the frame's drawing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Act {
+    Zone(Zone),
+    View(View),
+    Size(f32),
+    Opacity(u8),
+    Together,
+    Lock,
+    Forget,
+    Close,
+    Key(Option<Key>),
 }
 
 pub struct NoteWidget {
@@ -332,58 +564,84 @@ pub struct NoteWidget {
     was_on: bool,
     start: Instant,
     pos: Option<Pos2>,
-    /// The drawn background for (which discs are live, the scale box, the scale it was drawn at).
-    /// (P27.3: the last few kept, so a note starting or stopping doesn't draw it again; while the grip is dragged one
-    /// of the same layout is stretched, and it's drawn sharp once the drag ends)
+    /// The drawn backgrounds (P27.3: the last few kept, so a note starting or stopping doesn't draw it again; while
+    /// the grip is dragged one of the same layout is stretched, and it's drawn sharp once the drag ends).
     bg: Vec<(BgKey, egui::TextureHandle)>,
-    /// What the pointer is over: the drawer's arrow; the ZOOM button (1), the dragger (2), ALL SHAPES (3), KEY (4).
-    hot: (bool, u8),
-    /// The window has its rounded corners and border (Windows 11).
-    styled: bool,
-    /// The scale box is shown (config "note_widget_scale").
-    show_scale: bool,
-    /// What the scale box draws: the key, and the note being played (MIDI).
+    /// A background being drawn on another thread (P54.39f, D634): meanwhile the last one drawn is shown.
+    bg_next: Option<(BgKey, std::sync::mpsc::Receiver<egui::ColorImage>)>,
+    /// Screenshots and tests: every background drawn at once (a shot shows the one it asked for).
+    bg_sync: bool,
+    /// What the pointer is over.
+    hot: Option<Zone>,
+    /// The window has its rounded corners and border (Windows 11), at this opacity.
+    styled: Option<u8>,
+    /// The view, and the strips folded by hand, the one opened by hand (it stays open while others fold).
+    view: View,
+    folded: Vec<Part>,
+    open: Option<Part>,
+    /// What the scale draws: the key, and the note being played (MIDI).
     scale: Option<Key>,
     playing: Option<i32>,
     /// The neck's open strings (MIDI, low to high) and the tuning's name.
     strings: Vec<i32>,
     tuning: String,
-    /// The width the window was last fitted on its screen at.
-    fitted_w: Option<f32>,
-    /// The scale box is popped up large, and where the window was before (it goes back there).
-    big: bool,
-    small_pos: Option<Pos2>,
-    /// The drawer is out (config "note_widget_more"), its chord strip, and its zoom read from the config yet.
-    more: bool,
+    /// The size the window was last fitted on its screen at, and the screen's room (its work area less the edges,
+    /// the system's points: height, width).
+    fitted: Option<[f32; 2]>,
+    room: Option<(f32, f32)>,
     chords: ChordStrip,
-    zoom_read: bool,
-    /// The dragger is being dragged.
+    /// The config read once (the modes and sizes kept between frames).
+    read: bool,
+    /// A neck is being dragged along.
     dragging: bool,
-    /// The key picked in the chord strip's KEY menu (None: the widget's guess), the heat strip, and when the
-    /// widget last listened.
+    /// The key picked in the chord strip's KEY menu (None: the widget's guess).
     key_pick: Option<Key>,
     /// Low-latency output is on (Some), off, or can't be switched here (None: no engine, silent, not Windows).
     fast: Option<bool>,
-    /// The pointer is over the low-latency pill.
-    fast_hot: bool,
-    /// What the scale box's neck marks, and the switch's segment under the pointer.
+    /// What the scale's neck marks.
     marks: Marks,
-    marks_hot: Option<usize>,
-    /// How big the whole widget is (config "note_widget_size"), the size being dragged to, and the grip hovered.
+    /// How big the whole widget is (config "note_widget_size"), the size being dragged to; the app's text size (a
+    /// factor, P54.7) it's multiplied by.
     zoom: f32,
     zoom_drag: Option<f32>,
+    text_k: f32,
+    /// The widget made smaller to fit a screen too short even with every strip folded (1 when it fits): not the
+    /// user's size, never saved, never under the text floor (D404).
+    fit: f32,
     /// When the input was last above the noise (P27.1: it repaints at 20 Hz for a while after).
     loud_at: Option<Instant>,
     grip_hot: bool,
     heat: HeatStrip,
     last_listen: Option<Instant>,
-    /// The open part's own key (from its chart's notes) and the part it was found for (title, name, notes); the
-    /// KEY switch shows it instead of the guess (SONG, config "note_widget_song_key"); the switch's segment under
-    /// the pointer.
+    /// The song's key (the player's, else the open part's own); the KEY switch shows it instead of the guess (SONG,
+    /// config "note_widget_song_key"). The part's own key (from its chart's notes) and the part it was found for.
     song_key: Option<Key>,
+    part_key: Option<Key>,
     song_of: Option<(String, String, usize)>,
     song_mode: bool,
-    source_hot: Option<usize>,
+    /// The strips shown, and HOLD's state.
+    strips: Strips,
+    hold: HoldStrip,
+    /// Each strip's 12 or 24 frets; the fret window they share (config "note_widget_together", on) or each its own.
+    spans: [Span; 4],
+    win: Window,
+    wins: [Window; 4],
+    together: bool,
+    /// Where the hand seems to be (the index finger's fret, from the notes played; None before one).
+    hand: Option<i32>,
+    /// The note's cents off, and the cents bar's verdict shown and the one waiting to show.
+    cents: Option<f64>,
+    tune: i8,
+    tune_next: (i8, Instant),
+    /// The one-time hint line is showing (config "note_widget_hint" once it has been shown).
+    hint: bool,
+    /// Clicks go through (config "note_widget_lock"), as last told to the window; the window's opacity (percent,
+    /// config "note_widget_bg").
+    lock: bool,
+    told_lock: Option<bool>,
+    opacity: u8,
+    /// Screenshot mode: the room the shot gives the widget (its points at size 1).
+    stage_room: Option<f32>,
 }
 
 impl Default for NoteWidget {
@@ -406,35 +664,52 @@ impl Default for NoteWidget {
             start: Instant::now(),
             pos: None,
             bg: Vec::new(),
-            hot: (false, 0),
-            styled: false,
-            show_scale: true,
+            bg_next: None,
+            bg_sync: cfg!(test),
+            hot: None,
+            styled: None,
+            view: View::Neck,
+            folded: Vec::new(),
+            open: None,
             scale: None,
             playing: None,
             strings: GUITAR_OPEN_MIDI.to_vec(),
             tuning: "E Standard".into(),
-            fitted_w: None,
-            big: false,
-            small_pos: None,
-            more: false,
+            fitted: None,
+            room: None,
             chords: ChordStrip::default(),
-            zoom_read: false,
+            read: false,
             dragging: false,
             key_pick: None,
             fast: None,
-            fast_hot: false,
             marks: Marks::All,
-            marks_hot: None,
             zoom: 1.0,
             zoom_drag: None,
+            text_k: 1.0,
+            fit: 1.0,
             loud_at: None,
             grip_hot: false,
             heat: HeatStrip::default(),
             last_listen: None,
             song_key: None,
+            part_key: None,
             song_of: None,
             song_mode: false,
-            source_hot: None,
+            strips: Strips::ALL,
+            hold: HoldStrip::default(),
+            spans: [Span::Follow; 4],
+            win: Window::default(),
+            wins: [Window::default(); 4],
+            together: true,
+            hand: None,
+            cents: None,
+            tune: 0,
+            tune_next: (0, Instant::now()),
+            hint: false,
+            lock: false,
+            told_lock: None,
+            opacity: 100,
+            stage_room: None,
         }
     }
 }
@@ -445,10 +720,17 @@ fn pos_file(st: &AppState) -> std::path::PathBuf {
 
 impl NoteWidget {
     /// Every frame: listen (20 times a second) and show the window while it's on. `song` is the part open in the
-    /// player (whose tuning the necks take), the chart time at its now-line and whether it's playing.
-    pub fn ui(&mut self, ctx: &egui::Context, st: &mut AppState, song: Option<(&Arrangement, f64, bool)>) {
+    /// player (whose tuning the necks take), the chart time at its now-line and whether it's playing; `key` the
+    /// song's key as the player has it.
+    pub fn ui(
+        &mut self,
+        ctx: &egui::Context,
+        st: &mut AppState,
+        song: Option<(&Arrangement, f64, bool)>,
+        key: Option<Key>,
+    ) {
         let arr = song.map(|s| s.0);
-        let on = st.config.bool("note_widget", true);
+        let on = enabled(&st.config);
         if on && !self.was_on {
             self.closed = false; // switched on (again) in Settings
         }
@@ -456,39 +738,37 @@ impl NoteWidget {
         if !on || self.closed {
             return;
         }
-        self.show_scale = st.config.bool("note_widget_scale", true);
-        self.big &= self.show_scale;
-        self.more = st.config.bool("note_widget_more", false);
-        if !self.zoom_read {
-            self.zoom_read = true;
-            self.chords.zoom = st.config.bool("note_widget_zoom", true);
-            self.chords.from = st
-                .config
-                .f64("note_widget_from", 0.0)
-                .clamp(0.0, 24.0 - chords::SPAN as f64) as f32;
-            self.chords.set_all(st.config.bool("note_widget_shapes", false));
-            self.zoom = (st.config.f64("note_widget_size", 1.0) as f32).clamp(ZOOM.0, ZOOM.1);
-            self.key_pick = key_from_config(&st.config.str("note_widget_chord_key", "auto"));
+        self.read_config(&st.config);
+        if !self.read {
+            self.read = true;
+            // the one-time hint: shown the first time the widget opens, until it's first clicked
+            if !st.config.bool("note_widget_hint", false) {
+                self.hint = true;
+                st.config.set("note_widget_hint", true);
+                st.save_config();
+            }
         }
         self.set_tuning(arr, st.instrument());
-        self.set_song_key(arr);
-        self.song_mode = st.config.bool("note_widget_song_key", false);
-        let [w, h] = self.size();
+        self.set_song_key(arr, key);
         let now = Instant::now();
         if now >= self.next {
             self.next = now + EVERY;
             self.listen(st, now, song);
         }
+        let lay = self.layout();
+        self.follow(&lay, now);
+        let [w, h] = self.size(&lay);
         // 20 times a second only while something can change (sound in the last 3 s, a song playing, a glide, a
-        // drag); else a look 4 times a second for sound. It redrew the whole app ~38 times a second idle (14% of a
-        // core): P27.1
+        // drag, a neck moved by hand coming back); else a look 4 times a second for sound (P27.1)
         let busy = self.loud_at.is_some_and(|t| now.duration_since(t) < QUIET_AFTER)
             || song.is_some_and(|s| s.2)
             || !self.note.settled()
             || !self.deg.settled()
             || self.zoom_drag.is_some()
-            || self.dragging;
-        ctx.request_repaint_after(if busy { EVERY } else { IDLE_POLL });
+            || self.dragging
+            || self.win.panned(now)
+            || self.wins.iter().any(|w| w.panned(now));
+        crate::repaint::request_after(ctx, if busy { EVERY } else { IDLE_POLL }); // (as asked, D632)
         if self.pos.is_none() {
             self.pos = std::fs::read_to_string(pos_file(st))
                 .ok()
@@ -497,8 +777,7 @@ impl NoteWidget {
                 .or_else(default_pos);
         }
         // The window's size and place are the system's points (as the Python widget's, and `pos`, saved). egui's
-        // builder takes its own points, which the main window's zoom scales, so they go in divided by it; then the
-        // window keeps its size and place when the zoom changes (it's 1 on the first frame, before the app sets it).
+        // builder takes its own points, which the main window's zoom scales, so they go in divided by it.
         let z = ctx.zoom_factor();
         let mut builder = ViewportBuilder::default()
             .with_title("quickRS notes")
@@ -506,97 +785,72 @@ impl NoteWidget {
             .with_resizable(false)
             .with_decorations(false)
             .with_always_on_top()
-            // (opened without taking the focus: it took it from the main window at every start, and the first
-            // click there only gave it back, doing nothing: owner report, 2026-11-03)
+            // (opened without taking the focus: owner report, 2026-11-03)
             .with_active(false)
-            .with_taskbar(false);
+            .with_taskbar(false)
+            .with_mouse_passthrough(self.lock);
         if let Some(p) = self.pos {
             builder = builder.with_position(pos2(p.x / z, p.y / z));
         }
         let mut save_pos = None;
-        let mut reset = false;
-        let mut close = false;
-        let mut toggle_scale = false;
-        let mut toggle_big = false;
-        let mut toggle_more = false;
-        let mut toggle_fast = false;
-        let mut pick_marks: Option<Marks> = None;
-        let mut pick_source: Option<bool> = None;
+        let mut acts: Vec<Act> = Vec::new();
         let mut save_zoom = false;
-        self.marks = Marks::from_config(&st.config.str("note_widget_scale_marks", "all"));
         self.fast = match &st.audio {
             Some(a) if cfg!(windows) && st.audio_mode != AudioMode::Silent => Some(a.prefs().exclusive),
             _ => None,
         };
-        let mut toggle_zoom = false;
-        let mut save_from = false;
-        let mut toggle_shapes = false;
-        let mut picked: Option<Option<Key>> = None;
-        let shown = self.show_scale;
-        let more = self.more;
         let id = ViewportId::from_hash_of("quickrs-note-widget");
-        if !self.styled {
-            self.styled = style_window(); // (once the window exists)
+        if self.styled != Some(self.opacity) && style_window(self.opacity) {
+            self.styled = Some(self.opacity); // (once the window exists; again when the opacity changes)
         }
+        let ctls = self.ctls(&lay);
         ctx.show_viewport_immediate(id, builder, |ui, _class| {
             let wctx = ui.ctx().clone();
+            if self.told_lock != Some(self.lock) {
+                self.told_lock = Some(self.lock);
+                wctx.send_viewport_cmd(ViewportCommand::MousePassthrough(self.lock));
+            }
             // where the window is, in the system's points (egui's points times the zoom)
             let z = wctx.zoom_factor();
             let place = || {
                 wctx.input(|i| i.viewport().outer_rect)
                     .map(|r| pos2(r.min.x * z, r.min.y * z))
             };
-            // opened or grown by the scale box: slide it left if it would now run off its screen (the builder
-            // moves it next frame)
-            if self.fitted_w != Some(w)
+            // opened, or grown: the screen's room noted (strips fold to it next frame), and slid left or up if it
+            // would now run off its screen (the builder moves it next frame)
+            if self.fitted != Some([w, h])
                 && let Some(at) = place()
             {
-                self.fitted_w = Some(w);
-                let p = keep_on_screen(at, w, wctx.pixels_per_point() / z);
-                if p != at {
-                    save_pos = Some(p);
+                self.fitted = Some([w, h]);
+                if let Some(work) = work_area(at, wctx.pixels_per_point() / z) {
+                    let room = (work.height() - 2.0 * EDGE, work.width() - 2.0 * EDGE);
+                    if self.zoom_drag.is_none() {
+                        self.room = Some(room);
+                    }
+                    let p = fit_on(at, vec2(w, h), work);
+                    if p != at {
+                        save_pos = Some(p);
+                    }
                 }
             }
             let area = wctx.content_rect();
-            // the drawer's controls, in the widget's points and on the screen
-            let v = self.view();
+            let v = Rect::from_min_size(Pos2::ZERO, vec2(lay.w, lay.h));
             let u = area.width() / v.width();
             let screen =
-                |r: Rect| Rect::from_min_max(area.min + (r.min - v.min) * u, area.min + (r.max - v.min) * u);
-            let wide = width(self.show_scale, self.more);
+                |r: Rect| Rect::from_min_max(area.min + r.min.to_vec2() * u, area.min + r.max.to_vec2() * u);
             let hover = wctx.input(|i| i.pointer.hover_pos());
             let over = |r: Rect| hover.is_some_and(|h| screen(r).contains(h));
-            let (arrow_on, drawer_on) = (!self.big, self.more && !self.big);
-            let fast_on = !self.big && self.fast.is_some();
-            self.fast_hot = fast_on && over(fast_rect());
-            self.grip_hot = self.zoom_drag.is_some() || over(self.grip());
-            let marks_on = self.show_scale;
-            self.marks_hot = (0..3).find(|&i| marks_on && over(marks_rect(i)));
-            let song_open = self.song_key.is_some();
-            self.source_hot = (0..2).find(|&i| !self.big && song_open && over(source_rect(i)));
-            let strip_source = (0..2).find(|&i| drawer_on && song_open && over(chords::source_rect(wide, i)));
-            self.hot = (
-                arrow_on && over(chords::arrow_rect(wide)),
-                if drawer_on && over(chords::zoom_rect(wide)) {
-                    1
-                } else if drawer_on && over(chords::shapes_rect(wide)) {
-                    3
-                } else if drawer_on && over(chords::key_rect(wide, song_open)) {
-                    4
-                } else if let Some(i) = strip_source {
-                    5 + i as u8
-                } else if drawer_on && self.chords.zoom && (self.dragging || over(chords::track_rect(wide))) {
-                    2
-                } else {
-                    0
-                },
-            );
-            self.draw(ui, area);
+            self.grip_hot = self.zoom_drag.is_some() || over(grip(&lay));
+            self.hot = ctls
+                .iter()
+                .find(|c| c.live && !matches!(c.zone, Zone::Board(..)) && over(c.rect))
+                .map(|c| c.zone);
+            self.draw(ui, area, &lay, &ctls);
             let resp = ui.interact(area, egui::Id::new("note-widget-drag"), Sense::click_and_drag());
             // (made after the window's own, so they're on top of it)
             // the grip: drag it to make the whole widget bigger or smaller (its top left stays put)
             let g = ui.interact(
-                screen(self.grip()),
+                screen(grip(&lay)),
                 egui::Id::new("note-widget-grip"),
                 Sense::drag(),
             );
@@ -605,298 +859,172 @@ impl NoteWidget {
             }
             if g.dragged() {
                 let d = g.drag_delta();
-                let z = self.zoom_drag.unwrap_or(self.zoom);
-                let z = (z * (1.0 + (d.x / area.width() + d.y / area.height()) / 2.0)).clamp(ZOOM.0, ZOOM.1);
-                self.zoom_drag = Some(z);
-                self.zoom = (z * 50.0).round() / 50.0; // (in 2% steps: the background is drawn again at each)
+                let zz = self.zoom_drag.unwrap_or(self.zoom);
+                let zz =
+                    (zz * (1.0 + (d.x / area.width() + d.y / area.height()) / 2.0)).clamp(ZOOM.0, ZOOM.1);
+                self.zoom_drag = Some(zz);
+                self.zoom = (zz * 50.0).round() / 50.0; // (in 2% steps: the background is drawn again at each)
             }
             if g.drag_stopped() {
                 self.zoom_drag = None;
+                self.fitted = None; // (fitted on the screen at the new size)
                 save_zoom = true;
             }
-            if marks_on {
-                for (i, m) in Marks::ALL.into_iter().enumerate() {
-                    let r = ui.interact(
-                        screen(marks_rect(i)),
-                        egui::Id::new(("note-widget-marks", i)),
-                        Sense::click(),
-                    );
-                    if r.clicked() {
-                        pick_marks = Some(m);
-                    }
-                    if r.hovered() {
-                        wctx.set_cursor_icon(CursorIcon::PointingHand);
-                    }
-                    r.on_hover_text(m.tip());
-                }
-            }
-            // YOU / SONG, in the KEY box and (the drawer out) by the chord strip's KEY picker: one setting
-            if song_open {
-                let mut spots: Vec<(Rect, usize, &str)> = Vec::new();
-                if !self.big {
-                    spots.extend((0..2).map(|i| (source_rect(i), i, "note-widget-source")));
-                }
-                if drawer_on {
-                    spots.extend(
-                        (0..2).map(|i| (chords::source_rect(wide, i), i, "note-widget-strip-source")),
-                    );
-                }
-                for (r, i, name) in spots {
-                    let r = ui.interact(screen(r), egui::Id::new((name, i)), Sense::click());
-                    if r.clicked() {
-                        pick_source = Some(i == 1);
-                    }
-                    if r.hovered() {
-                        wctx.set_cursor_icon(CursorIcon::PointingHand);
-                    }
-                    r.on_hover_text(SOURCE_TIPS[i]);
-                }
-            }
-            if fast_on {
-                let f = ui.interact(
-                    screen(fast_rect()),
-                    egui::Id::new("note-widget-fast"),
-                    Sense::click(),
-                );
-                if f.clicked() {
-                    toggle_fast = true;
-                }
-                if f.hovered() {
-                    wctx.set_cursor_icon(CursorIcon::PointingHand);
-                }
-                f.on_hover_text(if self.fast == Some(true) {
-                    "Low latency: other apps go quiet while quickRS plays. Click for normal."
-                } else {
-                    "Normal: other apps play too. Click for low latency (other apps go quiet)."
-                });
-            }
-            if arrow_on {
-                let a = ui.interact(
-                    screen(chords::arrow_rect(wide)),
-                    egui::Id::new("note-widget-more"),
-                    Sense::click(),
-                );
-                if a.clicked() {
-                    toggle_more = true;
-                }
-                if a.hovered() {
-                    wctx.set_cursor_icon(CursorIcon::PointingHand);
-                }
-            }
-            if drawer_on {
-                let z = ui.interact(
-                    screen(chords::zoom_rect(wide)),
-                    egui::Id::new("note-widget-zoom"),
-                    Sense::click(),
-                );
-                if z.clicked() {
-                    toggle_zoom = true;
-                }
-                if z.hovered() {
-                    wctx.set_cursor_icon(CursorIcon::PointingHand);
-                }
-                let a = ui.interact(
-                    screen(chords::shapes_rect(wide)),
-                    egui::Id::new("note-widget-shapes"),
-                    Sense::click(),
-                );
-                if a.clicked() {
-                    toggle_shapes = true;
-                }
-                let k = ui.interact(
-                    screen(chords::key_rect(wide, song_open)),
-                    egui::Id::new("note-widget-key"),
-                    Sense::click(),
-                );
-                if a.hovered() || k.hovered() {
-                    wctx.set_cursor_icon(CursorIcon::PointingHand);
-                }
-                // the KEY menu: the guess, or any of the 24 keys (majors left, minors right)
-                let pick = self.key_pick;
-                egui::Popup::menu(&k).show(|ui| {
-                    let label = match self.key.key {
-                        Some(key) => format!("Auto: follow my playing ({})", chords::key_name(key)),
-                        None => "Auto: follow my playing".into(),
-                    };
-                    if ui.selectable_label(pick.is_none(), label).clicked() {
-                        picked = Some(None);
-                        ui.close();
-                    }
-                    ui.separator();
-                    egui::Grid::new("note-widget-keys").show(ui, |ui| {
-                        for t in [0u8, 7, 2, 9, 4, 11, 6, 1, 8, 3, 10, 5] {
-                            for key in [(t, Mode::Major), ((t + 9) % 12, Mode::Minor)] {
-                                if ui
-                                    .selectable_label(pick == Some(key), chords::key_name(key))
-                                    .clicked()
-                                {
-                                    picked = Some(Some(key));
-                                    ui.close();
-                                }
-                            }
-                            ui.end_row();
+            let wheel = wctx.input(|i| i.smooth_scroll_delta);
+            let now = Instant::now();
+            for c in &ctls {
+                let id = egui::Id::new(("note-widget-ctl", format!("{:?}", c.zone)));
+                match c.zone {
+                    Zone::Board(part, _) => {
+                        let r = ui.interact(screen(c.rect), id, Sense::click_and_drag());
+                        // a fret's width on this neck (12 in view)
+                        let fw = (c.rect.width() - NUT_W - 3.0) / neck::SPAN * u;
+                        if r.dragged() {
+                            self.dragging = true;
+                            self.win_mut(part).pan(-r.drag_delta().x / fw, now);
                         }
-                    });
-                });
-                if self.chords.zoom {
-                    let tr = chords::track_rect(wide);
-                    let t = ui.interact(
-                        screen(tr),
-                        egui::Id::new("note-widget-track"),
-                        Sense::click_and_drag(),
-                    );
-                    if t.clicked()
-                        && let Some(h) = t.interact_pointer_pos()
-                    {
-                        // a click on the track: the thumb's middle goes there
-                        let at = v.min.x + (h.x - area.min.x) / u;
-                        let th = self.chords.thumb(tr);
-                        self.chords.drag(at - th.center().x, tr.width());
-                        self.chords.settle();
-                        save_from = true;
+                        if r.drag_stopped() {
+                            self.dragging = false;
+                            self.win_mut(part).settle();
+                        }
+                        if r.hovered() {
+                            wctx.set_cursor_icon(if r.dragged() {
+                                CursorIcon::Grabbing
+                            } else {
+                                CursorIcon::Grab
+                            });
+                            let d = wheel.y + wheel.x;
+                            if d.abs() > 0.1 {
+                                self.win_mut(part).pan(-d / fw, now);
+                            }
+                        }
                     }
-                    if t.dragged() {
-                        self.dragging = true;
-                        self.chords.drag(t.drag_delta().x / u, tr.width());
+                    _ if !c.live => {}
+                    Zone::KeyMenu => {
+                        let r = ui.interact(screen(c.rect), id, Sense::click());
+                        if r.hovered() {
+                            wctx.set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        let pick = self.key_pick;
+                        let guess = self.key.key;
+                        egui::Popup::menu(&r).show(|ui| {
+                            let label = match guess {
+                                Some(key) => format!("Auto: follow my playing ({})", chords::key_name(key)),
+                                None => "Auto: follow my playing".into(),
+                            };
+                            if ui.selectable_label(pick.is_none(), label).clicked() {
+                                acts.push(Act::Key(None));
+                                ui.close();
+                            }
+                            ui.separator();
+                            egui::Grid::new("note-widget-keys").show(ui, |ui| {
+                                for t in [0u8, 7, 2, 9, 4, 11, 6, 1, 8, 3, 10, 5] {
+                                    for key in [(t, Mode::Major), ((t + 9) % 12, Mode::Minor)] {
+                                        if ui
+                                            .selectable_label(pick == Some(key), chords::key_name(key))
+                                            .clicked()
+                                        {
+                                            acts.push(Act::Key(Some(key)));
+                                            ui.close();
+                                        }
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                        });
+                        r.on_hover_text(&c.tip);
                     }
-                    if t.drag_stopped() {
-                        self.dragging = false;
-                        self.chords.settle();
-                        save_from = true;
-                    }
-                    if t.hovered() || t.dragged() {
-                        wctx.set_cursor_icon(CursorIcon::Grab);
+                    _ => {
+                        let r = ui.interact(screen(c.rect), id, Sense::click());
+                        if r.clicked() {
+                            acts.push(Act::Zone(c.zone));
+                        }
+                        if r.hovered() {
+                            wctx.set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if !c.tip.is_empty() {
+                            r.on_hover_text(&c.tip);
+                        }
                     }
                 }
             }
             if resp.drag_started() {
                 wctx.send_viewport_cmd(ViewportCommand::StartDrag);
             }
-            // the scale box (or, popped up, anywhere) under the pointer: where it is in the widget's points
-            let on_scale = |pos: Option<Pos2>| {
-                pos.is_some_and(|p| {
-                    let v = self.view();
-                    let at = v.min + (p - area.min) * (v.width() / area.width());
-                    self.big || (self.show_scale && box_rect(2).contains(at))
+            let in_header = |p: Option<Pos2>| {
+                p.is_some_and(|p| {
+                    header_rect(lay.w).contains(pos2((p.x - area.min.x) / u, (p.y - area.min.y) / u))
                 })
             };
-            if resp.clicked() && on_scale(resp.interact_pointer_pos()) {
-                toggle_big = true;
+            if resp.double_clicked() && in_header(resp.interact_pointer_pos()) {
+                acts.push(Act::View(self.view.next()));
             }
             if resp.hovered() {
-                let icon = if on_scale(resp.hover_pos()) {
-                    CursorIcon::PointingHand
-                } else {
-                    CursorIcon::Grab
-                };
-                wctx.set_cursor_icon(icon);
+                wctx.set_cursor_icon(CursorIcon::Grab);
+            }
+            if self.hint && wctx.input(|i| i.pointer.any_pressed()) && hover.is_some() {
+                self.hint = false; // (the hint goes at the first click on the widget)
             }
             if resp.drag_stopped() || wctx.input(|i| i.pointer.primary_released()) {
                 save_pos = place();
             }
+            let (view, zoom, opacity, together) = (self.view, self.zoom, self.opacity, self.together);
             resp.context_menu(|ui| {
+                for v in View::ALL {
+                    if ui.radio(view == v, v.name()).clicked() {
+                        acts.push(Act::View(v));
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                ui.menu_button("Size", |ui| {
+                    for (name, s) in SIZES {
+                        if ui.radio((zoom - s).abs() < 0.01, name).clicked() {
+                            acts.push(Act::Size(s));
+                            ui.close();
+                        }
+                    }
+                    ui.label("(or drag the corner)");
+                });
+                ui.menu_button("Opacity", |ui| {
+                    for pct in OPACITY {
+                        if ui.radio(opacity == pct, format!("{pct}%")).clicked() {
+                            acts.push(Act::Opacity(pct));
+                            ui.close();
+                        }
+                    }
+                });
+                if ui.radio(together, "Necks move together").clicked() {
+                    acts.push(Act::Together);
+                    ui.close();
+                }
+                if ui
+                    .button("Lock: clicks go through (Ctrl+Shift+W or Settings › Display unlocks)")
+                    .clicked()
+                {
+                    acts.push(Act::Lock);
+                    ui.close();
+                }
+                ui.separator();
                 if ui.button("Forget the key and the trails (start again)").clicked() {
-                    reset = true;
-                    ui.close();
-                }
-                let label = if shown {
-                    "Hide the scale"
-                } else {
-                    "Show the scale on the neck"
-                };
-                if ui.button(label).clicked() {
-                    toggle_scale = true;
-                    ui.close();
-                }
-                let label = if more {
-                    "Close the drawer"
-                } else {
-                    "Open the drawer (chords)"
-                };
-                if ui.button(label).clicked() {
-                    toggle_more = true;
+                    acts.push(Act::Forget);
                     ui.close();
                 }
                 if ui.button("Close").clicked() {
-                    close = true;
+                    acts.push(Act::Close);
                     ui.close();
                 }
             });
             if wctx.input(|i| i.viewport().close_requested()) {
-                close = true;
+                acts.push(Act::Close);
             }
         });
-        if reset {
-            self.key.reset();
-            self.chords.reset();
-            self.heat.reset();
-        }
-        if toggle_shapes {
-            self.chords.set_all(!self.chords.all);
-            st.config.set("note_widget_shapes", self.chords.all);
-            st.save_config();
-        }
-        if let Some(k) = picked {
-            self.key_pick = k;
-            st.config.set("note_widget_chord_key", key_to_config(k));
-            // (a key picked from the menu is a choice of yours: the switch goes back to YOU)
-            pick_source = pick_source.or(Some(false));
-        }
-        if let Some(s) = pick_source {
-            self.song_mode = s;
-            st.config.set("note_widget_song_key", s);
-        }
-        if picked.is_some() || pick_source.is_some() {
-            st.save_config();
-        }
-        if toggle_more {
-            st.config.set("note_widget_more", !more);
-            st.save_config();
-        }
-        // the low-latency switch, as Settings > Audio's (`audio_act` "exclusive"): the route re-planned, saved
         if save_zoom {
             st.config.set("note_widget_size", self.zoom as f64);
             st.save_config();
         }
-        if let Some(m) = pick_marks
-            && m != self.marks
-        {
-            self.marks = m;
-            st.config.set("note_widget_scale_marks", m.config());
-            st.save_config();
-        }
-        if toggle_fast && let Some(audio) = &st.audio {
-            let mut prefs = audio.prefs();
-            prefs.exclusive = !prefs.exclusive;
-            audio.set_prefs(prefs.clone());
-            self.fast = Some(prefs.exclusive);
-            st.config
-                .set("audio", serde_json::to_value(&prefs).unwrap_or_default());
-            st.save_config();
-        }
-        if toggle_zoom {
-            self.chords.zoom = !self.chords.zoom;
-            st.config.set("note_widget_zoom", self.chords.zoom);
-            st.save_config();
-        }
-        if save_from {
-            st.config.set("note_widget_from", self.chords.from as f64);
-            st.save_config();
-        }
-        if toggle_scale {
-            st.config.set("note_widget_scale", !shown);
-            st.save_config();
-        }
-        if toggle_big {
-            self.big = !self.big;
-            if self.big {
-                self.small_pos = self.pos;
-            } else if let Some(p) = self.small_pos.take() {
-                save_pos = Some(p); // back where it was before it popped up
-            }
-        }
-        if close {
-            self.closed = true;
+        for a in acts {
+            self.act(a, st, &lay);
         }
         if let Some(p) = save_pos
             && Some(p) != self.pos
@@ -910,70 +1038,546 @@ impl NoteWidget {
         }
     }
 
-    /// Screenshot mode: the widget as it looks with Eb3 a few cents sharp, in Eb major (the scale box on a guitar in
-    /// E standard), drawn in the main window with its right edge at `rect`'s. The Python look (D21; the parity
-    /// shots) leaves the scale box out, as the Python widget has none. With `more`, the drawer is out, naming the
-    /// Am7 it hears from the notes of x02010, and a song open in G major with the KEY switch on SONG.
-    pub fn preview(&mut self, ui: &egui::Ui, rect: Rect, more: bool) {
-        self.show_scale = !qrs_ui::theme::classic();
-        self.more = more;
-        self.fast = more.then_some(true); // (shown on the drawer's shot only)
-        self.marks = if more { Marks::Roots } else { Marks::All };
-        if more {
+    /// The config, every frame (Settings and the menu change it): the view, the strips, the modes, the size.
+    fn read_config(&mut self, cfg: &qrs_library::Config) {
+        self.strips = Strips::read(cfg);
+        self.view = View::from_config(cfg, self.strips.any());
+        self.song_mode = cfg.bool("note_widget_song_key", false);
+        self.marks = Marks::from_config(&cfg.str("note_widget_scale_marks", "all"));
+        self.together = cfg.bool("note_widget_together", true);
+        self.lock = cfg.bool("note_widget_lock", false);
+        self.opacity = (cfg.f64("note_widget_bg", 100.0).round() as i64).clamp(40, 100) as u8;
+        self.text_k = text::text_size() as f32 / 100.0;
+        for p in Part::ALL {
+            self.spans[p.index()] = read_span(cfg, p);
+        }
+        self.folded = match cfg.get("note_widget_folded").and_then(|v| v.as_array().cloned()) {
+            Some(a) => a
+                .iter()
+                .filter_map(|v| v.as_str().and_then(Part::from_key))
+                .collect(),
+            None => Vec::new(),
+        };
+        if !self.read {
+            self.hold.mode = hold::Mode::from_config(&cfg.str("note_widget_hold_mode", "live"));
+            self.win.from = neck::clamp_from(cfg.f64("note_widget_from", 0.0) as f32);
+            self.chords.set_all(cfg.bool("note_widget_shapes", false));
+            self.zoom = (cfg.f64("note_widget_size", 1.0) as f32).clamp(ZOOM.0, ZOOM.1);
+            self.key_pick = key_from_config(&cfg.str("note_widget_chord_key", "auto"));
+        }
+    }
+
+    /// A click's or the menu's action, after the frame.
+    fn act(&mut self, a: Act, st: &mut AppState, lay: &Layout) {
+        let cfg = &mut st.config;
+        match a {
+            Act::Zone(Zone::Fast) => {
+                // (one switch: Settings › Timing's and Controls › Sound's do the same, P54.20)
+                if crate::settings::fastout::apply(st, crate::settings::fastout::Act::Toggle).is_ok() {
+                    self.fast = st.audio.as_ref().map(|a| a.prefs().exclusive);
+                }
+            }
+            Act::Zone(Zone::View(v)) | Act::View(v) => {
+                v.write(cfg);
+                self.view = v;
+                self.fitted = None;
+            }
+            Act::Zone(Zone::Source(i)) | Act::Zone(Zone::StripSource(i)) => {
+                self.song_mode = i == 1;
+                cfg.set("note_widget_song_key", i == 1);
+            }
+            Act::Key(k) => {
+                self.key_pick = k;
+                cfg.set("note_widget_chord_key", key_to_config(k));
+                // (a key picked from the menu is a choice of yours: the switch goes back to YOU)
+                self.song_mode = false;
+                cfg.set("note_widget_song_key", false);
+            }
+            Act::Zone(Zone::Marks(m)) => {
+                self.marks = m;
+                cfg.set("note_widget_scale_marks", m.config());
+            }
+            Act::Zone(Zone::Span(part, s)) => {
+                self.spans[part.index()] = s;
+                write_span(cfg, part, s);
+            }
+            Act::Zone(Zone::HoldMode(m)) => {
+                self.hold.set_mode(m);
+                cfg.set("note_widget_hold_mode", m.config());
+                self.fitted = None;
+            }
+            Act::Zone(Zone::HoldStep(r, d)) => {
+                if let Some(&row) = self.hold_rows().get(r) {
+                    self.hold.step(row, d);
+                }
+                return;
+            }
+            Act::Zone(Zone::Shapes) => {
+                self.chords.set_all(!self.chords.all);
+                cfg.set("note_widget_shapes", self.chords.all);
+            }
+            Act::Zone(Zone::Fold(part)) => {
+                let folded_now = lay.strip(part).is_some_and(|s| s.folded);
+                if folded_now {
+                    self.folded.retain(|&p| p != part);
+                    self.open = Some(part);
+                } else {
+                    self.folded.push(part);
+                    if self.open == Some(part) {
+                        self.open = None;
+                    }
+                }
+                let keys: Vec<&str> = self.folded.iter().map(|p| p.key()).collect();
+                cfg.set("note_widget_folded", serde_json::json!(keys));
+                self.fitted = None;
+            }
+            Act::Size(s) => {
+                self.zoom = s;
+                cfg.set("note_widget_size", s as f64);
+                self.fitted = None;
+            }
+            Act::Opacity(pct) => {
+                self.opacity = pct;
+                cfg.set("note_widget_bg", pct as f64);
+            }
+            Act::Together => {
+                self.together = !self.together;
+                cfg.set("note_widget_together", self.together);
+            }
+            Act::Lock => {
+                self.lock = true;
+                cfg.set("note_widget_lock", true);
+            }
+            Act::Forget => {
+                self.key.reset();
+                self.chords.reset();
+                self.heat.reset();
+                self.hand = None;
+                return;
+            }
+            Act::Close => {
+                self.closed = true;
+                return;
+            }
+            Act::Zone(Zone::KeyMenu | Zone::Board(..)) => return,
+        }
+        st.save_config();
+    }
+
+    /// HOLD's rows shown: one ("RS = quickRS") when both are on and agree for the whole part (LIVE only: ONE and
+    /// FOUR step each row on its own; D409).
+    fn hold_rows(&self) -> Vec<Row> {
+        let rows = self.strips.rows();
+        if rows.len() == 2 && self.hold.mode == hold::Mode::Live && self.hold.agree {
+            vec![Row::Both]
+        } else {
+            rows
+        }
+    }
+
+    /// What the layout is asked for.
+    fn want(&self) -> Want {
+        let s = self.strips;
+        let mut parts = vec![(Part::Scale, 1)];
+        if s.chord {
+            parts.push((Part::Chord, 1));
+        }
+        let rows = self.hold_rows().len();
+        if rows > 0 {
+            parts.push((Part::Hold, rows));
+        }
+        if s.heat {
+            parts.push((Part::Heat, 2));
+        }
+        Want {
+            parts,
+            folded: self.folded.clone(),
+            open: self.open,
+            hint: self.hint,
+        }
+    }
+
+    /// The whole widget's size (D400): the grip's times the app's text size.
+    fn k(&self) -> f32 {
+        self.zoom * self.text_k
+    }
+
+    /// The layout now, folded to the screen's room.
+    fn layout(&self) -> Layout {
+        let room = self.stage_room.or(self.room.map(|r| r.0 / self.k()));
+        Layout::new(self.view, &self.want(), room)
+    }
+
+    /// The window's size (the system's points): the layout at the widget's size, smaller only if it still doesn't
+    /// fit with every strip folded, and never so small its 9 pt text goes under 9 points (D404).
+    fn size(&mut self, lay: &Layout) -> [f32; 2] {
+        let k = self.k();
+        self.fit = match self.room {
+            Some((rh, rw)) if self.zoom_drag.is_none() => {
+                let need = (rh / (lay.h * k)).min(rw / (lay.w * k));
+                need.clamp((1.0 / k).min(1.0), 1.0)
+            }
+            Some(_) => self.fit,
+            None => 1.0,
+        };
+        let v = vec2(lay.w, lay.h) * k * self.fit;
+        [v.x, v.y]
+    }
+
+    fn win(&self, part: Part) -> &Window {
+        if self.together {
+            &self.win
+        } else {
+            &self.wins[part.index()]
+        }
+    }
+
+    fn win_mut(&mut self, part: Part) -> &mut Window {
+        if self.together {
+            &mut self.win
+        } else {
+            &mut self.wins[part.index()]
+        }
+    }
+
+    /// What each strip's neck follows (lowest and highest fret): the scale your hand, the chord its shape, HOLD the
+    /// hand shape shown, HEAT the newest note.
+    fn targets(&self) -> [Option<(i32, i32)>; 4] {
+        let shape = self.chords.shape.as_ref().and_then(|s| {
+            let f: Vec<i32> = s.iter().copied().filter(|&f| f > 0).collect();
+            Some((*f.iter().min()?, *f.iter().max()?))
+        });
+        [
+            self.hand.map(|h| (h, h + 3)),
+            shape,
+            self.hold.target(&self.hold_rows()),
+            self.heat.newest().map(|f| (f, f)),
+        ]
+    }
+
+    /// The fret windows follow (D401): together, what matters most of the necks shown (HOLD's shape, the chord's,
+    /// the newest note, your hand); else each its own.
+    fn follow(&mut self, lay: &Layout, now: Instant) {
+        let t = self.targets();
+        let shown = |p: Part| match lay.view {
+            View::Neck => p == Part::Scale,
+            View::All => lay.strip(p).is_some_and(|s| !s.folded),
+            View::Note => false,
+        } && self.spans[p.index()] == Span::Follow;
+        if self.together {
+            let target = [Part::Hold, Part::Chord, Part::Heat, Part::Scale]
+                .into_iter()
+                .filter(|&p| shown(p))
+                .find_map(|p| t[p.index()]);
+            self.win.follow(target, now);
+        } else {
+            for p in Part::ALL {
+                self.wins[p.index()].follow(t[p.index()], now);
+            }
+        }
+    }
+
+    /// A strip's neck on `board` (`n` strings): its span, its window.
+    fn neck(&self, part: Part, board: Rect) -> Neck {
+        Neck::new(
+            board,
+            self.strings.len(),
+            self.spans[part.index()],
+            self.win(part).from,
+        )
+    }
+
+    /// The controls on the widget now, laid out (D405): the views and FAST in the header, YOU / SONG in the KEY box,
+    /// `[12|24]` then each strip's own at its top right, the strips' captions (a click folds), the necks to drag.
+    fn ctls(&self, lay: &Layout) -> Vec<Ctl> {
+        let mut out = Vec::new();
+        let mut gid = 0u16;
+        if self.fast.is_some() {
+            out.push(Ctl {
+                zone: Zone::Fast,
+                rect: fast_rect(),
+                label: String::new(),
+                on: self.fast == Some(true),
+                live: true,
+                group: None,
+                tip: if self.fast == Some(true) {
+                    "Turbo: low-latency output (Settings › Timing): other apps go quiet while quickRS plays. Click for normal."
+                } else {
+                    "Turbo is off (Settings › Timing): other apps play too. Click for low-latency output."
+                }
+                .into(),
+            });
+        }
+        gid += 1;
+        for (i, v) in View::ALL.into_iter().enumerate() {
+            out.push(Ctl {
+                zone: Zone::View(v),
+                rect: view_rect(lay.w, i),
+                label: v.label().into(),
+                on: self.view == v,
+                live: true,
+                group: Some(gid),
+                tip: format!("{} (double-click the top to switch)", v.name()),
+            });
+        }
+        if self.song_key.is_some() {
+            let bx = box_rect(1);
+            let segs = ["YOU", "SONG"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, l)| {
+                    (
+                        Zone::Source(i as u8),
+                        l.into(),
+                        self.song_mode == (i == 1),
+                        SOURCE_TIPS[i].into(),
+                    )
+                })
+                .collect();
+            pill_row(&mut out, &mut gid, bx.max.x - 6.0, bx.min.y + 5.0, vec![segs]);
+        }
+        let marks = || -> Vec<(Zone, String, bool, String)> {
+            Marks::ALL
+                .into_iter()
+                .map(|m| (Zone::Marks(m), m.label().into(), self.marks == m, m.tip().into()))
+                .collect()
+        };
+        let board_zone = |out: &mut Vec<Ctl>, part: Part, row: usize, board: Rect| {
+            if self.spans[part.index()] == Span::Follow {
+                out.push(Ctl {
+                    zone: Zone::Board(part, row),
+                    rect: board,
+                    label: String::new(),
+                    on: false,
+                    live: true,
+                    group: None,
+                    tip: String::new(),
+                });
+            }
+        };
+        if lay.view == View::Neck {
+            let bx = box_rect(2);
+            let span = self.spans[Part::Scale.index()];
+            pill_row(
+                &mut out,
+                &mut gid,
+                bx.max.x - 12.0,
+                bx.min.y + 5.0,
+                vec![span_segs(Part::Scale, span), marks()],
+            );
+            board_zone(&mut out, Part::Scale, 0, neck_board());
+        }
+        let rows = self.hold_rows();
+        for s in &lay.strips {
+            out.push(Ctl {
+                zone: Zone::Fold(s.part),
+                rect: s.caption_rect(),
+                label: String::new(),
+                on: false,
+                live: true,
+                group: None,
+                tip: format!(
+                    "{} · click to {}",
+                    strip_tip(s.part),
+                    if s.folded { "open" } else { "fold" }
+                ),
+            });
+            if s.folded {
+                continue;
+            }
+            let span = self.spans[s.part.index()];
+            let (right, y) = (s.rect.max.x - 12.0, s.rect.min.y + 5.0);
+            let mut groups = vec![span_segs(s.part, span)];
+            match s.part {
+                Part::Scale => groups.push(marks()),
+                Part::Chord => {
+                    if let Some(on) = self.chords.song {
+                        groups.push(
+                            ["YOU", "SONG"]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, l)| {
+                                    (
+                                        Zone::StripSource(i as u8),
+                                        l.into(),
+                                        on == (i == 1),
+                                        SOURCE_TIPS[i].into(),
+                                    )
+                                })
+                                .collect(),
+                        );
+                    }
+                    groups.push(vec![(
+                        Zone::Shapes,
+                        "OTHER SHAPES".into(),
+                        self.chords.all,
+                        "Also every other place on the neck this chord is played, fainter".into(),
+                    )]);
+                    let how = match (self.chords.song, self.key_pick) {
+                        (Some(true), _) => "the song's key",
+                        (_, None) => "following your playing",
+                        (_, Some(_)) => "picked",
+                    };
+                    let name = self.chords.key.map_or("KEY".to_string(), chords::key_name);
+                    groups.push(vec![(
+                        Zone::KeyMenu,
+                        format!("{name}   "),
+                        false,
+                        format!("The key the chord is numbered in ({how}): click to pick one"),
+                    )]);
+                }
+                Part::Hold => groups.push(
+                    HoldMode::ALL
+                        .into_iter()
+                        .map(|m| {
+                            (
+                                Zone::HoldMode(m),
+                                m.label().into(),
+                                self.hold.mode == m,
+                                m.tip().into(),
+                            )
+                        })
+                        .collect(),
+                ),
+                Part::Heat => {}
+            }
+            pill_row(&mut out, &mut gid, right, y, groups);
+            if s.part == Part::Hold && self.hold.mode != HoldMode::Live && self.hold.has_song() {
+                for (r, &row) in rows.iter().enumerate() {
+                    gid += 1;
+                    for d in [-1, 1] {
+                        out.push(Ctl {
+                            zone: Zone::HoldStep(r, d),
+                            rect: hold::step_rect(s, r, d),
+                            label: if d < 0 { "\u{25c0}" } else { "\u{25b6}" }.into(),
+                            on: false,
+                            live: self.hold.can_step(row, d),
+                            group: Some(gid),
+                            tip: String::new(),
+                        });
+                        gid += 1;
+                    }
+                }
+            }
+            let follows = !(s.part == Part::Hold && self.hold.mode == HoldMode::Four);
+            for r in 0..s.rows {
+                if follows {
+                    board_zone(&mut out, s.part, r, s.board(r));
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(any(test, feature = "shots"))]
+    /// Screenshot mode: the widget as it looks with Eb3 a few cents sharp, in Eb major (the scale on a guitar in E
+    /// standard), drawn in the main window with its right edge at `rect`'s. The All view stages the Am7 it hears
+    /// from the notes of x02010, and a song open in G major with the KEY switch on SONG.
+    pub fn preview(&mut self, ui: &egui::Ui, rect: Rect, stage: Stage) {
+        self.bg_sync = true;
+        self.view = match stage {
+            Stage::Neck => View::Neck,
+            Stage::Note => View::Note,
+            _ => View::All,
+        };
+        let all = self.view == View::All;
+        self.strips = match stage {
+            Stage::Hold(_) => Strips {
+                chord: false,
+                heat: false,
+                ..Strips::ALL
+            },
+            Stage::Agree => Strips {
+                heat: false,
+                ..Strips::ALL
+            },
+            Stage::Whole => Strips {
+                chord: false,
+                hold_rs: false,
+                hold_ours: false,
+                heat: true,
+            },
+            _ => Strips::ALL,
+        };
+        self.folded = if matches!(stage, Stage::Hold(_)) {
+            vec![Part::Scale]
+        } else {
+            Vec::new()
+        };
+        self.hint = stage == Stage::First;
+        self.spans = [if stage == Stage::Whole {
+            Span::Whole
+        } else {
+            Span::Follow
+        }; 4];
+        self.text_k = if stage == Stage::Large {
+            1.25
+        } else {
+            text::text_size() as f32 / 100.0
+        };
+        self.zoom = 1.0;
+        self.fast = all.then_some(true); // (shown in the All view's shots only)
+        self.marks = if all { Marks::Roots } else { Marks::All };
+        if all {
             self.chords.set_all(true);
             self.chords
                 .stage(&[45, 52, 55, 60, 64], &["G", "D", "C", "Am7"], &self.strings);
             self.chords.key = Some((7, Mode::Major));
-            self.chords.key_auto = true;
             self.heat.stage(&self.strings);
+            let mode = match stage {
+                Stage::Hold(m) => m,
+                _ => HoldMode::Live,
+            };
+            self.hold.stage(mode, stage == Stage::Agree);
             self.song_key = Some((7, Mode::Major));
             self.song_mode = true;
             self.chords.song = Some(true);
+        } else {
+            // (no song: the shots share one widget, so an earlier All shot's song key mustn't carry over)
+            self.song_key = None;
+            self.song_mode = false;
+            self.chords.song = None;
         }
         self.status = "listening".into();
         self.note.set(Some(note_color(3)), "Eb", "Eb3  +3¢");
+        self.cents = Some(3.0);
+        self.tune = 0;
         self.deg.set(Some(degree_color("1")), "1", "Eb major");
         self.scale = Some((3, Mode::Major));
-        if more {
+        if all {
             // (the song's G major: Eb is its flat sixth, outside the key)
-            self.deg.set(Some(OUT_OF_KEY), "♭6", "G major · song");
+            self.deg.set(Some(pal().out_of_key), "♭6", "G major · song");
             self.scale = self.song_key;
         }
         self.playing = Some(51);
-        let w = width(self.show_scale, more);
-        let r = Rect::from_min_size(pos2(rect.max.x - w, rect.min.y), vec2(w, height(more)));
+        self.hand = Some(5);
+        let k = self.k();
+        // the room the shot gives it: from its top to the window's foot (a 1080p screen at 150 % for `Short`)
+        let top = if all {
+            ui.max_rect().min.y + 12.0
+        } else {
+            rect.min.y
+        };
+        self.stage_room = Some(match stage {
+            Stage::Short => 720.0 - 2.0 * EDGE,
+            _ => (ui.max_rect().max.y - top - 12.0) / k,
+        });
+        let lay = self.layout();
+        self.stage_room = None;
+        let now = Instant::now();
+        self.win = Window::default();
+        self.follow(&lay, now);
+        let size = vec2(lay.w, lay.h) * k;
+        let r = Rect::from_min_size(pos2(rect.max.x - size.x, top), size);
         let p = ui.painter();
         p.rect_filled(
             r.translate(vec2(0.0, 10.0)).expand(6.0),
-            18.0,
-            Color32::from_black_alpha(60),
+            18.0 * k,
+            // (a softer shadow on the light widget: 60 read as a grey frame in Daylight)
+            Color32::from_black_alpha(if std::ptr::eq(pal(), &LIGHT) { 22 } else { 60 }),
         );
-        self.draw(ui, r);
-    }
-
-    /// The part of the widget the window shows (its points): all of it, or popped up, the scale box and its margin.
-    fn view(&self) -> Rect {
-        if self.big {
-            let b = box_rect(2);
-            Rect::from_min_max(b.min - vec2(PAD, PAD), pos2(b.max.x + PAD, H))
-        } else {
-            Rect::from_min_size(
-                Pos2::ZERO,
-                vec2(width(self.show_scale, self.more), height(self.more)),
-            )
-        }
-    }
-
-    /// The resize grip: the bottom right corner of the view.
-    fn grip(&self) -> Rect {
-        let v = self.view();
-        Rect::from_min_max(v.max - vec2(20.0, 20.0), v.max)
-    }
-
-    /// The window's size (the system's points): the view at the widget's size, BIG times over when popped up.
-    fn size(&self) -> [f32; 2] {
-        let v = self.view().size() * self.zoom * if self.big { BIG } else { 1.0 };
-        [v.x, v.y]
+        let ctls = self.ctls(&lay);
+        self.draw(ui, r, &lay, &ctls);
     }
 
     /// The neck's strings: the open part's tuning (a bass part's four strings), else a guitar in E standard. On a
@@ -985,6 +1589,10 @@ impl NoteWidget {
             None if inst.is_bass() => inst.open_strings(),
             None => GUITAR_OPEN_MIDI.to_vec(),
         };
+        // (HOLD's and HEAT's chart notes go on the part's strings: over a 5-string's added low B, P53.1)
+        let off = arr.map_or(0, |a| strings.len().saturating_sub(a.open_string_midi().len()));
+        self.hold.off = off;
+        self.heat.off = off;
         if strings != self.strings {
             self.tuning = match arr {
                 Some(a) => a.tuning_name(),
@@ -1000,19 +1608,24 @@ impl NoteWidget {
         }
     }
 
-    /// The open part's own key (`keyguess::song_key`), found once a part.
-    fn set_song_key(&mut self, arr: Option<&Arrangement>) {
+    /// The song's key: the player's (`known`: from all the song's parts, `keyguess::parts_key`, as the notation and
+    /// the chord numbers have it, P53.1), else the open part's own (`keyguess::song_key`, found once a part).
+    fn set_song_key(&mut self, arr: Option<&Arrangement>, known: Option<Key>) {
         let of = arr.map(|a| (a.title.as_str(), a.name.as_str(), a.notes.len() + a.chords.len()));
         if self
             .song_of
             .as_ref()
             .map(|(t, n, c)| (t.as_str(), n.as_str(), *c))
-            == of
+            != of
         {
-            return;
+            self.song_of = of.map(|(t, n, c)| (t.to_owned(), n.to_owned(), c));
+            self.part_key = arr.and_then(keyguess::song_key);
         }
-        self.song_of = of.map(|(t, n, c)| (t.to_owned(), n.to_owned(), c));
-        self.song_key = arr.and_then(keyguess::song_key);
+        self.song_key = if arr.is_some() {
+            known.or(self.part_key)
+        } else {
+            None
+        };
     }
 
     /// The song's key is what the KEY box, the scale and the chord numbers show (SONG, with a song open).
@@ -1036,7 +1649,13 @@ impl NoteWidget {
             .last_listen
             .map_or(0.0, |l| now.duration_since(l).as_secs_f64().min(0.5));
         self.last_listen = Some(now);
-        self.heat.song(song, dt, self.strings.len());
+        let work = Work::of(self.view == View::All && self.strips.any(), self.strips);
+        if work.heat {
+            self.heat.song(song, dt, self.strings.len());
+        }
+        if work.hold {
+            self.hold.song(song);
+        }
         let mut level = 0.0;
         self.status = match &st.audio {
             None => "audio engine off".into(),
@@ -1048,7 +1667,7 @@ impl NoteWidget {
                 if level >= 0.002 {
                     self.loud_at = Some(now);
                 }
-                if self.more {
+                if work.chords {
                     let t = now.duration_since(self.start).as_secs_f64();
                     let cap = e.capture();
                     self.chords
@@ -1084,7 +1703,7 @@ impl NoteWidget {
             .filter(|_| since < 0.15)
             .map(|m| (m.round() as i64).rem_euclid(12) as u8);
         let t = now.duration_since(self.start).as_secs_f64();
-        let tones = if self.more {
+        let tones = if work.chords {
             self.chords.ringing_tones()
         } else {
             Vec::new()
@@ -1095,34 +1714,50 @@ impl NoteWidget {
             self.key.add(pc, t);
         }
         self.scale = self.shown_key();
+        let was = self.playing;
         self.playing = held.map(|m| m.round() as i32);
+        // where the hand seems to be: each new note placed as HEAT's YOU row places it
+        let sounding = held.filter(|_| since < 0.15).map(|m| m.round() as i32);
+        if let Some(m) = sounding
+            && was != Some(m)
+        {
+            let mut hand = self.hand.unwrap_or(1);
+            if heat::place(m, &self.strings, &mut hand).is_some() {
+                self.hand = Some(hand);
+            }
+        }
         self.chords.key = if self.song_on() {
             self.song_key
         } else {
             self.key_pick.or(self.key.key)
         };
-        self.chords.key_auto = self.key_pick.is_none();
         self.chords.song = self.song_key.map(|_| self.song_mode);
-        let sounding = held.filter(|_| since < 0.15).map(|m| m.round() as i32);
-        let chord = if self.more {
+        let chord = if work.chords {
             self.chords.ringing_shape()
         } else {
             None
         };
-        self.heat
-            .listen(t, sounding, self.playing, chord, level, &self.strings);
+        if work.heat {
+            self.heat
+                .listen(t, sounding, self.playing, chord, level, &self.strings);
+        }
         // what the boxes show
         match held {
-            None => self.note.set(None, "—", "play a note"),
+            None => {
+                self.note.set(None, "—", "play a note");
+                self.cents = None;
+            }
             Some(midi) => {
                 let m = midi.round() as i64;
-                let cents = ((midi - m as f64) * 100.0).round() as i64;
+                let cents = (midi - m as f64) * 100.0;
                 let name = NOTE_NAMES[m.rem_euclid(12) as usize];
                 self.note.set(
                     Some(note_color(m.rem_euclid(12) as usize)),
                     name,
-                    &format!("{name}{}  {cents:+}¢", m.div_euclid(12) - 1),
+                    &format!("{name}{}  {:+}¢", m.div_euclid(12) - 1, cents.round() as i64),
                 );
+                self.cents = Some(cents);
+                settle_tune(&mut self.tune, &mut self.tune_next, tune_of(cents), now);
             }
         }
         match self.shown_key() {
@@ -1136,7 +1771,7 @@ impl NoteWidget {
                 );
                 match held {
                     None => {
-                        let c = mix(BASE, degree_color("1"), 0.25);
+                        let c = mix(pal().base, degree_color("1"), 0.25);
                         self.deg.set(Some(c), NOTE_NAMES[tonic as usize % 12], &name);
                     }
                     Some(midi) => {
@@ -1147,7 +1782,7 @@ impl NoteWidget {
                             (&DEG_MINOR, IN_MINOR.contains(&rel))
                         };
                         let d = degs[rel];
-                        let c = if inside { degree_color(d) } else { OUT_OF_KEY };
+                        let c = if inside { degree_color(d) } else { pal().out_of_key };
                         let small = if inside {
                             name
                         } else {
@@ -1160,10 +1795,24 @@ impl NoteWidget {
         }
     }
 
-    /// The panel, its two sunken boxes with their captions, and each disc raised (live) or sunk in (empty); then
-    /// the discs' colours and the text (notewidget.py `background` and `compose`). The widget keeps the Python
-    /// widget's own colours (the app's first material, graphite) whatever the app's theme.
-    fn draw(&mut self, ui: &egui::Ui, area: Rect) {
+    /// The panel, its sunken boxes and strips, each disc raised (live) or sunk in (empty); then the discs' colours,
+    /// the necks, the controls and the text (notewidget.py `background` and `compose`), all at one size.
+    fn draw(&mut self, ui: &egui::Ui, area: Rect, lay: &Layout, ctls: &[Ctl]) {
+        // (its lettering is drawn to its boxes, at the widget's own size: the text size is in it, D400)
+        qrs_ui::text::fixed(|| self.draw_widget(ui, area, lay, ctls))
+    }
+
+    /// A background drawn, kept (the oldest dropped past `BG_KEEP`); its index.
+    fn keep_bg(&mut self, ctx: &egui::Context, key: BgKey, img: egui::ColorImage) -> usize {
+        let tex = ctx.load_texture("note-widget-bg", img, egui::TextureOptions::LINEAR);
+        if self.bg.len() >= BG_KEEP {
+            drop(self.bg.remove(0)); // (the oldest goes, its texture freed)
+        }
+        self.bg.push((key, tex));
+        self.bg.len() - 1
+    }
+
+    fn draw_widget(&mut self, ui: &egui::Ui, area: Rect, lay: &Layout, ctls: &[Ctl]) {
         let p = ui.painter().clone();
         let ctx = ui.ctx().clone();
         let now = Instant::now();
@@ -1171,36 +1820,60 @@ impl NoteWidget {
         self.last_step = now;
         self.note.step(dt);
         self.deg.step(dt);
-        // `u` points a widget pixel: the window is W x H of the system's points, but egui's zoom (the main
-        // window's scale) applies to every window, so its content area is W x H / zoom points
-        let w = width(self.show_scale, self.more);
-        let h = height(self.more);
-        let view = self.view();
-        let u = area.width() / view.width();
+        let (w, h) = (lay.w, lay.h);
+        // `u` points a widget point: the window is the layout times the widget's size, in the system's points; egui's
+        // zoom (the main window's scale) applies to every window, so its content area is that / zoom points
+        let u = area.width() / w;
         let live = (self.note.target.is_some(), self.deg.target.is_some());
-        let k = u * ctx.pixels_per_point(); // screen pixels a widget pixel
-        // (k rounded: it's the same scale when the main window's zoom changes, give or take a float's last digits,
-        // and redrawing this background took 45 ms a step of a resize: D70)
-        let key = (live, (self.show_scale, self.more), (k * 256.0).round() as u32);
+        let k = u * ctx.pixels_per_point(); // screen pixels a widget point
+        let four = self.hold.mode == HoldMode::Four;
+        // (k rounded: redrawing this background took 45 ms a step of a resize: D70)
+        let key = (
+            live,
+            lay.sig() * 2 + four as u64,
+            (k * 256.0).round() as u32,
+            pal_id(),
+        );
         let have = self.bg.iter().position(|(kk, _)| *kk == key).or_else(|| {
             // dragging the grip: any size of this layout, stretched (P27.3)
             self.zoom_drag
                 .and(self.bg.iter().rposition(|(kk, _)| kk.0 == key.0 && kk.1 == key.1))
         });
-        let i = match have {
-            Some(i) => i,
-            None => {
-                let img = background(live, self.show_scale, self.more, k);
-                let tex = ctx.load_texture("note-widget-bg", img, egui::TextureOptions::LINEAR);
-                if self.bg.len() >= BG_KEEP {
-                    drop(self.bg.remove(0)); // (the oldest goes, its texture freed)
+        // A new background is drawn on another thread (a song opening, a note starting: 50-300 ms of blurs that
+        // froze the app's frame, D634) and the last one drawn stands in until it's ready; the first is drawn here.
+        let ready = match &self.bg_next {
+            Some((kk, rx)) if *kk == key => rx.try_recv().ok(),
+            _ => None,
+        };
+        let i = match (have, ready) {
+            (Some(i), _) => Some(i),
+            (None, Some(img)) => {
+                self.bg_next = None;
+                Some(self.keep_bg(&ctx, key, img))
+            }
+            (None, None) if self.bg.is_empty() || self.bg_sync => {
+                let img = background(live, lay, four, k);
+                Some(self.keep_bg(&ctx, key, img))
+            }
+            (None, None) => {
+                if self.bg_next.as_ref().is_none_or(|(kk, _)| *kk != key) {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let lay = lay.clone();
+                    let wake = ctx.clone();
+                    let spawned = std::thread::Builder::new()
+                        .name("qrs-widget-bg".into())
+                        .spawn(move || {
+                            let _ = tx.send(background(live, &lay, four, k));
+                            wake.request_repaint_of(ViewportId::from_hash_of("quickrs-note-widget"));
+                        });
+                    self.bg_next = spawned.is_ok().then_some((key, rx));
                 }
-                self.bg.push((key, tex));
-                self.bg.len() - 1
+                ctx.request_repaint_after(EVERY);
+                Some(self.bg.len() - 1)
             }
         };
-        // (popped up, the window is the scale box's part of the widget: everything else falls outside it)
-        let o = area.min - view.min.to_vec2() * u;
+        let i = i.unwrap_or(0);
+        let o = area.min;
         if let Some((_, tex)) = self.bg.get(i) {
             p.image(
                 tex.id(),
@@ -1211,76 +1884,48 @@ impl NoteWidget {
         }
         let at = |x: f32, y: f32| pos2(o.x + x * u, o.y + y * u);
         let st = |size: f32, weight: u16, color: Color32| Style::new(size * u, weight, color);
-        if !self.big {
-            pil_text(
-                &p,
-                "quickRS",
-                at(PAD + 2.0, PAD + 2.0),
-                Align2::LEFT_TOP,
-                st(14.0, 800, FG),
-            );
-            chords::draw_arrow(&p, u, at, w, self.more, self.hot.0);
-            // the grip's three lines in the bottom right corner
-            let gr = self.grip();
-            let col = if self.grip_hot { FG } else { DIM };
-            for k in [4.0, 8.0, 12.0] {
-                p.line_segment(
-                    [
-                        at(gr.max.x - 5.0 - k, gr.max.y - 5.0),
-                        at(gr.max.x - 5.0, gr.max.y - 5.0 - k),
-                    ],
-                    Stroke::new(1.3 * u, col),
-                );
-            }
-            if let Some(on) = self.fast {
-                let r = fast_rect();
-                let pr = Rect::from_min_max(at(r.min.x, r.min.y), at(r.max.x, r.max.y));
-                let (fill, text, edge) = match (on, self.fast_hot) {
-                    (true, hot) => (
-                        if hot { mix(FAST, FG, 0.25) } else { FAST },
-                        Color32::from_rgb(6, 34, 20),
-                        FAST,
-                    ),
-                    (false, true) => (HILITE, FG, DIM),
-                    (false, false) => (BASE, DIM, FRET),
-                };
-                p.rect_filled(pr, 8.5 * u, fill);
-                p.rect_stroke(pr, 8.5 * u, Stroke::new(u, edge), egui::StrokeKind::Inside);
-                let label = if on { "FAST" } else { "NORMAL" };
-                pil_text(&p, label, pr.center(), Align2::CENTER_CENTER, st(9.0, 800, text));
-            }
+        pil_text(
+            &p,
+            "quickRS",
+            at(PAD + 2.0, PAD + 2.0),
+            Align2::LEFT_TOP,
+            st(14.0, 800, pal().fg),
+        );
+        // the status (listening, no input) left of the views' pill, where there's room
+        if lay.w > W {
             pil_text(
                 &p,
                 &self.status,
-                at(w - PAD - 26.0, PAD + 4.0),
+                at(view_rect(w, 0).min.x - 10.0, PAD + 3.0),
                 Align2::RIGHT_TOP,
-                st(11.0, 500, DIM),
+                st(11.0, 500, pal().dim),
             );
         }
-        // a box's caption: small caps, letter-spaced by 1.2 px
-        let caption = |s: &str, bx: Rect| {
-            let mut x = bx.min.x + 12.0;
-            for ch in s.chars() {
-                let cs = st(9.0, 800, DIM);
-                pil_text(&p, &ch.to_string(), at(x, bx.min.y + 10.0), Align2::LEFT_TOP, cs);
-                let adv = CAPTION_ADV.iter().find(|(c, _)| *c == ch).map(|a| a.1);
-                x += adv.unwrap_or_else(|| text::width(&ctx, &ch.to_string(), cs) / u) + 1.2;
-            }
-        };
+        // the grip's three lines in the bottom right corner
+        let gr = grip(lay);
+        let col = if self.grip_hot { pal().fg } else { pal().dim };
+        for kk in [4.0, 8.0, 12.0] {
+            p.line_segment(
+                [
+                    at(gr.max.x - 5.0 - kk, gr.max.y - 5.0),
+                    at(gr.max.x - 5.0, gr.max.y - 5.0 - kk),
+                ],
+                Stroke::new(1.3 * u, col),
+            );
+        }
         let boxes = [("NOTE", &self.note), ("KEY", &self.deg)];
-        let n = if self.big { 0 } else { boxes.len() };
-        for (i, &(name, b)) in boxes[..n].iter().enumerate() {
+        for (i, &(name, b)) in boxes.iter().enumerate() {
             let bx = box_rect(i);
-            caption(name, bx);
+            caption(&p, &ctx, u, &at, name, bx.min);
             let (c, _) = disc_box(bx);
             let main = match b.fill {
                 Some(fill) if b.target.is_some() => {
-                    p.circle_filled(at(c.x, c.y), DISC / 2.0 * u, fill);
+                    p.circle_filled(at(c.x, c.y), layout::DISC / 2.0 * u, fill);
                     ink(fill)
                 }
-                _ => DIM,
+                _ => pal().dim,
             };
-            let size = if b.big.chars().count() <= 2 { 30.0 } else { 22.0 };
+            let size = if b.big.chars().count() <= 2 { 34.0 } else { 22.0 };
             pil_text(
                 &p,
                 &b.big,
@@ -1288,111 +1933,275 @@ impl NoteWidget {
                 Align2::CENTER_CENTER,
                 st(size, 800, main),
             );
+            // (in the Note view the status shows here when it isn't plain listening)
+            let small = if i == 0 && lay.w <= W && b.target.is_none() && self.status != "listening" {
+                self.status.clone()
+            } else {
+                b.small.clone()
+            };
             pil_text(
                 &p,
-                &b.small,
-                at((bx.min.x + bx.max.x) / 2.0, bx.max.y - 18.0),
-                Align2::CENTER_CENTER,
-                st(11.0, 500, SUB),
+                &small,
+                at(bx.center().x, bx.min.y + 122.0),
+                Align2::CENTER_TOP,
+                st(11.0, 500, pal().sub),
             );
         }
-        // with a song open: whose key the KEY box shows, YOU (the guess) or SONG
-        if !self.big && self.song_key.is_some() {
-            let rects = [source_rect(0), source_rect(1)];
-            let on = self.song_mode as usize;
-            draw_switch(&p, u, &at, &rects, &["YOU", "SONG"], on, self.source_hot, 8.0);
+        self.draw_cents(&p, u, &at);
+        match lay.view {
+            View::Neck => {
+                let bx = box_rect(2);
+                caption(&p, &ctx, u, &at, "SCALE", bx.min);
+                // the tuning after the caption, to the pills
+                let pills_x = ctls
+                    .iter()
+                    .filter(|c| matches!(c.zone, Zone::Span(Part::Scale, _)))
+                    .map(|c| c.rect.min.x)
+                    .fold(bx.max.x, f32::min);
+                let x = bx.min.x + 62.0;
+                text::draw(
+                    &p,
+                    &self.tuning,
+                    at(x, bx.min.y + 9.0),
+                    Align2::LEFT_TOP,
+                    st(11.0, 500, pal().sub),
+                    Some((pills_x - 8.0 - x) * u),
+                );
+                let neck = self.neck(Part::Scale, neck_board());
+                self.draw_scale(&p, u, &at, &neck);
+            }
+            View::All => {
+                let bx = box_rect(2);
+                if self.strips.chord {
+                    caption(&p, &ctx, u, &at, "CHORD", bx.min);
+                    self.chords.draw_hero(&p, u, &at, bx);
+                } else {
+                    caption(&p, &ctx, u, &at, "SCALE", bx.min);
+                    self.draw_key_hero(&p, u, &at, bx);
+                }
+            }
+            View::Note => {}
         }
-        if self.show_scale {
-            caption("SCALE", box_rect(2));
-            // ALL / ROOT / OFF
-            let rects: Vec<Rect> = (0..3).map(marks_rect).collect();
-            let labels = Marks::ALL.map(Marks::label);
-            let on = Marks::ALL.iter().position(|&m| m == self.marks).unwrap_or(0);
-            draw_switch(&p, u, &at, &rects, &labels, on, self.marks_hot, 8.0);
-            self.draw_scale(&p, u, at);
+        let rows = self.hold_rows();
+        for s in &lay.strips {
+            caption(&p, &ctx, u, &at, s.part.caption(), s.rect.min);
+            // the fold arrow after the caption: right when folded, down when open
+            let cr = s.caption_rect();
+            let c = pos2(cr.max.x - 8.0, s.rect.min.y + 14.5);
+            let hot = self.hot == Some(Zone::Fold(s.part));
+            let col = if hot { pal().fg } else { pal().dim };
+            let pts = if s.folded {
+                vec![
+                    at(c.x - 2.5, c.y - 4.5),
+                    at(c.x + 3.0, c.y),
+                    at(c.x - 2.5, c.y + 4.5),
+                ]
+            } else {
+                vec![
+                    at(c.x - 4.5, c.y - 2.5),
+                    at(c.x + 4.5, c.y - 2.5),
+                    at(c.x, c.y + 3.0),
+                ]
+            };
+            p.add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
+            if s.folded {
+                text::draw(
+                    &p,
+                    &self.summary(s.part, &rows),
+                    at(cr.max.x + 8.0, s.rect.min.y + 8.0),
+                    Align2::LEFT_TOP,
+                    st(11.0, 700, pal().sub),
+                    Some((s.rect.max.x - 14.0 - cr.max.x - 8.0) * u),
+                );
+                continue;
+            }
+            self.draw_strip(&p, u, &at, s, &rows);
         }
-        if self.more && !self.big {
-            caption("CHORD", chords::strip_rect(w));
-            self.chords.draw(&p, u, at, w, &self.strings, self.hot.1);
-            caption("HEAT", heat::strip_rect(w));
-            self.heat.draw(&p, u, at, w, &self.strings);
+        draw_ctls(&p, u, &at, ctls, self.hot);
+        if let Some(hr) = lay.hint {
+            let lines: &[&str] = if lay.view == View::Note {
+                &[
+                    "Double-click the top to switch views",
+                    "Right-click for size, opacity and more",
+                ]
+            } else {
+                &[
+                    "Double-click the top to switch views  \u{b7}  drag a neck to move along it  \u{b7}  right-click for size",
+                ]
+            };
+            for (i, l) in lines.iter().enumerate() {
+                pil_text(
+                    &p,
+                    l,
+                    at(hr.min.x, hr.min.y + i as f32 * 13.0),
+                    Align2::LEFT_TOP,
+                    st(TEXT_MIN, 600, pal().sub),
+                );
+            }
         }
     }
 
-    /// The scale box over its sunken board (`background`): the key's name and the tuning, then the neck as the
-    /// player's neck tile lays it out (nut to fret 24, low string at the bottom), each note of the scale a dot in
-    /// its degree's colour with the degree on it, and the note being played ringed wherever it lies on the neck
-    /// (on a grey dot outside the scale; in its note's colour before there's a key). `at` maps widget points to
-    /// the screen, `u` points a widget point.
-    fn draw_scale(&self, p: &egui::Painter, u: f32, at: impl Fn(f32, f32) -> Pos2) {
-        let bx = box_rect(2);
-        let board = neck_board();
-        let label = match self.scale {
-            Some((t, m)) => format!(
-                "{} {}  \u{b7}  {}",
-                NOTE_NAMES[t as usize % 12],
-                if m == Mode::Major { "major" } else { "minor" },
-                self.tuning
-            ),
-            None => format!("listening for a key  \u{b7}  {}", self.tuning),
+    /// The NOTE box's cents bar (D406): a track 50 cents each way, the note's mark on it (green within 5 cents,
+    /// orange off), "flat" and "sharp" at its ends, the one it leans to lit; the verdict holds 300 ms.
+    fn draw_cents(&self, p: &egui::Painter, u: f32, at: &impl Fn(f32, f32) -> Pos2) {
+        let Some(cents) = self.cents.filter(|_| self.note.target.is_some()) else {
+            return;
         };
-        let sub = if self.scale.is_some() { SUB } else { DIM };
-        pil_text(
-            p,
-            &label,
-            at(bx.max.x - 14.0, bx.min.y + 8.0),
-            Align2::RIGHT_TOP,
-            Style::new(11.0 * u, 500, sub),
+        let bx = box_rect(0);
+        let bar = cents_bar(bx);
+        let r = |r: Rect| Rect::from_min_max(at(r.min.x, r.min.y), at(r.max.x, r.max.y));
+        p.rect_filled(r(bar), bar.height() / 2.0 * u, pal().shade);
+        let half = bar.width() / 2.0;
+        let cx = bar.center().x;
+        let zone = Rect::from_center_size(
+            bar.center(),
+            vec2(half * IN_TUNE as f32 / 50.0 * 2.0, bar.height()),
         );
-        let n = self.strings.len().max(1);
-        let nut_w = NUT_W;
-        let x0 = board.min.x + nut_w;
-        let fw = (board.width() - nut_w - 2.0) / 24.0;
-        let m_ = 8.0;
-        let gap = (board.height() - 2.0 * m_) / (n - 1).max(1) as f32;
-        let sy = |s: usize| board.min.y + m_ + (n - 1 - s) as f32 * gap;
-        let fx = |f: i32| {
-            if f == 0 {
-                board.min.x + nut_w / 2.0
-            } else {
-                x0 + (f as f32 - 0.5) * fw
-            }
-        };
-        let mid = (board.min.y + board.max.y) / 2.0;
-        for f in FRET_NUMBERS {
-            let dots: &[f32] = if f % 12 == 0 { &[-1.0, 1.0] } else { &[0.0] };
-            for d in dots {
-                p.circle_filled(at(fx(f), mid + d * gap), 2.2 * u, INLAY);
-            }
-        }
-        for f in 1..=24 {
-            let x = x0 + f as f32 * fw;
-            p.line_segment(
-                [at(x, board.min.y + 3.0), at(x, board.max.y - 3.0)],
-                Stroke::new(u, FRET),
-            );
-        }
-        p.rect_filled(
-            Rect::from_min_max(at(x0 - 3.0, board.min.y + 3.0), at(x0, board.max.y - 3.0)),
-            u,
-            NUT,
+        p.rect_filled(r(zone), bar.height() / 2.0 * u, FAST.gamma_multiply(0.35));
+        p.line_segment(
+            [at(cx, bar.min.y - 2.0), at(cx, bar.max.y + 2.0)],
+            Stroke::new(u, pal().dim),
         );
-        for s in 0..n {
-            let thick = [1.6, 1.4, 1.2, 1.0, 0.9, 0.8][s.min(5)];
-            p.line_segment(
-                [at(x0, sy(s)), at(board.max.x - 3.0, sy(s))],
-                Stroke::new(thick * u, STRING),
-            );
-        }
-        for f in FRET_NUMBERS {
+        let x = cx + (cents as f32 / 50.0).clamp(-1.0, 1.0) * half;
+        let col = if self.tune == 0 { FAST } else { degree_color("5") };
+        p.circle_filled(at(x, bar.center().y), 4.5 * u, col);
+        let word = |s: &str, x: f32, anchor: Align2, lit: bool| {
             pil_text(
                 p,
-                &f.to_string(),
-                at(fx(f), board.max.y + 3.0),
-                Align2::CENTER_TOP,
-                Style::new(9.0 * u, 700, DIM),
+                s,
+                at(x, bar.max.y + 3.0),
+                anchor,
+                Style::new(TEXT_MIN * u, 700, if lit { pal().fg } else { pal().dim }),
             );
+        };
+        word("flat", bar.min.x - 2.0, Align2::LEFT_TOP, self.tune < 0);
+        word("sharp", bar.max.x + 2.0, Align2::RIGHT_TOP, self.tune > 0);
+    }
+
+    /// The third box without a chord strip: the key, big, and the tuning.
+    fn draw_key_hero(&self, p: &egui::Painter, u: f32, at: &impl Fn(f32, f32) -> Pos2, bx: Rect) {
+        let (name, col) = match self.scale {
+            Some((t, m)) => (
+                format!(
+                    "{} {}",
+                    NOTE_NAMES[t as usize % 12],
+                    if m == Mode::Major { "major" } else { "minor" }
+                ),
+                pal().fg,
+            ),
+            None => ("\u{2014}".into(), pal().dim),
+        };
+        pil_text(
+            p,
+            &name,
+            at(bx.min.x + 14.0, bx.min.y + 34.0),
+            Align2::LEFT_TOP,
+            Style::new(34.0 * u, 800, col),
+        );
+        pil_text(
+            p,
+            &self.tuning,
+            at(bx.min.x + 14.0, bx.min.y + 86.0),
+            Align2::LEFT_TOP,
+            Style::new(11.0 * u, 500, pal().sub),
+        );
+    }
+
+    /// A folded strip's line (D404): what it would show, in a few words.
+    fn summary(&self, part: Part, rows: &[Row]) -> String {
+        match part {
+            Part::Scale => match self.scale {
+                Some((t, m)) => format!(
+                    "{} {}  \u{b7}  {}",
+                    NOTE_NAMES[t as usize % 12],
+                    if m == Mode::Major { "major" } else { "minor" },
+                    self.tuning
+                ),
+                None => format!("listening for a key  \u{b7}  {}", self.tuning),
+            },
+            Part::Chord => self.chords.summary(),
+            Part::Hold => self.hold.summary(rows),
+            Part::Heat => self.heat.summary(),
         }
+    }
+
+    /// An open strip: its words left of its necks, its necks.
+    fn draw_strip(
+        &self,
+        p: &egui::Painter,
+        u: f32,
+        at: &impl Fn(f32, f32) -> Pos2,
+        s: &StripBox,
+        rows: &[Row],
+    ) {
+        let neck = |board: Rect| self.neck(s.part, board);
+        match s.part {
+            Part::Scale => {
+                let b = s.board(0);
+                let (name, col) = match self.scale {
+                    Some((t, m)) => (
+                        format!(
+                            "{} {}",
+                            NOTE_NAMES[t as usize % 12],
+                            if m == Mode::Major { "major" } else { "minor" }
+                        ),
+                        pal().fg,
+                    ),
+                    None => ("listening".into(), pal().dim),
+                };
+                pil_text(
+                    p,
+                    &name,
+                    at(s.x(), b.min.y),
+                    Align2::LEFT_TOP,
+                    Style::new(15.0 * u, 800, col),
+                );
+                text::draw(
+                    p,
+                    &self.tuning,
+                    at(s.x(), b.min.y + 22.0),
+                    Align2::LEFT_TOP,
+                    Style::new(11.0 * u, 500, pal().sub),
+                    Some((layout::LABEL_W - 20.0) * u),
+                );
+                self.draw_scale(p, u, at, &neck(b));
+            }
+            Part::Chord => self
+                .chords
+                .draw_strip(p, u, at, s, &neck(s.board(0)), &self.strings),
+            Part::Hold => self.hold.draw(p, u, at, s, rows, &self.strings, &neck),
+            Part::Heat => self.heat.draw(p, u, at, s, &self.strings, &neck),
+        }
+    }
+
+    /// The scale on a neck: each note of the key a dot in its degree's colour with the degree on it (D402: when the
+    /// dot is big enough), and the note being played ringed wherever it lies (on a grey dot outside the scale; in
+    /// its note's colour before there's a key, or with the marks OFF).
+    fn draw_scale(&self, p: &egui::Painter, u: f32, at: &impl Fn(f32, f32) -> Pos2, neck: &Neck) {
+        let off = self.marks == Marks::Off;
+        let fill_at = |midi: i32| {
+            let deg = self.scale.and_then(|key| scale_degree(key, midi));
+            let playing = self.playing == Some(midi);
+            // OFF: only the note played, in its note's own colour with its name (owner request, 2026-11-02)
+            let deg = if off { None } else { deg };
+            let fill = match (deg, self.marks) {
+                (Some("1"), _) | (Some(_), Marks::All) => degree_color(deg.unwrap_or("1")),
+                (Some(_), _) => pal().grey_note,
+                (None, Marks::Off) if playing => note_color(midi.rem_euclid(12) as usize),
+                (None, _) if playing && self.scale.is_some() => pal().out_of_key,
+                (None, _) if playing => note_color(midi.rem_euclid(12) as usize),
+                (None, _) => return None,
+            };
+            Some((fill, deg))
+        };
+        let r = neck.dot_r();
+        let covered = |f: i32, y: f32| {
+            self.strings
+                .iter()
+                .enumerate()
+                .any(|(s, &open)| (neck.sy(s) - y).abs() < r + 2.2 && fill_at(open + f).is_some())
+        };
+        neck.draw(p, u, at, true, &covered);
         let spots = || {
             self.strings
                 .iter()
@@ -1400,43 +2209,155 @@ impl NoteWidget {
                 .flat_map(|(s, &open)| (0..=24).map(move |f| (s, f, open + f)))
         };
         for (s, f, midi) in spots() {
-            let deg = self.scale.and_then(|key| scale_degree(key, midi));
-            let playing = self.playing == Some(midi);
-            // OFF: only the note played, in its note's own colour (as the NOTE disc) with its name: nothing of the
-            // key (owner request, 2026-11-02)
-            let off = self.marks == Marks::Off;
-            let deg = if off { None } else { deg };
-            let fill = match (deg, self.marks) {
-                (Some("1"), _) | (Some(_), Marks::All) => degree_color(deg.unwrap_or("1")),
-                (Some(_), _) => GREY_NOTE,
-                (None, Marks::Off) if playing => note_color(midi.rem_euclid(12) as usize),
-                (None, _) if playing && self.scale.is_some() => OUT_OF_KEY,
-                (None, _) if playing => note_color(midi.rem_euclid(12) as usize),
-                (None, _) => continue,
+            let Some((fill, deg)) = fill_at(midi) else {
+                continue;
             };
-            let c = at(fx(f), sy(s));
-            p.circle_filled(c, SPOT * u, fill);
             let label = if off {
                 Some(NOTE_NAMES[midi.rem_euclid(12) as usize])
             } else {
                 deg
             };
-            if let Some(d) = label {
-                // (a two-letter name a little smaller, to fit the dot)
-                let size = if d.chars().count() > 1 { 6.5 } else { 8.0 };
-                pil_text(
-                    p,
-                    d,
-                    c,
-                    Align2::CENTER_CENTER,
-                    Style::new(size * u, 800, ink(fill)),
-                );
-            }
+            neck.dot(p, u, at, s, f, fill, label.map(|l| (l, ink(fill))), 1.0);
         }
         // (the rings last, over any neighbour's dot)
         for (s, f, _) in spots().filter(|&(_, _, midi)| self.playing == Some(midi)) {
-            p.circle_stroke(at(fx(f), sy(s)), (SPOT + 2.0) * u, Stroke::new(1.6 * u, FG));
+            neck.ring(p, u, at, s, f, 2.0, 1.6, pal().fg);
         }
+    }
+}
+
+/// What each strip is, for its caption's tooltip.
+fn strip_tip(part: Part) -> &'static str {
+    match part {
+        Part::Scale => "The key's notes on the neck",
+        Part::Chord => "The chord you strum, named from the sound, on a neck",
+        Part::Hold => "How to hold the song's riff: RS's hand shapes and quickRS's, a finger on each note",
+        Part::Heat => "Where the tab's notes and yours land, fading over a few seconds",
+    }
+}
+
+/// The resize grip: the bottom right corner.
+fn grip(lay: &Layout) -> Rect {
+    Rect::from_min_max(pos2(lay.w - 20.0, lay.h - 20.0), pos2(lay.w, lay.h))
+}
+
+/// A box's or strip's caption at `min` (its top left): small caps, letter-spaced by 1.2 points.
+fn caption(
+    p: &egui::Painter,
+    ctx: &egui::Context,
+    u: f32,
+    at: &impl Fn(f32, f32) -> Pos2,
+    s: &str,
+    min: Pos2,
+) {
+    let mut x = min.x + 12.0;
+    for ch in s.chars() {
+        let cs = Style::new(TEXT_MIN * u, 800, pal().dim);
+        pil_text(p, &ch.to_string(), at(x, min.y + 10.0), Align2::LEFT_TOP, cs);
+        let adv = CAPTION_ADV.iter().find(|(c, _)| *c == ch).map(|a| a.1);
+        x += adv.unwrap_or_else(|| text::width(ctx, &ch.to_string(), cs) / u) + 1.2;
+    }
+}
+
+/// Every control (D405): one pill style, 20 points tall, 9 pt capitals; a pill's segments on one rounded strip, the
+/// picked one lit in the root's gold, the one under the pointer highlighted. FAST keeps its green.
+fn draw_ctls(p: &egui::Painter, u: f32, at: &impl Fn(f32, f32) -> Pos2, ctls: &[Ctl], hot: Option<Zone>) {
+    let sr = |r: Rect| Rect::from_min_max(at(r.min.x, r.min.y), at(r.max.x, r.max.y));
+    let mut i = 0;
+    while i < ctls.len() {
+        let c = &ctls[i];
+        let Some(g) = c.group else {
+            if c.zone == Zone::Fast {
+                let pr = sr(c.rect);
+                let hot = hot == Some(Zone::Fast);
+                let (fill, text, edge) = match (c.on, hot) {
+                    (true, hot) => (
+                        if hot { mix(FAST, pal().fg, 0.25) } else { FAST },
+                        Color32::from_rgb(6, 34, 20),
+                        FAST,
+                    ),
+                    (false, true) => (pal().hilite, pal().fg, pal().dim),
+                    (false, false) => (pal().base, pal().dim, pal().fret),
+                };
+                p.rect_filled(pr, PILL_H / 2.0 * u, fill);
+                p.rect_stroke(
+                    pr,
+                    PILL_H / 2.0 * u,
+                    Stroke::new(u, edge),
+                    egui::StrokeKind::Inside,
+                );
+                let label = if c.on { "TURBO" } else { "NORMAL" };
+                pil_text(
+                    p,
+                    label,
+                    pr.center(),
+                    Align2::CENTER_CENTER,
+                    Style::new(TEXT_MIN * u, 800, text),
+                );
+            }
+            i += 1;
+            continue;
+        };
+        let n = ctls[i..].iter().take_while(|x| x.group == Some(g)).count();
+        let segs = &ctls[i..i + n];
+        let whole = segs.iter().fold(segs[0].rect, |r, s| r.union(s.rect));
+        p.rect_filled(sr(whole), PILL_H / 2.0 * u, pal().shade);
+        for s in segs {
+            let r = sr(s.rect.shrink(1.5));
+            let col = if !s.live {
+                pal().fret
+            } else if s.on {
+                p.rect_filled(r, r.height() / 2.0, degree_color("1"));
+                ink(degree_color("1"))
+            } else if hot == Some(s.zone) {
+                p.rect_filled(r, r.height() / 2.0, pal().hilite);
+                pal().fg
+            } else {
+                pal().dim
+            };
+            let c = s.rect.center();
+            match s.label.as_str() {
+                l @ ("\u{25c0}" | "\u{25b6}") => {
+                    let d = if l == "\u{25c0}" { -1.0 } else { 1.0 };
+                    p.add(egui::Shape::convex_polygon(
+                        vec![
+                            at(c.x + d * 4.0, c.y),
+                            at(c.x - d * 3.0, c.y - 4.5),
+                            at(c.x - d * 3.0, c.y + 4.5),
+                        ],
+                        col,
+                        Stroke::NONE,
+                    ));
+                }
+                l if s.zone == Zone::KeyMenu => {
+                    pil_text(
+                        p,
+                        l.trim_end(),
+                        at(s.rect.min.x + 10.0, c.y),
+                        Align2::LEFT_CENTER,
+                        Style::new(TEXT_MIN * u, 800, col),
+                    );
+                    let a = pos2(s.rect.max.x - 11.0, c.y);
+                    p.add(egui::Shape::convex_polygon(
+                        vec![
+                            at(a.x - 4.0, a.y - 2.0),
+                            at(a.x + 4.0, a.y - 2.0),
+                            at(a.x, a.y + 3.0),
+                        ],
+                        col,
+                        Stroke::NONE,
+                    ));
+                }
+                l => pil_text(
+                    p,
+                    l,
+                    r.center(),
+                    Align2::CENTER_CENTER,
+                    Style::new(TEXT_MIN * u, 800, col),
+                ),
+            }
+        }
+        i += n;
     }
 }
 
@@ -1456,11 +2377,30 @@ fn default_pos() -> Option<Pos2> {
     None
 }
 
-/// Where a window `w` points wide at `at` goes so it stays on its screen: moved left (12 points in from the
-/// edge) if it would run past the right of the screen's work area, never past its left; else where it is.
-/// `at` and `w` are the system's points, `ppp` the screen's pixels a system point.
+/// How far in from the screen's edge a window moved onto it goes.
+const EDGE: f32 = 12.0;
+
+/// Where a window `size` big at `at` goes so it stays on its screen's work area `work`: moved left (`EDGE` in from
+/// the edge) if it would run past its right, never past its left; moved up if it would run past its bottom (the
+/// taskbar), never past its top (P53.1); else where it is. All in the system's points.
+fn fit_on(at: Pos2, size: Vec2, work: Rect) -> Pos2 {
+    let x = if at.x + size.x > work.max.x {
+        (work.max.x - size.x - EDGE).max(work.min.x)
+    } else {
+        at.x
+    };
+    let y = if at.y + size.y > work.max.y {
+        (work.max.y - size.y - EDGE).max(work.min.y)
+    } else {
+        at.y.max(work.min.y)
+    };
+    pos2(x, y)
+}
+
+/// The work area (the screen less the taskbar) of the screen at `at`, in the system's points; `ppp` the screen's
+/// pixels a system point.
 #[cfg(windows)]
-fn keep_on_screen(at: Pos2, w: f32, ppp: f32) -> Pos2 {
+fn work_area(at: Pos2, ppp: f32) -> Option<Rect> {
     use windows::Win32::Foundation::POINT;
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
@@ -1475,27 +2415,27 @@ fn keep_on_screen(at: Pos2, w: f32, ppp: f32) -> Pos2 {
             ..Default::default()
         };
         if !GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
-            return at;
+            return None;
         }
-        let (left, right) = (mi.rcWork.left as f32 / ppp, mi.rcWork.right as f32 / ppp);
-        if at.x + w > right {
-            pos2((right - w - 12.0).max(left), at.y)
-        } else {
-            at
-        }
+        let r = mi.rcWork;
+        Some(Rect::from_min_max(
+            pos2(r.left as f32 / ppp, r.top as f32 / ppp),
+            pos2(r.right as f32 / ppp, r.bottom as f32 / ppp),
+        ))
     }
 }
 
 #[cfg(not(windows))]
-fn keep_on_screen(at: Pos2, _w: f32, _ppp: f32) -> Pos2 {
-    at
+fn work_area(_at: Pos2, _ppp: f32) -> Option<Rect> {
+    None
 }
 
 /// Windows 11: the system's rounded corners and a border in the shadow colour, as the Python widget asks for
-/// (`round_corners`), and the window 94% opaque (its `-alpha 0.94`). The window is found by its title among this
-/// process's windows; false until it exists.
+/// (`round_corners`), and the window `opacity` percent of 94% opaque (the Python widget's `-alpha 0.94`; the menu's
+/// Opacity, D407: egui's windows share one clear colour, so the whole window fades, not only its panel). The window is
+/// found by its title among this process's windows; false until it exists.
 #[cfg(windows)]
-fn style_window() -> bool {
+fn style_window(opacity: u8) -> bool {
     use windows::Win32::Foundation::COLORREF;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
@@ -1528,8 +2468,8 @@ fn style_window() -> bool {
                 }
                 let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
-                let _ =
-                    SetLayeredWindowAttributes(hwnd, COLORREF(0), (0.94f32 * 255.0).round() as u8, LWA_ALPHA);
+                let alpha = (0.94f32 * opacity as f32 / 100.0 * 255.0).round() as u8;
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
                 return true;
             }
             after = Some(hwnd);
@@ -1538,25 +2478,58 @@ fn style_window() -> bool {
 }
 
 #[cfg(not(windows))]
-fn style_window() -> bool {
+fn style_window(_opacity: u8) -> bool {
     true
 }
 
 // -- drawing (notewidget.py's Pillow drawing, at the window's pixel scale) -----------------------------------
 /// Pillow's advances (hinted, whole pixels) of the caption letters, Manrope ExtraBold at 9 px: the Python widget
-/// spaces NOTE and KEY by these, plus 1.2 px.
-const CAPTION_ADV: [(char, f32); 6] = [
+/// spaces NOTE and KEY by these, plus 1.2 px. Every capital (P53.1), measured with Pillow from assets/fonts.
+const CAPTION_ADV: [(char, f32); 26] = [
+    ('A', 5.0),
+    ('B', 6.0),
+    ('C', 7.0),
+    ('D', 7.0),
+    ('E', 6.0),
+    ('F', 5.0),
+    ('G', 7.0),
+    ('H', 7.0),
+    ('I', 3.0),
+    ('J', 5.0),
+    ('K', 6.0),
+    ('L', 5.0),
+    ('M', 8.0),
     ('N', 7.0),
     ('O', 8.0),
+    ('P', 6.0),
+    ('Q', 8.0),
+    ('R', 6.0),
+    ('S', 7.0),
     ('T', 7.0),
-    ('E', 6.0),
-    ('K', 6.0),
+    ('U', 7.0),
+    ('V', 6.0),
+    ('W', 9.0),
+    ('X', 6.0),
     ('Y', 5.0),
+    ('Z', 7.0),
 ];
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the widget's points a widget point while drawing, and the smallest text drawn (widget points at size 1).
+    static TEXT_LOG: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((0.0, f32::MAX)) };
+}
 
 /// Text where Pillow's `ImageDraw.text` puts it with anchor "la", "ra" (the ascender line at y) or "mm" (halfway
 /// between the ascender and descender lines): Pillow's ascent is ceil(1.066 em), its descent ceil(0.3 em).
 fn pil_text(p: &egui::Painter, s: &str, pos: Pos2, anchor: Align2, st: Style) {
+    #[cfg(test)]
+    TEXT_LOG.with(|l| {
+        let (u, min) = l.get();
+        if u > 0.0 && !s.trim().is_empty() {
+            l.set((u, min.min(st.size / u)));
+        }
+    });
     let ppp = p.pixels_per_point();
     let px = (text::quantize(st.size, ppp) * ppp).round();
     let (asc, desc) = ((px * 1.066 - 1e-4).ceil(), (px * 0.3 - 1e-4).ceil());
@@ -1576,43 +2549,112 @@ fn pil_text(p: &egui::Painter, s: &str, pos: Pos2, anchor: Align2, st: Style) {
     );
 }
 
-// The widget's own colours, as the Python widget's: the app's first material (graphite) and its two shadows.
-const BASE: Color32 = Color32::from_rgb(0x2a, 0x2d, 0x32);
-const HILITE: Color32 = Color32::from_rgb(0x34, 0x38, 0x3e);
-const SHADE: Color32 = Color32::from_rgb(0x1c, 0x1e, 0x21);
-const FG: Color32 = Color32::from_rgb(0xe8, 0xea, 0xed);
-const SUB: Color32 = Color32::from_rgb(0xb4, 0xb9, 0xc2);
-const DIM: Color32 = Color32::from_rgb(0x9a, 0xa0, 0xaa);
-// The scale box's neck in the same greys: frets, strings, the nut and the inlays on its dark board.
-const FRET: Color32 = Color32::from_rgb(0x4a, 0x4f, 0x57);
-const STRING: Color32 = Color32::from_rgb(0x8a, 0x90, 0x9a);
-const NUT: Color32 = Color32::from_rgb(0xc9, 0xcc, 0xd1);
-/// (plain white, to be seen at a glance: owner request, 2026-11-02)
-const INLAY: Color32 = Color32::from_rgb(0xf4, 0xf5, 0xf7);
-
-/// The NOTE (0), KEY (1) and SCALE (2) boxes, in the window's points.
-fn box_rect(i: usize) -> Rect {
-    Rect::from_min_size(
-        pos2(PAD + i as f32 * (BOX_W + GAP), PAD + 30.0),
-        vec2(if i == 2 { NECK_W } else { BOX_W }, BOX_H),
-    )
+/// The widget's colours (P54.7, D244; P54.20, D340): each theme's own material, so the widget follows the app:
+/// Graphite the Python widget's own (the app's first material and its two shadows, the scale box's neck in the same
+/// greys), Midnight its navy, Daylight the light material.
+pub(super) struct Pal {
+    pub base: Color32,
+    pub hilite: Color32,
+    pub shade: Color32,
+    pub fg: Color32,
+    pub sub: Color32,
+    pub dim: Color32,
+    /// The neck: frets, strings, the nut, the inlays (plain white on the dark board: owner request, 2026-11-02).
+    pub fret: Color32,
+    pub string: Color32,
+    pub nut: Color32,
+    pub inlay: Color32,
+    /// A disc outside the key; the scale's other notes when only the roots are coloured.
+    pub out_of_key: Color32,
+    pub grey_note: Color32,
+    /// A faint light over the board (the hand's box, the barre's band).
+    glint: Color32,
 }
 
-/// The neck's board in the scale box: under the caption, over the fret numbers.
-fn neck_board() -> Rect {
-    let bx = box_rect(2);
-    Rect::from_min_max(
-        pos2(bx.min.x + 12.0, bx.min.y + 30.0),
-        pos2(bx.max.x - 12.0, bx.max.y - 26.0),
-    )
+impl Pal {
+    pub fn glint(&self, a: u8) -> Color32 {
+        let g = self.glint;
+        Color32::from_rgba_unmultiplied(g.r(), g.g(), g.b(), a)
+    }
 }
 
-/// The disc in a box: (centre, rect); its centre on the box's whole-pixel middle, as `disc_box`.
-fn disc_box(bx: Rect) -> (Pos2, Rect) {
-    let cx = ((bx.min.x + bx.max.x) / 2.0).floor();
-    let top = bx.min.y + 28.0;
-    let r = Rect::from_min_size(pos2(cx - DISC / 2.0, top), vec2(DISC, DISC));
-    (r.center(), r)
+const DARK: Pal = Pal {
+    base: Color32::from_rgb(0x2a, 0x2d, 0x32),
+    hilite: Color32::from_rgb(0x34, 0x38, 0x3e),
+    shade: Color32::from_rgb(0x1c, 0x1e, 0x21),
+    fg: Color32::from_rgb(0xe8, 0xea, 0xed),
+    sub: Color32::from_rgb(0xb4, 0xb9, 0xc2),
+    dim: Color32::from_rgb(0x9a, 0xa0, 0xaa),
+    fret: Color32::from_rgb(0x4a, 0x4f, 0x57),
+    string: Color32::from_rgb(0x8a, 0x90, 0x9a),
+    nut: Color32::from_rgb(0xc9, 0xcc, 0xd1),
+    inlay: Color32::from_rgb(0xf4, 0xf5, 0xf7),
+    out_of_key: Color32::from_rgb(0x5d, 0x5d, 0x6a),
+    grey_note: Color32::from_rgb(0x6b, 0x71, 0x7b),
+    glint: Color32::from_rgb(0xe8, 0xea, 0xed),
+};
+
+/// Daylight's material and inks (theme.rs DAYLIGHT), the neck drawn dark on light.
+const LIGHT: Pal = Pal {
+    base: Color32::from_rgb(233, 229, 225),
+    hilite: Color32::from_rgb(246, 243, 240),
+    shade: Color32::from_rgb(200, 192, 184),
+    fg: Color32::from_rgb(46, 42, 39),
+    sub: Color32::from_rgb(94, 88, 82),
+    dim: Color32::from_rgb(107, 100, 94),
+    fret: Color32::from_rgb(178, 169, 161),
+    string: Color32::from_rgb(120, 112, 105),
+    nut: Color32::from_rgb(90, 84, 78),
+    inlay: Color32::from_rgb(120, 112, 105),
+    out_of_key: Color32::from_rgb(176, 171, 180),
+    grey_note: Color32::from_rgb(160, 154, 148),
+    glint: Color32::from_rgb(60, 40, 20),
+};
+
+/// Midnight's material and inks (theme.rs MIDNIGHT, P54.20): the navy panel, its pale blue-grey inks, the neck's
+/// lines in the theme's blue-greys (the inlays white, as on the graphite widget).
+const MIDNIGHT: Pal = Pal {
+    base: Color32::from_rgb(17, 31, 43),
+    hilite: Color32::from_rgb(27, 42, 56),
+    shade: Color32::from_rgb(8, 18, 26),
+    fg: Color32::from_rgb(231, 238, 246),
+    sub: Color32::from_rgb(178, 192, 207),
+    dim: Color32::from_rgb(140, 157, 175),
+    fret: Color32::from_rgb(48, 66, 84),
+    string: Color32::from_rgb(110, 130, 150),
+    nut: Color32::from_rgb(190, 202, 214),
+    inlay: Color32::from_rgb(240, 244, 248),
+    out_of_key: Color32::from_rgb(62, 80, 100),
+    grey_note: Color32::from_rgb(84, 104, 124),
+    glint: Color32::from_rgb(200, 220, 245),
+};
+
+/// The palette for a theme: each theme's widget in its own material (P54.20, D340: Graphite grey, Midnight navy,
+/// Daylight light).
+fn pal_for(name: qrs_ui::theme::ThemeName) -> &'static Pal {
+    use qrs_ui::theme::ThemeName;
+    match name {
+        ThemeName::Graphite => &DARK,
+        ThemeName::Midnight => &MIDNIGHT,
+        ThemeName::Daylight => &LIGHT,
+    }
+}
+
+/// The widget's colours now.
+pub(super) fn pal() -> &'static Pal {
+    pal_for(qrs_ui::theme::theme())
+}
+
+/// Which palette is on (the background's cache key: a drawing in one theme's colours isn't another's).
+fn pal_id() -> u8 {
+    let p = pal();
+    if std::ptr::eq(p, &LIGHT) {
+        2
+    } else if std::ptr::eq(p, &MIDNIGHT) {
+        1
+    } else {
+        0
+    }
 }
 
 /// A rounded box (or a circle) as an anti-aliased mask on the `wp` x `hp` canvas, at `k` pixels a point (`_shape`).
@@ -1636,29 +2678,28 @@ fn shape(r: Rect, radius: f32, ellipse: bool, k: f32, wp: usize, hp: usize) -> M
 fn raised(l: &mut Layers, s: &Mask, d: f32, k: f32) {
     let blur = s.blur(d * k);
     let o = (d * k).round() as i32;
-    l.over_c(SHADE, &blur.shift(o, o));
-    l.over_c(HILITE, &blur.shift(-o, -o));
-    l.over_c(BASE, s);
+    l.over_c(pal().shade, &blur.shift(o, o));
+    l.over_c(pal().hilite, &blur.shift(-o, -o));
+    l.over_c(pal().base, s);
 }
 
 /// `inset`: the face, then the light and the shadow on the inside edges (the shape's blur, moved, cut out of it).
 fn inset(l: &mut Layers, s: &Mask, d: f32, k: f32) {
     let blur = s.blur(d * k);
     let o = (d * k).round() as i32;
-    l.over_c(BASE, s);
-    l.over_c(HILITE, &blur.shift(-o, -o).map(|v| 1.0 - v).times(s));
-    l.over_c(SHADE, &blur.shift(o, o).map(|v| 1.0 - v).times(s));
+    l.over_c(pal().base, s);
+    l.over_c(pal().hilite, &blur.shift(-o, -o).map(|v| 1.0 - v).times(s));
+    l.over_c(pal().shade, &blur.shift(o, o).map(|v| 1.0 - v).times(s));
 }
 
-/// The panel, its two sunken boxes and each disc raised (live) or sunk in (empty), and with `scale` the scale box
-/// with its board sunk in further and darker, at `k` pixels a point (`background`; the text and the neck go on top
-/// each frame).
-fn background(live: (bool, bool), scale: bool, more: bool, k: f32) -> egui::ColorImage {
-    let w = width(scale, more);
-    let h = height(more);
+/// The panel, its two sunken boxes and each disc raised (live) or sunk in (empty), the third box (in the Neck view
+/// with its board sunk in further and darker), and each strip's box with its boards, at `k` pixels a point
+/// (`background`; the text and the necks go on top each frame). `four`: HOLD's rows are FOUR's short necks.
+fn background(live: (bool, bool), lay: &Layout, four: bool, k: f32) -> egui::ColorImage {
+    let (w, h) = (lay.w, lay.h);
     let (wp, hp) = ((w * k).round() as usize, (h * k).round() as usize);
     let mut l = Layers::new(wp, hp);
-    l.over_all(qrs_ui::raster::rgbf(BASE), 1.0);
+    l.over_all(qrs_ui::raster::rgbf(pal().base), 1.0);
     // the panel's own edge catches the light on the top left
     let panel = shape(
         Rect::from_min_size(Pos2::ZERO, vec2(w, h)),
@@ -1670,8 +2711,8 @@ fn background(live: (bool, bool), scale: bool, more: bool, k: f32) -> egui::Colo
     );
     let glow = panel.map(|v| 1.0 - v).blur(4.0 * k);
     let o = (3.0 * k).round() as i32;
-    l.over_c(HILITE, &glow.shift(o, o).times(&panel));
-    l.over_c(SHADE, &glow.shift(-o, -o).times(&panel));
+    l.over_c(pal().hilite, &glow.shift(o, o).times(&panel));
+    l.over_c(pal().shade, &glow.shift(-o, -o).times(&panel));
     for (i, on) in [live.0, live.1].into_iter().enumerate() {
         let bx = box_rect(i);
         inset(&mut l, &shape(bx, 18.0, false, k, wp, hp), 4.0, k);
@@ -1682,40 +2723,84 @@ fn background(live: (bool, bool), scale: bool, more: bool, k: f32) -> egui::Colo
             inset(&mut l, &disc, 3.0, k);
         }
     }
-    if scale {
+    let board = |l: &mut Layers, b: Rect| {
+        let m = shape(b, 8.0, false, k, wp, hp);
+        inset(l, &m, 2.0, k);
+        l.over_c(pal().shade, &m.map(|v| v * 0.5));
+    };
+    if lay.view != View::Note {
         inset(&mut l, &shape(box_rect(2), 18.0, false, k, wp, hp), 4.0, k);
-        let board = shape(neck_board(), 8.0, false, k, wp, hp);
-        inset(&mut l, &board, 2.0, k);
-        l.over_c(SHADE, &board.map(|v| v * 0.5));
     }
-    if more {
-        inset(
-            &mut l,
-            &shape(chords::strip_rect(w), 18.0, false, k, wp, hp),
-            4.0,
-            k,
-        );
-        let board = shape(chords::board_rect(w), 8.0, false, k, wp, hp);
-        inset(&mut l, &board, 2.0, k);
-        l.over_c(SHADE, &board.map(|v| v * 0.5));
-        inset(
-            &mut l,
-            &shape(heat::strip_rect(w), 18.0, false, k, wp, hp),
-            4.0,
-            k,
-        );
-        for row in 0..2 {
-            let board = shape(heat::board_rect(w, row), 8.0, false, k, wp, hp);
-            inset(&mut l, &board, 2.0, k);
-            l.over_c(SHADE, &board.map(|v| v * 0.5));
+    if lay.view == View::Neck {
+        board(&mut l, neck_board());
+    }
+    for s in &lay.strips {
+        let radius = if s.folded { 12.0 } else { 18.0 };
+        inset(&mut l, &shape(s.rect, radius, false, k, wp, hp), 4.0, k);
+        if s.folded {
+            continue;
+        }
+        for r in 0..s.rows {
+            let b = s.board(r);
+            if s.part == Part::Hold && four {
+                for q in 0..hold::PER_PAGE {
+                    board(&mut l, hold::panel_rect(b, q));
+                }
+            } else {
+                board(&mut l, b);
+            }
         }
     }
+    let _ = (GAP, BOX_H, H); // (the boxes' measures live in layout.rs)
     l.image(None).to_egui()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P53.1: the song's key is the player's (from all its parts) when it has one, else the part's own.
+    #[test]
+    fn the_song_key_is_the_players() {
+        let mut a = Arrangement::new("Lead");
+        a.notes = (0..40)
+            .map(|k| qrs_formats::model::Note::new(k as f64 * 0.5, 1, [0, 2, 4, 5, 7][k % 5]))
+            .collect();
+        for n in &mut a.notes {
+            n.sustain = 0.5;
+        }
+        let mut nw = NoteWidget::default();
+        nw.set_song_key(Some(&a), None);
+        let own = nw.song_key;
+        assert!(own.is_some());
+        nw.set_song_key(Some(&a), Some((3, Mode::Major)));
+        assert_eq!(nw.song_key, Some((3, Mode::Major)));
+        nw.set_song_key(Some(&a), None);
+        assert_eq!(nw.song_key, own, "the part's own again, not worked out again");
+        nw.set_song_key(None, Some((3, Mode::Major)));
+        assert_eq!(nw.song_key, None);
+    }
+
+    /// P53.1: the window is kept on its screen both ways.
+    #[test]
+    fn the_window_stays_on_its_screen() {
+        let work = Rect::from_min_max(pos2(0.0, 0.0), pos2(1536.0, 824.0)); // 1080p at 125%, less the taskbar
+        let tall = vec2(720.0, 600.0);
+        assert_eq!(
+            fit_on(pos2(100.0, 40.0), tall, work),
+            pos2(100.0, 40.0),
+            "fits: stays"
+        );
+        assert_eq!(
+            fit_on(pos2(100.0, 400.0), tall, work),
+            pos2(100.0, 824.0 - 600.0 - EDGE),
+            "moved up off the taskbar"
+        );
+        assert_eq!(fit_on(pos2(1200.0, 40.0), tall, work).x, 1536.0 - 720.0 - EDGE);
+        // taller than the screen: its top on the screen's
+        assert_eq!(fit_on(pos2(100.0, 40.0), vec2(720.0, 900.0), work).y, 0.0);
+        assert_eq!(fit_on(pos2(100.0, -50.0), tall, work).y, 0.0);
+    }
 
     #[test]
     fn the_chord_key_is_kept_in_the_config() {
@@ -1747,7 +2832,7 @@ mod tests {
         let c = note_color(0);
         assert!(c.r() > c.g() && c.r() > c.b(), "C is red: {c:?}");
         assert_ne!(note_color(4), note_color(8));
-        assert_eq!(degree_color("♭3"), OUT_OF_KEY);
+        assert_eq!(degree_color("♭3"), pal().out_of_key);
         assert_eq!(ink(Color32::WHITE), Color32::from_rgb(0x15, 0x15, 0x1a));
     }
 
@@ -1762,68 +2847,293 @@ mod tests {
         assert_eq!(scale_degree(a_minor, 60), Some("3")); // C4
         assert_eq!(scale_degree(a_minor, 55), Some("7")); // G3
         assert_eq!(scale_degree(a_minor, 56), None); // G#3
-        // seven notes in every octave of every string
         let per_octave = (40..52).filter(|&m| scale_degree(eb_major, m).is_some()).count();
         assert_eq!(per_octave, 7);
     }
 
-    /// Popped up, the window is the scale box and its margin, BIG times over; back, it's the whole widget again.
+    /// D400, D404: one size (the grip's times the text size); on a short screen the strips fold first, and the widget
+    /// only gets smaller once all are folded, never under the text floor.
     #[test]
-    fn the_scale_box_pops_up() {
-        let mut nw = NoteWidget::default();
-        assert_eq!(nw.size(), [width(true, false), H]);
-        nw.big = true;
-        let v = nw.view();
-        assert!(v.contains_rect(box_rect(2)) && !v.contains(box_rect(1).center()));
-        assert_eq!(nw.size(), [v.width() * BIG, v.height() * BIG]);
-        nw.big = false;
-        assert_eq!(nw.view().size(), vec2(width(true, false), H));
-        // the drawer: as wide as the scale box's window, taller by the drawer
-        nw.more = true;
-        assert_eq!(nw.size(), [width(true, false), H + DRAWER_H + HEAT_H]);
-        nw.show_scale = false;
-        assert_eq!(nw.size(), [width(true, false), H + DRAWER_H + HEAT_H]);
+    fn one_size_and_folding_before_shrinking() {
+        let mut nw = NoteWidget {
+            view: View::All,
+            ..Default::default()
+        };
+        let lay = nw.layout();
+        assert_eq!(nw.size(&lay), [lay.w, lay.h], "no screen known: as laid out");
+        nw.zoom = 1.4;
+        nw.text_k = 1.25;
+        assert_eq!(nw.size(&lay), [lay.w * 1.75, lay.h * 1.75]);
+        // 1080p at 150 %: 720 x 1280 points less the taskbar's 48 and the edges
+        for (zoom, text_k) in [(1.0, 1.0), (1.0, 1.25), (1.4, 1.0), (2.0, 1.25)] {
+            nw.zoom = zoom;
+            nw.text_k = text_k;
+            nw.room = Some((720.0 - 48.0 - 24.0, 1280.0 - 24.0));
+            let lay = nw.layout();
+            let [w, h] = nw.size(&lay);
+            let k = zoom * text_k;
+            assert!(
+                nw.fit * k >= 1.0 - 1e-4,
+                "9 pt text never under 9 points ({zoom} x {text_k})"
+            );
+            if lay.strips.iter().any(|s| !s.folded) {
+                assert_eq!(
+                    nw.fit, 1.0,
+                    "a strip still open: nothing shrunk ({zoom} x {text_k})"
+                );
+                assert!(
+                    h <= 720.0 - 48.0 - 24.0 + 0.01 && w <= 1280.0,
+                    "{w} x {h} ({zoom} x {text_k})"
+                );
+            }
+        }
+        // at size 1 and text 100 % the All view keeps SCALE and CHORD open on that screen
+        nw.zoom = 1.0;
+        nw.text_k = 1.0;
+        let lay = nw.layout();
+        assert!(!lay.strip(Part::Scale).unwrap().folded && !lay.strip(Part::Chord).unwrap().folded);
+        assert!(lay.strip(Part::Heat).unwrap().folded);
     }
 
+    /// D401: all the necks shown follow one fret window (fret 12 at one x in every strip), HOLD's shape first.
     #[test]
-    fn the_scale_box_fits_the_wider_window() {
-        assert_eq!(width(false, false), W);
-        assert_eq!(box_rect(2).max.x + PAD, width(true, false));
-        // the drawer's strip under the boxes, its neck right of the chord's name, the dragger under the numbers
-        let w = width(false, true);
-        let strip = chords::strip_rect(w);
-        assert!(strip.min.y > box_rect(0).max.y && strip.max.y < height(true));
-        assert!(chords::board_rect(w).min.x > strip.min.x + 170.0);
-        assert!(chords::track_rect(w).max.y < strip.max.y - 4.0);
-        assert!(chords::zoom_rect(w).max.y < chords::board_rect(w).min.y);
-        // ALL SHAPES and KEY in a row left of ZOOM, none over another
-        let (key, all, zoom) = (
-            chords::key_rect(w, false),
-            chords::shapes_rect(w),
-            chords::zoom_rect(w),
-        );
-        assert!(key.max.x < all.min.x && all.max.x < zoom.min.x && key.width() > 200.0);
-        // with a song open, YOU / SONG between KEY and ALL SHAPES, KEY still wide enough for "F# minor · song"
-        let (key, you, song) = (
-            chords::key_rect(w, true),
-            chords::source_rect(w, 0),
-            chords::source_rect(w, 1),
-        );
-        assert!(key.max.x < you.min.x && you.max.x <= song.min.x && song.max.x < all.min.x);
-        assert!(key.width() > 190.0);
-        // and in the KEY box: right of its caption, inside the box, clear of the disc
-        let (bx, r0, r1) = (box_rect(1), source_rect(0), source_rect(1));
-        assert!(r0.min.x > bx.min.x + 34.0 && r1.max.x < bx.max.x - 4.0);
-        assert!(r1.max.y < disc_box(bx).1.min.y);
-        assert!(chords::arrow_rect(w).max.x <= w - PAD + 1.0);
-        assert!(box_rect(2).min.x >= box_rect(1).max.x + GAP);
-        let board = neck_board();
+    fn the_necks_share_one_fret_window() {
+        let mut nw = NoteWidget {
+            view: View::All,
+            ..Default::default()
+        };
+        nw.hand = Some(12);
+        let lay = nw.layout();
+        nw.follow(&lay, Instant::now());
+        assert_eq!(nw.win.from, 10.0, "two below the hand once it leaves the window");
+        let xs: Vec<f32> = lay
+            .strips
+            .iter()
+            .filter(|s| !s.folded)
+            .flat_map(|s| (0..s.rows).map(move |r| (s.part, s.board(r))))
+            .map(|(p, b)| nw.neck(p, b).fx(12))
+            .collect();
         assert!(
-            board.max.y + 13.0 < box_rect(2).max.y,
-            "room for the fret numbers"
+            xs.len() >= 2 && xs.iter().all(|&x| (x - xs[0]).abs() < 1e-3),
+            "{xs:?}"
         );
-        // a fret wide enough for a dot and its ring, and an open string's dot clear of the nut
-        assert!((board.width() - NUT_W - 2.0) / 24.0 > 2.0 * (SPOT + 2.0));
-        const { assert!(NUT_W / 2.0 + SPOT < NUT_W - 3.0) };
+        // moved by hand: every neck moves; each its own when they don't move together
+        nw.win_mut(Part::Chord).pan(-4.0, Instant::now());
+        assert_eq!(nw.win(Part::Scale).from, 6.0);
+        nw.together = false;
+        nw.win_mut(Part::Chord).pan(2.0, Instant::now());
+        assert_eq!(nw.win(Part::Chord).from, 2.0);
+        assert_eq!(nw.win(Part::Scale).from, 0.0);
+    }
+
+    /// D406: the cents bar's verdict changes only once the new one has held 300 ms.
+    #[test]
+    fn the_tune_verdict_holds() {
+        assert_eq!((tune_of(-4.9), tune_of(-6.0), tune_of(12.0)), (0, -1, 1));
+        let t0 = Instant::now();
+        let (mut shown, mut pending) = (0i8, (0i8, t0));
+        settle_tune(&mut shown, &mut pending, 1, t0 + Duration::from_millis(10));
+        settle_tune(&mut shown, &mut pending, 1, t0 + Duration::from_millis(250));
+        assert_eq!(shown, 0, "not yet");
+        settle_tune(&mut shown, &mut pending, 0, t0 + Duration::from_millis(260));
+        settle_tune(&mut shown, &mut pending, 1, t0 + Duration::from_millis(270));
+        settle_tune(&mut shown, &mut pending, 1, t0 + Duration::from_millis(500));
+        assert_eq!(shown, 0, "a flicker back to in tune starts the wait again");
+        settle_tune(&mut shown, &mut pending, 1, t0 + Duration::from_millis(580));
+        assert_eq!(shown, 1);
+    }
+
+    /// The keys from before keep working; new ones have their defaults; a new user gets HEAT off (D408).
+    #[test]
+    fn the_config_carries_over() {
+        let mut cfg = qrs_library::Config::default();
+        // an old config: the drawer out, the scale hidden, the chord's 24 frets, a size
+        cfg.set("note_widget_more", true);
+        cfg.set("note_widget_scale", false);
+        cfg.set("note_widget_zoom", false);
+        cfg.set("note_widget_size", 1.3);
+        cfg.set("note_widget_hold_mode", "four");
+        let mut nw = NoteWidget::default();
+        nw.read_config(&cfg);
+        assert_eq!(nw.view, View::All);
+        assert_eq!(nw.spans[Part::Chord.index()], Span::Whole);
+        assert_eq!(nw.spans[Part::Scale.index()], Span::Follow);
+        assert!((nw.zoom - 1.3).abs() < 1e-6 && nw.hold.mode == HoldMode::Four);
+        assert!(nw.together && !nw.lock && nw.opacity == 100);
+        write_span(&mut cfg, Part::Chord, Span::Follow);
+        assert!(cfg.bool("note_widget_zoom", false));
+        write_span(&mut cfg, Part::Heat, Span::Whole);
+        assert_eq!(read_span(&cfg, Part::Heat), Span::Whole);
+        // folded strips by name; an unknown name is skipped
+        cfg.set(
+            "note_widget_folded",
+            serde_json::json!(["heat", "nonsense", "scale"]),
+        );
+        nw.read_config(&cfg);
+        assert_eq!(nw.folded, vec![Part::Heat, Part::Scale]);
+        // HEAT: off for a new user, as it was (on) for a config from before
+        let fresh = qrs_library::Config::default();
+        assert!(!Strips::read(&fresh).heat);
+        let mut fresh = qrs_library::Config::default();
+        keep_note_widget(&mut fresh, true);
+        assert!(!Strips::read(&fresh).heat);
+        let mut old = qrs_library::Config::default();
+        old.set("note_widget", false);
+        assert!(keep_note_widget(&mut old, false));
+        assert!(
+            Strips::read(&old).heat && !enabled(&old),
+            "HEAT kept on, the widget as it was"
+        );
+        // once: a reset that clears HEAT later isn't undone at the next start
+        old.remove("note_widget_heat");
+        assert!(!keep_note_widget(&mut old, false));
+        assert!(!Strips::read(&old).heat);
+        let mut set = qrs_library::Config::default();
+        set.set("note_widget_heat", false);
+        set.set("note_widget", true);
+        keep_note_widget(&mut set, false);
+        assert!(!Strips::read(&set).heat);
+    }
+
+    /// P52.3: a strip that isn't shown does no work; nothing beyond the note and key outside the All view.
+    #[test]
+    fn the_strips_shown_decide_the_work() {
+        let all = Strips::ALL;
+        let one = Strips {
+            chord: false,
+            hold_rs: false,
+            hold_ours: true,
+            heat: false,
+        };
+        assert_eq!(one.rows(), vec![Row::Ours]);
+        let heat_only = Strips {
+            hold_ours: false,
+            heat: true,
+            ..one
+        };
+        let none = Strips {
+            heat: false,
+            ..heat_only
+        };
+        assert!(!none.any());
+        assert_eq!(
+            Work::of(false, all),
+            Work {
+                drawer: false,
+                chords: false,
+                hold: false,
+                heat: false
+            }
+        );
+        assert_eq!(
+            Work::of(true, one),
+            Work {
+                drawer: true,
+                chords: false,
+                hold: true,
+                heat: false
+            }
+        );
+        assert_eq!(
+            Work::of(true, heat_only),
+            Work {
+                drawer: true,
+                chords: true,
+                hold: false,
+                heat: true
+            }
+        );
+        let mut cfg = qrs_library::Config::default();
+        assert_eq!(Work::from_config(&cfg), None, "off for a new user (P54.6)");
+        cfg.set("note_widget", true);
+        assert_eq!(
+            Work::from_config(&cfg).map(|w| w.chords),
+            Some(false),
+            "the Neck view at first"
+        );
+        cfg.set("note_widget_more", true);
+        cfg.set("note_widget_hold", false);
+        let s = Strips::read(&cfg);
+        assert!(!s.hold_rs && !s.hold_ours && s.chord);
+    }
+
+    /// P54.6 (D222): off for a new user; a config.json from before without the key keeps the widget on; a value
+    /// set by hand is kept either way.
+    #[test]
+    fn the_widget_is_off_for_new_users_only() {
+        let mut fresh = qrs_library::Config::default();
+        keep_note_widget(&mut fresh, true);
+        assert!(!enabled(&fresh));
+        // P54.20 (D342): the first run's config, saved and read at the next start, isn't taken for an old one
+        assert_eq!(fresh.get("note_widget"), Some(&serde_json::Value::Bool(false)));
+        assert!(!keep_note_widget(&mut fresh, false), "the second start");
+        assert!(!enabled(&fresh));
+        let mut old = qrs_library::Config::default();
+        assert!(keep_note_widget(&mut old, false));
+        assert!(enabled(&old));
+        assert!(!keep_note_widget(&mut old, false), "once");
+        let mut off = qrs_library::Config::default();
+        off.set("note_widget", false);
+        keep_note_widget(&mut off, false);
+        assert!(!enabled(&off));
+    }
+
+    /// D403, D405: drawn in every view and stage, no widget text is under 9 points at size 1, and every control is
+    /// inside the widget and clear of the others.
+    #[test]
+    fn no_text_under_nine_points() {
+        let ctx = egui::Context::default();
+        qrs_ui::text::install(&ctx);
+        let stages = [
+            Stage::Neck,
+            Stage::All,
+            Stage::Hold(HoldMode::One),
+            Stage::Hold(HoldMode::Four),
+            Stage::Note,
+            Stage::First,
+            Stage::Short,
+            Stage::Large,
+            Stage::Agree,
+            Stage::Whole,
+        ];
+        for stage in stages {
+            let mut nw = NoteWidget::default();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(2000.0, 1400.0))),
+                ..Default::default()
+            };
+            let mut lay = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                let rect = Rect::from_min_size(pos2(1200.0, 100.0), vec2(272.0, 196.0));
+                // (u: the preview draws at the text size; the log keeps text in widget points at size 1)
+                let k = if stage == Stage::Large { 1.25 } else { 1.0 };
+                TEXT_LOG.with(|l| l.set((k, f32::MAX)));
+                nw.preview(ui, rect, stage);
+                TEXT_LOG.with(|l| l.set((0.0, l.get().1)));
+                lay = Some(nw.layout());
+            });
+            out.textures_delta.clear();
+            let smallest = TEXT_LOG.with(|l| l.get().1);
+            assert!(
+                smallest >= TEXT_MIN - 1e-3,
+                "{stage:?}: text at {smallest} points"
+            );
+            let lay = lay.unwrap();
+            let ctls = nw.ctls(&lay);
+            let whole = Rect::from_min_size(Pos2::ZERO, vec2(lay.w, lay.h));
+            for (i, a) in ctls.iter().enumerate() {
+                assert!(whole.contains_rect(a.rect), "{stage:?}: {:?} outside", a.zone);
+                for b in &ctls[i + 1..] {
+                    let both_boards = matches!(a.zone, Zone::Board(..)) || matches!(b.zone, Zone::Board(..));
+                    let cross = a.rect.intersect(b.rect);
+                    assert!(
+                        both_boards || cross.width() <= 0.01 || cross.height() <= 0.01,
+                        "{stage:?}: {:?} over {:?}",
+                        a.zone,
+                        b.zone
+                    );
+                }
+            }
+        }
     }
 }

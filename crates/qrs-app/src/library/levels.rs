@@ -100,13 +100,22 @@ pub fn level_tip(e: &SongEntry, bass: bool) -> String {
     s
 }
 
-/// The level's colour: green (easy) through amber to red (expert).
+/// The level's colour: green (easy) through amber to red (expert). On a light theme the ramp also gets darker as it
+/// gets harder (P54.39a, D564: Daylight's warn ink, an olive, made Hard look milder than Medium, round 3 M1).
 pub fn level_color(level: u8) -> Color32 {
     let th = t();
+    if !th.dark {
+        return match level {
+            0..=3 => th.hit,
+            4..=6 => th.accent_ink,
+            7..=8 => th.miss,
+            _ => Color32::from_rgb(128, 22, 18),
+        };
+    }
     match level {
         0..=3 => th.hit,
         4..=6 => th.accent_ink,
-        7..=8 => th.late,
+        7..=8 => th.warn,
         _ => th.miss,
     }
 }

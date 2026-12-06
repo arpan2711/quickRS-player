@@ -219,6 +219,7 @@ impl Rack {
         self.board.sounds = None;
     }
 
+    #[cfg(feature = "shots")]
     /// Screenshot mode: the list open with the sound in favourite slot 2 put on (Back showing), or nothing open.
     pub(crate) fn sounds_shot(&mut self, st: &mut AppState, on: bool) {
         self.sounds_forget();
@@ -500,7 +501,7 @@ impl Rack {
                         "\u{21a9}",
                         well.center(),
                         Align2::CENTER_CENTER,
-                        Style::new(13.0, 800, th.accent),
+                        Style::new(13.0, 800, th.accent_ink),
                         None,
                     );
                     text::draw(
@@ -651,6 +652,7 @@ mod tests {
             based_on: String::new(),
             board: b,
             scenes: Default::default(),
+            names: Default::default(),
             saved: 0.0,
         }
     }

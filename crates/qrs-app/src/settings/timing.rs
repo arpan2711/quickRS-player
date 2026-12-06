@@ -2,13 +2,14 @@
 //! go when it feels late. Its cards, top to bottom:
 //!
 //!     CALIBRATE TIMING   the timing tool's way in (`timing_tool.rs`, P36.2) and its last run
-//!     SCREEN             `display_offset`, the picture only (P36.1)
-//!     GUITAR DELAY       `input_offset`, shown as the delay (-input_offset, D132): when your playing counts
-//!                        (Ctrl+, shorter / Ctrl+. longer; BASS DELAY on a bass)
 //!     REDUCE DELAY       low-latency output (Windows' exclusive mode), the buffer, and the latency chip
+//!     › Fine-tune        folded (P54.5): GUITAR DELAY `input_offset`, shown as the delay (-input_offset, D132):
+//!                        when your playing counts (Ctrl+, shorter / Ctrl+. longer; BASS DELAY on a bass), and
+//!                        SCREEN `display_offset`, the picture only (P36.1)
 //!     › Chart sync       `av_offset` (, / .), folded: only for a chart whose notes run ahead of its own music
 //!
-//! Level up after a clean loop, once on the Practice page, is the song's Controls panel's alone (P35.1).
+//! Level up after a clean loop, once on the Practice page, is the song's Controls panel's alone (P35.1); so is the
+//! count-in since P54.5 (D208; Shift C).
 
 use eframe::egui;
 use egui::{Align2, Rect, Ui, pos2, vec2};
@@ -72,9 +73,35 @@ impl SettingsView {
             2,
         ) + px(16.0);
         y = self.draw_timing_tool_card(ui, st, body, y) + gap;
-        y = self.draw_offsets(ui, st, body, y) + gap;
         y = self.draw_reduce_delay(ui, st, body, y) + gap;
-        y = self.draw_count_in(ui, st, body, y) + gap;
+        // the numbers Calibrate timing sets, by hand, folded (P54.5; the count-in is the song's Controls' since then,
+        // D208): the guitar's delay and the screen's
+        let (iv, dv) = (
+            st.config.f64("input_offset", 0.0),
+            st.config.f64("display_offset", 0.0),
+        );
+        let (h, open) = self.fold(
+            ui,
+            body.min.x,
+            y,
+            body.width(),
+            "offsets",
+            &format!("Fine-tune by hand: {} delay, screen", st.instrument().noun()),
+            &format!(
+                "Calibrate timing sets these  \u{b7}  delay {}  \u{b7}  screen {}",
+                delay_label(iv),
+                ms_label(dv)
+            ),
+        );
+        if iv.abs() >= 0.0005 || dv.abs() >= 0.0005 {
+            Self::changed_dot(&p, pos2(body.max.x - px(18.0), y + snap(h / 2.0)));
+        }
+        y += h;
+        if open {
+            y = self.draw_offsets(ui, st, body, y + px(14.0)) + gap;
+        } else {
+            y += px(12.0);
+        }
         // Chart sync, folded: the chart against its own music (not your setup)
         let av = st.config.f64("av_offset", 0.0);
         let (h, open) = self.fold(
@@ -85,7 +112,7 @@ impl SettingsView {
             "chartsync",
             "Chart sync (notes against the song)",
             &format!(
-                "keys , and .  \u{b7}  only if a chart's notes run ahead of or behind the music itself  \u{b7}  {}",
+                "comma and full stop keys  \u{b7}  only if a chart's notes run ahead of or behind the music itself  \u{b7}  {}",
                 ms_label(av)
             ),
         );
@@ -110,7 +137,7 @@ impl SettingsView {
                 &p,
                 &format!(
                     "Moves the chart against the song for every song (5 ms a step). Your playing's timing is {} \
-                     delay, above.",
+                     delay, in the fold above.",
                     st.instrument().noun_cap()
                 ),
                 x,
@@ -197,7 +224,7 @@ impl SettingsView {
             &last_line,
             pos2(x, ly + px(8.0)),
             Align2::LEFT_TOP,
-            Style::new(12.0, 700, if stale { th.late } else { th.caption }),
+            Style::new(12.0, 700, if stale { th.warn } else { th.caption }),
             Some(tw),
         );
         self.button(
@@ -352,8 +379,12 @@ impl SettingsView {
             &delay_label(v),
             ("Longer", "Ctrl+.", "ms:input_offset:-5"),
         );
-        let words =
-            "Your notes count this much earlier. 5 ms a step (Shift: 1 ms); Calibrate timing sets it.";
+        // (one line beside the Screen card: Calibrate timing, the card above, says it sets this; P53.5)
+        let words = if wide {
+            "Your notes count this much earlier. 5 ms a step (Shift: 1 ms); Calibrate timing sets it."
+        } else {
+            "Your notes count this much earlier. 5 ms a step (Shift: 1 ms)."
+        };
         if wide {
             caption_lines(
                 &p,
@@ -370,54 +401,11 @@ impl SettingsView {
         card.max.y
     }
 
-    /// COUNT-IN (P37.11, D121): the one switch for every 3, 2, 1 before playing (the player's Shift C and its
-    /// count-in lamp switch the same). Returns the card's bottom.
-    fn draw_count_in(&mut self, ui: &mut Ui, st: &mut AppState, body: Rect, y: f32) -> f32 {
-        let p = ui.painter().clone();
-        let ctx = ui.ctx().clone();
-        let pad = px(22.0);
-        let hh = Self::h_heading(&ctx);
-        let hs = Self::h_switch("lg", true);
-        let card = Rect::from_min_size(
-            pos2(body.min.x, y),
-            vec2(body.width(), 2.0 * pad + hh + px(8.0) + hs),
-        );
-        paint::card(&p, card, 24.0, false);
-        let (x, wd) = (card.min.x + pad, card.width() - 2.0 * pad);
-        let yy = self.heading(&p, "COUNT-IN", x, card.min.y + pad, None, "", "") + px(8.0);
-        let on = st.config.bool("countdown", true);
-        self.switch_row(
-            ui,
-            x,
-            yy,
-            wd.min(px(620.0)),
-            "Count in: 3, 2, 1",
-            "before the song, a loop, a review spot or a take starts; off, they play at once (Shift C)",
-            on,
-            "toggle:countdown",
-            "lg",
-            "",
-            700,
-        );
-        if !on {
-            Self::changed_dot(&p, pos2(card.max.x - px(18.0), card.min.y + pad + px(8.0)));
-        }
-        card.max.y
-    }
-
-    /// REDUCE DELAY: Low-latency output (highlighted: a FAST badge, a tinted plate), the buffer, the latency chip
-    /// (`fastout.rs`, shared with the song's Controls panel, P41.4). Returns the card's bottom.
+    /// REDUCE DELAY: Low-latency output (highlighted: a TURBO badge, a tinted plate), the buffer, the latency chip
+    /// (`fastout.rs`, P41.4). Returns the card's bottom.
     fn draw_reduce_delay(&mut self, ui: &mut Ui, st: &mut AppState, body: Rect, y: f32) -> f32 {
         let shown = fastout::Shown::of(st);
-        let (card, act) = fastout::draw(
-            ui,
-            body.min.x,
-            y,
-            body.width(),
-            fastout::Frame::Settings,
-            &shown,
-            "set",
-        );
+        let (card, act) = fastout::draw(ui, body.min.x, y, body.width(), &shown, "set");
         if let Some(a) = act {
             self.acts.push(a.action());
         }

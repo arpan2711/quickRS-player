@@ -1,26 +1,30 @@
 //! The first-time setup's panel (P23.14, owner request; new code, no Python source): a modal panel over the app,
-//! the size of Settings', with the steps along its top (Look, Low latency, Your instrument (Your bass once Bass is
-//! picked), Use NAM?, Note widget, Folders, Done), the page's words and controls on the left, a picture of what it's about on the right, and Close / Back /
-//! Skip / Next at the bottom (Esc, Backspace, S, Enter). `setup.rs` has the pages and their logic.
+//! the size of Settings', with the steps along its top (Your songs, Your guitar (Your bass once Bass is picked),
+//! Done; P54.8, D230), the page's words and controls on the left, a picture of what it's about on the right, and
+//! Close / Back / Skip / Next at the bottom (Esc, Backspace, S, Enter). The summary's EXTRAS card opens the optional
+//! pages (NAM captures first, its hero until answered: P54.23; Look, Note widget, Low latency), each with one way
+//! out: back to the summary. `setup.rs`
+//! has the pages and their logic.
 //!
 //! It runs on Settings' own pieces, held in a `SettingsView` of its own: the guitar page runs the guided guitar
-//! setup (`guide.rs`) in the panel, the folders page the Directories page's actions and key boxes, the switches
+//! setup (`guide.rs`) in the panel, the folders page the Library page's actions and key boxes, the switches
 //! the Audio page's actions, so everything is saved exactly as Settings saves it.
 
 use std::time::Duration;
 
 use eframe::egui;
 use egui::{Align2, CursorIcon, Event, Key, Rect, Sense, Ui, UiBuilder, pos2, vec2};
+use qrs_ui::icons::Icon;
 use qrs_ui::keys::{CapOn, keycap};
 use qrs_ui::paint::{self, Fill};
 use qrs_ui::text::{self, Style};
 use qrs_ui::theme::{self, ThemeName, t};
-use qrs_ui::units::px;
+use qrs_ui::units::{px, px_line};
 use qrs_ui::widgets::{self, ButtonStyle, interact};
 
 use super::guide::GuideExit;
 use super::library::{key_box_id, text_box};
-use super::{SettingsView, centre_y, line_h, snap};
+use super::{SettingsView, centre_y, fastout, line_h, snap};
 use crate::calibrate;
 use crate::guitar_setup::{Mark, Step};
 use crate::keyfile::{self, KeyState};
@@ -40,12 +44,18 @@ pub struct FirstSetup {
     /// Screenshots: a page made up as it would look (nothing is saved).
     staged: bool,
     acts: Vec<String>,
-    /// Use NAM? (P36.7): the answer while staged (screenshots save nothing), the TONE3000 pick under way (the
-    /// suggestion's row) and what it last said.
+    /// NAM captures (P36.7, D312): the answer while staged (screenshots save nothing).
     nam_staged: Option<bool>,
-    /// The download this page started last (`crate::downloads`).
-    nam_pick: Option<u64>,
-    nam_note: Option<String>,
+    /// NAM captures: Get captures for my songs was pressed (the page shows TONE3000 and your files, not the intro).
+    nam_getting: bool,
+    /// Opened on an extra from Settings (`at`): leaving it closes the panel, and nothing is recorded.
+    only_extra: bool,
+    /// NAM's hero on the EXTRAS card put off for this visit (Later: a plain row; nothing recorded, D370).
+    nam_later: bool,
+    /// The songs page's key boxes shown ("Type them in…"; always while a keys file reads badly).
+    keys_open: bool,
+    /// Keys were found and "Change keys…" was pressed: the three key buttons shown (P54.13: folded when found).
+    keys_change: bool,
 }
 
 /// The themes' words on the look page.
@@ -67,22 +77,22 @@ fn intro(page: Page, inst: qrs_analysis::instrument::Instrument, asio: bool) -> 
         Page::Guitar => vec![
             format!(
                 "quickRS listens to your {n}: it scores your playing and plays it through its amps and pedals. A \
-                 few short steps set it up: the input and its channel, where you hear it, a level check, what's \
-                 plugged in, the level it sets for you, the open strings and your timing."
+                 few short parts set it up: a level check, a strum or two, the open strings and a short tune."
             ),
             format!("About two minutes. Have your {n} plugged in and tuned."),
         ],
         Page::Latency if asio => v(&[
             "Your sound goes out through ASIO, which already talks to your sound device directly: there's nothing \
              to turn on here.",
-            "Press Next: quickRS stays on ASIO.",
+            "Nothing to do: quickRS stays on ASIO.",
         ]),
         Page::Latency => v(&[
-            "Low-latency output sends the sound straight to your sound device instead of through Windows' sound \
-             mixer, so what you play comes back sooner.",
-            "While it's on and quickRS is playing, other programs can't use that device: they go quiet. You can \
-             turn it off any time.",
-            "Without it quickRS is still good. Turn it on for focused practice or for recording.",
+            "Think of it as turbo: quickRS sends its sound straight to your sound device instead of through \
+             Windows' sound mixer, so what you play comes back sooner.",
+            "It costs something: while quickRS plays it has the device to itself, so other apps go quiet, and on \
+             some computers it can crackle (raise the Buffer, or turn it off).",
+            "Without it quickRS is still good. Try it for focused practice or for recording; it's off unless you \
+             turn it on.",
         ]),
         Page::Widget => v(&[
             "A small window that stays on top of everything: the note you're playing, the key you seem to be in, \
@@ -91,20 +101,17 @@ fn intro(page: Page, inst: qrs_analysis::instrument::Instrument, asio: bool) -> 
              like; right-click it for its menu.",
         ]),
         Page::Folders => v(&[
-            "Where your songs are, RS's keys if you have psarc files, and where recordings go. Songs are \
-             read as soon as a folder is added.",
+            "Where your songs are. Feedpaks play straight away; RS's own .psarc songs also need RS's keys, which \
+             quickRS can look for. Songs are read as soon as a folder is added.",
         ]),
-        Page::Nam => v(&[
-            "quickRS's own amps, cabs and pedals are all built in. You can also play captures of real gear made with \
-             Neural Amp Modeler (NAM), from TONE3000, with your own free account there.",
-            "Yes lists the gear your songs use most; each opens on TONE3000 for you to pick and download. No: every \
-             song plays on quickRS's own models, and nothing is lost.",
-        ]),
-        Page::Done => v(&["That's it. Here's what's set; all of it is in Settings."]),
+        // (the intro's own words and picture: `page_nam`, D312)
+        Page::Nam => Vec::new(),
+        Page::Done => v(&["That's it: pick a song and play. Here's what's set; all of it is in Settings."]),
     }
 }
 
-/// Whether the output plays through ASIO now (the low-latency page has nothing to set then).
+/// Whether the output plays through ASIO now (the low-latency page has nothing to set then). Screenshots show the
+/// shared output's pages (as the guitar setup's staged turbo offer does).
 fn asio_out(st: &AppState) -> bool {
     st.audio
         .as_ref()
@@ -115,10 +122,10 @@ fn asio_out(st: &AppState) -> bool {
 /// What the picture beside a page shows, under it.
 fn pic_caption(pic: Pic) -> &'static str {
     match pic {
-        Pic::Guitar => "Calibration's settings, in Settings > Sound",
-        Pic::Latency => "Where it lives: Settings > Timing > Reduce delay",
+        Pic::Guitar => "The setup checks each step and says what to change, in plain words",
+        Pic::Latency => "Turbo takes Windows' mixer out of the way (Settings > Timing)",
         Pic::Widget => "The note widget, over whatever else is on your screen",
-        Pic::Folders => "Settings > Library: your song folders",
+        Pic::Folders => "Change the folders any time in Settings > Library",
         Pic::Room => "The amp room: your rig of amps and pedals, no song needed",
         Pic::Theme(_) => "",
     }
@@ -136,22 +143,29 @@ impl FirstSetup {
             staged: false,
             acts: Vec::new(),
             nam_staged: None,
-            nam_pick: None,
-            nam_note: None,
+            nam_getting: false,
+            only_extra: false,
+            nam_later: false,
+            keys_open: false,
+            keys_change: false,
         }
     }
 
-    /// The setup opened on a page (Settings > Tone's Suggested captures opens it on Use NAM?).
+    /// The setup opened on a page (Settings > Tone's Suggested captures opens it on Use NAM?): an extra opens on
+    /// its own, and leaving it closes the panel.
     pub fn at(page: &str) -> FirstSetup {
         let mut s = FirstSetup::new();
         if let Some(p) = Page::parse(page) {
             s.flow.go(p);
+            s.only_extra = p.is_extra();
         }
         s
     }
 
-    /// Screenshots: a page ("look", "guitar", "guitar_<step>" for a step of the guitar setup in it, "latency",
-    /// "widget", "folders", "done") made up as it would look.
+    #[cfg(feature = "shots")]
+    /// Screenshots: a page ("folders", "folders_keys" with the key boxes open, "guitar", "guitar_<step>" for a step
+    /// of the guitar setup in it, "guitar_cable" for a Real Tone Cable's first part, "done", and the extras "look",
+    /// "latency", "widget", "nam", "nam_yes") made up as it would look.
     pub fn staged(page: &str) -> FirstSetup {
         let mut s = FirstSetup::new();
         s.staged = true;
@@ -159,15 +173,27 @@ impl FirstSetup {
             Some((p, step)) => (p, Step::parse(step)),
             None => (page, None),
         };
-        let p = Page::parse(p).unwrap_or(Page::Look);
-        // (the pages before it shown as done)
-        let k = s.flow.pages().iter().position(|q| *q == p).unwrap_or(0);
+        let p = Page::parse(p).unwrap_or(Page::Folders);
+        // (the pages before it shown as done; an extra over the summary, every step done)
+        let k = if p.is_extra() {
+            s.flow.pages().len() - 1
+        } else {
+            s.flow.pages().iter().position(|q| *q == p).unwrap_or(0)
+        };
         for _ in 0..k {
             s.flow.next();
         }
+        s.flow.open_extra(p);
         if p == Page::Nam {
-            // ("nam_yes": the suggestions shown)
+            // ("nam_yes": Get captures pressed: TONE3000 and your files)
             s.nam_staged = (page == "nam_yes").then_some(true);
+            s.nam_getting = page == "nam_yes";
+            s.view.nam_staged(true);
+        } else if page == "folders_keys" {
+            s.keys_open = true;
+        } else if page == "guitar_cable" {
+            s.view.open_guide_embedded(Step::Level, true);
+            s.view.guide_for_cable(true);
         } else if let Some(step) = step {
             s.view.open_guide_embedded(step, true);
         }
@@ -180,7 +206,7 @@ impl FirstSetup {
 
     /// The page showing (the note widget shows itself on its own page).
     pub fn page(&self) -> Page {
-        self.flow.page
+        self.flow.shown()
     }
 
     // -- input --------------------------------------------------------------------------------------------------
@@ -202,16 +228,18 @@ impl FirstSetup {
         else {
             return;
         };
-        let page = self.flow.page;
+        let page = self.flow.shown();
+        let extra = page.is_extra();
         let act = match key {
             Key::Escape => Some("close".to_string()),
+            Key::Enter | Key::ArrowRight if extra => Some("back".into()),
             Key::Enter | Key::ArrowRight => Some(if self.flow.is_last() {
                 "finish".into()
             } else {
                 "next".into()
             }),
             Key::Backspace | Key::ArrowLeft => Some("back".into()),
-            Key::S if !self.flow.is_last() => Some("skip".into()),
+            Key::S if !self.flow.is_last() && !extra => Some("skip".into()),
             Key::Space if page == Page::Latency => Some("exclusive".into()),
             Key::Space if page == Page::Widget => Some("notewidget".into()),
             Key::Num1 if page == Page::Nam => Some("nam:no".into()),
@@ -235,7 +263,7 @@ impl FirstSetup {
     fn act(&mut self, st: &mut AppState, player: Option<&mut PlayerView>, name: &str) {
         let (verb, arg) = name.split_once(':').unwrap_or((name, ""));
         match verb {
-            "next" if self.flow.page == Page::Guitar && !guitar_ready(st) => self.start_guitar(),
+            "next" if self.flow.shown() == Page::Guitar && !guitar_ready(st) => self.start_guitar(st),
             "next" => self.flow.next(),
             "skip" => self.flow.skip(),
             "back" => {
@@ -246,9 +274,27 @@ impl FirstSetup {
                     self.flow.go(p);
                 }
             }
-            "guitar" => self.start_guitar(),
+            "extra" => {
+                if let Some(p) = Page::parse(arg) {
+                    self.flow.open_extra(p);
+                }
+            }
+            "keysopen" => self.keys_open = !self.keys_open,
+            "keyschange" => self.keys_change = true,
+            "guitar" => self.start_guitar(st),
+            // (the Done page's Finish my guitar setup: straight to the part that's left, P54.39d)
+            "guitarleft" => {
+                self.flow.go(Page::Guitar);
+                let step = if arg == "timing" {
+                    Step::Timing
+                } else {
+                    Step::Calibrate
+                };
+                self.view.open_guide_embedded(step, self.staged);
+                self.view.guide_for_cable(super::guide::real_tone_cable(st));
+            }
             "instrument" => set_instrument(st, qrs_analysis::instrument::Instrument::parse(arg)),
-            "nam" => {
+            "nam" if arg == "yes" || arg == "no" => {
                 let on = arg == "yes";
                 if self.staged {
                     self.nam_staged = Some(on);
@@ -257,9 +303,23 @@ impl FirstSetup {
                     st.save_config();
                 }
             }
-            "namfind" => self.nam_find(st, arg.parse().unwrap_or(0)),
-            "namcancel" => crate::downloads::cancel(arg.parse().unwrap_or(0)),
-            "namretry" => crate::downloads::retry(arg.parse().unwrap_or(0)),
+            // the intro's three ways (D312): get captures (TONE3000 and your files), add your own now, not now
+            "namget" => {
+                self.act(st, player, "nam:yes");
+                self.nam_getting = true;
+            }
+            "namown" => {
+                self.act(st, None, "nam:yes");
+                self.nam_getting = true;
+                self.view.act(st, player, "nam:addfiles");
+            }
+            "namnot" => {
+                self.act(st, player, "nam:no");
+                self.nam_getting = false;
+                self.flow.next();
+            }
+            "namintro" => self.nam_getting = false,
+            "namlater" => self.nam_later = true,
             "close" => self.close(st),
             "finish" => self.finish(st),
             "room" => {
@@ -269,6 +329,15 @@ impl FirstSetup {
             "theme" => {
                 if !self.staged {
                     st.apply_theme(ThemeName::parse(arg));
+                }
+            }
+            "rsmods" => crate::update::open_url(keyfile::RSMODS_PAGE),
+            "addrsdlc" => {
+                if let Some(d) = st.key_find.rs_dlc.take() {
+                    match st.add_folder(&d) {
+                        Ok(msg) => self.view.say(msg),
+                        Err(e) => self.view.say(e),
+                    }
                 }
             }
             "songsdefault" => {
@@ -306,14 +375,16 @@ impl FirstSetup {
         }
     }
 
-    fn start_guitar(&mut self) {
+    /// The guided guitar setup in the panel; a Real Tone Cable's skips the parts it has no choice in (D231).
+    fn start_guitar(&mut self, st: &AppState) {
         self.view.open_guide_embedded(Step::Input, self.staged);
+        self.view.guide_for_cable(super::guide::real_tone_cable(st));
     }
 
     /// Esc or Close: it doesn't open by itself again (Settings has it).
     fn close(&mut self, st: &mut AppState) {
         self.closed = true;
-        if self.staged {
+        if self.staged || self.only_extra {
             return;
         }
         fs::record(&mut st.config, "skipped");
@@ -346,7 +417,7 @@ impl FirstSetup {
         for a in std::mem::take(&mut self.acts) {
             self.act(st, player.as_deref_mut(), &a);
         }
-        // the guided setup's and the Directories page's own buttons
+        // the guided setup's and the Library page's own buttons
         for a in std::mem::take(&mut self.view.acts) {
             self.act(st, player.as_deref_mut(), &a);
         }
@@ -355,6 +426,10 @@ impl FirstSetup {
             Some(GuideExit::Back) => {}
             Some(GuideExit::Finish) => self.flow.next(),
             None => {}
+        }
+        // (an extra opened on its own from Settings: once it's left, the panel goes, nothing recorded)
+        if self.only_extra && self.flow.extra.is_none() {
+            self.closed = true;
         }
         ui.ctx().request_repaint_after(Duration::from_millis(40));
     }
@@ -381,11 +456,13 @@ impl FirstSetup {
             Style::new(26.0, 800, th.text),
             None,
         );
-        self.draw_steps(
-            ui,
-            st.instrument(),
-            Rect::from_min_max(pos2(tr.max.x + px(28.0), head.min.y), head.max),
-        );
+        if !self.only_extra {
+            self.draw_steps(
+                ui,
+                st.instrument(),
+                Rect::from_min_max(pos2(tr.max.x + px(28.0), head.min.y), head.max),
+            );
+        }
         let body = Rect::from_min_max(
             pos2(head.min.x, head.max.y + px(24.0)),
             pos2(head.max.x, panel.max.y - pad),
@@ -414,7 +491,7 @@ impl FirstSetup {
         let n = pages.len() as f32;
         let gap = px(4.0);
         let inner = px(5.0);
-        let w = (px(150.0) * n + gap * (n - 1.0) + 2.0 * inner).min(room.width());
+        let w = (px(190.0) * n + gap * (n - 1.0) + 2.0 * inner).min(room.width());
         let well = Rect::from_min_size(pos2(room.max.x - w, room.min.y), vec2(w, room.height()));
         paint::well(&p, well, 18.0);
         let pw = snap((w - 2.0 * inner - gap * (n - 1.0)) / n);
@@ -439,7 +516,7 @@ impl FirstSetup {
             match (on, self.flow.mark(*pg)) {
                 (true, _) => paint::led(&p, c, 9.0, th.accent),
                 (_, Mark::Done) => paint::led(&p, c, 8.0, th.hit),
-                (_, Mark::Skipped) => paint::led(&p, c, 8.0, th.late),
+                (_, Mark::Skipped) => paint::led(&p, c, 8.0, th.warn),
                 (_, Mark::Todo) => paint::dot(&p, c, px(4.0), th.track),
             }
             text::draw(
@@ -469,9 +546,10 @@ impl FirstSetup {
         let th = t();
         let p = ui.painter().clone();
         let ctx = ui.ctx().clone();
-        let page = self.flow.page;
+        let page = self.flow.shown();
+        let extra = page.is_extra();
         let (i, n) = self.flow.place();
-        let last = self.flow.is_last();
+        let last = self.flow.is_last() && !extra;
         // the footer: Close at the left; Back, Skip and Next (Finish on the last page) at the right
         let bh = px(46.0);
         let fy = body.max.y - bh;
@@ -495,7 +573,13 @@ impl FirstSetup {
         {
             self.acts.push("close".into());
         }
-        let next_label = if last {
+        let next_label = if extra {
+            if self.only_extra {
+                "Done"
+            } else {
+                "Back to the summary"
+            }
+        } else if last {
             "Finish"
         } else if page == Page::Guitar && !guitar_ready(st) {
             if st.instrument().is_bass() {
@@ -509,14 +593,23 @@ impl FirstSetup {
         let mut buttons = vec![(
             next_label,
             "Enter",
-            if last { "finish" } else { "next" },
-            true,
+            if extra {
+                "back"
+            } else if last {
+                "finish"
+            } else {
+                "next"
+            },
+            // (one amber key a page: on the NAM page its own "Get captures for my songs" is the one, P54.13)
+            !(extra && page == Page::Nam),
             true,
         )];
-        if !last {
+        if !last && !extra {
             buttons.push(("Skip", "S", "skip", false, true));
         }
-        buttons.push(("Back", "", "back", false, i > 0));
+        if !extra {
+            buttons.push(("Back", "", "back", false, i > 0));
+        }
         let mut right = body.max.x;
         for (label, key, act, primary, enabled) in buttons {
             let bw = widgets::button_width(&ctx, label, key, 14.0, false).max(px(110.0));
@@ -529,10 +622,11 @@ impl FirstSetup {
         let lx = body.min.x + cw + px(18.0);
         text::draw(
             &p,
-            if self.flow.page == Page::Done {
-                "Settings has all of this, and this setup again at its top."
+            // (the page's one "change it later" line, here only: the body said it too, P54.13)
+            &if extra {
+                "Optional: if you're not sure, leave it as it is.".to_string()
             } else {
-                "Close any time: you can run this again from Settings › About."
+                page.later()
             },
             pos2(lx, fy + bh / 2.0),
             Align2::LEFT_CENTER,
@@ -547,33 +641,46 @@ impl FirstSetup {
             content.width()
         } else if page == Page::Folders {
             snap(content.width() * 0.6)
+        } else if page == Page::Done {
+            snap(content.width() * 0.55)
         } else {
             snap(content.width() * 0.5)
         };
         let (x, w) = (content.min.x, lw);
         let cr = text::caps(
             &p,
-            &format!("STEP {} OF {n}", i + 1),
+            &if extra {
+                "EXTRA  \u{b7}  OPTIONAL".to_string()
+            } else {
+                format!("STEP {} OF {n}", i + 1)
+            },
             pos2(x, content.min.y),
             12.0,
             th.caption,
             Align2::LEFT_TOP,
             None,
         );
-        let asio = page == Page::Latency && asio_out(st);
-        let tr = text::draw(
-            &p,
-            if asio {
-                "Low latency: already on"
-            } else {
-                page.title_for(st.instrument())
-            },
-            pos2(x, cr.max.y + px(8.0)),
-            Align2::LEFT_TOP,
-            Style::new(30.0, 800, th.text),
-            Some(w),
-        );
-        let mut y = tr.max.y + px(10.0);
+        let asio = page == Page::Latency && !self.staged && asio_out(st);
+        let title_bottom = if page == Page::Nam {
+            // (NAM's own mark before its title, D310)
+            super::namintro::title(&p, pos2(x, cr.max.y + px(8.0)), 30.0, w)
+        } else {
+            text::draw(
+                &p,
+                if asio {
+                    "Low latency: already on"
+                } else {
+                    page.title_for(st.instrument())
+                },
+                pos2(x, cr.max.y + px(8.0)),
+                Align2::LEFT_TOP,
+                Style::new(30.0, 800, th.text),
+                Some(w),
+            )
+            .max
+            .y
+        };
+        let mut y = title_bottom + px(10.0);
         let ist = Style::new(15.0, 500, th.text_2);
         let paras = intro(page, st.instrument(), asio);
         // (the folders page is tight: its words in one line less)
@@ -598,23 +705,22 @@ impl FirstSetup {
             Page::Widget => self.page_switch(ui, st, ctl, false),
             Page::Folders => self.page_folders(ui, st, ctl),
             Page::Nam => self.page_nam(ui, st, ctl),
-            Page::Done => self.page_done(ui, st, ctl),
+            Page::Done => {
+                self.page_done(ui, st, ctl);
+                let col = Rect::from_min_max(pos2(x + lw + gap, content.min.y), content.max);
+                self.extras_card(ui, st, col);
+            }
         }
-        // where it is later
-        let ly = content.max.y - later_h;
-        paint::dot(&p, pos2(x + px(4.0), ly + later_h / 2.0), px(3.5), th.accent);
-        text::draw(
-            &p,
-            &page.later(),
-            pos2(x + px(16.0), ly),
-            Align2::LEFT_TOP,
-            Style::new(13.0, 700, th.text_2),
-            Some(w - px(16.0)),
-        );
-        // the picture, in a framed screen, with what it shows under it
-        if let Some(pic) = Pic::of(page) {
+        // the picture, in a framed screen, with what it shows under it (not on the summary: its extras are there;
+        // nor on low latency through ASIO: it shows a switch that isn't needed then)
+        if let Some(pic) = Pic::of(page).filter(|_| page != Page::Done && !asio) {
             let col = Rect::from_min_max(pos2(x + lw + gap, content.min.y), content.max);
-            picture(ui, pic, col, pic_caption(pic));
+            // (songs, guitar and low latency: drawn diagrams in the NAM page's style, in the theme's own inks; they
+            // were grey crops of Settings with 6 px words, P54.39a, D574, round 3 M5)
+            match diagram_nodes(pic) {
+                Some(nodes) => diagram(ui, &nodes, col, pic_caption(pic)),
+                None => picture(ui, pic, col, pic_caption(pic)),
+            }
         }
     }
 
@@ -739,7 +845,14 @@ impl FirstSetup {
         let (x, w) = (area.min.x, area.width());
         let mut y = area.min.y;
         let ready = guitar_ready(st);
-        let (status, ok) = guitar_status(st);
+        let (status, ok) = match guitar_status(st) {
+            // (D231: the cable said so, and that its input and channel need no choosing)
+            (_, false) if super::guide::real_tone_cable(st) => (
+                "Found your Real Tone Cable: no input or channel to pick".to_string(),
+                true,
+            ),
+            s => s,
+        };
         let sr = text::draw(
             &p,
             &status,
@@ -789,37 +902,44 @@ impl FirstSetup {
             );
             y = cr.max.y + px(18.0);
         }
-        let label = match (ready, st.instrument().is_bass()) {
-            (true, _) => "Set it up again",
-            (false, true) => "Set up my bass",
-            (false, false) => "Set up my guitar",
-        };
+        // (not set up yet, the footer's amber key starts it: two amber "Set up my guitar" keys before, P54.13)
+        let label = "Set it up again";
         let bw = widgets::button_width(&ctx, label, "", 15.0, false).max(px(220.0));
-        if widgets::button(
-            ui,
-            Rect::from_min_size(pos2(x, y), vec2(bw, px(50.0))),
-            "first-setup-guitar",
-            label,
-            "",
-            ButtonStyle {
-                primary: !ready,
-                size: 15.0,
-                r: Some(15.0),
-                ..Default::default()
-            },
-        )
-        .clicked()
+        if ready
+            && widgets::button(
+                ui,
+                Rect::from_min_size(pos2(x, y), vec2(bw, px(50.0))),
+                "first-setup-guitar",
+                label,
+                "",
+                ButtonStyle {
+                    size: 15.0,
+                    r: Some(15.0),
+                    ..Default::default()
+                },
+            )
+            .clicked()
         {
             self.acts.push("guitar".into());
         }
-        y += px(50.0) + px(26.0);
+        if ready {
+            y += px(50.0) + px(26.0);
+        }
         // the amp room works with no songs and no keys
         let nst = Style::new(14.0, 500, th.text_2);
-        let words = format!(
-            "No songs or keys yet? You can still play through the amp room and record yourself: it needs only \
-             your {}.",
-            st.instrument().noun()
-        );
+        // (not "No songs or keys yet?" to someone whose songs are there and play, P54.13)
+        let words = if st.songs.iter().any(|s| !s.needs_keys) {
+            format!(
+                "Between songs, play through the amp room and record yourself: it needs only your {}.",
+                st.instrument().noun()
+            )
+        } else {
+            format!(
+                "No songs or keys yet? You can still play through the amp room and record yourself: it needs \
+                 only your {}.",
+                st.instrument().noun()
+            )
+        };
         let lines = text::wrap(&ctx, &words, nst, w - px(40.0));
         let lh = text::line_height(&ctx, nst);
         let box_h = px(20.0) + line_h(&ctx, 12.0) + px(6.0) + lines.len() as f32 * lh + px(18.0);
@@ -909,7 +1029,8 @@ impl FirstSetup {
         let _ = (y, th);
     }
 
-    /// The folders: songs, RS's keys, and recordings.
+    /// Your songs: the song folders and RS's keys (recordings' folders are Settings > Library's, D230). The key
+    /// boxes stay folded behind "Type them in…" unless a keys file reads badly: Find my keys does it for most.
     fn page_folders(&mut self, ui: &mut Ui, st: &mut AppState, area: Rect) {
         let th = t();
         let p = ui.painter().clone();
@@ -966,7 +1087,28 @@ impl FirstSetup {
         }
         y = bx.max.y + px(10.0);
         let mut bxr = x;
-        if dirs.is_empty() {
+        // RS found outside Steam (beside the tool the keys came from): its dlc folder offered first (P54.13)
+        let rs_dlc = st.key_find.rs_dlc.clone();
+        if let Some(d) = &rs_dlc {
+            let label = "Add RS's songs";
+            let bw = widgets::button_width(&ctx, label, "", 13.0, false);
+            let r = Rect::from_min_size(pos2(bxr, y), vec2(bw, small_h));
+            if widgets::button(
+                ui,
+                r,
+                "first-setup-rsdlc",
+                label,
+                "",
+                ButtonStyle { primary: true, ..bs },
+            )
+            .on_hover_text(d.display().to_string())
+            .clicked()
+            {
+                self.acts.push("addrsdlc".into());
+            }
+            bxr = r.max.x + px(10.0);
+        }
+        if dirs.is_empty() && rs_dlc.is_none() {
             let dflt = fs::default_songs_dir(&st.data.root);
             let label = format!("Make {}", folder_name(&dflt));
             let bw = widgets::button_width(&ctx, &label, "", 13.0, false);
@@ -997,55 +1139,219 @@ impl FirstSetup {
             self.acts.push("addfolder".into());
         }
         let cx = r.max.x + px(14.0);
+        let found_at = rs_dlc
+            .as_ref()
+            .and_then(|d| d.parent())
+            .map(|d| format!("Found RS at {}", d.display()));
         text::draw(
             &p,
-            if st.config.search_dlc() && !qrs_library::config::rs_dlc_dirs().is_empty() {
+            if let Some(f) = &found_at {
+                f.as_str()
+            } else if st.config.search_dlc() && !qrs_library::config::rs_dlc_dirs().is_empty() {
                 "RS's dlc folder is read too"
             } else {
-                "Feedpaks play straight away"
+                "or drop a folder on the window"
             },
             pos2(cx, centre_y(r)),
             Align2::LEFT_CENTER,
             Style::new(12.0, 500, th.caption),
             Some((x + w - cx).max(px(20.0))),
         );
-        y = r.max.y + px(22.0);
+        y = r.max.y + px(26.0);
+        let y = self.keys_part(ui, st, x, y, w, area);
+        // or convert them (P54.31, D501)
+        self.convert_part(ui, st, x, y, w, area);
+    }
+
+    /// The songs page's RS KEYS: what was found, Find my keys / Load keys file… / Type them in…, the boxes; returns
+    /// the y under it.
+    fn keys_part(&mut self, ui: &mut Ui, st: &mut AppState, x: f32, y: f32, w: f32, area: Rect) -> f32 {
+        let th = t();
+        let p = ui.painter().clone();
+        let ctx = ui.ctx().clone();
+        let mut y = y;
+        let bs = ButtonStyle {
+            size: 13.0,
+            r: Some(12.0),
+            ..Default::default()
+        };
+        let small_h = px(36.0);
         // RS KEYS
+        let waiting = st.songs.iter().filter(|s| s.needs_keys).count();
         y = self.view.heading(
             &p,
             "RS KEYS",
             x,
             y,
             Some(x + w),
-            "only for .psarc files: feedpaks don't need keys",
+            "only for RS's own .psarc songs: feedpaks need none",
             "",
         );
+        let found = matches!(st.key_state, KeyState::Found { .. });
+        let bad = matches!(st.key_state, KeyState::Partial { .. } | KeyState::Invalid { .. });
         let (status, col) = match &st.key_state {
-            KeyState::Found { .. } => ("Keys found: psarc songs play".to_string(), th.hit),
+            KeyState::Found { .. } => ("Keys found: your psarc songs play".to_string(), th.hit),
             KeyState::Partial { .. } => ("Your keys file has only one of the two keys".into(), th.miss),
             KeyState::Invalid { .. } => (
-                "Your keys file doesn't read: paste the keys again".into(),
+                "Your keys file doesn't read: type the keys in again".into(),
                 th.miss,
             ),
-            KeyState::Missing => (
-                "No keys: paste them, or load your keys file".to_string(),
-                th.caption,
-            ),
+            KeyState::Missing if waiting > 0 => {
+                (format!("{} need RS's keys", crate::home::songs(waiting)), th.text)
+            }
+            KeyState::Missing => ("No keys yet: only needed for .psarc songs".into(), th.text_2),
         };
         let sr = text::draw(
             &p,
             &status,
             pos2(x, y),
             Align2::LEFT_TOP,
-            Style::new(13.0, 700, col),
+            Style::new(14.0, 700, col),
             Some(w),
         );
-        y = sr.max.y + px(8.0);
+        y = sr.max.y + px(6.0);
+        if !found {
+            y = super::caption_lines(
+                &p,
+                "quickRS doesn't come with RS's keys. Find my keys looks for them in RS modding tools on this \
+                 computer (RSMods, the Toolkit, DLC Builder); a keys file or typing them in works too.",
+                x,
+                y,
+                w,
+                13.0,
+                3,
+            ) + px(4.0);
+        }
+        y += px(8.0);
+        // keys found: the three ways folded behind one quiet key (P54.13: they sat under "Keys found")
+        if found && !self.keys_change && !self.keys_open {
+            let cw = widgets::button_width(&ctx, "Change keys…", "", 13.0, false);
+            if widgets::button(
+                ui,
+                Rect::from_min_size(pos2(x, y), vec2(cw, small_h)),
+                "first-setup-changekeys",
+                "Change keys…",
+                "",
+                ButtonStyle { plain: true, ..bs },
+            )
+            .clicked()
+            {
+                self.acts.push("keyschange".into());
+            }
+            return y + small_h;
+        }
+        // Find my keys (D198), Load keys file…, Type them in…: Find is the one to press while songs wait for keys
+        let looking = st.key_find.running();
+        let fw = widgets::button_width(&ctx, "Find my keys", "", 13.0, false);
+        let find = Rect::from_min_size(pos2(x, y), vec2(fw, small_h));
+        if widgets::button(
+            ui,
+            find,
+            "first-setup-findkeys",
+            if looking { "Looking…" } else { "Find my keys" },
+            "",
+            ButtonStyle {
+                primary: !found && waiting > 0,
+                plain: found || waiting == 0,
+                enabled: !looking,
+                ..bs
+            },
+        )
+        .clicked()
+        {
+            self.acts.push("findkeys".into());
+        }
+        let lw = widgets::button_width(&ctx, "Load keys file…", "", 13.0, false);
+        let load = Rect::from_min_size(pos2(find.max.x + px(10.0), y), vec2(lw, small_h));
+        if widgets::button(
+            ui,
+            load,
+            "first-setup-loadkeys",
+            "Load keys file…",
+            "",
+            ButtonStyle { plain: true, ..bs },
+        )
+        .clicked()
+        {
+            self.acts.push("loadkeys".into());
+        }
+        let open = self.keys_open || bad;
+        let tlabel = if open { "Hide the boxes" } else { "Type them in…" };
+        let tw = widgets::button_width(&ctx, tlabel, "", 13.0, false);
+        let typ = Rect::from_min_size(pos2(load.max.x + px(10.0), y), vec2(tw, small_h));
+        if widgets::button(
+            ui,
+            typ,
+            "first-setup-typekeys",
+            tlabel,
+            "",
+            ButtonStyle {
+                plain: true,
+                enabled: !bad,
+                ..bs
+            },
+        )
+        .clicked()
+        {
+            self.acts.push("keysopen".into());
+        }
+        y = find.max.y + px(10.0);
+        // (a search running: where it's looking and what it has found so far, P54.39d)
+        let progress = st.key_find.looking();
+        let in_progress = progress.is_some();
+        let note = match progress {
+            Some(l) => Some((l, true)),
+            None => self.view.key_note.clone().or_else(|| st.key_find.note.clone()),
+        };
+        if let Some((msg, ok)) = note {
+            let r = text::draw(
+                &p,
+                &msg,
+                pos2(x, y),
+                Align2::LEFT_TOP,
+                Style::new(
+                    12.0,
+                    700,
+                    if in_progress {
+                        th.text_2
+                    } else if ok {
+                        th.hit
+                    } else {
+                        th.miss
+                    },
+                ),
+                Some(w),
+            );
+            y = r.max.y + px(10.0);
+            // nothing found and no tool here: where to get one (P54.13)
+            if !ok && !found && msg.contains("RSMods") {
+                let gw = widgets::button_width(&ctx, "Get RSMods…", "", 13.0, false);
+                let g = Rect::from_min_size(pos2(x, y), vec2(gw, small_h));
+                if widgets::button(
+                    ui,
+                    g,
+                    "first-setup-rsmods",
+                    "Get RSMods…",
+                    "",
+                    ButtonStyle { plain: true, ..bs },
+                )
+                .on_hover_text(keyfile::RSMODS_PAGE)
+                .clicked()
+                {
+                    self.acts.push("rsmods".into());
+                }
+                y = g.max.y + px(10.0);
+            }
+        }
+        if !open {
+            return y - px(10.0);
+        }
+        // the boxes: each checks as you type; a whole keys.json pasted into either fills both
         let kgap = px(12.0);
         let kw = snap((w - kgap) / 2.0);
         let box_h = px(38.0);
         let mut pasted = None;
-        for (k, (which, hint)) in [("psarc", "PSARC key (64 hex characters)"), ("sng", "SNG key")]
+        for (k, (which, hint)) in [("psarc", "PSARC key (64 characters)"), ("sng", "SNG key")]
             .into_iter()
             .enumerate()
         {
@@ -1082,300 +1388,244 @@ impl FirstSetup {
             && matches!(keyfile::check_key(&self.view.sng_in), Ok(Some(_)));
         let sw = widgets::button_width(&ctx, "Save keys", "", 13.0, false);
         let save = Rect::from_min_size(pos2(x, y), vec2(sw, small_h));
+        if save.max.y <= area.max.y + px(4.0)
+            && widgets::button(
+                ui,
+                save,
+                "first-setup-savekeys",
+                "Save keys",
+                "",
+                ButtonStyle {
+                    primary: ready,
+                    enabled: ready,
+                    ..bs
+                },
+            )
+            .clicked()
+        {
+            self.acts.push("savekeys".into());
+        }
+        let nx = save.max.x + px(14.0);
+        text::draw(
+            &p,
+            "A whole keys.json pasted into either box fills both",
+            pos2(nx, centre_y(save)),
+            Align2::LEFT_CENTER,
+            Style::new(12.0, 500, th.caption),
+            Some((x + w - nx).max(px(20.0))),
+        );
+        save.max.y
+    }
+
+    /// The songs page's other way (P54.31, D501): convert the .psarc songs to feedpaks once, which then need no keys;
+    /// what it does and costs, Convert my songs (Stop while it runs) and how it's going. Shown while there are .psarc
+    /// songs (or a conversion to show), in what room is left under the keys.
+    fn convert_part(&mut self, ui: &mut Ui, st: &mut AppState, x: f32, y: f32, w: f32, area: Rect) {
+        use crate::convert::{self as cv, Shown};
+        let th = t();
+        let p = ui.painter().clone();
+        let ctx = ui.ctx().clone();
+        let from = st.convert.sources(&st.dirs, &st.songs);
+        let (n, _) = cv::psarc_songs(&from, &st.songs);
+        let shown = st.convert.shown();
+        let running = matches!(shown, Shown::Running(..));
+        let frac = match &shown {
+            Shown::Running(pr) if pr.total > 0 => Some(pr.done as f32 / pr.total as f32),
+            _ => None,
+        };
+        let status = cv::status(&shown);
+        let idle = matches!(shown, Shown::Idle);
+        drop(shown);
+        if n == 0 && idle {
+            return;
+        }
+        let small_h = px(36.0);
+        let l13 = line_h(&ctx, 13.0);
+        let mut y = y + px(24.0);
+        // (what's left under the heading for the words, the key and the bar: the words give way first)
+        let room = area.max.y - y - SettingsView::h_heading(&ctx) - small_h - px(14.0);
+        let lines = ((room / (l13 + px(1.0))).floor().max(0.0) as usize).min(3);
+        if room < 0.0 {
+            return;
+        }
+        y = self.view.heading(
+            &p,
+            "ALSO: CONVERT THEM",
+            x,
+            y,
+            Some(x + w),
+            "optional: needs the keys once, never after",
+            "",
+        );
+        if lines > 0 {
+            y = super::caption_lines(&p, CONVERT_WORDS, x, y, w, 13.0, lines) + px(10.0);
+        }
+        let into = st
+            .convert
+            .target(st.convert_saved_to(), &from)
+            .map(|d| d.display().to_string())
+            .unwrap_or_default();
+        let o = convert_offer(
+            n,
+            !from.is_empty(),
+            st.keys.can_read_psarc(),
+            running,
+            status,
+            &into,
+        );
+        let bw = widgets::button_width(&ctx, "Convert my songs", "", 13.0, false);
+        let r = Rect::from_min_size(pos2(x, y), vec2(bw, small_h));
         if widgets::button(
             ui,
-            save,
-            "first-setup-savekeys",
-            "Save keys",
+            r,
+            "first-setup-convert",
+            o.label,
             "",
             ButtonStyle {
-                primary: ready,
-                enabled: ready,
-                ..bs
+                size: 13.0,
+                r: Some(12.0),
+                plain: !running,
+                enabled: o.enabled,
+                ..Default::default()
             },
         )
         .clicked()
         {
-            self.acts.push("savekeys".into());
+            self.acts.push(o.act.into());
         }
-        let lw = widgets::button_width(&ctx, "Load keys file…", "", 13.0, false);
-        let load = Rect::from_min_size(pos2(save.max.x + px(10.0), y), vec2(lw, small_h));
-        if widgets::button(ui, load, "first-setup-loadkeys", "Load keys file…", "", bs).clicked() {
-            self.acts.push("loadkeys".into());
-        }
-        let nx = load.max.x + px(14.0);
-        let (msg, ok) = self
-            .view
-            .key_note
-            .clone()
-            .unwrap_or_else(|| ("A whole keys.json pasted into either box fills both".into(), true));
+        let cx = r.max.x + px(14.0);
+        let (line, ok) = (o.line, o.ok);
+        let cw = (x + w - cx).max(px(20.0));
         text::draw(
             &p,
-            &msg,
-            pos2(nx, centre_y(load)),
+            &line,
+            pos2(cx, centre_y(r) - if frac.is_some() { px(6.0) } else { 0.0 }),
             Align2::LEFT_CENTER,
             Style::new(
                 12.0,
-                if self.view.key_note.is_some() { 700 } else { 500 },
-                if self.view.key_note.is_none() {
-                    th.caption
-                } else if ok {
-                    th.hit
-                } else {
-                    th.miss
-                },
+                if running { 700 } else { 500 },
+                if ok { th.caption } else { th.miss },
             ),
-            Some((x + w - nx).max(px(20.0))),
+            Some(cw),
         );
-        y = load.max.y + px(22.0);
-        // RECORDINGS
-        use qrs_library::config::{RECORDINGS_DIR, TAKES_DIR};
-        y = self.view.heading(
-            &p,
-            "RECORDINGS",
-            x,
-            y,
-            Some(x + w),
-            "named by the date and time",
-            "",
-        );
-        let root = st.data.root.clone();
-        for (key, title, cap, dir) in [
-            (
-                RECORDINGS_DIR,
-                "What you hear",
-                "R",
-                st.config.recordings_dir(&root),
-            ),
-            (TAKES_DIR, "Song takes", "Ctrl R", st.config.takes_dir(&root)),
-        ] {
-            if y + small_h > area.max.y + px(4.0) {
-                break;
+        if let Some(f) = frac {
+            let bar = Rect::from_min_size(pos2(cx, centre_y(r) + px(8.0)), vec2(cw, px(6.0)));
+            paint::inset(&p, bar, Some(3.0), 2.0, Fill::Base);
+            if f > 0.0 {
+                let fill = Rect::from_min_size(
+                    bar.min,
+                    vec2((bar.width() * f.min(1.0)).max(px(6.0)), bar.height()),
+                );
+                paint::pill(&p, fill, th.accent);
             }
-            let row = Rect::from_min_size(pos2(x, y), vec2(w, small_h));
-            let cw = widgets::button_width(&ctx, "Change…", "", 12.0, false);
-            let ch = Rect::from_min_size(pos2(row.max.x - cw, row.min.y + px(3.0)), vec2(cw, px(30.0)));
-            if widgets::button(
-                ui,
-                ch,
-                ("first-setup-recdir", key),
-                "Change…",
-                "",
-                ButtonStyle {
-                    size: 12.0,
-                    r: Some(10.0),
-                    ..Default::default()
-                },
-            )
-            .clicked()
-            {
-                self.acts.push(format!("recdir_change:{key}"));
-            }
-            let tr = text::draw(
-                &p,
-                title,
-                pos2(x, centre_y(row)),
-                Align2::LEFT_CENTER,
-                Style::new(13.0, 800, th.text),
-                None,
-            );
-            let kr = keycap(
-                &p,
-                cap,
-                pos2(tr.max.x + px(8.0), centre_y(row)),
-                Align2::LEFT_CENTER,
-                10.0,
-                CapOn::Material,
-            );
-            let px0 = (x + px(150.0)).max(kr.max.x + px(12.0));
-            text::draw(
-                &p,
-                &dir.display().to_string(),
-                pos2(px0, centre_y(row)),
-                Align2::LEFT_CENTER,
-                Style::new(12.0, 600, th.text_2),
-                Some((ch.min.x - px(12.0) - px0).max(px(20.0))),
-            );
-            y = row.max.y + px(6.0);
         }
     }
 
-    /// Find on TONE3000 (P36.7): the search words to the clipboard, and TONE3000's own select flow in the browser
-    /// (your account); the capture you pick downloads into your library.
-    fn nam_find(&mut self, st: &AppState, i: usize) {
-        use crate::captures::tone3000;
-        if self.staged {
-            return;
-        }
-        let (list, _, _) = nam_suggestions(false, 8, st.instrument());
-        let Some(sg) = list.get(i) else { return };
-        let Some(key) = tone3000::client_id(&st.config) else {
-            self.nam_note = Some(
-                "TONE3000 needs your key first: Settings > Neural Amp Modeler says where to get it.".into(),
-            );
-            return;
-        };
-        st.ctx.copy_text(sg.unit.query.to_string());
-        self.nam_pick = Some(crate::downloads::start(key, sg.unit.kind, Some(sg.unit)));
-        self.nam_note = Some(format!(
-            "TONE3000 is open in your browser: search \"{}\" (copied) and pick a capture; it downloads here.",
-            sg.unit.query
-        ));
-    }
-
-    /// Use NAM?: No / Yes, and with Yes the suggested captures (the gear your songs use most).
-    fn page_nam(&mut self, ui: &Ui, st: &AppState, area: Rect) {
-        use crate::captures::tone3000::Phase;
+    /// NAM captures (P54.16, D312): the intro (its words, three ways on, its picture beside them); after Get captures,
+    /// TONE3000 (the key right here when it's needed) beside your own files: Settings › Tone's own pieces.
+    fn page_nam(&mut self, ui: &mut Ui, st: &mut AppState, area: Rect) {
         let th = t();
         let p = ui.painter().clone();
         let ctx = ui.ctx().clone();
         let (x, w) = (area.min.x, area.width());
+        self.view.nam_poll(&ctx);
+        if self.nam_getting {
+            // TONE3000 | your own files
+            let gap = px(40.0);
+            let lw = ((w - gap) * 0.6).floor();
+            let bottom = self.view.nam_tone3000(ui, st, x, area.min.y, lw, 4);
+            ui.painter().vline(
+                x + lw + gap / 2.0,
+                area.min.y..=bottom.max(area.min.y + px(220.0)),
+                (1.0, th.divider),
+            );
+            let right = self
+                .view
+                .nam_files_col(ui, x + lw + gap, area.min.y, w - lw - gap);
+            let mut y = bottom.max(right) + px(12.0);
+            if let Some(n) = self.view.nam_note() {
+                y = super::caption_lines(&p, &n, x, y, w, 13.0, 2) + px(6.0);
+            }
+            let bw = widgets::button_width(&ctx, "What NAM is", "", 13.0, false);
+            if y + px(36.0) <= area.max.y + px(4.0)
+                && widgets::button(
+                    ui,
+                    Rect::from_min_size(pos2(x, y), vec2(bw, px(36.0))),
+                    "first-setup-nam-intro",
+                    "What NAM is",
+                    "",
+                    ButtonStyle {
+                        size: 13.0,
+                        r: Some(12.0),
+                        plain: true,
+                        ..Default::default()
+                    },
+                )
+                .clicked()
+            {
+                self.acts.push("namintro".into());
+            }
+            return;
+        }
+        // the intro: words and the three ways at the left, the picture at the right
+        let lw = snap((w * 0.5).min(px(620.0)));
+        let bottom = super::namintro::words(&p, x, area.min.y, lw, 15.0);
+        let by = bottom + px(22.0);
+        let bh = px(46.0);
+        let mut bx = x;
         let choice = if self.staged {
             self.nam_staged
         } else {
             fs::nam_choice(&st.config)
         };
-        // the answer: two keys (1 / 2)
-        let labels = ["1  No: quickRS's own amps", "2  Yes: NAM captures of real gear"];
-        let seg = Rect::from_min_size(pos2(x, area.min.y), vec2(px(620.0).min(w), px(46.0)));
-        let mut so = widgets::Segmented::new(&labels, choice.map(|on| on as usize));
-        so.size = 14.0;
-        so.pad = 4.0;
-        so.r = 14.0;
-        so.inner_r = 10.0;
-        let (_, clicked) = widgets::segmented(ui, seg, "first-setup-nam", &so);
-        if let Some(i) = clicked {
-            self.acts.push(if i == 1 { "nam:yes" } else { "nam:no" }.into());
-        }
-        let mut y = seg.max.y + px(20.0);
-        // the pick under way
-        if let Some(id) = self.nam_pick {
-            match crate::downloads::view(id).map(|v| v.phase) {
-                Some(Phase::Done(it)) => {
-                    self.nam_note = Some(format!("Added {} to your captures", it.name));
-                    self.nam_pick = None;
-                }
-                Some(Phase::Failed(_, e)) => {
-                    self.nam_note = Some(format!("Didn't download: {e}"));
-                    self.nam_pick = None;
-                }
-                Some(Phase::Cancelled { .. }) | None => {
-                    self.nam_note = None;
-                    self.nam_pick = None;
-                }
-                Some(_) => {}
+        for (label, act, primary, plain) in [
+            ("Get captures for my songs", "namget", true, false),
+            ("Add my own files\u{2026}", "namown", false, false),
+            ("Not now", "namnot", false, true),
+        ] {
+            let bw = widgets::button_width(&ctx, label, "", 14.0, false).max(px(110.0));
+            if bx > x && bx + bw > x + lw + px(40.0) {
+                bx = x;
             }
-            ctx.request_repaint_after(Duration::from_millis(200));
+            let r = Rect::from_min_size(pos2(bx, by), vec2(bw, bh));
+            if r.max.y <= area.max.y + px(4.0)
+                && widgets::button(
+                    ui,
+                    r,
+                    ("first-setup-nam", act),
+                    label,
+                    "",
+                    ButtonStyle {
+                        size: 14.0,
+                        r: Some(14.0),
+                        primary,
+                        plain,
+                        ..Default::default()
+                    },
+                )
+                .clicked()
+            {
+                self.acts.push(act.into());
+            }
+            bx = r.max.x + px(12.0);
         }
-        let pad = px(20.0);
-        if choice != Some(true) {
-            let words = if choice == Some(false) {
-                "Every song plays on quickRS's own amps, cabs and pedals. You can change your mind any time: \
-                 Settings > Neural Amp Modeler has everything NAM, and the amp room has MODELLED or NAM on each unit."
-            } else {
-                "Not sure? No is fine: quickRS's models play every song. NAM takes more of the computer (each capture \
-                 about a fifth of a core) and a free TONE3000 account."
-            };
-            super::caption_lines(&p, words, x + px(4.0), y, w.min(px(900.0)), 14.0, 3);
-            return;
-        }
-        let (list, covered, total) = nam_suggestions(self.staged, 8, st.instrument());
-        let hh = SettingsView::h_heading(&ctx);
-        let row_h = px(44.0);
-        let rows = list.len().max(1);
-        // (the card leaves room for its caption under it: two lines)
-        let cap_room = px(12.0) + 2.0 * line_h(&ctx, 13.0);
-        let card_h = (2.0 * pad + hh + rows as f32 * row_h + px(8.0)).min(area.max.y - y - cap_room);
-        let card = Rect::from_min_size(pos2(x, y), vec2(w, card_h));
-        paint::card(&p, card, 22.0, false);
-        let note = if list.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "these cover {covered} of your {total} song{}{}",
-                if total == 1 { "" } else { "s" },
-                if st.instrument().is_bass() {
-                    " with a bass part"
-                } else {
-                    ""
-                }
-            )
-        };
-        y = self.view.heading(
-            &p,
-            if st.instrument().is_bass() {
-                "SUGGESTED FOR YOUR BASS PARTS"
-            } else {
-                "SUGGESTED FOR YOUR SONGS"
-            },
-            x + pad,
-            card.min.y + pad,
-            Some(card.max.x - pad),
-            &note,
-            "",
-        );
-        if list.is_empty() {
+        if choice == Some(true) {
+            let (n, key) = nam_has(st, self.staged);
             text::draw(
                 &p,
-                if !crate::captures::suggest::SHOWN {
-                    "Pick any capture on TONE3000: open an amp's Captures (in the amp room or on a song's pedalboard) and press Pick on TONE3000\u{2026}"
-                } else if crate::gearindex::reading().is_some() {
-                    "Reading your songs' gear\u{2026}"
-                } else {
-                    "No songs with RS tones yet: add your songs (next pages), then see Settings > Neural Amp Modeler."
-                },
-                pos2(x + pad, y + px(10.0)),
+                fs::nam_state(choice, n, key),
+                pos2(x, by + bh + px(12.0)),
                 Align2::LEFT_TOP,
-                Style::new(14.0, 600, th.text_2),
-                Some(w - 2.0 * pad),
+                Style::new(13.0, 600, th.text_2),
+                Some(lw),
             );
         }
-        for (i, sg) in list.iter().enumerate() {
-            let r = Rect::from_min_size(pos2(x + pad, y + i as f32 * row_h), vec2(w - 2.0 * pad, row_h));
-            if r.max.y > card.max.y - px(4.0) {
-                break;
-            }
-            if i > 0 {
-                p.hline(r.min.x..=r.max.x, r.min.y, (1.0, th.divider));
-            }
-            let cy = centre_y(r);
-            let kind = match sg.unit.kind {
-                crate::captures::Kind::Nam => "amp",
-                crate::captures::Kind::Pedal => "pedal",
-                crate::captures::Kind::Ir => "cab (IR)",
-            };
-            let nr = text::draw(
-                &p,
-                sg.unit.name,
-                pos2(r.min.x + px(4.0), cy),
-                Align2::LEFT_CENTER,
-                Style::new(15.0, 700, th.text),
-                Some(r.width() * 0.45),
-            );
-            text::draw(
-                &p,
-                &format!("{kind}{}", if sg.unit.bass { ", bass" } else { "" }),
-                pos2(nr.max.x + px(12.0), cy),
-                Align2::LEFT_CENTER,
-                Style::new(12.0, 600, th.caption),
-                None,
-            );
-            let bw = px(150.0);
-            let br = Rect::from_min_size(pos2(r.max.x - bw, cy - px(16.0)), vec2(bw, px(32.0)));
-            match crate::downloads::suggestion_tail(ui, ("setup-sg", i), br, sg.unit, sg.have, sg.songs) {
-                Some(crate::downloads::RowAct::Find) => self.acts.push(format!("namfind:{i}")),
-                Some(crate::downloads::RowAct::Cancel(id)) => self.acts.push(format!("namcancel:{id}")),
-                Some(crate::downloads::RowAct::Retry(id)) => self.acts.push(format!("namretry:{id}")),
-                None => {}
-            }
-        }
-        let ny = card.max.y + px(12.0);
-        let words = self.nam_note.clone().unwrap_or_else(|| {
-            "Each opens TONE3000 in your browser: sign in with your own account, pick a capture, and it downloads \
-             into your captures. Songs use the ones you have; the rest stay on quickRS's models."
-                .into()
-        });
-        super::caption_lines(&p, &words, x + px(4.0), ny, w, 13.0, 2);
+        let ax = x + lw + px(40.0);
+        let ah = (area.height() - px(4.0)).min(px(330.0)).max(px(200.0));
+        super::namintro::art(
+            &p,
+            Rect::from_min_size(pos2(ax, area.min.y), vec2(x + w - ax, ah)),
+        );
     }
 
     /// Done: what's set, and where to go with no songs (the amp room, feedpaks, the converter).
@@ -1384,14 +1634,14 @@ impl FirstSetup {
         let p = ui.painter().clone();
         let ctx = ui.ctx().clone();
         let (x, w) = (area.min.x, area.width());
-        let mut rows: Vec<(&str, String, bool)> = vec![("Look", theme::theme().label().to_string(), true)];
+        let mut rows: Vec<(&str, String, bool)> = Vec::new();
         // (a step you skipped says so: not "not calibrated yet" right after you chose to skip it, P37.6a)
         let inner = self.view.guide_flow.as_ref();
         let page_skipped = self.flow.mark(Page::Guitar) == Mark::Skipped;
         let skipped = |s: Step| page_skipped || inner.is_some_and(|f| f.mark(s) == Mark::Skipped);
         let (gs, gok) = guitar_status(st);
         let gs = if !gok && skipped(Step::Calibrate) {
-            "Skipped: Settings > Sound sets it up any time".to_string()
+            "Skipped: Settings › Sound sets it up any time".to_string()
         } else {
             gs.trim_start_matches("Now: ").to_string()
         };
@@ -1402,41 +1652,12 @@ impl FirstSetup {
             match &timing {
                 Some(t) => t.clone(),
                 None if skipped(Step::Timing) => {
-                    "Skipped: Settings > Timing > Calibrate timing any time".into()
+                    "Skipped: Settings › Timing › Calibrate timing any time".into()
                 }
-                None => "not measured yet (Settings > Timing > Calibrate timing)".into(),
+                None => "not measured yet (Settings › Timing › Calibrate timing)".into(),
             },
             timing.is_some(),
         ));
-        if self.flow.pages().contains(&Page::Latency) {
-            let on = st
-                .audio
-                .as_ref()
-                .map(|a| a.prefs().exclusive)
-                .unwrap_or_else(|| fs::low_latency(&st.config));
-            let what = if asio_out(st) {
-                "ASIO: already direct"
-            } else if on {
-                "On"
-            } else {
-                "Off"
-            };
-            rows.push(("Low latency", what.into(), true));
-        }
-        if self.flow.pages().contains(&Page::Nam) {
-            let nam = self.nam_staged.or(fs::nam_choice(&st.config));
-            rows.push((
-                "Tones",
-                match nam {
-                    Some(true) => "NAM captures where you have them, quickRS's models for the rest".into(),
-                    Some(false) => "quickRS's own models".into(),
-                    None => "not asked (Settings > Neural Amp Modeler)".into(),
-                },
-                nam.is_some(),
-            ));
-        }
-        let nw = fs::note_widget(&st.config);
-        rows.push(("Note widget", if nw { "On" } else { "Off" }.into(), true));
         let songs = st.groups.len();
         rows.push((
             "Songs",
@@ -1457,19 +1678,17 @@ impl FirstSetup {
             songs > 0,
         ));
         let keys = matches!(st.key_state, KeyState::Found { .. });
+        let waiting = st.songs.iter().filter(|s| s.needs_keys).count();
         rows.push((
             "RS keys",
             if keys {
                 "found".into()
+            } else if waiting > 0 {
+                format!("none yet: {} wait for them", crate::home::songs(waiting))
             } else {
                 "none (feedpaks don't need them)".into()
             },
             keys,
-        ));
-        rows.push((
-            "Recordings",
-            st.config.recordings_dir(&st.data.root).display().to_string(),
-            true,
         ));
         let pad = px(18.0);
         let row_h = px(32.0);
@@ -1489,7 +1708,8 @@ impl FirstSetup {
             if *ok {
                 paint::led(&p, c, 8.0, th.hit);
             } else {
-                paint::dot(&p, c, px(4.0), th.track);
+                // (not done yet: an amber ring, not a near-black dot, P54.13)
+                p.circle_stroke(c, px(4.5), egui::Stroke::new(px(1.5), th.accent));
             }
             text::draw(
                 &p,
@@ -1509,14 +1729,59 @@ impl FirstSetup {
             );
         }
         let mut y = card.max.y + px(20.0);
+        // what's left of the guitar setup, offered (P54.39d, D610): calibration, the play-along's timing
+        let left: Vec<&str> = [(!gok, "calibration"), (timing.is_none(), "the timing check")]
+            .into_iter()
+            .filter(|l| l.0)
+            .map(|l| l.1)
+            .collect();
+        if !left.is_empty() && y + px(46.0) <= area.max.y + px(4.0) {
+            let label = "Finish my guitar setup";
+            let bw = widgets::button_width(&ctx, label, "", 14.0, false);
+            let r = Rect::from_min_size(pos2(x, y), vec2(bw, px(46.0)));
+            if widgets::button(
+                ui,
+                r,
+                "first-setup-guitarleft",
+                label,
+                "",
+                ButtonStyle {
+                    size: 14.0,
+                    r: Some(14.0),
+                    plain: true,
+                    ..Default::default()
+                },
+            )
+            .clicked()
+            {
+                self.acts.push(
+                    if gok {
+                        "guitarleft:timing"
+                    } else {
+                        "guitarleft:calibrate"
+                    }
+                    .into(),
+                );
+            }
+            let lx = r.max.x + px(14.0);
+            text::draw(
+                &p,
+                &format!("Left to do: {}", left.join(" and ")),
+                pos2(lx, centre_y(r)),
+                Align2::LEFT_CENTER,
+                Style::new(13.0, 500, th.text_2),
+                Some((x + w - lx).max(px(20.0))),
+            );
+            y = r.max.y + px(20.0);
+        }
         if songs == 0 || !keys {
             let words = if songs == 0 {
                 "No songs yet? Feedpaks play straight away: drop a folder of them on the window, or make them from \
-                 your own RS songs with quickRS Converter. Meanwhile the amp room needs no songs: play \
+                 your own RS songs with Convert my songs (Your songs, or Settings › Library). Meanwhile the amp room needs no songs: play \
                  through its amps and pedals, and record yourself."
             } else {
-                "Your psarc songs wait for RS's keys (Settings > Library); feedpaks play now. The amp \
-                 room needs no songs: play through its amps and pedals, and record yourself."
+                "Your psarc songs wait for RS's keys (Find my keys on Your songs, or Settings > Library); \
+                 feedpaks play now. The amp room needs no songs: play through its amps and pedals."
             };
             let nst = Style::new(13.0, 500, th.text_2);
             let bw = widgets::button_width(&ctx, "Go to the amp room", "", 14.0, false).max(px(200.0));
@@ -1545,6 +1810,280 @@ impl FirstSetup {
                 self.acts.push("room".into());
             }
         }
+    }
+}
+
+impl FirstSetup {
+    /// The summary's EXTRAS card (D230; P54.23, D370): NAM captures first and as its hero while unanswered (a
+    /// violet box: the glyph large, what you get, Have a look into the intro, a quiet Later), then the other
+    /// optional pages a row each, with what it's set to now and a quiet button that opens it over the summary. Low
+    /// latency says what it trades and wears a TURBO pill (D372). Rows get shorter, and the hero's words a line,
+    /// when the window is short.
+    fn extras_card(&mut self, ui: &Ui, st: &AppState, col: Rect) {
+        let th = t();
+        let p = ui.painter().clone();
+        let ctx = ui.ctx().clone();
+        let pad = px(20.0);
+        let list = fs::extras();
+        let hh = SettingsView::h_heading(&ctx);
+        let nam = if self.staged {
+            self.nam_staged
+        } else {
+            fs::nam_choice(&st.config)
+        };
+        let hero = list.contains(&Page::Nam) && fs::nam_hero(nam, self.nam_later);
+        let n_rows = list.len() - usize::from(hero);
+        // the hero's height with its words in `lines` lines; the rows share what's left (44-58 each)
+        let hero_w = col.width() - 2.0 * pad;
+        let hero_h = |lines: usize| {
+            px(16.0)
+                + line_h(&ctx, 15.0)
+                + px(4.0)
+                + lines as f32 * line_h(&ctx, 13.0)
+                + px(12.0)
+                + px(36.0)
+                + px(16.0)
+        };
+        let avail = col.height() - 2.0 * pad - hh;
+        let hero_lines = if hero {
+            [2usize, 1]
+                .into_iter()
+                .find(|&l| avail - hero_h(l) - px(14.0) >= n_rows as f32 * px(50.0))
+                .unwrap_or(1)
+        } else {
+            0
+        };
+        let hero_space = if hero { hero_h(hero_lines) + px(14.0) } else { 0.0 };
+        let row_h = snap(((avail - hero_space) / n_rows.max(1) as f32).clamp(px(44.0), px(58.0)));
+        let card = Rect::from_min_size(
+            col.min,
+            vec2(col.width(), 2.0 * pad + hh + hero_space + n_rows as f32 * row_h),
+        );
+        paint::card(&p, card, 22.0, false);
+        let mut y = self.view.heading(
+            &p,
+            "EXTRAS",
+            card.min.x + pad,
+            card.min.y + pad,
+            Some(card.max.x - pad),
+            "optional, any time",
+            "",
+        );
+        if hero {
+            let r = Rect::from_min_size(pos2(card.min.x + pad, y), vec2(hero_w, hero_h(hero_lines)));
+            self.nam_hero(ui, r, hero_lines);
+            y = r.max.y + px(14.0);
+        }
+        let mut k = 0;
+        for pg in list.iter() {
+            if hero && *pg == Page::Nam {
+                continue;
+            }
+            let r = Rect::from_min_size(
+                pos2(card.min.x + pad, y + k as f32 * row_h),
+                vec2(card.width() - 2.0 * pad, row_h),
+            );
+            if k > 0 {
+                p.hline(r.min.x..=r.max.x, r.min.y, (1.0, th.divider));
+            }
+            k += 1;
+            let (state, button): (String, Option<&str>) = match pg {
+                Page::Look => (theme::theme().label().to_string(), Some("Change…")),
+                Page::Widget => (
+                    if fs::note_widget(&st.config) {
+                        "On: a small window over your screen"
+                    } else {
+                        "Off"
+                    }
+                    .into(),
+                    Some("Change…"),
+                ),
+                Page::Latency if !self.staged && asio_out(st) => ("ASIO: already the quickest".into(), None),
+                Page::Latency => {
+                    let on = st
+                        .audio
+                        .as_ref()
+                        .map(|a| a.prefs().exclusive)
+                        .unwrap_or_else(|| fs::low_latency(&st.config));
+                    (fs::latency_state(on).into(), Some("Change…"))
+                }
+                Page::Nam => {
+                    // (On only with a capture or a key to get some with, P54.39d)
+                    let (n, key) = nam_has(st, self.staged);
+                    (
+                        fs::nam_state(nam, n, key).into(),
+                        Some(if fs::nam_set_up(nam, n, key) {
+                            "Change…"
+                        } else {
+                            "Have a look…"
+                        }),
+                    )
+                }
+                _ => continue,
+            };
+            // (NAM's row once answered: tinted violet all over, its mark after the name, D310 / D370)
+            if *pg == Page::Nam {
+                let tr = r.shrink2(vec2(-px(10.0), px(4.0)));
+                p.rect_filled(tr, px(12.0), qrs_ui::capmark::tint());
+            }
+            let bw = button.map_or(0.0, |b| widgets::button_width(&ctx, b, "", 13.0, false));
+            let tw = r.width() - bw - px(16.0);
+            let two = row_h >= px(52.0);
+            let name_y = if two { r.min.y + px(9.0) } else { r.min.y + px(5.0) };
+            let nr = text::draw(
+                &p,
+                pg.short(),
+                pos2(r.min.x, name_y),
+                Align2::LEFT_TOP,
+                Style::new(14.0, 700, th.text),
+                Some(tw),
+            );
+            match pg {
+                Page::Nam => {
+                    qrs_ui::capmark::badge(
+                        &p,
+                        pos2(nr.max.x + px(10.0), nr.center().y),
+                        Align2::LEFT_CENTER,
+                        16.0,
+                    );
+                }
+                Page::Latency => {
+                    fastout::turbo_pill(
+                        &p,
+                        pos2(nr.max.x + px(10.0), nr.center().y),
+                        Align2::LEFT_CENTER,
+                        16.0,
+                    );
+                }
+                _ => {}
+            }
+            text::draw(
+                &p,
+                &state,
+                pos2(r.min.x, nr.max.y + px(if two { 3.0 } else { 1.0 })),
+                Align2::LEFT_TOP,
+                Style::new(12.0, 500, th.caption),
+                Some(tw),
+            );
+            if let Some(b) = button {
+                let br = Rect::from_min_size(pos2(r.max.x - bw, centre_y(r) - px(16.0)), vec2(bw, px(32.0)));
+                if widgets::button(
+                    ui,
+                    br,
+                    ("first-setup-extra", pg.key()),
+                    b,
+                    "",
+                    ButtonStyle {
+                        size: 13.0,
+                        r: Some(11.0),
+                        plain: true,
+                        ..Default::default()
+                    },
+                )
+                .clicked()
+                {
+                    self.acts.push(format!("extra:{}", pg.key()));
+                }
+            }
+        }
+    }
+
+    /// NAM's hero box in the EXTRAS card (D370): violet-tinted with a violet edge, the glyph large on its own plate,
+    /// "NAM captures" and the badge, what you get (`lines` lines), Have a look (into the intro) and a quiet Later
+    /// (it becomes a row for this visit; nothing is recorded, nothing asks again).
+    fn nam_hero(&mut self, ui: &Ui, r: Rect, lines: usize) {
+        use qrs_ui::capmark;
+        let th = t();
+        let p = ui.painter().clone();
+        let ctx = ui.ctx().clone();
+        p.rect_filled(r, px(16.0), capmark::tint());
+        p.rect_stroke(
+            r,
+            px(16.0),
+            egui::Stroke::new(px(1.2).max(1.0), capmark::edge()),
+            egui::StrokeKind::Inside,
+        );
+        // the glyph, large, on a round plate
+        let pr = px(26.0);
+        let pc = pos2(r.min.x + px(16.0) + pr, r.min.y + px(16.0) + pr);
+        p.circle_filled(pc, pr, th.base.gamma_multiply(0.85));
+        p.circle_stroke(pc, pr, egui::Stroke::new(px(1.2).max(1.0), capmark::edge()));
+        capmark::glyph(&p, pc, px(20.0), capmark::ink());
+        let x = pc.x + pr + px(16.0);
+        let w = r.max.x - px(16.0) - x;
+        let nr = text::draw(
+            &p,
+            Page::Nam.short(),
+            pos2(x, r.min.y + px(14.0)),
+            Align2::LEFT_TOP,
+            Style::new(15.0, 800, th.text),
+            Some(w - px(60.0)),
+        );
+        capmark::badge(
+            &p,
+            pos2(nr.max.x + px(10.0), nr.center().y),
+            Align2::LEFT_CENTER,
+            16.0,
+        );
+        let wst = Style::new(13.0, 500, th.text_2);
+        let mut y = nr.max.y + px(4.0);
+        let built_in = crate::captures::tone3000::BUILT_IN.is_some();
+        let words = text::wrap(&ctx, fs::nam_hero_words(built_in), wst, w);
+        for (i, l) in words.iter().take(lines).enumerate() {
+            // (cut short only when the window is too short for its two lines)
+            let l = if i + 1 == lines && words.len() > lines {
+                text::fit(&ctx, &format!("{l} {}", words[lines..].join(" ")), wst, w)
+            } else {
+                l.clone()
+            };
+            y = text::draw(&p, &l, pos2(x, y), Align2::LEFT_TOP, wst, None).max.y;
+        }
+        let by = r.max.y - px(16.0) - px(36.0);
+        let label = "Have a look";
+        let bw = widgets::button_width(&ctx, label, "", 13.0, false).max(px(120.0));
+        let br = Rect::from_min_size(pos2(x, by), vec2(bw, px(36.0)));
+        if widgets::button(
+            ui,
+            br,
+            "first-setup-nam-hero",
+            label,
+            "",
+            ButtonStyle {
+                size: 13.0,
+                r: Some(12.0),
+                main: true,
+                ..Default::default()
+            },
+        )
+        .clicked()
+        {
+            self.acts.push("extra:nam".into());
+        }
+        p.rect_stroke(
+            br,
+            px(12.0),
+            egui::Stroke::new(px(1.2).max(1.0), capmark::edge()),
+            egui::StrokeKind::Inside,
+        );
+        let lw = widgets::button_width(&ctx, "Later", "", 13.0, false);
+        if widgets::button(
+            ui,
+            Rect::from_min_size(pos2(br.max.x + px(8.0), by), vec2(lw, px(36.0))),
+            "first-setup-nam-later",
+            "Later",
+            "",
+            ButtonStyle {
+                size: 13.0,
+                r: Some(12.0),
+                plain: true,
+                ..Default::default()
+            },
+        )
+        .clicked()
+        {
+            self.acts.push("namlater".into());
+        }
+        let _ = y;
     }
 }
 
@@ -1596,6 +2135,55 @@ pub(super) fn nam_suggestions(
     crate::captures::suggested_captures(limit, inst)
 }
 
+/// What the songs page says about converting (P54.31, D501).
+const CONVERT_WORDS: &str = "Converting makes a feedpak of each .psarc song: an open file that plays without keys \
+                             from then on (it needs the keys this once). About 2-3 seconds a song and about as much \
+                             disk space as the .psarc files, which stay as they are.";
+
+/// The songs page's Convert my songs key and the line beside it.
+#[derive(Debug, PartialEq)]
+struct Offer {
+    label: &'static str,
+    act: &'static str,
+    enabled: bool,
+    line: String,
+    ok: bool,
+}
+
+/// The key and its line from `n` .psarc songs (in `has_from` folders), the keys, a running job, the last job's
+/// status and the folder they'd go `into`.
+fn convert_offer(
+    n: usize,
+    has_from: bool,
+    keys: bool,
+    running: bool,
+    status: Option<(String, bool)>,
+    into: &str,
+) -> Offer {
+    if running {
+        let (line, ok) = status.unwrap_or_default();
+        return Offer {
+            label: "Stop",
+            act: "convert:stop",
+            enabled: true,
+            line,
+            ok,
+        };
+    }
+    let (line, ok) = match status {
+        Some(s) => s,
+        None if !keys => ("Needs the keys first (above)".into(), true),
+        None => (format!("{} into {into}", crate::home::songs(n)), true),
+    };
+    Offer {
+        label: "Convert my songs",
+        act: "convert:start",
+        enabled: keys && has_from,
+        line,
+        ok,
+    }
+}
+
 /// Whether the guitar input listening now has been calibrated (the guitar page's Next moves on then): a run that
 /// asked for another go doesn't count, unless it was kept anyway (P36.3).
 fn guitar_ready(st: &AppState) -> bool {
@@ -1613,6 +2201,17 @@ fn set_instrument(st: &mut AppState, inst: qrs_analysis::instrument::Instrument)
     }
     st.save_config();
     calibrate::apply(st);
+}
+
+/// NAM's captures in the library and whether a TONE3000 key is there (staged: none of either).
+fn nam_has(st: &AppState, staged: bool) -> (usize, bool) {
+    if staged {
+        return (0, false);
+    }
+    (
+        crate::captures::with(|l| l.items.len()),
+        crate::captures::tone3000::key(&st.config).is_some(),
+    )
 }
 
 fn guitar_status(st: &AppState) -> (String, bool) {
@@ -1659,6 +2258,105 @@ fn fit(r: Rect, aspect: f32, top: bool) -> Rect {
     Rect::from_min_size(pos2(x, y), vec2(w, h))
 }
 
+/// A diagram ring's icon size (scale-1 units) for a ring of `rad` points. `px_line(1.0)`, not `px(1.0)`: in a window
+/// under 1400 x 820 pixels the scale is under 1, `px(1.0)` is 0 and the size was infinite, a 16 GiB icon that aborted
+/// quickRS on the first-time setup (0.6.0's Linux QA, a 1366 x 768 screen). The same as before at scale 1 and over.
+fn diagram_icon(rad: f32) -> f32 {
+    rad * 0.95 / px_line(1.0)
+}
+
+/// A drawn diagram's steps for a page (icon, name, what it means), or None for a page that shows a real picture.
+fn diagram_nodes(pic: Pic) -> Option<[(Icon, &'static str, &'static str); 3]> {
+    Some(match pic {
+        Pic::Folders => [
+            (Icon::Grid, "A folder", "your .psarc or .feedpak songs"),
+            (Icon::Music, "Your library", "found and listed"),
+            (Icon::Play, "Play", "pick a song on Home"),
+        ],
+        Pic::Guitar => [
+            (Icon::Note, "Your guitar", "plugged in and tuned"),
+            (Icon::Sliders, "Your interface", "its level checked"),
+            (Icon::Check, "quickRS", "hears and scores you"),
+        ],
+        Pic::Latency => [
+            (Icon::Note, "You play", "into your interface"),
+            (Icon::Gear, "Windows' mixer", "skipped with turbo"),
+            (Icon::Music, "You hear it", "a few ms sooner"),
+        ],
+        _ => return None,
+    })
+}
+
+/// A diagram of three steps in `col` (at its top, as tall as it needs): each an icon in a ring with its name and a
+/// line under it, arrows between, on a card like the NAM page's picture; its caption under it. Theme inks only, so
+/// Daylight gets its own (D574).
+fn diagram(ui: &Ui, nodes: &[(Icon, &str, &str); 3], col: Rect, caption: &str) {
+    let th = t();
+    let p = ui.painter().clone();
+    let w = col.width().min(px(560.0));
+    let h = px(220.0).min(col.height() - px(30.0)).max(px(150.0));
+    let r = Rect::from_min_size(pos2(col.center().x - w / 2.0, col.min.y), vec2(w, h));
+    paint::card(&p, r, 22.0, false);
+    let inner = r.shrink2(vec2(px(18.0), px(22.0)));
+    let slot_w = inner.width() / 3.0;
+    let rad = (slot_w * 0.22).clamp(px(20.0), px(34.0));
+    let cy = inner.min.y + rad + px(8.0);
+    let line = egui::Stroke::new(px(1.5).max(1.0), th.text_3);
+    for (i, (icon, name, sub)) in nodes.iter().enumerate() {
+        let c = pos2(inner.min.x + slot_w * (i as f32 + 0.5), cy);
+        p.circle_filled(c, rad, th.screen);
+        p.circle_stroke(c, rad, egui::Stroke::new(px(1.2).max(1.0), th.line));
+        qrs_ui::icons::icon(&p, *icon, c, diagram_icon(rad), th.text_2);
+        let tr = text::draw(
+            &p,
+            name,
+            pos2(c.x, c.y + rad + px(12.0)),
+            Align2::CENTER_TOP,
+            Style::new(14.0, 700, th.text),
+            Some(slot_w - px(8.0)),
+        );
+        let lines = text::wrap(
+            ui.ctx(),
+            sub,
+            Style::new(12.0, 500, th.caption),
+            slot_w - px(10.0),
+        );
+        let mut y = tr.max.y + px(3.0);
+        for l in lines.iter().take(2) {
+            y = text::draw(
+                &p,
+                l,
+                pos2(c.x, y),
+                Align2::CENTER_TOP,
+                Style::new(12.0, 500, th.caption),
+                None,
+            )
+            .max
+            .y;
+        }
+        if i < 2 {
+            let (a, b) = (
+                pos2(c.x + rad + px(10.0), cy),
+                pos2(c.x + slot_w - rad - px(10.0), cy),
+            );
+            if b.x - a.x > px(12.0) {
+                p.line_segment([a, b], line);
+                let k = px(6.0);
+                p.line_segment([b, b + vec2(-k, -k * 0.7)], line);
+                p.line_segment([b, b + vec2(-k, k * 0.7)], line);
+            }
+        }
+    }
+    text::draw(
+        &p,
+        caption,
+        pos2(r.center().x, r.max.y + px(10.0)),
+        Align2::CENTER_TOP,
+        Style::new(12.0, 600, th.caption),
+        Some(col.width()),
+    );
+}
+
 /// A page's picture in `col`: framed like a screen, at the column's top, at most its own size (it isn't blown up
 /// past the screenshot's pixels), with its caption under it.
 fn picture(ui: &Ui, pic: Pic, col: Rect, caption: &str) {
@@ -1689,4 +2387,56 @@ fn picture(ui: &Ui, pic: Pic, col: Rect, caption: &str) {
         Style::new(12.0, 600, th.caption),
         Some(col.width()),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The diagram's icon has a sane size in a small window (0.6.0's Linux QA: at a scale under 1 it was infinite and
+    /// the first-time setup aborted on a 1366 x 768 screen), and the size it always had at scale 1 and over.
+    #[test]
+    fn diagram_icon_is_finite_in_a_small_window() {
+        for s in [0.7, 0.749, 0.9, 0.999] {
+            let size = qrs_ui::units::with_scale(s, || diagram_icon(px(34.0)));
+            assert!(size.is_finite() && size > 0.0 && size < 40.0, "scale {s}: {size}");
+        }
+        for s in [1.0, 1.03, 1.4, 2.0] {
+            let (new, old) =
+                qrs_ui::units::with_scale(s, || (diagram_icon(px(34.0)), px(34.0) * 0.95 / px(1.0)));
+            assert_eq!(new, old, "scale {s}");
+        }
+    }
+
+    /// The songs page's ways for .psarc songs (P54.31): the keys, or Convert my songs, which needs them this once
+    /// and turns into Stop while it runs.
+    #[test]
+    fn convert_offer_follows_the_keys_and_the_job() {
+        let none = convert_offer(12, true, false, false, None, "D:/RS/feedpak");
+        assert_eq!((none.label, none.enabled), ("Convert my songs", false));
+        assert!(none.line.contains("keys"), "{}", none.line);
+        let ready = convert_offer(12, true, true, false, None, "D:/RS/feedpak");
+        assert!(ready.enabled);
+        assert_eq!(ready.act, "convert:start");
+        assert_eq!(ready.line, "12 songs into D:/RS/feedpak");
+        assert!(
+            !convert_offer(12, false, true, false, None, "").enabled,
+            "no folder to read"
+        );
+        let run = convert_offer(12, true, true, true, Some(("3 of 12 songs".into(), true)), "");
+        assert_eq!((run.label, run.act, run.enabled), ("Stop", "convert:stop", true));
+        assert_eq!(run.line, "3 of 12 songs");
+        let done = convert_offer(
+            12,
+            true,
+            true,
+            false,
+            Some(("Done: 12 converted".into(), true)),
+            "",
+        );
+        assert_eq!(
+            (done.label, done.line.as_str()),
+            ("Convert my songs", "Done: 12 converted")
+        );
+    }
 }

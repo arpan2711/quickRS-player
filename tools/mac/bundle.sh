@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds quickRS for macOS (universal: Apple Silicon and Intel) and packs it as a release (P20.4, D39):
-#   dist/mac/quickRS.app                                 quickrs, with quickrs-cli and quickrs-convert beside it in
+#   dist/mac/quickRS.app                                 quickrs, with quickrs-cli beside it in
 #                                                        Contents/MacOS; the icon in Contents/Resources
 #   dist/mac/quickRS-<ver>-macos-universal.zip           quickRS.app at the zip's root (the updater's asset name)
 #   dist/mac/quickRS-<ver>-macos-universal.dmg           the same, to drag into Applications (skip: NO_DMG=1)
@@ -9,8 +9,8 @@
 # Command Line Tools. Signed ad hoc (`codesign -s -`), not notarized: first open is right-click > Open.
 # Based on the port that ran on the owner's Mac (2026-10-15, tools/package-mac.sh there).
 #
-#   tools/mac/bundle.sh                                     the public build (no `nux` feature)
-#   FEATURES="qrs-app/nam qrs-app/nux qrs-cli/nux" tools/mac/bundle.sh  with the NUX MG-300 tile (private repo only)
+#   tools/mac/bundle.sh                                     the public build
+#   FEATURES="qrs-app/nam qrs-app/brands" tools/mac/bundle.sh  other features
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 root="$(pwd)"
@@ -47,16 +47,16 @@ echo "quickRS $version for macOS (features: ${features:-none}, macOS $MACOSX_DEP
 
 # both architectures, then one universal binary per program
 targets=(aarch64-apple-darwin x86_64-apple-darwin)
-bins=(quickrs quickrs-cli quickrs-convert)
+bins=(quickrs quickrs-cli)
 rustup target add "${targets[@]}" >/dev/null
 for t in "${targets[@]}"; do
-    cargo build --release --target "$t" -p qrs-app -p qrs-cli -p qrs-convert \
+    cargo build --profile dist --target "$t" -p qrs-app -p qrs-cli \
         --no-default-features ${features:+--features "$features"}
 done
-uni=target/universal-apple-darwin/release
+uni=target/universal-apple-darwin/dist
 mkdir -p "$uni"
 for b in "${bins[@]}"; do
-    lipo -create -output "$uni/$b" "target/${targets[0]}/release/$b" "target/${targets[1]}/release/$b"
+    lipo -create -output "$uni/$b" "target/${targets[0]}/dist/$b" "target/${targets[1]}/dist/$b"
     lipo -info "$uni/$b"
 done
 
@@ -87,11 +87,14 @@ else
 fi
 rm -rf "$tmp"
 
-# run-time assets (the MG-300 pictures; fonts and icons are compiled in), only for a build that uses them
-if [[ "$features" == *nux* ]] && [ -d assets/mg300 ]; then
-    mkdir -p "$app/Contents/Resources/assets"
-    cp -R assets/mg300 "$app/Contents/Resources/assets/"
-fi
+# the licences (quickRS's, and the compiled-in fonts' and ww2ogg's), as in the Windows zip (P54.1)
+lic="$app/Contents/Resources/licences"
+mkdir -p "$lic"
+cp LICENSE "$lic/quickRS.txt"
+cp assets/fonts/OFL.txt "$lic/Manrope-OFL.txt"
+cp assets/fonts/Bravura-OFL.txt "$lic/Bravura-OFL.txt"
+cp assets/fonts/pedal-fonts-OFL.txt "$lic/pedal-fonts-OFL.txt"
+cp assets/wem/LICENSE-ww2ogg.txt "$lic/ww2ogg.txt"
 
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -120,8 +123,12 @@ EOF
 plutil -lint "$app/Contents/Info.plist"
 printf 'APPL????' > "$app/Contents/PkgInfo"
 
-# ad-hoc signature: the helpers first, then the bundle (so Gatekeeper and the microphone prompt see one app)
-for b in quickrs-cli quickrs-convert; do
+# no extended attributes in the bundle (a clone's files can carry com.apple.provenance; `ditto -k` would put them in
+# the zip as __MACOSX/ entries, and the 0.5.x updater unpacked those beside quickRS.app: D694)
+xattr -cr "$app"
+
+# ad-hoc signature: the helper first, then the bundle (so Gatekeeper and the microphone prompt see one app)
+for b in quickrs-cli; do
     codesign --force --sign - --timestamp=none "$app/Contents/MacOS/$b"
 done
 codesign --force --sign - --timestamp=none "$app"
@@ -129,7 +136,11 @@ codesign --verify --deep --strict --verbose=2 "$app"
 
 zip_name="quickRS-$version-macos-universal.zip"
 dmg_name="quickRS-$version-macos-universal.dmg"
-(cd "$out" && ditto -c -k --sequesterRsrc --keepParent quickRS.app "$zip_name")
+(cd "$out" && ditto -c -k --norsrc --noextattr --noacl --keepParent quickRS.app "$zip_name")
+if unzip -l "$out/$zip_name" | grep -q '__MACOSX'; then
+    echo "$zip_name holds __MACOSX entries (D694)" >&2
+    exit 1
+fi
 sums=("$zip_name")
 if [ -z "${NO_DMG:-}" ]; then
     stage="$(mktemp -d)"

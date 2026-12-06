@@ -31,6 +31,15 @@ const BOX_TOP: f32 = 1.2;
 const BOX_BOT: f32 = 0.7;
 const BOX_EDGE: Color32 = rgb(90, 230, 210);
 const BOX_GLASS: Color32 = rgb(10, 20, 30);
+
+/// The chord box's edge: RS's teal, deepened on a light stage (P54.29).
+fn box_edge(pen: &Pen) -> Color32 {
+    if pen.ink {
+        super::gfx::deepen(BOX_EDGE)
+    } else {
+        BOX_EDGE
+    }
+}
 const GOLD: Color32 = rgb(230, 170, 40);
 /// Chord box fade over its last 15 game units; names clamped 5 units out (00 C1; `View::units`).
 const BOX_NEAR: f32 = 15.0;
@@ -43,10 +52,31 @@ pub(super) struct Out {
     wires: Vec<(i32, f32)>,
     /// Chord post flashes: (left wire, right wire, age).
     posts: Vec<(i32, i32, f32)>,
-    /// (string, fret, word, age).
-    words: Vec<(i32, i32, &'static str, f32)>,
+    /// (string, fret, where across, word, age).
+    words: Vec<(i32, i32, f32, &'static str, f32)>,
+    /// Bend amounts, far to near: (beside this gem, bend, opacity); written after the notes and strings so nearer
+    /// sustains don't paint over them.
+    bends: Vec<(V3, f64, f32)>,
     /// Hit bursts: (where, string colour, age).
     bursts: Vec<(V3, Color32, f32)>,
+}
+
+/// Where a note's burst and word go across: its fret, or an open string's in the middle of the hand's window.
+fn note_x(c: &Cache, n: &HwNote) -> f32 {
+    if n.fret > 0 {
+        slot(n.fret)
+    } else {
+        window_at(c, n.t).map_or(slot(3), |(a, w)| {
+            (wire(a as f32 - 1.0) + wire((a + w) as f32 - 1.0)) / 2.0
+        })
+    }
+}
+
+/// Which way a bend moves its gem in height: toward the low strings, except the low string itself, which bends
+/// toward the next one up (so a bend never leaves the strings), in either string order.
+fn bend_dir(string: i32, invert: bool) -> f32 {
+    let toward_low = if invert { -1.0 } else { 1.0 };
+    if string == 0 { -toward_low } else { toward_low }
 }
 
 fn has(t: Techs, f: Techs) -> bool {
@@ -101,8 +131,8 @@ pub(super) fn draw(pen: &Pen, c: &Cache, marks: &[Option<(Judgement, f32)>]) -> 
     items.sort_by(|a, b| b.0.total_cmp(&a.0));
     for (_, it) in &items {
         match *it {
-            Item::Note(i) => note(pen, c, &c.notes[i], marks),
-            Item::Chord(k) => chord(pen, c, k, marks),
+            Item::Note(i) => note(pen, c, &c.notes[i], marks, &mut out),
+            Item::Chord(k) => chord(pen, c, k, marks, &mut out),
             Item::Arp(k) => arp(pen, c, &c.arps[k]),
         }
     }
@@ -116,14 +146,7 @@ pub(super) fn draw(pen: &Pen, c: &Cache, marks: &[Option<(Judgement, f32)>]) -> 
             && j != Judgement::Miss
             && age < BURST
         {
-            // an open string bursts in the middle of the hand's window
-            let x = if n.fret > 0 {
-                slot(n.fret)
-            } else {
-                window_at(c, n.t).map_or(slot(3), |(a, w)| {
-                    (wire(a as f32 - 1.0) + wire((a + w) as f32 - 1.0)) / 2.0
-                })
-            };
+            let x = note_x(c, n);
             out.bursts.push((
                 v3(x, pen.v.sy(n.string), -0.05),
                 pen.pal.str_game[si(n.string)],
@@ -153,7 +176,7 @@ pub(super) fn draw(pen: &Pen, c: &Cache, marks: &[Option<(Judgement, f32)>]) -> 
                     Judgement::Late => "LATE",
                     _ => "EARLY",
                 };
-                out.words.push((s, n.fret, w, age));
+                out.words.push((s, n.fret, note_x(c, n), w, age));
             }
         }
     }
@@ -208,21 +231,21 @@ fn gem(pen: &Pen, at: V3, roll: f32, s: usize, a: f32, lit: f32, size: f32) {
     }
     // the front face: the material's own picture (Bakelite in its bezel, patina, worn paint), white-hot when lit
     if let Some(tex) = pen.gems {
-        let k = (a * 255.0) as u8;
+        let (k, ka) = ((a * pen.gem_k * 255.0) as u8, (a * 255.0) as u8);
         pen.tex_quad(
             f,
             tex,
             super::skin::gem_uv(s),
-            Color32::from_rgba_premultiplied(k, k, k, k),
+            Color32::from_rgba_premultiplied(k, k, k, ka),
         );
         if lit > 0.0 {
-            pen.poly(&f, add(Color32::WHITE, 0.8 * lit * a));
+            pen.poly(&f, pen.sheen(0.8 * lit * a));
         }
         if let Some(sf) = f.iter().map(|q| v.pt(*q)).collect::<Option<Vec<_>>>() {
             pen.halo(
                 &sf,
                 (0.06 + 0.5 * lit) * v.scale(at),
-                add(pen.pal.str_game[s], (0.08 + 0.5 * lit) * a),
+                pen.light(pen.pal.str_game[s], (0.08 + 0.5 * lit) * a),
             );
         }
         return;
@@ -263,7 +286,7 @@ fn gem(pen: &Pen, at: V3, roll: f32, s: usize, a: f32, lit: f32, size: f32) {
         pen.halo(
             &sf,
             (0.1 + 0.5 * lit) * v.scale(at),
-            add(pen.pal.str_game[s], (0.15 + 0.5 * lit) * a),
+            pen.light(pen.pal.str_game[s], (0.15 + 0.5 * lit) * a),
         );
     }
 }
@@ -458,7 +481,7 @@ fn roll(u: f32) -> f32 {
 }
 
 /// A single note on its way in: tail, stem and plate, the gem.
-fn note(pen: &Pen, c: &Cache, n: &HwNote, marks: &[Option<(Judgement, f32)>]) {
+fn note(pen: &Pen, c: &Cache, n: &HwNote, marks: &[Option<(Judgement, f32)>], out: &mut Out) {
     let v = pen.v;
     let u = (n.t - v.now) as f32;
     let s = si(n.string);
@@ -502,7 +525,7 @@ fn note(pen: &Pen, c: &Cache, n: &HwNote, marks: &[Option<(Judgement, f32)>]) {
         );
         if n.num {
             pen.text(
-                &n.fret.to_string(),
+                &crate::player::shown_fret(c.capo, n.fret).to_string(),
                 v3(x, FLOOR + 0.05, z),
                 1.9,
                 Align2::CENTER_BOTTOM,
@@ -516,33 +539,61 @@ fn note(pen: &Pen, c: &Cache, n: &HwNote, marks: &[Option<(Judgement, f32)>]) {
     if has(n.tech, Techs::ACCENT) {
         gem_accent(pen, at, roll(u), a);
     }
+    finger_label(pen, at, n.finger, a);
     icons(pen, at, n.tech, s, a);
     if n.bend > 0.0 {
         chevrons(pen, at, n.bend.round().max(1.0) as usize, s, a);
-        bend_label(pen, at, n.bend, a);
+        out.bends.push((at, n.bend, a));
     }
 }
 
-/// A bend's amount beside its chevrons (P43.3, a tester: bends were hard to see): ¼, ½, full, 1½, 2 steps.
-fn bend_label(pen: &Pen, at: V3, bend: f64, a: f32) {
-    let steps = (bend * 2.0).round() / 4.0;
-    let txt = match (steps * 4.0) as i32 {
-        ..=1 => "¼".to_string(),
-        2 => "½".to_string(),
+/// A bend's amount in steps, as written beside its chevrons: ¼, ½, ¾, full, 1¼, 1½, 2 (to the nearest quarter).
+fn bend_text(bend: f64) -> String {
+    let q = ((bend * 2.0).round() as i32).max(1);
+    let frac = ["", "¼", "½", "¾"][(q % 4) as usize];
+    match q {
         4 => "full".to_string(),
-        q if q % 4 == 0 => format!("{}", q / 4),
-        q if q % 4 == 2 => format!("{}½", q / 4),
-        _ => format!("{steps}"),
-    };
+        ..4 => frac.to_string(),
+        _ => format!("{}{frac}", q / 4),
+    }
+}
+
+/// A bend's amount beside its chevrons (P43.3, a tester: bends were hard to see), white on a dark edge like the
+/// chevrons; too small to read in the distance, it waits until nearer (P53.4).
+fn bend_label(pen: &Pen, at: V3, bend: f64, a: f32) {
+    let v = pen.v;
     let x = at.x + GEM_W * 0.5 * pen.gem + 0.15;
     let y = at.y + GEM_H * 0.5 * pen.gem;
-    pen.text(
+    let at = v3(x, y, at.z);
+    let Some(pt) = v.pt(at) else { return };
+    let size = 1.6 * pen.gem * v.scale(at);
+    if size < 13.0 || a <= 0.0 {
+        return;
+    }
+    let txt = bend_text(bend);
+    let edge = (size / 14.0).max(1.0);
+    for d in [
+        vec2(edge, edge),
+        vec2(-edge, edge),
+        vec2(edge, -edge),
+        vec2(-edge, -edge),
+    ] {
+        qrs_ui::text::draw(
+            pen.p,
+            &txt,
+            pt + d,
+            Align2::LEFT_BOTTOM,
+            Style::new(size, 800, alpha(rgb(10, 10, 14), 0.75 * a)),
+            None,
+        );
+    }
+    qrs_ui::text::draw(
+        pen.p,
         &txt,
-        v3(x, y, at.z),
-        1.6 * pen.gem,
+        pt,
         Align2::LEFT_BOTTOM,
-        800,
-        alpha(Color32::WHITE, a),
+        Style::new(size, 800, alpha(Color32::WHITE, a)),
+        None,
     );
 }
 
@@ -605,7 +656,7 @@ fn bar(pen: &Pen, l: f32, r: f32, y: f32, z: f32, s: usize, a: f32) {
         pen.halo(
             &q,
             0.12 * pen.v.scale(v3(l, y, z)),
-            add(pen.pal.str_game[s], 0.25 * a),
+            pen.light(pen.pal.str_game[s], 0.25 * a),
         );
     }
 }
@@ -677,7 +728,7 @@ fn tail(pen: &Pen, c: &Cache, n: &HwNote, played: bool) {
     let n_seg = (((z1 - z0) / step).ceil() as usize).clamp(4, 480);
     let from = slot(n.fret);
     let to = if n.slide_to > 0 { slot(n.slide_to) } else { from };
-    let up = if n.string == 0 && !v.invert { -1.0 } else { 1.0 };
+    let up = bend_dir(n.string, v.invert);
     let mut left = Vec::with_capacity(n_seg + 1);
     let mut right = Vec::with_capacity(n_seg + 1);
     let mut fades = Vec::with_capacity(n_seg + 1);
@@ -741,8 +792,8 @@ fn tail(pen: &Pen, c: &Cache, n: &HwNote, played: bool) {
                 m1,
                 0.85,
                 0.3,
-                add(pen.pal.str_game[s], 0.25),
-                add(pen.pal.str_game[s], 0.25),
+                pen.light(pen.pal.str_game[s], 0.25),
+                pen.light(pen.pal.str_game[s], 0.25),
                 1.0,
             );
         }
@@ -875,7 +926,7 @@ fn hot(pen: &Pen, c: &Cache, n: &HwNote, age: f32, sounding: bool) {
         let (wf, ww) = window_at(c, n.t).unwrap_or((1, 4));
         let (l, r) = (wire((wf - 1) as f32) + 0.3, wire((wf - 1 + ww) as f32) - 0.3);
         bar(pen, l, r, y, 0.0, s, k);
-        let col = add(rgb(255, 250, 240), 0.6 * k);
+        let col = pen.light(rgb(255, 250, 240), 0.6 * k);
         pen.line(
             v3(l + 0.4, y, -0.02),
             v3(r - 0.4, y, -0.02),
@@ -893,7 +944,7 @@ fn hot(pen: &Pen, c: &Cache, n: &HwNote, age: f32, sounding: bool) {
         x += (slot(n.slide_to) - x) * smooth(w);
     }
     if n.bend > 0.0 && sounding {
-        let up = if n.string == 0 && !v.invert { -1.0 } else { 1.0 };
+        let up = bend_dir(n.string, v.invert);
         y += up * 0.5 * n.bend as f32 * smooth(w * 2.0);
     }
     gem(pen, v3(x, y, 0.0), 0.0, s, k, 0.85, 1.0);
@@ -908,14 +959,15 @@ fn box_x(c: &Cache, ch: &HwChord) -> (f32, f32) {
 /// A chord box's outline: double teal edges (outer and an inner line inset 0.15), a brighter bottom rail, a soft
 /// additive glow, short receding top and right sides.
 fn box_edges(pen: &Pen, l: f32, r: f32, b: f32, t: f32, z: f32, a: f32, depth: f32) {
-    let e = alpha(BOX_EDGE, a);
-    let ei = alpha(BOX_EDGE, 0.5 * a);
-    let g = add(BOX_EDGE, 0.25 * a);
+    let edge = box_edge(pen);
+    let e = alpha(edge, a);
+    let ei = alpha(edge, 0.5 * a);
+    let g = pen.light(BOX_EDGE, 0.25 * a);
     let q = [v3(l, t, z), v3(r, t, z), v3(r, b, z), v3(l, b, z)];
     // the receding top and right sides
     let (tb, rb) = (v3(l, t, z + depth), v3(r, t, z + depth));
     let br = v3(r, b, z + depth);
-    let ef = alpha(BOX_EDGE, 0.45 * a);
+    let ef = alpha(edge, 0.45 * a);
     for (p0, p1) in [(q[0], tb), (q[1], rb), (tb, rb), (rb, br), (q[2], br)] {
         pen.line(p0, p1, 0.05, 0.03, ef, ef, 0.8);
     }
@@ -941,7 +993,7 @@ fn box_edges(pen: &Pen, l: f32, r: f32, b: f32, t: f32, z: f32, a: f32, depth: f
 /// A chord on its way in (03): the glass box over the window at its depth, its gems and open bars inside, gold fret
 /// digits on its bottom edge, its name at its upper left (clamped near the line while held). Repeats: a half-height
 /// empty box.
-fn chord(pen: &Pen, c: &Cache, k: usize, marks: &[Option<(Judgement, f32)>]) {
+fn chord(pen: &Pen, c: &Cache, k: usize, marks: &[Option<(Judgement, f32)>], out: &mut Out) {
     let v = pen.v;
     let ch = &c.chords[k];
     let z = v.z(ch.t);
@@ -995,7 +1047,7 @@ fn chord(pen: &Pen, c: &Cache, k: usize, marks: &[Option<(Judgement, f32)>]) {
             }
         }
         if let Some((at, b)) = label {
-            bend_label(pen, at, b, a);
+            out.bends.push((at, b, a));
         }
     }
     box_edges(pen, l, r, bot, t, z, a, depth);
@@ -1016,13 +1068,22 @@ fn chord(pen: &Pen, c: &Cache, k: usize, marks: &[Option<(Judgement, f32)>]) {
     }
 }
 
-/// The chord's name (03 §3): light grey-white at 70%, the quality as a smaller raised suffix, ♯ drawn by hand; it
-/// rides above the box's upper left and stops near the line while the hand shape holds.
-fn name(pen: &Pen, c: &Cache, k: usize, z: f32) {
+/// Where chord `k`'s name goes, when it shows: its anchor (the right end of the name), its size, its fade, the
+/// name with ♯ and where its root ends, and the box it takes (for the overlap test).
+struct NameSpot {
+    p0: egui::Pos2,
+    size: f32,
+    a: f32,
+    nm: String,
+    split: usize,
+    rect: egui::Rect,
+}
+
+fn name_spot(pen: &Pen, c: &Cache, k: usize, z: f32) -> Option<NameSpot> {
     let v = pen.v;
     let ch = &c.chords[k];
     if ch.repeat || ch.name.trim().is_empty() {
-        return;
+        return None;
     }
     // held at the line until the shape ends or the next named chord arrives
     let next = c.chords[k + 1..]
@@ -1032,24 +1093,23 @@ fn name(pen: &Pen, c: &Cache, k: usize, z: f32) {
     let end = ch.hold_end.max(ch.t + 0.25).min(next - 0.25);
     let zn = if z < v.units(NAME_CLAMP) {
         if v.now > end {
-            return;
+            return None;
         }
         v.units(NAME_CLAMP)
     } else {
         z
     };
     if zn > v.far() {
-        return;
+        return None;
     }
     let a = v.fade(zn);
     let (l, _) = box_x(c, ch);
     let at = v3(l - 0.2, v.top() + BOX_TOP + 0.4, zn);
-    let Some(p0) = v.pt(at) else { return };
+    let p0 = v.pt(at)?;
     let size = 1.65 * v.scale(at);
     if size < 5.0 {
-        return;
+        return None;
     }
-    let col = alpha(rgb(235, 230, 240), 0.72 * a);
     // root (and its ♯) at full size, the rest smaller and raised; as a number in the key, its numeral (bVII, vi) is
     // the root
     let nm = sharp_name(ch.name.trim());
@@ -1059,9 +1119,62 @@ fn name(pen: &Pen, c: &Cache, k: usize, z: f32) {
             .find(|&(_, c)| !(roman(c) || c == 'b' || c == '♯'))
             .map_or(nm.len(), |(i, _)| i)
     } else {
+        // (the letter and its ♯ or b: "G♯", "Gb")
         nm.char_indices()
-            .find(|&(i, ch)| i > 0 && ch != '♯' && ch != '#')
+            .find(|&(i, ch)| i > 1 || (i == 1 && ch != '♯' && ch != '#' && ch != 'b'))
             .map_or(nm.len(), |(i, _)| i)
+    };
+    let (root, rest) = nm.split_at(split);
+    let st = Style::new(size, 500, Color32::WHITE);
+    let wr = qrs_ui::text::width(pen.p.ctx(), &root.replace('♯', "  "), st);
+    let w2 = qrs_ui::text::width(
+        pen.p.ctx(),
+        &rest.replace('♯', "  "),
+        Style::new(size * 0.7, 500, Color32::WHITE),
+    );
+    let rect = egui::Rect::from_min_max(
+        egui::pos2(p0.x - wr - w2 - size * 0.1, p0.y - size * 0.75),
+        egui::pos2(p0.x + size * 0.1, p0.y + size * 0.75),
+    );
+    Some(NameSpot {
+        p0,
+        size,
+        a,
+        nm,
+        split,
+        rect,
+    })
+}
+
+/// The chord's name (03 §3): light grey-white at 70%, the quality as a smaller raised suffix, ♯ drawn by hand; it
+/// rides above the box's upper left and stops near the line while the hand shape holds. A name that would run into
+/// the one before it (chords close together at the far end: "F♯6G♯5") isn't drawn (P54.39b; the tab thins too).
+fn name(pen: &Pen, c: &Cache, k: usize, z: f32) {
+    let v = pen.v;
+    let Some(sp) = name_spot(pen, c, k, z) else {
+        return;
+    };
+    if let Some(kp) = c.chords[..k]
+        .iter()
+        .rposition(|o| !o.repeat && !o.name.trim().is_empty())
+        && let Some(prev) = name_spot(pen, c, kp, v.z(c.chords[kp].t))
+        && prev.rect.intersects(sp.rect)
+    {
+        return;
+    }
+    let NameSpot {
+        p0,
+        size,
+        a,
+        nm,
+        split,
+        ..
+    } = sp;
+    // (pale on the dark stage, ink on the light one, P54.29)
+    let col = if pen.ink {
+        alpha(rgb(30, 34, 48), 0.85 * a)
+    } else {
+        alpha(rgb(235, 230, 240), 0.72 * a)
     };
     let (root, rest) = nm.split_at(split);
     let st = Style::new(size, 500, col);
@@ -1073,7 +1186,11 @@ fn name(pen: &Pen, c: &Cache, k: usize, z: f32) {
     text_sharp(
         pen.p,
         rest,
-        egui::pos2(x0 + w + size * 0.05, p0.y - size * 0.22),
+        // (apart, or a far chord's "E" and "m7" run together, P54.36; 3.5 px since P54.39a, the checker's 2 px, D573)
+        egui::pos2(
+            x0 + w + (size * 0.05).max(qrs_ui::units::pixels(3.5)),
+            p0.y - size * 0.22,
+        ),
         st2,
     );
 }
@@ -1097,7 +1214,7 @@ fn arp(pen: &Pen, c: &Cache, ch: &HwChord) {
         ],
         alpha(rgb(120, 200, 220), 0.22 * a),
     );
-    let tick = add(rgb(255, 225, 150), 0.9 * a);
+    let tick = pen.light(rgb(255, 225, 150), 0.9 * a);
     let len = 0.6;
     for (x, dx) in [(l, 1.0), (r, -1.0)] {
         for zz in [z, z + d] {
@@ -1173,7 +1290,7 @@ fn held(pen: &Pen, c: &Cache, marks: &[Option<(Judgement, f32)>], out: &mut Out)
                 &[v3(l, top, 0.0), v3(r, top, 0.0), v3(r, bot, 0.0), v3(l, bot, 0.0)],
                 alpha(BOX_GLASS, 0.15 * a),
             );
-            let e = alpha(BOX_EDGE, 0.5 * a);
+            let e = alpha(box_edge(pen), 0.5 * a);
             for (p0, p1) in [
                 (v3(l, top, 0.0), v3(r, top, 0.0)),
                 (v3(l, bot, 0.0), v3(r, bot, 0.0)),
@@ -1215,7 +1332,18 @@ fn held(pen: &Pen, c: &Cache, marks: &[Option<(Judgement, f32)>], out: &mut Out)
                     &digit,
                     q + vec2(off, 0.0),
                     Align2::CENTER_CENTER,
-                    Style::new(0.9 * px, 700, alpha(rgb(170, 170, 175), a)),
+                    Style::new(
+                        0.9 * px,
+                        700,
+                        alpha(
+                            if pen.ink {
+                                rgb(84, 88, 100)
+                            } else {
+                                rgb(170, 170, 175)
+                            },
+                            a,
+                        ),
+                    ),
                     None,
                 );
             } else {
@@ -1275,15 +1403,15 @@ pub(super) fn flashes(pen: &Pen, out: &Out) {
         let (b, t) = (v3(x, -0.45, -0.02), v3(x, 5.45, -0.02));
         // the edge: magenta on a single note; a chord's posts glow cyan with a pink fringe (Panic, 03 §1)
         if chord {
-            let cy = add(rgb(34, 226, 255), 0.4 * k);
+            let cy = pen.light(rgb(34, 226, 255), 0.4 * k);
             pen.line(b, t, w * 1.1, w * 0.9, cy, cy, 1.5);
         }
-        let edge = add(rgb(239, 82, 255), if chord { 0.22 } else { 0.4 } * k);
+        let edge = pen.light(rgb(239, 82, 255), if chord { 0.22 } else { 0.4 } * k);
         pen.line(b, t, w * 0.9, w * 0.5, edge, edge, 1.5);
-        let core = add(rgb(254, 248, 235), k);
+        let core = pen.light(rgb(254, 248, 235), k);
         pen.line(b, t, w * 0.45, w * 0.2, core, core, 1.2);
         if chord && age > 0.03 {
-            let fl = add(rgb(34, 226, 255), 0.7 * k);
+            let fl = pen.light(rgb(34, 226, 255), 0.7 * k);
             let len = 0.5 * fret_w(f.max(1) as f32);
             for y in [-0.45, 5.45] {
                 pen.line(
@@ -1324,17 +1452,22 @@ fn burst(pen: &Pen, at: V3, col: Color32, age: f32) {
     pen.glow(
         c,
         glow,
-        add(mix(col, Color32::WHITE, 0.35), 0.9 * k),
-        add(col, 0.0),
+        pen.light(mix(col, Color32::WHITE, 0.35), 0.9 * k),
+        pen.light(col, 0.0),
     );
-    pen.glow(c, 0.45 * glow, add(Color32::WHITE, k), add(col, 0.5 * k));
+    pen.glow(
+        c,
+        0.45 * glow,
+        pen.light(Color32::WHITE, k),
+        pen.light(col, 0.5 * k),
+    );
     let ring = (0.5 + 2.2 * smooth(u.powf(0.6))) * g;
     pen.p.circle_stroke(
         c,
         ring,
         Stroke::new(
             (0.16 * g * (1.0 - u)).max(1.0),
-            add(mix(col, Color32::WHITE, 0.5), k),
+            pen.light(mix(col, Color32::WHITE, 0.5), k),
         ),
     );
 }
@@ -1342,16 +1475,89 @@ fn burst(pen: &Pen, at: V3, col: Color32, age: f32) {
 /// MISS / LATE / EARLY on the note's string, centred in its fret space (04 §5).
 pub(super) fn overlays(pen: &Pen, _c: &Cache, out: &Out) {
     let v = pen.v;
+    for &(at, bend, a) in &out.bends {
+        bend_label(pen, at, bend, a);
+    }
     let mut placed: Vec<(i32, i32)> = Vec::new();
-    for &(s, f, word, age) in out.words.iter().rev() {
+    for &(s, f, x, word, age) in out.words.iter().rev() {
         if placed.contains(&(s, f)) {
             continue;
         }
         placed.push((s, f));
         let a = (age / 0.03).min(1.0) * ((WORD - age) / 0.05).clamp(0.0, 1.0);
-        let x = if f > 0 { slot(f) } else { slot(3) };
-        let col = mix(pen.pal.str_game[si(s)], Color32::WHITE, 0.5);
+        let col = pen.word(pen.pal.str_game[si(s)]);
         let at = v3(x, v.sy(s) - 0.25, -0.05);
         pen.text(word, at, 0.95, Align2::CENTER_BOTTOM, 800, alpha(col, a));
+    }
+}
+
+/// The fretting finger the chart gives a single note (P54.10, D251): a small grey digit at the gem's lower left ("T"
+/// the thumb), no plate, so it reads when you look for it and stays out of the way otherwise; too small to read in the
+/// distance, it waits until nearer. Off with Settings › Display › Fretting fingers.
+fn finger_label(pen: &Pen, at: V3, finger: i32, a: f32) {
+    let Some(txt) = crate::player::hints::finger_text(finger) else {
+        return;
+    };
+    if !crate::player::hints::fingers_on() || a <= 0.0 {
+        return;
+    }
+    let v = pen.v;
+    let at = v3(
+        at.x - GEM_W * 0.5 * pen.gem - 0.08,
+        at.y - GEM_H * 0.5 * pen.gem,
+        at.z,
+    );
+    let Some(pt) = v.pt(at) else { return };
+    let size = 1.25 * pen.gem * v.scale(at);
+    if size < 11.0 {
+        return;
+    }
+    let edge = (size / 16.0).max(1.0);
+    qrs_ui::text::draw(
+        pen.p,
+        txt,
+        pt + vec2(edge, edge),
+        Align2::RIGHT_TOP,
+        Style::new(size, 800, alpha(rgb(10, 10, 14), 0.6 * a)),
+        None,
+    );
+    qrs_ui::text::draw(
+        pen.p,
+        txt,
+        pt,
+        Align2::RIGHT_TOP,
+        Style::new(size, 800, alpha(rgb(196, 204, 214), 0.9 * a)),
+        None,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// P53.4: bends stay between the strings in both orders, and each string bends the same way relative to its
+    /// neighbours (toward the low strings).
+    #[test]
+    fn bends_stay_on_the_board_either_way_up() {
+        // normal: low E on top (height 5); inverted: low E at the bottom (height 0)
+        assert_eq!(bend_dir(0, false), -1.0);
+        assert_eq!(bend_dir(3, false), 1.0);
+        assert_eq!(bend_dir(0, true), 1.0);
+        assert_eq!(bend_dir(3, true), -1.0);
+        // the high e: on the bottom row in normal view (bends up), on the top row inverted (bends down)
+        assert_eq!(bend_dir(5, false), 1.0);
+        assert_eq!(bend_dir(5, true), -1.0);
+    }
+
+    #[test]
+    fn bend_amounts_read_as_steps() {
+        assert_eq!(bend_text(0.5), "¼");
+        assert_eq!(bend_text(1.0), "½");
+        assert_eq!(bend_text(1.5), "¾");
+        assert_eq!(bend_text(2.0), "full");
+        assert_eq!(bend_text(2.5), "1¼");
+        assert_eq!(bend_text(3.0), "1½");
+        assert_eq!(bend_text(4.0), "2");
+        assert_eq!(bend_text(0.1), "¼");
     }
 }

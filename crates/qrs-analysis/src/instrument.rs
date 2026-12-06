@@ -84,11 +84,6 @@ impl Instrument {
         if self.is_bass() { "pluck" } else { "strum" }
     }
 
-    /// `strike` at the start of a sentence ("Strum", "Pluck").
-    pub fn strike_cap(self) -> &'static str {
-        if self.is_bass() { "Pluck" } else { "Strum" }
-    }
-
     /// A line written for a guitar, said for this instrument: on a bass "guitar" is "bass" and "strum" is "pluck"
     /// (any case, plurals and "-ming" / "-med" forms); on a guitar it comes back as it is.
     pub fn say(self, line: &str) -> String {
@@ -184,7 +179,6 @@ mod tests {
         assert_eq!(Instrument::Bass5.noun_cap(), "Bass");
         assert_eq!(Instrument::Bass5.noun_upper(), "BASS");
         assert_eq!(Instrument::Guitar.strike(), "strum");
-        assert_eq!(Instrument::Bass.strike_cap(), "Pluck");
         let line = "Strum a muted chord: YOUR GUITAR's strums, strumming and strummed guitars.";
         assert_eq!(Instrument::Guitar.say(line), line);
         assert_eq!(

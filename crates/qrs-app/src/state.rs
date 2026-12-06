@@ -40,6 +40,10 @@ pub struct AppState {
     pub key_state: crate::keyfile::KeyState,
     pub key_files: Vec<PathBuf>,
     key_watch: Arc<std::sync::atomic::AtomicBool>,
+    /// "Find my keys" (P54.2): a search of the RS tools installed here, run by itself once while there are no keys.
+    pub key_find: crate::keyfile::KeyFind,
+    /// The converter (P54.31): psarc songs made into feedpaks on a thread; its folder joins the library when done.
+    pub convert: crate::convert::Converter,
     /// A scan asked for while one was running (folders or keys changed): started when it's done.
     scan_pending: bool,
     /// There was no config.json at the start (the first run: the first-time setup opens, P23.14).
@@ -60,6 +64,8 @@ pub struct AppState {
     /// Whether the input profile last applied was a microphone's (see `input_profile`).
     mic_applied: Option<bool>,
     lib_version: u64,
+    /// The library was scanning last frame (to see a scan end).
+    was_scanning: bool,
     /// Bumped whenever `groups` or the user data change (views cache what they count against it).
     pub version: u64,
     pub covers: Covers,
@@ -73,13 +79,9 @@ pub struct AppState {
     pub lessons: Vec<Arc<Lesson>>,
     /// Checks for a newer release, and installs it (P20.1, D36).
     pub updater: crate::update::Updater,
-    /// The NUX MG-300 over USB MIDI, started the first time something shows it (the MG-300 tile); a simulated
-    /// pedal in silent mode, so screenshots and night tests never touch the real one.
-    #[cfg(feature = "nux")]
-    pedal: Option<qrs_mg300::Pedal>,
-    /// The real pedal's control port (P11.6, D24): other programs change the pedal through `pedal`.
-    #[cfg(feature = "nux")]
-    mg300_control: Option<qrs_mg300::control::Control>,
+    /// The open song's part: its tuning (offsets per string), capo and whether it's a bass part (P54.39d: the
+    /// guitar setup's open strings follow it). None with no song open.
+    pub song_tuning: Option<(Vec<i32>, i32, bool)>,
 }
 
 impl AppState {
@@ -100,7 +102,21 @@ impl AppState {
             None
         };
         let first_run = !data.config().is_file();
+        // reviews.json read on a thread from now (Home's Carry on card asks for it soon: P54.39c, D591)
+        crate::player::history::preload(&data.root.join("reviews.json"));
         let mut config = Config::load(data.config());
+        // a new version's first start: the user's files as the old version left them (P54.39c, D594; Update now
+        // made one already, before swapping: not twice)
+        backup_on_new_version(&data, &config);
+        // config.json's schema version (P54.39c, D604): later default changes are steps in `CONFIG_STEPS`
+        if config.unreadable.is_none() && !first_run && config.migrate(CONFIG_STEPS) {
+            let _ = config.save();
+        }
+        // the note widget (P54.6, D222) and its HEAT strip (P54.25, D408) became off by default: a config.json from
+        // before keeps what it had
+        if crate::notewidget::keep_note_widget(&mut config, first_run) {
+            let _ = config.save();
+        }
         // the Python app's sound devices, as quickRS's choice (once)
         if config.get("audio").is_none()
             && let Some(prefs) = python_audio_prefs(&config)
@@ -109,6 +125,20 @@ impl AppState {
             let _ = config.save();
         }
         let userdata = UserData::load(data.userdata());
+        // the first start of the day: a copy of the user's files, on a thread (P54.39c, D594)
+        daily_backup(&data);
+        // a settings file that's there but couldn't be read (locked by OneDrive, an antivirus or a backup tool): it
+        // isn't saved over this session; say so, or changes would vanish without a word (P54.1)
+        let unreadable: Vec<String> = [
+            ("config.json", &config.unreadable),
+            ("userdata.json", &userdata.unreadable),
+        ]
+        .into_iter()
+        .filter_map(|(name, why)| why.as_ref().map(|w| format!("{name} ({w})")))
+        .collect();
+        for u in &unreadable {
+            crate::applog::write(&format!("couldn't read {u}: not saved over this session"));
+        }
         let key_files = crate::keyfile::candidates(&data.root, &exe_dirs());
         let (keys, key_state) = crate::keyfile::load(&key_files);
         log_keys(&key_state);
@@ -119,6 +149,9 @@ impl AppState {
         theme::set_theme(ThemeName::parse(&config.str("theme", "midnight")));
         qrs_ui::knobs::set_style(qrs_ui::knobs::KnobStyle::parse(&config.str("knobs", "amp")));
         theme::set_string_colors(config.bool("string_colors", false));
+        crate::player::set_from_capo(config.bool("frets_from_capo", true));
+        crate::player::hints::set_fingers(config.bool(crate::player::hints::FINGERS_KEY, true));
+        apply_text_size(&config);
         let dirs = config.scan_dirs();
         let library = Library::new();
         library.start_scan(keys.clone(), dirs.clone(), data.index());
@@ -181,6 +214,8 @@ impl AppState {
             key_state,
             key_files,
             key_watch,
+            key_find: Default::default(),
+            convert: Default::default(),
             scan_pending: false,
             first_run,
             whats_new: false,
@@ -193,24 +228,36 @@ impl AppState {
             loose: Vec::new(),
             mic_applied: None,
             lib_version: u64::MAX,
+            was_scanning: false,
             version: 0,
             covers,
             audio,
             audio_mode,
             previewer,
             rec: Default::default(),
-            toast: migrated.map(|r| {
-                (
-                    format!("Brought over {} from the Python app", r.summary()),
+            toast: if unreadable.is_empty() {
+                migrated.map(|r| {
+                    (
+                        format!("Brought over {} from the Python app", r.summary()),
+                        Instant::now(),
+                    )
+                })
+            } else {
+                Some((
+                    format!(
+                        "Couldn't read {} (in use by another program?). Changes won't be saved until quickRS restarts",
+                        unreadable
+                            .iter()
+                            .map(|u| u.split(' ').next().unwrap_or_default())
+                            .collect::<Vec<_>>()
+                            .join(" and ")
+                    ),
                     Instant::now(),
-                )
-            }),
+                ))
+            },
             lessons,
             updater,
-            #[cfg(feature = "nux")]
-            pedal: None,
-            #[cfg(feature = "nux")]
-            mg300_control: None,
+            song_tuning: None,
         }
     }
 
@@ -231,6 +278,8 @@ impl AppState {
             key_state: crate::keyfile::KeyState::Missing,
             key_files: Vec::new(),
             key_watch: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            key_find: Default::default(),
+            convert: Default::default(),
             scan_pending: false,
             first_run: false,
             whats_new: false,
@@ -247,6 +296,7 @@ impl AppState {
             loose: Vec::new(),
             mic_applied: None,
             lib_version: u64::MAX,
+            was_scanning: false,
             version: 0,
             covers: Covers::new(ctx.clone(), data.art(), keys.clone()),
             audio: None,
@@ -256,43 +306,9 @@ impl AppState {
             rec: Default::default(),
             lessons: Vec::new(),
             updater: crate::update::Updater::new(None),
+            song_tuning: None,
             data,
-            #[cfg(feature = "nux")]
-            pedal: None,
-            #[cfg(feature = "nux")]
-            mg300_control: None,
         }
-    }
-
-    #[cfg(feature = "nux")]
-    pub fn pedal(&mut self) -> &qrs_mg300::Pedal {
-        let ctx = self.ctx.clone();
-        let silent = self.audio_mode != AudioMode::Devices;
-        let shots = self.audio_mode == AudioMode::Shots;
-        let fresh = self.pedal.is_none();
-        let pedal = self.pedal.get_or_insert_with(|| {
-            let wake: Box<dyn Fn(&qrs_mg300::Snapshot) + Send + Sync> =
-                Box::new(move |_| ctx.request_repaint());
-            if silent {
-                // the screenshots' pedal is the Python tool's (preset 1C, "Teen Spirit")
-                let sim = if shots {
-                    qrs_mg300::sim::SimPedal::python_shots()
-                } else {
-                    qrs_mg300::sim::SimPedal::new()
-                };
-                qrs_mg300::Pedal::with_transport(sim.opener(), qrs_mg300::Timing::default(), Some(wake))
-            } else {
-                qrs_mg300::Pedal::start(Some(wake))
-            }
-        });
-        if fresh && !silent {
-            let file = self.data.cache().join("mg300-control.json");
-            match qrs_mg300::control::Control::start(pedal.handle(), &file) {
-                Ok(c) => self.mg300_control = Some(c),
-                Err(e) => crate::applog::write(&format!("MG-300 control port: {e}")),
-            }
-        }
-        pedal
     }
 
     pub fn prefer(&self) -> Prefer {
@@ -306,9 +322,16 @@ impl AppState {
     /// Pick up a new song list from the scan (call once a frame).
     pub fn refresh(&mut self) {
         self.input_profile();
+        // (several at once, as a damaged userdata.json and reviews.json: one toast, so none hides another)
+        let notes = file_notes(&self.data);
+        if !notes.is_empty() {
+            self.say(notes.join("  ·  "));
+        }
         if self.key_watch.swap(false, Ordering::AcqRel) {
             self.reload_keys();
         }
+        self.key_find_step();
+        self.convert_step();
         if self.scan_pending && !self.scanning() {
             self.scan_pending = false;
             self.library
@@ -319,24 +342,80 @@ impl AppState {
             self.ctx
                 .request_repaint_after(std::time::Duration::from_millis(100));
         }
+        // (the scan bumps the version before `scanning` comes down, so the songs below are the finished scan's)
+        let scanning = self.scanning();
+        let scan_ended = self.was_scanning && !scanning;
+        self.was_scanning = scanning;
         let v = self.library.version.load(Ordering::Acquire);
-        if v == self.lib_version {
+        if v != self.lib_version {
+            self.ctx.request_repaint();
+            self.lib_version = v;
+            let old = self.songs.clone();
+            self.songs = self.library.snapshot();
+            if !self.loose.is_empty() {
+                let mut all = (*self.songs).clone();
+                for e in &self.loose {
+                    if !all.iter().any(|x| x.path == e.path && x.song_key == e.song_key) {
+                        all.push(e.clone());
+                    }
+                }
+                self.songs = Arc::new(all);
+            }
+            self.set_groups(old);
+        }
+        if scan_ended {
+            self.prune_covers();
+            self.recover_ids();
+        }
+    }
+
+    /// After a scan, the cached covers of songs no longer in the library go (P54.4), off this thread. While a
+    /// library folder is missing (a drive unplugged: its songs are only away) only covers unused for
+    /// `PRUNE_MISSING_AGE` go (P54.39c, D603: one dead folder in the list stopped pruning for good). Not when the
+    /// list is empty.
+    fn prune_covers(&self) {
+        // (nor after a scan that panicked part-way: its list may be partial, P54.13)
+        if self.songs.is_empty() || !self.library.complete.load(Ordering::Acquire) {
             return;
         }
-        self.ctx.request_repaint();
-        self.lib_version = v;
-        let old = self.songs.clone();
-        self.songs = self.library.snapshot();
-        if !self.loose.is_empty() {
-            let mut all = (*self.songs).clone();
-            for e in &self.loose {
-                if !all.iter().any(|x| x.path == e.path && x.song_key == e.song_key) {
-                    all.push(e.clone());
+        let min_age = (!self.dirs.iter().all(|d| d.is_dir())).then_some(PRUNE_MISSING_AGE);
+        let (songs, cache) = (
+            self.songs.clone(),
+            qrs_library::art::ArtCache::new(self.data.art()),
+        );
+        let _ = std::thread::Builder::new()
+            .name("covers-prune".into())
+            .spawn(move || {
+                let ids: Vec<String> = songs.iter().map(|e| e.id()).collect();
+                let n = cache.prune_older(ids.iter().map(String::as_str), min_age);
+                if n > 0 {
+                    crate::applog::write(&format!(
+                        "covers: {n} cached covers of songs no longer in the library deleted"
+                    ));
                 }
-            }
-            self.songs = Arc::new(all);
+            });
+    }
+
+    /// After a complete scan: history kept under file names that changed found again (P54.39c, D600:
+    /// `UserData::recover_ids`), said in the log.
+    fn recover_ids(&mut self) {
+        if self.songs.is_empty() || !self.library.complete.load(Ordering::Acquire) {
+            return;
         }
-        self.set_groups(old);
+        let mut songs: Vec<(String, String, String)> = Vec::new();
+        for g in &self.groups {
+            for &m in &g.members {
+                let e = &self.songs[m];
+                songs.push((e.id(), g.canonical.clone(), e.song_key.clone()));
+            }
+        }
+        let n = self.userdata.recover_ids(&songs);
+        if n > 0 {
+            crate::applog::write(&format!(
+                "library: {n} song ids with history linked to their songs (renamed files)"
+            ));
+            self.version += 1;
+        }
     }
 
     /// The guitar input is a microphone (an acoustic guitar played to a webcam or laptop mic, RS's
@@ -375,6 +454,11 @@ impl AppState {
     /// When the input changes between a guitar input and a microphone: its monitoring, and how loud a pluck must
     /// be (a mic hears the room too).
     fn input_profile(&mut self) {
+        // (not before the devices are listed, on the device manager's thread since P54.8: the first look must see
+        // the real input, or a microphone is "new" at every start and its toast shows, P54.13)
+        if self.audio.as_ref().is_some_and(|a| !a.ready()) {
+            return;
+        }
         let mic = self.mic_input();
         if self.mic_applied == Some(mic) {
             return;
@@ -553,6 +637,139 @@ impl AppState {
         }
     }
 
+    /// Look for RS's keys in the RS tools installed here (`files`: in those only, a file picked), off the UI thread;
+    /// what's found is saved as keys.json (`key_find_step`).
+    pub fn find_keys(&mut self, files: Option<Vec<PathBuf>>, silent: bool) {
+        let ctx = self.ctx.clone();
+        let mut dirs = self.dirs.clone();
+        for d in self.config.added_dirs() {
+            if !dirs.contains(&d) {
+                dirs.push(d);
+            }
+        }
+        self.key_find
+            .start(dirs, files, silent, move || ctx.request_repaint());
+    }
+
+    /// The key search: started by itself once while there are no keys and it's the first start or songs wait for
+    /// keys (only in the real app: not in the test and screenshot modes); its result saved and said.
+    fn key_find_step(&mut self) {
+        if !self.key_find.tried
+            && self.audio_mode == AudioMode::Devices
+            && self.key_state == crate::keyfile::KeyState::Missing
+            && (self.first_run || self.songs.iter().any(|s| s.needs_keys))
+        {
+            self.key_find.tried = true;
+            self.find_keys(None, true);
+        }
+        let Some(found) = self.key_find.poll() else {
+            return;
+        };
+        let silent = self.key_find.silent;
+        crate::applog::write(&format!(
+            "keys: search took {:.2} s: {}",
+            self.key_find.started.map_or(0.0, |t| t.elapsed().as_secs_f64()),
+            found.summary()
+        ));
+        // (an RS install outside Steam: its dlc folder, when the library doesn't read it yet, P54.13)
+        let near = qrs_library::keyfind::rs_dlc_near(&found.sources());
+        if let Some(d) = &near {
+            // (and from now on it's RS's everywhere: Settings › Library, the RS2014 setup; 0.6.0 QA, D699)
+            config::note_rs_dlc(d);
+            if let Some(a) = &self.audio {
+                let mut setup_dirs = self.dirs.clone();
+                setup_dirs.extend(config::rs_dlc_dirs());
+                a.set_setup_dirs(setup_dirs);
+            }
+        }
+        self.key_find.rs_dlc = near.filter(|d| !self.dirs.iter().any(|x| config::same_dir(x, d)));
+        let mut note = crate::keyfile::found_note(&found, &self.keys);
+        if note.1 {
+            let path = self.data.keys();
+            match qrs_library::keyfind::save(&path, &found) {
+                Ok(_) => {
+                    crate::applog::write(&format!(
+                        "keys: {} (saved as {})",
+                        found.summary(),
+                        path.display()
+                    ));
+                    self.reload_keys();
+                    if !matches!(self.key_state, crate::keyfile::KeyState::Found { .. }) {
+                        note = (
+                            "Found and saved, but another keys file is read first".into(),
+                            false,
+                        );
+                    }
+                }
+                Err(e) => note = (format!("Found, but couldn't save {}: {e}", path.display()), false),
+            }
+        }
+        if note.1 || !silent {
+            self.say(note.0.clone());
+        }
+        self.key_find.note = Some(note);
+    }
+
+    /// Convert the psarc songs to feedpaks (P54.31): `from` (None: the library's folders with psarcs) into `to`
+    /// (None: the one chosen or saved, else next to the first folder), with the keys in use, on a thread.
+    pub fn convert_songs(&mut self) -> Result<PathBuf, String> {
+        let from = self.convert.sources(&self.dirs, &self.songs);
+        let to = self
+            .convert
+            .target(self.convert_saved_to(), &from)
+            .ok_or_else(|| "No folder with .psarc songs: choose one".to_string())?;
+        let ctx = self.ctx.clone();
+        self.convert
+            .start(&self.keys, from, to.clone(), move || ctx.request_repaint())?;
+        crate::applog::write(&format!("convert: started, into {}", to.display()));
+        Ok(to)
+    }
+
+    /// Where the feedpaks went last time (config.json `convert_to`, saved when it's chosen by hand).
+    pub fn convert_saved_to(&self) -> Option<PathBuf> {
+        let s = self.config.str(crate::convert::CONFIG_TO, "");
+        (!s.is_empty()).then(|| PathBuf::from(s))
+    }
+
+    /// A conversion that ended: said, and its folder read into the library.
+    fn convert_step(&mut self) {
+        let Some(r) = self.convert.poll() else {
+            return;
+        };
+        crate::applog::write(&format!(
+            "convert: {:?}, {} made, {} updated, {} there, {} failed",
+            r.error, r.progress.made, r.progress.updated, r.progress.skipped, r.progress.failed
+        ));
+        if r.error.is_none() && r.progress.made + r.progress.updated + r.progress.skipped > 0 {
+            self.converted_into(&r.to);
+        }
+        if let Some((msg, _)) = crate::convert::status(&crate::convert::Shown::Done(&r)) {
+            let tail = if r.error.is_none() && r.progress.made + r.progress.updated > 0 {
+                ": the feedpaks are in your library"
+            } else {
+                ""
+            };
+            self.say(format!("{msg}{tail}"));
+        }
+    }
+
+    /// The feedpaks in `to` read into the library: added as a song folder unless a library folder holds it already
+    /// (a feedpak folder next to RS's dlc folder is found by itself), then read.
+    pub fn converted_into(&mut self, to: &std::path::Path) {
+        self.dirs = self.config.scan_dirs();
+        if self
+            .dirs
+            .iter()
+            .any(|d| to.starts_with(d) || config::same_dir(d, to))
+        {
+            self.scan_soon();
+            return;
+        }
+        if let Err(e) = self.add_folder(to) {
+            self.say(e);
+        }
+    }
+
     pub fn scanning(&self) -> bool {
         self.library.scanning.load(Ordering::Acquire)
     }
@@ -594,12 +811,14 @@ impl AppState {
         self.version += 1;
     }
 
+    #[cfg(feature = "lessons")]
     pub fn lesson(&self, id: &str) -> Option<Arc<Lesson>> {
         self.lessons.iter().find(|l| l.id == id).cloned()
     }
 
     /// The row a riff's song is on: the row with its canonical id, else the same artist with one title inside the
     /// other (a song named a little differently).
+    #[cfg(feature = "lessons")]
     pub fn riff_row(&self, r: &qrs_library::Riff) -> Option<usize> {
         let canon = r.canonical();
         let rows = || (0..self.groups.len()).filter(|&g| self.listed(g));
@@ -624,12 +843,7 @@ impl AppState {
 
     /// The pick in the sidebar: the three themes in turn, Midnight, Graphite, Daylight (remembered in config.json).
     pub fn toggle_theme(&mut self) {
-        let next = match theme::theme() {
-            ThemeName::Midnight => ThemeName::Graphite,
-            ThemeName::Graphite => ThemeName::Daylight,
-            ThemeName::Daylight => ThemeName::Midnight,
-        };
-        self.apply_theme(next);
+        self.apply_theme(next_theme());
     }
 
     pub fn apply_theme(&mut self, name: ThemeName) {
@@ -637,6 +851,130 @@ impl AppState {
         crate::setup::set_theme(&mut self.config, name);
         self.save_config();
     }
+}
+
+/// While a library folder is missing, a cover cached this long ago goes anyway (it's made again if the drive
+/// comes back).
+const PRUNE_MISSING_AGE: std::time::Duration = std::time::Duration::from_secs(90 * 86_400);
+
+/// config.json's migration steps, in order (P54.39c, D604: `Config::migrate`). 1 stamps the version only; the
+/// earlier one-off rules (`notewidget::keep_note_widget`, `whatsnew::BEFORE_KEY`, the tiles' `OPEN_WHEN_NEW`) stay
+/// where they are; the next default change goes here as step 2.
+pub const CONFIG_STEPS: &[(i64, fn(&mut Config))] = &[(1, |_| {})];
+
+/// The first start of each day: the user's files copied into `<data>/backups/<day>` (the last 7 kept), on a thread.
+fn daily_backup(data: &DataDir) {
+    if crate::drive::on() {
+        return; // (screenshot and drive runs: scratch data, no backups)
+    }
+    let (bk, root) = (data.backups(), data.root.clone());
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let _ =
+        std::thread::Builder::new().name("backup".into()).spawn(move || {
+            match qrs_library::backup::daily(&bk, &root, &today, env!("CARGO_PKG_VERSION")) {
+                Ok(Some(dir)) => crate::applog::write(&format!("backup: today's copy in {}", dir.display())),
+                Ok(None) => {}
+                Err(e) => crate::applog::write(&format!("backup: today's copy failed: {e}")),
+            }
+        });
+}
+
+/// A start on a version other than the last one run (`last_run_version`): a backup first, unless Update now made
+/// one for this version in the last day.
+fn backup_on_new_version(data: &DataDir, config: &Config) {
+    use qrs_library::backup::{self, Why};
+    let now = env!("CARGO_PKG_VERSION");
+    let last = config.str(crate::whatsnew::KEY_LAST, "");
+    if last.is_empty() || last == now || config.unreadable.is_some() || crate::drive::on() {
+        return;
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64());
+    let made = backup::list(&data.backups())
+        .iter()
+        .any(|b| b.why == Why::Update(now.to_string()) && secs - b.at < 86_400.0);
+    if !made {
+        match backup::snapshot(&data.backups(), &data.root, Why::Update(now.to_string()), &last) {
+            Ok(Some(dir)) => {
+                crate::applog::write(&format!("backup: before {now}'s first start: {}", dir.display()))
+            }
+            Ok(None) => {}
+            Err(e) => crate::applog::write(&format!("backup: before {now}'s first start failed: {e}")),
+        }
+    }
+}
+
+/// Settings › About's Restore: the backup's files put back (what's there now backed up first), this session kept
+/// from saving over them, and quickRS started again on them. Returns how many files came back.
+pub fn restore_backup(st: &mut AppState, b: &qrs_library::backup::Backup) -> Result<usize, String> {
+    crate::player::history::flush_all();
+    let done = qrs_library::backup::restore(&st.data.backups(), &st.data.root, b, env!("CARGO_PKG_VERSION"))
+        .map_err(|e| e.to_string())?;
+    crate::applog::write(&format!(
+        "backup: restored {} from {}",
+        done.join(", "),
+        b.dir.display()
+    ));
+    // (what this session holds mustn't be written over what came back, at exit or before)
+    let why = "restored from a backup: quickRS is starting again".to_string();
+    st.config.unreadable = Some(why.clone());
+    st.userdata.unreadable = Some(why);
+    crate::player::history::forget(&st.data.root.join("reviews.json"));
+    st.updater.restart_now();
+    Ok(done.len())
+}
+
+/// What went wrong with the user's files since last frame, said (P54.39c, D593, D596): a damaged file (kept as
+/// `.bad`; the newest backup that holds it named, for Settings › About's restore) and a save that failed (once,
+/// until it saves again).
+fn file_notes(data: &DataDir) -> Vec<String> {
+    use qrs_library::paths::FileNote;
+    let name = |p: &std::path::Path| {
+        p.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let mut out = Vec::new();
+    for n in qrs_library::paths::take_file_notes() {
+        match n {
+            FileNote::Damaged { path, kept } => {
+                let (f, k) = (name(&path), name(&kept));
+                let rel = if f == "captures.json" {
+                    "captures/captures.json".to_string()
+                } else {
+                    f.clone()
+                };
+                let bk = qrs_library::backup::newest_with(&data.backups(), &rel);
+                crate::applog::write(&format!(
+                    "{f} was damaged: kept as {k}; started without it{}",
+                    bk.as_ref()
+                        .map(|b| format!(" (newest backup: {})", b.dir.display()))
+                        .unwrap_or_default()
+                ));
+                out.push(match bk {
+                    Some(b) => format!(
+                        "{f} was damaged, so quickRS started without it (kept as {k}). Your backup from {} can bring it back: Settings › About › Restore from a backup",
+                        b.label().split(" · ").next().unwrap_or_default()
+                    ),
+                    None => format!("{f} was damaged, so quickRS started without it (kept as {k}, in quickRS's data folder)"),
+                });
+            }
+            FileNote::SaveFailed { path, why } => {
+                let f = name(&path);
+                crate::applog::write(&format!(
+                    "couldn't save {f}: {why} (tried again on the next change and at exit)"
+                ));
+                out.push(format!(
+                    "Couldn't save {f}: {why}. quickRS tries again on the next change and when it closes"
+                ));
+            }
+            FileNote::Saved { path } => {
+                crate::applog::write(&format!("{} saved again", name(&path)));
+            }
+        }
+    }
+    out
 }
 
 /// The Python app's device settings (`input_device`, `output_device`, `input_channel`, `exclusive_output`) as
@@ -666,7 +1004,11 @@ pub fn python_audio_prefs(cfg: &Config) -> Option<AudioPrefs> {
             name: name.into(),
         }),
     };
-    let mut p = AudioPrefs::default();
+    let mut p = AudioPrefs {
+        // (the Python app's user keeps the default output for Automatic, as before: D232)
+        output_follows_input: false,
+        ..AudioPrefs::default()
+    };
     if let Some(n) = cfg
         .get("input_device")
         .and_then(|v| v.as_str())
@@ -710,7 +1052,7 @@ fn log_keys(state: &crate::keyfile::KeyState) {
     crate::applog::write(&msg);
 }
 
-fn exe_dirs() -> Vec<PathBuf> {
+pub fn exe_dirs() -> Vec<PathBuf> {
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
@@ -721,14 +1063,33 @@ fn exe_dirs() -> Vec<PathBuf> {
 /// The built-in lessons and those in the data folder's `lessons` (a file that won't read is logged and skipped).
 /// None without the `lessons` feature (the shared build, D50): nothing then leads to a lesson.
 fn load_lessons(data: &DataDir) -> Vec<Arc<Lesson>> {
-    if !cfg!(feature = "lessons") {
-        return Vec::new();
+    #[cfg(not(feature = "lessons"))]
+    {
+        let _ = data;
+        Vec::new()
     }
-    let (lessons, errors) = qrs_library::lessons::load(&data.lessons());
-    for (file, why) in errors {
-        crate::applog::write(&format!("lessons/{file}: not read: {why}"));
+    #[cfg(feature = "lessons")]
+    {
+        let (lessons, errors) = qrs_library::lessons::load(&data.lessons());
+        for (file, why) in errors {
+            crate::applog::write(&format!("lessons/{file}: not read: {why}"));
+        }
+        lessons.into_iter().map(Arc::new).collect()
     }
-    lessons.into_iter().map(Arc::new).collect()
+}
+
+/// The theme the sidebar's pick switches to (Midnight, Graphite, Daylight, round again).
+pub fn next_theme() -> ThemeName {
+    match theme::theme() {
+        ThemeName::Midnight => ThemeName::Graphite,
+        ThemeName::Graphite => ThemeName::Daylight,
+        ThemeName::Daylight => ThemeName::Midnight,
+    }
+}
+
+/// The text size from config.json's `text_size` (a percent, 100 when missing: the look as it was; P54.7, D241).
+pub fn apply_text_size(config: &Config) {
+    qrs_ui::text::set_text_size(config.f64("text_size", 100.0).round().clamp(50.0, 300.0) as u32);
 }
 
 #[cfg(test)]

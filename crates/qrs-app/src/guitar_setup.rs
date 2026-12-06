@@ -6,6 +6,7 @@
 //! config.json `guitar_setup`: "done" once the setup was finished ("shown" / "dismissed" from the fading first-run
 //! card it had before the first-time setup replaced it).
 
+use crate::calibrate::db;
 use std::collections::VecDeque;
 
 use qrs_library::Config;
@@ -107,11 +108,42 @@ pub enum Mark {
     Skipped,
 }
 
-/// Where the setup is, and how each step was left.
+/// Next pressed on a step that wasn't done (P54.39d, D610): Calibrate with no calibration for this input, the
+/// play-along with no timing measured. It then counts as skipped, so the last part says what's left, not "All set".
+pub fn passed_by(step: Step, calibrated: bool, timed: bool) -> bool {
+    match step {
+        Step::Calibrate => !calibrated,
+        Step::Timing => !timed,
+        _ => false,
+    }
+}
+
+/// The last part's heading: "All set" with nothing left, else how many parts are left to do (P54.13; P54.39d).
+pub fn done_title(left: usize) -> Option<String> {
+    match left {
+        0 => None,
+        1 => Some("Done, with 1 part left to do".into()),
+        k => Some(format!("Done, with {k} parts left to do")),
+    }
+}
+
+/// A Real Tone Cable's steps (P54.8, D231): it is the input, its channel is known, it's an instrument straight in,
+/// and the computer's own output is where it's heard, so there is nothing to pick in Input, Output or Kind.
+pub const CABLE_STEPS: [Step; 6] = [
+    Step::Level,
+    Step::Calibrate,
+    Step::Settings,
+    Step::Notes,
+    Step::Timing,
+    Step::Done,
+];
+
+/// Where the setup is, how each step was left, and the steps this run walks through (every one, or fewer).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Flow {
     pub step: Step,
     pub marks: [Mark; 9],
+    pub steps: &'static [Step],
 }
 
 impl Default for Flow {
@@ -119,6 +151,7 @@ impl Default for Flow {
         Flow {
             step: Step::Input,
             marks: [Mark::Todo; 9],
+            steps: &Step::ALL,
         }
     }
 }
@@ -140,30 +173,50 @@ impl Flow {
         self.leave(Mark::Done);
     }
 
+    /// Next where it wasn't really done (`passed_by`) counts as a skip; otherwise as `next`.
+    pub fn next_or_skip(&mut self, passed: bool) {
+        if passed { self.skip() } else { self.next() }
+    }
+
     /// Skip: on to the next step, this one marked skipped (unless it was done before).
     pub fn skip(&mut self) {
         self.leave(Mark::Skipped);
     }
 
+    /// Walk only these steps from now on (a Real Tone Cable's, Calibrate's own); a step not among them moves to
+    /// their first.
+    pub fn only(&mut self, steps: &'static [Step]) {
+        self.steps = steps;
+        if !steps.contains(&self.step) {
+            self.step = steps[0];
+        }
+    }
+
+    fn at_step(&self) -> Option<usize> {
+        self.steps.iter().position(|s| *s == self.step)
+    }
+
     fn leave(&mut self, how: Mark) {
-        let i = self.step.index();
-        if self.step == Step::Done {
+        let Some(k) = self.at_step() else { return };
+        if k + 1 >= self.steps.len() {
             return;
         }
+        let i = self.step.index();
         if !(how == Mark::Skipped && self.marks[i] == Mark::Done) {
             self.marks[i] = how;
         }
-        self.step = Step::ALL[i + 1];
+        self.step = self.steps[k + 1];
     }
 
     /// Back a step (none before the first).
     pub fn back(&mut self) -> bool {
-        let i = self.step.index();
-        if i == 0 {
-            return false;
+        match self.at_step() {
+            Some(k) if k > 0 => {
+                self.step = self.steps[k - 1];
+                true
+            }
+            _ => false,
         }
-        self.step = Step::ALL[i - 1];
-        true
     }
 }
 
@@ -288,10 +341,6 @@ pub struct LevelWatch {
     clip_at: Option<f64>,
 }
 
-fn db(v: f32) -> f32 {
-    20.0 * v.max(1e-7).log10()
-}
-
 impl LevelWatch {
     /// One frame: the time (s, any clock), the input's peak (0..1, before the trim) and its clip count.
     pub fn feed(&mut self, t: f64, peak: f32, clips: u32) {
@@ -361,6 +410,77 @@ pub fn open_strings(inst: qrs_analysis::instrument::Instrument) -> (&'static [i3
     }
 }
 
+/// The tunings the note check offers when no song is open (P54.39d, D611): (name, offsets per string, low to high).
+pub const TUNINGS: [(&str, [i32; 6]); 4] = [
+    ("E standard", [0; 6]),
+    ("Eb", [-1; 6]),
+    ("D", [-2; 6]),
+    ("Drop D", [-2, 0, 0, 0, 0, 0]),
+];
+
+/// The open strings the note check listens for (P54.39d, D611): MIDI low to high, their names, and the card's
+/// heading ("OPEN STRINGS, EB STANDARD, CAPO 2").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckStrings {
+    pub midi: Vec<i32>,
+    pub names: Vec<String>,
+    pub label: String,
+    /// They follow the open song's part (not one of `TUNINGS`).
+    pub from_song: bool,
+}
+
+/// The open strings to check: the open song's part's tuning with its capo (an open string under a capo sounds the
+/// capo's fret) when it's for what's played (a bass part on a bass, a guitar part on a guitar), else `TUNINGS[pick]`.
+pub fn check_strings(
+    inst: qrs_analysis::instrument::Instrument,
+    song: Option<(&[i32], i32, bool)>,
+    pick: usize,
+) -> CheckStrings {
+    use qrs_formats::model::{note_name, tuning_name};
+    let bass = inst.is_bass();
+    let (offs, capo, name, from_song) = match song {
+        Some((t, capo, is_bass)) if is_bass == bass => {
+            let mut name = tuning_name(t, bass);
+            if capo > 0 {
+                name = format!("{name}, capo {capo}");
+            }
+            (t.to_vec(), capo.max(0), name, true)
+        }
+        _ => {
+            let (n, o) = TUNINGS[pick.min(TUNINGS.len() - 1)];
+            let name = if n == "Eb" || n == "D" {
+                format!("{n} standard")
+            } else {
+                n.to_string()
+            };
+            (o.to_vec(), 0, name, false)
+        }
+    };
+    let base: &[i32] = if bass { &OPEN_BASS } else { &OPEN };
+    let part: Vec<i32> = base
+        .iter()
+        .enumerate()
+        .map(|(i, m)| m + offs.get(i).copied().unwrap_or(0) + capo)
+        .collect();
+    let midi = inst.strings_for(&part);
+    let mut names: Vec<String> = midi.iter().map(|&m| note_name(m).to_string()).collect();
+    // (a guitar's top string in small letters when it's the low one's note: "E A D G B e")
+    if !bass && names.len() == 6 && names[5] == names[0] {
+        names[5] = names[5].to_lowercase();
+    }
+    let what = match inst {
+        qrs_analysis::instrument::Instrument::Bass5 => "5-string bass in ",
+        qrs_analysis::instrument::Instrument::Bass => "bass in ",
+        qrs_analysis::instrument::Instrument::Guitar => "",
+    };
+    CheckStrings {
+        midi,
+        names,
+        label: format!("OPEN STRINGS, {what}{name}").to_uppercase(),
+        from_song,
+    }
+}
+
 /// The open string a note (MIDI, fractional) is, within a quarter tone.
 #[cfg(test)]
 pub fn open_string(midi: f64) -> Option<usize> {
@@ -408,6 +528,59 @@ mod tests {
         10f32.powf(db / 20.0)
     }
 
+    /// P54.39d (D610): Next past an unrun Calibrate or play-along leaves them to do, so the end isn't "All set".
+    #[test]
+    fn next_past_an_unrun_calibration_or_play_along_counts_as_skipped() {
+        let mut f = Flow::at(Step::Calibrate);
+        f.only(&CABLE_STEPS);
+        f.next_or_skip(passed_by(Step::Calibrate, false, false));
+        assert_eq!(f.mark(Step::Calibrate), Mark::Skipped);
+        f.next_or_skip(passed_by(Step::Settings, false, false));
+        assert_eq!(f.mark(Step::Settings), Mark::Done);
+        f.next_or_skip(passed_by(Step::Notes, false, false));
+        f.next_or_skip(passed_by(Step::Timing, false, true)); // timed: done
+        assert_eq!((f.mark(Step::Timing), f.step), (Mark::Done, Step::Done));
+        let left = CABLE_STEPS
+            .iter()
+            .filter(|s| f.mark(**s) == Mark::Skipped)
+            .count();
+        assert_eq!(done_title(left).as_deref(), Some("Done, with 1 part left to do"));
+        assert_eq!(done_title(0), None);
+        // calibrated before (a saved calibration for this input): Next is done
+        assert!(!passed_by(Step::Calibrate, true, false));
+        assert!(passed_by(Step::Timing, true, false));
+    }
+
+    /// P54.39d (D611): the open strings follow the open song's tuning and capo, else the tuning picked.
+    #[test]
+    fn open_strings_follow_the_songs_tuning_and_capo() {
+        use qrs_analysis::instrument::Instrument;
+        let e = check_strings(Instrument::Guitar, None, 0);
+        assert_eq!(e.midi, OPEN.to_vec());
+        assert_eq!(e.names, ["E", "A", "D", "G", "B", "e"]);
+        assert_eq!(e.label, "OPEN STRINGS, E STANDARD");
+        // Eb standard picked: every string a semitone down, and an Eb heard lights the low string
+        let eb = check_strings(Instrument::Guitar, None, 1);
+        assert_eq!(eb.midi, vec![39, 44, 49, 54, 58, 63]);
+        assert_eq!(open_string_of(&eb.midi, 39.1), Some(0));
+        assert_eq!(open_string_of(&e.midi, 39.1), None);
+        assert_eq!(eb.names[0], "Eb");
+        assert_eq!(eb.names[5], "eb");
+        // the song open: drop D with a capo on 2 (the open strings sound the capo's fret)
+        let dd = [-2, 0, 0, 0, 0, 0];
+        let s = check_strings(Instrument::Guitar, Some((&dd, 2, false)), 1);
+        assert!(s.from_song);
+        assert_eq!(s.midi, vec![40, 47, 52, 57, 61, 66]);
+        assert_eq!(s.label, "OPEN STRINGS, DROP D, CAPO 2");
+        // a bass part on a guitar is passed over (the pick stands)
+        let b = check_strings(Instrument::Guitar, Some((&[-1; 4], 0, true)), 0);
+        assert!(!b.from_song && b.midi == OPEN.to_vec());
+        // a 5-string with a 4-string part in Eb: the low B a semitone down too
+        let b5 = check_strings(Instrument::Bass5, Some((&[-1; 4], 0, true)), 0);
+        assert_eq!(b5.midi, vec![22, 27, 32, 37, 42]);
+        assert_eq!(b5.label, "OPEN STRINGS, 5-STRING BASS IN EB STANDARD");
+    }
+
     #[test]
     fn the_steps_go_forward_back_and_remember_skips() {
         let mut f = Flow::default();
@@ -433,6 +606,24 @@ mod tests {
             assert_eq!(Step::ALL[s.index()], s);
         }
         assert_eq!(Flow::at(Step::Notes).step, Step::Notes);
+        // a Real Tone Cable's run (D231): from the level check, no input, output or kind to pick
+        let mut c = Flow::default();
+        c.only(&CABLE_STEPS);
+        assert_eq!(c.step, Step::Level);
+        assert!(!c.back());
+        c.next();
+        assert_eq!(c.step, Step::Calibrate);
+        for _ in 0..10 {
+            c.next();
+        }
+        assert_eq!(c.step, Step::Done);
+        assert!(c.back());
+        assert_eq!(c.step, Step::Timing);
+        assert!(
+            [Step::Input, Step::Output, Step::Kind]
+                .iter()
+                .all(|s| !CABLE_STEPS.contains(s) && c.mark(*s) == Mark::Todo)
+        );
     }
 
     #[test]

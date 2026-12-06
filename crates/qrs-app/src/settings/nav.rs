@@ -3,78 +3,57 @@
 
 use eframe::egui::{Key, Modifiers};
 
-/// The pages, in the side list's order: (id, name, the one-line hint under it).
+/// The pages, in the side list's order: (id, name, the one-line hint under it). Six since P54.5 (D208): the note
+/// widget's page is a card on Display (was its own page, P52.3/D188) and NAM a section of Tone (was its own page,
+/// P37.15/D146).
 pub const PAGES: [(&str, &str, &str); 6] = [
     ("sound", "Sound", "instrument, devices, levels"),
-    ("timing", "Timing", "sync, latency check"),
+    ("timing", "Timing", "sync, TURBO low latency"),
     ("tone", "Tone", "what you hear"),
-    ("display", "Display", "look, tiles, notation"),
+    ("display", "Display", "look, highway, widget"),
     ("library", "Library", "folders, keys, recordings"),
     ("about", "About", "updates, bugs, setup"),
 ];
 
-/// A NAM build's pages: the same, and Neural Amp Modeler last (P37.15, D146: everything NAM in one place).
-pub const PAGES_NAM: [(&str, &str, &str); 7] = [
+/// A NAM build's pages: the same six, Tone's hint naming its amp captures.
+pub const PAGES_NAM: [(&str, &str, &str); 6] = [
     PAGES[0],
     PAGES[1],
-    PAGES[2],
+    ("tone", "Tone", "what you hear, NAM captures"),
     PAGES[3],
     PAGES[4],
     PAGES[5],
-    ("nam", "Neural Amp Modeler", "real-gear captures"),
 ];
 
-/// The classic look's pages (the Python app's five, for the parity screenshots): no hints.
-pub const CLASSIC: [(&str, &str, &str); 5] = [
-    ("audio", "Audio input / output", ""),
-    ("tone", "Raw guitar tone", ""),
-    ("display", "Display", ""),
-    ("practice", "Practice", ""),
-    ("library", "Directories", ""),
-];
-
-pub fn pages(classic: bool) -> &'static [(&'static str, &'static str, &'static str)] {
-    pages_for(classic, crate::captures::ON)
+pub fn pages() -> &'static [(&'static str, &'static str, &'static str)] {
+    pages_for(crate::captures::ON)
 }
 
-pub fn pages_for(classic: bool, nam: bool) -> &'static [(&'static str, &'static str, &'static str)] {
-    match (classic, nam) {
-        (true, _) => &CLASSIC,
-        (false, true) => &PAGES_NAM,
-        (false, false) => &PAGES,
-    }
+pub fn pages_for(nam: bool) -> &'static [(&'static str, &'static str, &'static str)] {
+    if nam { &PAGES_NAM } else { &PAGES }
 }
 
 /// The page an id opens: the page itself, or the page an old id now lives on (audio is Sound, practice is Timing,
-/// updates is About; in the classic look the other way round). None when it's no page.
-pub fn resolve(id: &str, classic: bool) -> Option<&'static str> {
-    let id = if classic {
-        match id {
-            "sound" => "audio",
-            "timing" => "practice",
-            x => x,
-        }
-    } else {
-        match id {
-            "audio" => "sound",
-            "practice" => "timing",
-            "updates" => "about",
-            // (the NAM bits that had homes elsewhere: Tone's Suggested captures, the setup's Use NAM?)
-            "captures" | "tone3000" | "nam_setup" => "nam",
-            x => x,
-        }
+/// updates is About). None when it's no page.
+pub fn resolve(id: &str) -> Option<&'static str> {
+    let id = match id {
+        "audio" => "sound",
+        "practice" => "timing",
+        "updates" => "about",
+        // (the note widget's page and NAM's are parts of Display and Tone since P54.5, D208)
+        "widget" | "notewidget" | "note_widget" => "display",
+        "nam" | "captures" | "tone3000" | "nam_setup" => "tone",
+        x => x,
     };
-    pages(classic).iter().find(|p| p.0 == id).map(|p| p.0)
+    pages().iter().find(|p| p.0 == id).map(|p| p.0)
 }
 
-/// The Sound page's id in this look (the guided setup and the level tool run there).
-pub fn sound(classic: bool) -> &'static str {
-    if classic { "audio" } else { "sound" }
-}
+/// The Sound page's id (the guided setup and the level tool run there).
+pub const SOUND: &str = "sound";
 
 /// The page `by` pages on from `cur` (wrapping round).
-pub fn step(classic: bool, cur: &str, by: i32) -> &'static str {
-    let list = pages(classic);
+pub fn step(cur: &str, by: i32) -> &'static str {
+    let list = pages();
     let n = list.len() as i32;
     let i = list.iter().position(|p| p.0 == cur).unwrap_or(0) as i32;
     list[(i + by).rem_euclid(n) as usize].0
@@ -140,43 +119,31 @@ mod tests {
 
     #[test]
     fn old_ids_open_the_new_pages() {
-        assert_eq!(resolve("audio", false), Some("sound"));
-        assert_eq!(resolve("practice", false), Some("timing"));
-        assert_eq!(resolve("updates", false), Some("about"));
-        for (id, ..) in pages(false).iter().copied() {
-            assert_eq!(resolve(id, false), Some(id));
+        assert_eq!(resolve("audio"), Some("sound"));
+        assert_eq!(resolve("practice"), Some("timing"));
+        assert_eq!(resolve("updates"), Some("about"));
+        for (id, ..) in pages().iter().copied() {
+            assert_eq!(resolve(id), Some(id));
         }
-        assert_eq!(resolve("nope", false), None);
-        // the classic look keeps the old five: the new ids find them, About isn't there
-        assert_eq!(resolve("sound", true), Some("audio"));
-        assert_eq!(resolve("timing", true), Some("practice"));
-        assert_eq!(resolve("library", true), Some("library"));
-        assert_eq!(resolve("about", true), None);
-        assert_eq!(pages(true).len(), 5);
-        assert_eq!(pages_for(false, false).len(), 6);
-        // a NAM build: Neural Amp Modeler, last; its old homes open it; no NAM, no page
-        assert_eq!(pages_for(false, true).len(), 7);
-        assert_eq!(pages_for(false, true).last().unwrap().0, "nam");
-        assert_eq!(pages_for(true, true).len(), 5);
-        if crate::captures::ON {
-            assert_eq!(resolve("captures", false), Some("nam"));
-            assert_eq!(resolve("tone3000", false), Some("nam"));
-            assert_eq!(resolve("nam", true), None);
-        } else {
-            assert_eq!(resolve("nam", false), None);
-        }
+        assert_eq!(resolve("nope"), None);
+        assert_eq!(pages_for(false).len(), 6);
+        // the widget's and NAM's old pages open the pages they're on now
+        assert_eq!(resolve("notewidget"), Some("display"));
+        assert_eq!(resolve("widget"), Some("display"));
+        assert_eq!(resolve("nam"), Some("tone"));
+        assert_eq!(resolve("captures"), Some("tone"));
+        assert_eq!(resolve("tone3000"), Some("tone"));
+        assert_eq!(pages_for(true).len(), 6);
         assert!(PAGES.iter().all(|p| !p.2.is_empty()));
-        assert_eq!(sound(false), "sound");
-        assert_eq!(sound(true), "audio");
+        assert_eq!(resolve(SOUND), Some("sound"));
     }
 
     #[test]
     fn pages_step_round() {
-        assert_eq!(step(false, "sound", 1), "timing");
-        let last = pages(false).last().unwrap().0;
-        assert_eq!(step(false, "sound", -1), last);
-        assert_eq!(step(false, last, 1), "sound");
-        assert_eq!(step(true, "library", 1), "audio");
+        assert_eq!(step("sound", 1), "timing");
+        let last = pages().last().unwrap().0;
+        assert_eq!(step("sound", -1), last);
+        assert_eq!(step(last, 1), "sound");
     }
 
     #[test]

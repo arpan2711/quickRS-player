@@ -1,5 +1,10 @@
 # Hall pack, HQ (6x)
 
+**P54.17 (D291-D293):** the glass key sprites (`glass_r16_*`, `glass_disc_*`, `glass_normal`) and their `ref/`
+references are gone: keys, discs and panels are liquid glass drawn in code (`crates/qrs-ui/src/liquid.rs`). The
+room, the transport's bases and `manifest.json` (its `gem`, `go_stone`, `thumb`, `resin` tables) stay; the manifest's
+`glass_*` tables are history. The notes below are the pack's as delivered.
+
 This is a drop-in for `quickRS-rust/assets/hall/`. It keeps the same file names, and `manifest.json` keeps the same
 structure, with `"scale": 6` added at the top. The sprites and maps are **6x of app size** (they were 3x before),
 except `glass_normal.png`, the legacy radius-7 look that the app only uses in tests, which stays 3x. Everything

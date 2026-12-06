@@ -359,6 +359,7 @@ pub fn tones_of(sids: &[String], limit: usize) -> Vec<SongTone> {
     out
 }
 
+#[cfg(feature = "shots")]
 /// Screenshots: songs to show without reading the library (title, artist, part, tone, board).
 pub fn stage(tones: Vec<(String, String, String, String, Board)>) {
     let Ok(mut s) = shared().lock() else { return };

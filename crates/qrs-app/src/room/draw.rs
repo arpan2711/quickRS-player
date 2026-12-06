@@ -45,6 +45,37 @@ pub fn label_w(
     text::draw(p, s, pos, anchor, Style::new(size, weight, color), Some(max_w))
 }
 
+/// The room's tooltip for this frame (text, key, where, anchor), as `Rack::tip`.
+pub type Tip = Option<(String, String, Pos2, Align2)>;
+
+/// A name in one of the room's lists (a saved sound, a unit in the gear list) at most `max_w` wide: whole, else cut
+/// with "…" and its whole name the room's tip while the pointer is on `hover` (P54.35, D541: the one kind of short
+/// label that may lose letters, and the layout checker knows it by `text::fit_tipped`). Returns its box.
+#[allow(clippy::too_many_arguments)]
+pub fn name_w(
+    ui: &Ui,
+    p: &Painter,
+    tip: &mut Tip,
+    hover: Rect,
+    s: &str,
+    pos: Pos2,
+    st: Style,
+    anchor: Align2,
+    max_w: f32,
+) -> Rect {
+    let shown = text::fit_tipped(ui.ctx(), s, st, max_w);
+    let r = text::draw(p, &shown, pos, anchor, st, None);
+    if shown != s && ui.rect_contains_pointer(hover.intersect(p.clip_rect())) {
+        *tip = Some((
+            s.to_string(),
+            String::new(),
+            pos2(r.center().x, hover.min.y - px(4.0)),
+            Align2::CENTER_BOTTOM,
+        ));
+    }
+    r
+}
+
 /// What a key looks like.
 #[derive(Clone, Copy, PartialEq)]
 pub enum KeyLook {
@@ -371,6 +402,17 @@ pub fn icon_grid(p: &Painter, c: Pos2, s: f32, col: Color32) {
     }
 }
 
+/// Three lines (a list: the Sounds tab's rail icon).
+pub fn icon_list(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    for k in [-1.0, 0.0, 1.0] {
+        let y = c.y + k * s * 0.26;
+        p.line_segment(
+            [pos2(c.x - s * 0.34, y), pos2(c.x + s * 0.34, y)],
+            Stroke::new(s * 0.1, col),
+        );
+    }
+}
+
 /// ↶ undo.
 pub fn icon_undo(p: &Painter, c: Pos2, s: f32, col: Color32) {
     let w = s * 0.13;
@@ -427,6 +469,29 @@ pub fn icon_chev(p: &Painter, c: Pos2, s: f32, col: Color32, dir: f32) {
     let b = pos2(c.x + dir * s * 0.15, c.y);
     let d = pos2(c.x - dir * s * 0.15, c.y + s * 0.3);
     p.add(egui::Shape::line(vec![a, b, d], Stroke::new(w, col)));
+}
+
+/// A chevron pointing down (a picker's ▾).
+pub fn icon_chev_down(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    let w = s * 0.14;
+    let a = pos2(c.x - s * 0.3, c.y - s * 0.15);
+    let b = pos2(c.x, c.y + s * 0.15);
+    let d = pos2(c.x + s * 0.3, c.y - s * 0.15);
+    p.add(egui::Shape::line(vec![a, b, d], Stroke::new(w, col)));
+}
+
+/// A question mark in a ring (the Tutorial key, P54.24).
+pub fn icon_help(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    p.circle_stroke(c, s * 0.42, Stroke::new(s * 0.1, col));
+    text::draw(
+        p,
+        "?",
+        c + vec2(0.0, s * 0.02),
+        Align2::CENTER_CENTER,
+        // (s is in points: back to scale-1 sizes; px(1.0) truncates to 0 under scale 1)
+        Style::new(s * 0.62 * 100.0 / px(100.0), 800, col),
+        None,
+    );
 }
 
 /// A magnifier (search).
@@ -490,13 +555,14 @@ pub fn ab_switch(ui: &Ui, r: Rect, id: impl egui::AsId, b_word: &str, on_b: bool
         );
         let lit = (k == 1) == on_b;
         if lit {
+            // (a quiet thumb: not one of the room's amber marks, D567)
             p.rect_filled(
                 hr.shrink2(vec2(px(5.0), px(4.0))),
                 px(8.0),
-                th.accent.gamma_multiply(0.22),
+                th.text.gamma_multiply(0.12),
             );
         }
-        let ink = if lit { th.accent_ink } else { th.caption };
+        let ink = if lit { th.text } else { th.caption };
         text::draw(
             p,
             word,

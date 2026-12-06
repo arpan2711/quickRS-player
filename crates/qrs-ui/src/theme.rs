@@ -59,11 +59,10 @@ pub struct Theme {
     /// Readouts sit in a darker screen; SCREEN_HI is the current bar on it.
     pub screen: Color32,
     pub screen_hi: Color32,
-    /// Light / dark shadows and the 1 px edge lights.
+    /// Light / dark shadows and the 1 px edge light.
     pub hilite: Color32,
     pub shade: Color32,
     pub rim: Color32,
-    pub rim_lo: Color32,
     /// Main text, secondary, unselected options, captions.
     pub text: Color32,
     pub text_2: Color32,
@@ -90,12 +89,14 @@ pub struct Theme {
     /// The accent as text (darker in Daylight), and text on an accent fill.
     pub accent_ink: Color32,
     pub on_accent: Color32,
-    /// The accent as text on an ivory key.
-    pub accent_on_ivory: Color32,
-    /// Judged hit / late or early / miss (late turns gold when the accent is orange).
+    /// Judged hit / late or early / miss: colour-blind-safe (P54.7, D240): late is a blue, so it can't be taken for a
+    /// miss, and hit and miss differ in lightness as well as hue; the tab, staff and review add a shape too
+    /// (`paint::judge_mark`).
     pub hit: Color32,
     pub late: Color32,
     pub miss: Color32,
+    /// A warning that isn't a judgement (not saved, off tune, a middling accuracy): the orange late used to be.
+    pub warn: Color32,
     pub key_white: Color32,
     pub key_black: Color32,
     /// The guitar neck.
@@ -109,38 +110,19 @@ pub struct Theme {
     pub scrim: Color32,
     pub drop: Color32,
     pub cast: Color32,
-    /// Ivory switch and slider thumbs.
-    pub thumb_top: Color32,
-    pub thumb_bot: Color32,
-    /// An ivory key's shadow colour.
+    /// A key's shadow colour.
     pub key_sh: Color32,
-    /// A floating panel's drop shadow, 1 px edge and top light.
-    pub float_sh: Color32,
-    pub float_edge: Color32,
-    pub float_rim: Color32,
     pub hi_a: f32,
     pub sh_a: f32,
-    pub rim_a: f32,
-    pub rimlo_a: f32,
     pub scrim_a: f32,
     pub drop_a: f32,
-    pub cast_a: f32,
     pub keysh_a: f32,
     pub glow_a: f32,
-    pub f_sh1_a: f32,
-    pub f_sh2_a: f32,
-    pub f_edge_a: f32,
-    pub f_rim_a: f32,
 }
 
 // ivory keys are the same in every theme
-pub const IVORY_TOP: Color32 = c(255, 252, 244);
-pub const IVORY_MID: Color32 = c(243, 236, 220);
-pub const IVORY_BOT: Color32 = c(229, 218, 194);
-pub const IVORY_EDGE: Color32 = c(205, 189, 152);
 pub const IVORY_INK: Color32 = c(42, 36, 28);
 pub const IVORY_KBD: Color32 = c(106, 95, 77);
-pub const DANGER_ON_IVORY: Color32 = c(179, 38, 30);
 
 pub const MIDNIGHT: Theme = Theme {
     name: ThemeName::Midnight,
@@ -153,7 +135,6 @@ pub const MIDNIGHT: Theme = Theme {
     hilite: c(140, 180, 230),
     shade: c(0, 4, 10),
     rim: c(160, 200, 240),
-    rim_lo: c(0, 0, 0),
     text: c(231, 238, 246),
     text_2: c(178, 192, 207),
     text_3: c(160, 175, 191),
@@ -164,7 +145,7 @@ pub const MIDNIGHT: Theme = Theme {
     tick: c(77, 96, 115),
     divider: c(22, 35, 47),
     section: c(21, 36, 50),
-    star_off: c(51, 68, 85),
+    star_off: c(96, 114, 133),
     track: c(8, 18, 26),
     knob_tick: c(51, 71, 90),
     unlit: c(27, 42, 56),
@@ -174,10 +155,10 @@ pub const MIDNIGHT: Theme = Theme {
     accent_edge: c(196, 138, 30),
     accent_ink: c(242, 181, 60),
     on_accent: c(27, 29, 32),
-    accent_on_ivory: c(154, 95, 0),
-    hit: c(92, 203, 134),
-    late: c(240, 138, 75),
-    miss: c(240, 100, 90),
+    hit: c(80, 205, 140),
+    late: c(100, 175, 255),
+    miss: c(245, 95, 80),
+    warn: c(240, 138, 75),
     key_white: c(223, 230, 238),
     key_black: c(15, 26, 36),
     neck: c(14, 24, 33),
@@ -189,25 +170,13 @@ pub const MIDNIGHT: Theme = Theme {
     scrim: c(3, 8, 14),
     drop: c(0, 0, 0),
     cast: c(0, 4, 10),
-    thumb_top: c(251, 247, 236),
-    thumb_bot: c(221, 210, 187),
     key_sh: c(0, 4, 10),
-    float_sh: c(0, 4, 10),
-    float_edge: c(0, 0, 0),
-    float_rim: c(160, 200, 240),
     hi_a: 0.07,
     sh_a: 0.7,
-    rim_a: 0.08,
-    rimlo_a: 0.35,
     scrim_a: 0.5,
     drop_a: 0.6,
-    cast_a: 0.6,
     keysh_a: 0.55,
     glow_a: 0.3,
-    f_sh1_a: 0.45,
-    f_sh2_a: 0.62,
-    f_edge_a: 0.42,
-    f_rim_a: 0.1,
 };
 
 pub const GRAPHITE: Theme = Theme {
@@ -221,7 +190,6 @@ pub const GRAPHITE: Theme = Theme {
     hilite: c(255, 255, 255),
     shade: c(0, 0, 0),
     rim: c(255, 255, 255),
-    rim_lo: c(0, 0, 0),
     text: c(236, 238, 241),
     text_2: c(191, 196, 204),
     text_3: c(180, 185, 194),
@@ -232,7 +200,7 @@ pub const GRAPHITE: Theme = Theme {
     tick: c(106, 112, 121),
     divider: c(45, 48, 53),
     section: c(48, 52, 58),
-    star_off: c(74, 79, 87),
+    star_off: c(112, 118, 127),
     track: c(27, 30, 33),
     knob_tick: c(86, 92, 101),
     unlit: c(52, 56, 62),
@@ -242,10 +210,10 @@ pub const GRAPHITE: Theme = Theme {
     accent_edge: c(196, 138, 30),
     accent_ink: c(242, 181, 60),
     on_accent: c(27, 29, 32),
-    accent_on_ivory: c(154, 95, 0),
-    hit: c(92, 203, 134),
-    late: c(240, 138, 75),
-    miss: c(240, 100, 90),
+    hit: c(80, 205, 140),
+    late: c(100, 175, 255),
+    miss: c(245, 95, 80),
+    warn: c(240, 138, 75),
     key_white: c(223, 226, 232),
     key_black: c(31, 34, 38),
     neck: c(37, 40, 45),
@@ -257,25 +225,13 @@ pub const GRAPHITE: Theme = Theme {
     scrim: c(14, 15, 17),
     drop: c(0, 0, 0),
     cast: c(0, 0, 0),
-    thumb_top: c(251, 247, 236),
-    thumb_bot: c(221, 210, 187),
     key_sh: c(0, 0, 0),
-    float_sh: c(0, 0, 0),
-    float_edge: c(0, 0, 0),
-    float_rim: c(255, 255, 255),
     hi_a: 0.075,
     sh_a: 0.6,
-    rim_a: 0.08,
-    rimlo_a: 0.3,
     scrim_a: 0.5,
     drop_a: 0.55,
-    cast_a: 0.55,
     keysh_a: 0.5,
     glow_a: 0.3,
-    f_sh1_a: 0.4,
-    f_sh2_a: 0.55,
-    f_edge_a: 0.4,
-    f_rim_a: 0.08,
 };
 
 pub const DAYLIGHT: Theme = Theme {
@@ -289,15 +245,14 @@ pub const DAYLIGHT: Theme = Theme {
     hilite: c(255, 255, 255),
     shade: c(166, 152, 141),
     rim: c(255, 255, 255),
-    rim_lo: c(140, 126, 116),
     text: c(46, 42, 39),
     text_2: c(94, 88, 82),
     text_3: c(104, 97, 91),
     caption: c(107, 100, 94),
     line: c(207, 200, 193),
     bar_line: c(178, 169, 161),
-    rhythm: c(151, 143, 135),
-    tick: c(163, 154, 146),
+    rhythm: c(120, 112, 105),
+    tick: c(140, 131, 123),
     divider: c(214, 208, 202),
     section: c(222, 217, 212),
     star_off: c(196, 188, 181),
@@ -310,10 +265,10 @@ pub const DAYLIGHT: Theme = Theme {
     accent_edge: c(184, 86, 12),
     accent_ink: c(156, 68, 0),
     on_accent: c(27, 29, 32),
-    accent_on_ivory: c(156, 68, 0),
-    hit: c(17, 112, 60),
-    late: c(122, 95, 0),
-    miss: c(176, 47, 38),
+    hit: c(0, 118, 80),
+    late: c(20, 95, 190),
+    miss: c(185, 45, 30),
+    warn: c(122, 95, 0),
     key_white: c(251, 250, 249),
     key_black: c(58, 54, 51),
     neck: c(43, 38, 34),
@@ -325,35 +280,70 @@ pub const DAYLIGHT: Theme = Theme {
     scrim: c(110, 95, 85),
     drop: c(110, 95, 85),
     cast: c(70, 50, 30),
-    thumb_top: c(255, 253, 246),
-    thumb_bot: c(231, 220, 197),
     key_sh: c(60, 40, 20),
-    float_sh: c(60, 40, 20),
-    float_edge: c(60, 40, 20),
-    float_rim: c(255, 255, 255),
     hi_a: 0.95,
     sh_a: 0.55,
-    rim_a: 0.9,
-    rimlo_a: 0.12,
     scrim_a: 0.22,
     drop_a: 0.32,
-    cast_a: 0.32,
     keysh_a: 0.3,
     glow_a: 0.3,
-    f_sh1_a: 0.12,
-    f_sh2_a: 0.28,
-    f_edge_a: 0.09,
-    f_rim_a: 0.9,
 };
 
-static THEMES: [Theme; 3] = [MIDNIGHT, GRAPHITE, DAYLIGHT];
+/// Paper (P54.22, D361): the tab exported as a PDF, black on white whatever the theme. Not one of the themes you can
+/// pick (`ThemeName::ALL` has three); only `printing` puts it on, for the export's own drawing.
+pub const PRINT: Theme = Theme {
+    name: ThemeName::Daylight,
+    base: c(255, 255, 255),
+    base_hi: c(255, 255, 255),
+    base_lo: c(255, 255, 255),
+    screen: c(255, 255, 255),
+    screen_hi: c(255, 255, 255),
+    hilite: c(255, 255, 255),
+    rim: c(255, 255, 255),
+    text: c(0, 0, 0),
+    text_2: c(20, 20, 20),
+    text_3: c(60, 60, 60),
+    caption: c(80, 80, 80),
+    line: c(150, 150, 150),
+    bar_line: c(60, 60, 60),
+    rhythm: c(30, 30, 30),
+    tick: c(90, 90, 90),
+    divider: c(170, 170, 170),
+    section: c(235, 235, 235),
+    accent: c(0, 0, 0),
+    accent_hi: c(0, 0, 0),
+    accent_lo: c(0, 0, 0),
+    accent_edge: c(0, 0, 0),
+    accent_ink: c(0, 0, 0),
+    on_accent: c(255, 255, 255),
+    hit: c(0, 0, 0),
+    late: c(0, 0, 0),
+    miss: c(0, 0, 0),
+    warn: c(0, 0, 0),
+    ..DAYLIGHT
+};
+
+static THEMES: [Theme; 4] = [MIDNIGHT, GRAPHITE, DAYLIGHT, PRINT];
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
 static GENERATION: AtomicUsize = AtomicUsize::new(0);
 static STRING_COLORS: AtomicBool = AtomicBool::new(false);
 
-/// The current theme.
+thread_local! {
+    /// This thread is drawing on paper (`printing`). Per thread, so the screen and other threads (tests run in
+    /// parallel) never see the paper colours (P54.13, D448: they were swapped in for the whole process).
+    static PRINTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn printing_here() -> bool {
+    PRINTING.with(|p| p.get())
+}
+
+/// The current theme (`PRINT` on a thread that's drawing on paper).
 #[inline]
 pub fn t() -> &'static Theme {
+    if printing_here() {
+        return &THEMES[THEMES.len() - 1];
+    }
     &THEMES[CURRENT.load(Ordering::Relaxed)]
 }
 
@@ -364,6 +354,20 @@ pub fn set_theme(name: ThemeName) {
     }
 }
 
+/// Draw `f` on paper (P54.22): the `PRINT` colours and no string colours, on this thread only, as they were after
+/// (also if `f` panics). For the PDF export's drawing on the UI thread, between frames: the screen never sees it, and
+/// since P54.13 (D448) neither does any other thread.
+pub fn printing<R>(f: impl FnOnce() -> R) -> R {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            PRINTING.with(|p| p.set(self.0));
+        }
+    }
+    let _back = Back(PRINTING.with(|p| p.replace(true)));
+    f()
+}
+
 pub fn theme() -> ThemeName {
     t().name
 }
@@ -372,23 +376,20 @@ pub fn is_dark() -> bool {
     t().dark
 }
 
-static CLASSIC: AtomicBool = AtomicBool::new(false);
-
-/// The look the Python app has (neumorphic wells, opaque floating panels), for screenshot parity. Off: round 3
-/// (`mg300-mods/design/settings-dock-glass.html`), wells pressed into rubber and, in the dark themes, glass panels.
-pub fn set_classic(on: bool) {
-    if CLASSIC.swap(on, Ordering::Relaxed) != on {
-        GENERATION.fetch_add(1, Ordering::Relaxed);
-    }
+/// Something every cached drawing depends on changed (the text size: P54.7): caches drawn before are dropped.
+pub fn invalidate() {
+    GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
-pub fn classic() -> bool {
-    CLASSIC.load(Ordering::Relaxed)
-}
-
-/// Bumped on every theme switch (caches drawn in the old colours compare it).
+/// Bumped on every theme switch (caches drawn in the old colours compare it). On paper (`printing`) its top bit is
+/// set, so what's cached in the paper colours is never taken for the screen's, nor the other way round.
 pub fn generation() -> usize {
-    GENERATION.load(Ordering::Relaxed)
+    let g = GENERATION.load(Ordering::Relaxed);
+    if printing_here() {
+        g | (1 << (usize::BITS - 1))
+    } else {
+        g
+    }
 }
 
 /// RS string colours, low string first: E red, A yellow, D blue, G orange, B green, e purple.
@@ -407,7 +408,7 @@ pub fn set_string_colors(on: bool) {
 }
 
 pub fn string_colors_on() -> bool {
-    STRING_COLORS.load(Ordering::Relaxed)
+    !printing_here() && STRING_COLORS.load(Ordering::Relaxed)
 }
 
 /// A string's colour: its RS colour when they're on, else the neutral caption grey.
@@ -442,4 +443,82 @@ pub fn judge_color(kind: &str) -> Color32 {
 pub fn fmt_time(t: f64) -> String {
     let t = t.max(0.0) as i64;
     format!("{}:{:02}", t / 60, t % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lin(c: u8) -> f64 {
+        let c = c as f64 / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn unlin(c: f64) -> f64 {
+        let c = c.clamp(0.0, 1.0);
+        if c <= 0.0031308 {
+            12.92 * c
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        }
+    }
+
+    /// CIE Lab of an sRGB colour, after Machado et al.'s simulation `m` (None: as seen).
+    fn lab(c: Color32, m: Option<[[f64; 3]; 3]>) -> [f64; 3] {
+        let mut l = [lin(c.r()), lin(c.g()), lin(c.b())];
+        if let Some(m) = m {
+            let s: Vec<f64> = (0..3)
+                .map(|i| unlin((0..3).map(|j| m[i][j] * l[j]).sum::<f64>()))
+                .collect();
+            l = [
+                lin((s[0] * 255.0) as u8),
+                lin((s[1] * 255.0) as u8),
+                lin((s[2] * 255.0) as u8),
+            ];
+        }
+        let [r, g, b] = l;
+        let x = (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047;
+        let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let z = (0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.08883;
+        let f = |t: f64| {
+            if t > 0.008856 {
+                t.cbrt()
+            } else {
+                7.787 * t + 16.0 / 116.0
+            }
+        };
+        [116.0 * f(y) - 16.0, 500.0 * (f(x) - f(y)), 200.0 * (f(y) - f(z))]
+    }
+
+    fn de(a: Color32, b: Color32, m: Option<[[f64; 3]; 3]>) -> f64 {
+        let (a, b) = (lab(a, m), lab(b, m));
+        ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+    }
+
+    /// P54.7 (D240): hit, late and miss stay apart for the two common colour blindnesses (Machado, full strength),
+    /// late most of all (it was one tan with miss); the shapes carry the rest.
+    #[test]
+    fn judgements_stay_apart_for_colour_blind_eyes() {
+        const DEUTAN: [[f64; 3]; 3] = [
+            [0.367322, 0.860646, -0.227968],
+            [0.280085, 0.672501, 0.047413],
+            [-0.011820, 0.042940, 0.968881],
+        ];
+        const PROTAN: [[f64; 3]; 3] = [
+            [0.152286, 1.052583, -0.204868],
+            [0.114503, 0.786281, 0.099216],
+            [-0.003882, -0.048116, 1.051998],
+        ];
+        for th in [MIDNIGHT, GRAPHITE, DAYLIGHT] {
+            for m in [None, Some(DEUTAN), Some(PROTAN)] {
+                assert!(de(th.late, th.miss, m) > 50.0, "{:?} late/miss", th.name);
+                assert!(de(th.hit, th.late, m) > 50.0, "{:?} hit/late", th.name);
+                assert!(de(th.hit, th.miss, m) > 15.0, "{:?} hit/miss", th.name);
+            }
+        }
+    }
 }

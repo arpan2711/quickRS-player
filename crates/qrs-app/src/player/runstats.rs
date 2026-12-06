@@ -268,9 +268,9 @@ pub fn acc_color(acc: f64) -> Color32 {
     if a >= 0.9 {
         th.hit
     } else if a >= 0.7 {
-        mix(th.late, th.hit, (a - 0.7) / 0.2)
+        mix(th.warn, th.hit, (a - 0.7) / 0.2)
     } else {
-        mix(th.miss, th.late, ((a - 0.5) / 0.2).clamp(0.0, 1.0))
+        mix(th.miss, th.warn, ((a - 0.5) / 0.2).clamp(0.0, 1.0))
     }
 }
 

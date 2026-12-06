@@ -1,5 +1,5 @@
 //! TONE3000 downloads you can see (P38.3, new; D157). Every pick (`captures::tone3000`) is kept here, wherever it
-//! was started (Settings › Neural Amp Modeler, the first-time setup's Use NAM? page, the board's captures dialog), so
+//! was started (Settings › Tone › NAM captures, the first-time setup's NAM page, the board's captures dialog), so
 //! it outlives the page that started it; a card over every page says where each is: waiting for the browser (with
 //! Cancel and the time left), signing in, the file coming in (a bar, bytes of the size), measuring, Downloaded with
 //! Open in the amp room, or why it didn't (Retry). Over a song and in the amp room the card folds to a small badge.
@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use egui::{Align2, Color32, CornerRadius, CursorIcon, Rect, Sense, Ui, pos2, vec2};
+use egui::{Align2, Color32, CornerRadius, CursorIcon, Pos2, Rect, Sense, Ui, pos2, vec2};
 use qrs_ui::paint;
 use qrs_ui::text::{self, Style};
 use qrs_ui::theme::t;
@@ -49,6 +49,13 @@ static JOBS: Mutex<Vec<Job>> = Mutex::new(Vec::new());
 static NEXT: AtomicU64 = AtomicU64::new(1);
 /// The badge opened into the card (over a song, in the room).
 static OPEN: AtomicBool = AtomicBool::new(false);
+/// A dialog that shows the pick itself is up this frame: no card or badge over it (P54.13).
+static HIDE: AtomicBool = AtomicBool::new(false);
+
+/// Keep the downloads card and badge off the page for this frame (drawn before `ui`).
+pub fn hide_this_frame() {
+    HIDE.store(true, Ordering::Relaxed);
+}
 
 fn jobs() -> std::sync::MutexGuard<'static, Vec<Job>> {
     JOBS.lock().unwrap_or_else(|e| e.into_inner())
@@ -222,6 +229,7 @@ fn stage(list: Vec<(Kind, Option<&'static Unit>, Phase, Option<&str>, Progress)>
     }
 }
 
+#[cfg(any(test, feature = "shots"))]
 /// Every download forgotten (the ones under way cancelled).
 pub fn clear() {
     for j in jobs().drain(..) {
@@ -230,6 +238,7 @@ pub fn clear() {
     OPEN.store(false, Ordering::Relaxed);
 }
 
+#[cfg(feature = "shots")]
 /// The downloads a screenshot shows, by its name ("20t_downloads_<what>", any theme); other shots have none.
 pub fn stage_shot(name: &str) {
     clear();
@@ -438,8 +447,19 @@ fn stage_colour(v: &View) -> Color32 {
 }
 
 /// The downloads over the page, at its bottom left: the card (or, `compact`, a badge that opens into it). `can_open`:
-/// Open in the amp room is offered. `gap`: room left under it (the page's own bottom strip).
-pub fn ui(ui: &Ui, area: Rect, compact: bool, can_open: bool, gap: f32) -> Option<Act> {
+/// Open in the amp room is offered. `gap`: room left under it (the page's own bottom strip). `badge_at`: the badge's
+/// left centre instead, where the page has a free place for it (the amp room's drawer header).
+pub fn ui(
+    ui: &Ui,
+    area: Rect,
+    compact: bool,
+    can_open: bool,
+    gap: f32,
+    badge_at: Option<Pos2>,
+) -> Option<Act> {
+    if HIDE.swap(false, Ordering::Relaxed) {
+        return None;
+    }
     let list = views();
     if list.is_empty() {
         OPEN.store(false, Ordering::Relaxed);
@@ -454,7 +474,10 @@ pub fn ui(ui: &Ui, area: Rect, compact: bool, can_open: bool, gap: f32) -> Optio
     let left = area.min.x + px(28.0);
     let bottom = area.max.y - px(gap);
     if compact && !OPEN.load(Ordering::Relaxed) {
-        badge(ui, &list, left, bottom);
+        match badge_at {
+            Some(at) => badge(ui, &list, at.x, at.y + px(18.0)),
+            None => badge(ui, &list, left, bottom),
+        }
         return None;
     }
     card(ui, &list, left, bottom, area.width(), compact, can_open)
@@ -682,14 +705,24 @@ fn row(ui: &Ui, r: Rect, v: &View, can_open: bool, time: f64) -> Option<Act> {
         Some(tw),
     );
     let name = v.name();
+    // (the mark before the name: NAM, or a grey IR, P54.16)
+    let ns = Style::new(15.0, 800, th.text);
+    let my = cr.max.y + px(4.0) + text::line_height(&ctx, ns) / 2.0;
+    let mark = if v.kind == Kind::Ir {
+        qrs_ui::capmark::ir_badge(&p, pos2(r.min.x, my), Align2::LEFT_CENTER, 16.0)
+    } else {
+        qrs_ui::capmark::badge(&p, pos2(r.min.x, my), Align2::LEFT_CENTER, 16.0)
+    };
+    let nx = mark.max.x + px(8.0);
     let nr = text::draw(
         &p,
         &name,
-        pos2(r.min.x, cr.max.y + px(4.0)),
+        pos2(nx, cr.max.y + px(4.0)),
         Align2::LEFT_TOP,
-        Style::new(15.0, 800, th.text),
-        Some(tw),
+        ns,
+        Some(tw - (nx - r.min.x)),
     );
+    let nr = Rect::from_min_max(pos2(r.min.x, nr.min.y), nr.max);
     let ly = nr.max.y + px(6.0);
     match v.bar() {
         Some(f) => {
@@ -758,7 +791,7 @@ pub enum RowAct {
     Retry(u64),
 }
 
-/// A suggestion row's right end (Settings › Neural Amp Modeler, the setup's Use NAM?): its song count, then Find on
+/// A suggestion row's right end (Settings › Tone › NAM captures, the setup's NAM page): its song count, then Find on
 /// TONE3000; while its download is under way where it is (a small bar) and Cancel; Downloaded ✓ when it's in (or
 /// "in your captures" for one you had); Retry when it didn't come. `br`: the key's place; `busy_other`: another
 /// suggestion is waiting for the browser (Find stays on: a new pick takes the browser over).

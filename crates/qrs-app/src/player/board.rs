@@ -39,6 +39,7 @@ mod back;
 pub(crate) mod captures;
 mod edit;
 mod sounds;
+pub(crate) use edit::{UnitPage, sweet_text};
 
 /// A tone picked by hand on the tile (it holds until the song or part changes, or SONG is turned back on).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -175,6 +176,10 @@ struct WheelSpot {
 pub struct BoardUi {
     /// Where the chain strip drew its units last frame (uid, rect): the room's "i" dots (P37.13).
     pub chips: Vec<(u32, Rect)>,
+    /// Where it drew its + (the room's tutorial lights it), and whether the room's add mode lights it amber
+    /// (P54.24).
+    pub add_rect: Rect,
+    pub slot_lit: bool,
     /// The engine's clip count last seen, until when the input meter shows CLIP, and when it was last said.
     clips_seen: Option<u32>,
     clip_until: Option<Instant>,
@@ -213,9 +218,12 @@ pub struct BoardUi {
     model_menu: bool,
     /// A block's A/B: the slot not playing, and whether B is playing.
     ab: Option<Ab>,
-    /// Edits that can be undone (the board before, what changed), newest last; and redone.
-    hist: Vec<(Board, String)>,
-    redo: Vec<(Board, String)>,
+    /// Edits that can be undone (the board before, what changed, a tag: 0, or the amp room's note of its own state
+    /// to put back with it, `step_as_one`), newest last; and redone.
+    hist: Vec<(Board, String, u64)>,
+    redo: Vec<(Board, String, u64)>,
+    /// A tagged step just undone (false) or redone (true): the amp room puts its own state back for it.
+    pub(crate) stepped: Option<(u64, bool)>,
     /// The board as last kept, and which board that is (the history is per board).
     kept: Option<Board>,
     kept_for: String,
@@ -315,6 +323,7 @@ impl Default for BoardUi {
             ab: None,
             hist: Vec::new(),
             redo: Vec::new(),
+            stepped: None,
             kept: None,
             kept_for: String::new(),
             last_start: None,
@@ -334,6 +343,8 @@ impl Default for BoardUi {
             frame: u64::MAX,
             inert: false,
             tile_preset: None,
+            add_rect: Rect::NOTHING,
+            slot_lit: false,
         }
     }
 }
@@ -405,6 +416,16 @@ impl Rack {
     pub fn can_redo(&self) -> bool {
         !self.board.redo.is_empty()
     }
+
+    /// What Undo would take back, in words (the history's own names, D193), for the amp room's tooltip (P54.24).
+    pub fn undo_label(&self) -> Option<String> {
+        self.board.hist.last().map(|h| h.1.clone())
+    }
+
+    /// What Redo would put back.
+    pub fn redo_label(&self) -> Option<String> {
+        self.board.redo.last().map(|h| h.1.clone())
+    }
 }
 
 impl PlayerView {
@@ -455,18 +476,21 @@ impl PlayerView {
         self.rack_drain();
     }
 
+    #[cfg(feature = "shots")]
     pub(crate) fn board_use(&mut self, st: &mut AppState) {
         self.rack_sync();
         self.rack.board_use(st);
         self.rack_drain();
     }
 
+    #[cfg(feature = "shots")]
     pub(crate) fn board_shot(&mut self, st: &mut AppState, preset: Option<&str>, sel: Option<&str>) {
         self.rack_sync();
         self.rack.board_shot(st, preset, sel);
         self.rack_drain();
     }
 
+    #[cfg(feature = "shots")]
     pub(crate) fn board_sounds_shot(&mut self, st: &mut AppState, on: bool) {
         self.rack_sync();
         self.rack.sounds_shot(st, on);
@@ -527,46 +551,126 @@ fn caps(p: &Painter, s: &str, pos: Pos2, size: f32, color: Color32, anchor: Alig
     text::caps(p, s, pos, size, color, anchor, None)
 }
 
+/// A phrase and its whole-word beginnings, longest first, without a trailing comma ("real amp, captured", "real amp";
+/// P54.36); a lone word only when it says something by itself (6 letters or more: "Acoustic", not "real").
+fn word_prefixes(s: &str) -> Vec<String> {
+    let words: Vec<&str> = s.split_whitespace().collect();
+    (1..=words.len())
+        .rev()
+        .map(|k| {
+            words[..k]
+                .join(" ")
+                .trim_end_matches([',', ';', ':', '\u{b7}'])
+                .trim_end()
+                .to_string()
+        })
+        .filter(|w| w.contains(' ') || w.chars().count() >= 6 || words.len() == 1)
+        .collect()
+}
+
+/// The pills' widths in `room` from what each needs (P54.36, D545): all grown alike when they fit; when they don't, the
+/// short ones keep what they need and only the longest give up room, down to one width.
+fn pill_widths(needs: &[f32], room: f32) -> Vec<f32> {
+    let total: f32 = needs.iter().sum::<f32>().max(1e-3);
+    if total <= room {
+        return needs.iter().map(|w| w * room / total).collect();
+    }
+    // the cap c with sum(min(need, c)) = room
+    let mut sorted = needs.to_vec();
+    sorted.sort_by(f32::total_cmp);
+    let mut left = room;
+    let mut cap = 0.0;
+    for (i, w) in sorted.iter().enumerate() {
+        let rest = (sorted.len() - i) as f32;
+        if w * rest >= left {
+            cap = left / rest;
+            break;
+        }
+        left -= w;
+    }
+    needs.iter().map(|w| w.min(cap)).collect()
+}
+
 /// A row of pills in a sunken track, the chosen one an ivory key. Returns each pill's rect.
 fn pills(p: &Painter, track: Rect, labels: &[String], sel: Option<usize>, size: f32) -> Vec<Rect> {
+    pills_tipped(p, track, labels, sel, size, 0)
+}
+
+/// `pills` whose first `tipped` labels are names with their whole name in the pill's tooltip: the only ones that may
+/// end in "…" (D541).
+fn pills_tipped(
+    p: &Painter,
+    track: Rect,
+    labels: &[String],
+    sel: Option<usize>,
+    size: f32,
+    tipped: usize,
+) -> Vec<Rect> {
     let th = t();
     let ctx = p.ctx();
     paint::inset(p, track, Some(10.0), 2.0, Fill::Base);
     let inner = track.shrink(px(3.0));
-    let widths: Vec<f32> = labels
+    let needs: Vec<f32> = labels
         .iter()
         .map(|l| text::width(ctx, l, Style::caps(size, th.caption)) + px(14.0))
         .collect();
-    let total: f32 = widths.iter().sum::<f32>().max(1.0);
-    let k = inner.width() / total;
+    let widths = pill_widths(&needs, inner.width());
     let mut x = inner.min.x;
     let mut out = Vec::new();
-    for (i, (l, w)) in labels.iter().zip(&widths).enumerate() {
-        let r = Rect::from_min_size(pos2(x, inner.min.y), vec2(w * k, inner.height()));
+    for (i, (l, &w)) in labels.iter().zip(&widths).enumerate() {
+        let r = Rect::from_min_size(pos2(x, inner.min.y), vec2(w, inner.height()));
+        let ink = if Some(i) == sel {
+            keys::key_ink(false)
+        } else {
+            th.caption
+        };
+        let room = r.width() - px(4.0);
+        let shown = if i < tipped {
+            text::fit_tipped(ctx, l, Style::caps(size, ink), room)
+        } else {
+            l.clone()
+        };
         if Some(i) == sel {
             keys::key_face(p, r, Some(7.0), false, false);
         }
         text::caps(
             p,
-            l,
+            &shown,
             r.center(),
             size,
-            if Some(i) == sel {
-                keys::key_ink(false)
-            } else {
-                th.caption
-            },
+            ink,
             Align2::CENTER_CENTER,
-            Some(r.width() - px(4.0)),
+            Some(room),
         );
         out.push(r);
-        x += w * k;
+        x += w;
     }
     out
 }
 
-/// A small toggle key with a light: (rect, on).
-fn lamp_key(p: &Painter, r: Rect, label: &str, on: bool, hot: bool) {
+/// A lamp key's label size (small caps, points).
+const LAMP_CAPS: f32 = 10.0;
+
+/// How wide a lamp key must be to hold `label` whole: the lamp's slot, the words in the real style, a margin
+/// (P54.32: the RIG tile's FOLLOW ran out of its fixed 62-point box at a larger text size).
+fn lamp_need(ctx: &egui::Context, label: &str) -> f32 {
+    px(19.0) + text::width(ctx, label, Style::caps(LAMP_CAPS, t().caption)) + px(9.0)
+}
+
+/// The first of `labels` (longest first) that fits a lamp key `w` wide whole; none: the lamp alone (never cut
+/// with "…", P54.32, D510).
+fn lamp_label<'a>(ctx: &egui::Context, w: f32, labels: &[&'a str]) -> Option<&'a str> {
+    labels.iter().copied().find(|l| lamp_need(ctx, l) <= w + 0.01)
+}
+
+/// The RIG tile's FOLLOW key's width on a row `row_w` wide: as wide as its word needs at this text size, up to a
+/// third of the row (the tones need the rest); past that the lamp alone (P54.32).
+fn follow_w(ctx: &egui::Context, row_w: f32) -> f32 {
+    lamp_need(ctx, "FOLLOW").max(px(62.0)).min(row_w / 3.0)
+}
+
+/// A small toggle key with a light: (rect, on). Its label is the first of `labels` that fits inside the key.
+fn lamp_key(p: &Painter, r: Rect, labels: &[&str], on: bool, hot: bool) {
     let th = t();
     if on {
         keys::key_face(p, r, Some(9.0), false, false);
@@ -579,14 +683,16 @@ fn lamp_key(p: &Painter, r: Rect, label: &str, on: bool, hot: bool) {
     } else {
         p.circle_filled(lc, 3.0, th.unlit);
     }
-    caps(
-        p,
-        label,
-        pos2(lc.x + px(8.0), r.center().y),
-        10.0,
-        if on { keys::key_ink(false) } else { th.caption },
-        Align2::LEFT_CENTER,
-    );
+    if let Some(label) = lamp_label(p.ctx(), r.width(), labels) {
+        caps(
+            p,
+            label,
+            pos2(lc.x + px(8.0), r.center().y),
+            LAMP_CAPS,
+            if on { keys::key_ink(false) } else { th.caption },
+            Align2::LEFT_CENTER,
+        );
+    }
     if hot {
         p.rect_stroke(
             r.expand(1.0),
@@ -630,7 +736,7 @@ fn meter(p: &Painter, r: Rect, label: &str, peak: f32, target: bool, clip: bool)
     } else if target && db > -18.0 {
         th.hit
     } else if target {
-        th.late
+        th.warn
     } else {
         th.hit
     };
@@ -858,7 +964,7 @@ impl Rack {
                 && before != now
             {
                 let label = change_label(&before, &now);
-                self.board.hist.push((before, label));
+                self.board.hist.push((before, label, 0));
                 if self.board.hist.len() > 100 {
                     self.board.hist.remove(0);
                 }
@@ -915,6 +1021,7 @@ impl Rack {
         self.say("Tone: Rig", "");
     }
 
+    #[cfg(feature = "shots")]
     /// Screenshot mode: a starting board on "mine" and a block shown.
     pub(crate) fn board_shot(&mut self, st: &mut AppState, preset: Option<&str>, sel: Option<&str>) {
         // (the song's rig first, so the next frame doesn't start the tile over)
@@ -1070,15 +1177,7 @@ impl Rack {
                 .map(|i| b.blocks[i].uid);
         }
         // a board shown for the first time: what it is now is where undo stops
-        let key = self.source_key(st);
-        if self.board.kept_for != key {
-            self.board.kept_for = key;
-            self.board.kept = Some(b);
-            self.board.hist.clear();
-            self.board.redo.clear();
-            self.board.ab = None;
-            self.board.last_start = None;
-        }
+        self.history_here(st);
         self.board_send(st);
         // the interface clipping while the board plays: CLIP held on the input meter, and said every 30 s at most
         if let Some(clips) = self.engine().map(|e| e.meters().clips) {
@@ -1307,6 +1406,46 @@ impl Rack {
     }
 
     /// Put a whole board in (a starting board, a saved one); the one it replaces can be had back.
+    /// A board shown for the first time (another source, another song): what it is now is where undo stops. Run
+    /// every frame; the amp room runs it too before a step that changes the source (a sound put on over a song's
+    /// tone), so that step is on the new board's history and can be undone.
+    pub(crate) fn history_here(&mut self, st: &AppState) {
+        let key = self.source_key(st);
+        if self.board.kept_for != key {
+            self.board.kept_for = key;
+            self.board.kept = Some(self.board_now(st));
+            self.board.hist.clear();
+            self.board.redo.clear();
+            self.board.ab = None;
+            self.board.last_start = None;
+        }
+    }
+
+    /// How many steps undo has.
+    pub(crate) fn hist_len(&self) -> usize {
+        self.board.hist.len()
+    }
+
+    /// The steps since `from` as one (the amp room's whole-rig load or scene switch): undo puts `before` back and
+    /// leaves `tag` in `stepped`, the caller's note of its own state to restore.
+    pub(crate) fn step_as_one(
+        &mut self,
+        st: &mut AppState,
+        from: usize,
+        before: Board,
+        label: String,
+        tag: u64,
+    ) {
+        self.board_commit(st);
+        self.board.hist.truncate(from);
+        self.board.hist.push((before, label, tag));
+        if self.board.hist.len() > 100 {
+            self.board.hist.remove(0);
+        }
+        self.board.redo.clear();
+        self.board.kept = Some(self.board_now(st));
+    }
+
     pub(crate) fn load_board(&mut self, st: &mut AppState, name: &str, b: Board) {
         let before = self.board_now(st);
         self.board.undo = Some((before, self.board_title(st)));
@@ -1704,10 +1843,14 @@ impl Rack {
         jack(well.max.x - px(12.0), false);
         let gap = px(if names { 16.0 } else { 9.0 });
         let add_w = px(26.0);
+        // (a capture unit with no file is a narrow dashed tile, a pedal wide, not a big grey slab: P54.24)
         let widths: Vec<f32> = b
             .blocks
             .iter()
             .map(|x| {
+                if faces::silver::missing(x) {
+                    return h0 * 0.62;
+                }
                 let s = faces::board_size(x);
                 h0 * s.x / s.y.max(1.0)
             })
@@ -1836,6 +1979,7 @@ impl Rack {
                     ));
                     paint::inset(&p, *r, Some(px(6.0)), 1.0, Fill::Base);
                 }
+                _ if faces::silver::missing(&blk) => empty_capture(&p, *r, &blk, sel, hovered),
                 _ => mini(&p, *r, &blk, sel, hovered, !blk.on || self.board.dry),
             }
             if names {
@@ -1844,13 +1988,18 @@ impl Rack {
                     Some(n) if blk.def().file => crate::room::rig::short_capture_name(&n),
                     _ => blk.def().name.to_string(),
                 };
+                // (cut short in a crowded chain: the unit's tooltip names it whole, P54.35; each name keeps 4 short of
+                // the half-gap, so two neighbours' names are 8 apart: "Script Phase" ran into "Graphite Ec…" at 980,
+                // round 3 M6, D572)
+                let ns = Style::new(9.5, 800, if sel { th.accent_ink } else { th.caption });
+                let shown = text::fit_tipped(&ctx, &name, ns, r.width() + gk - px(8.0));
                 text::draw(
                     &p,
-                    &name,
+                    &shown,
                     pos2(r.center().x, well.max.y - px(10.0)),
                     Align2::CENTER_CENTER,
-                    Style::new(9.5, 800, if sel { th.accent_ink } else { th.caption }),
-                    Some(r.width() + gk - px(2.0)),
+                    ns,
+                    None,
                 );
             }
             // the remove key (answered above, drawn over the unit)
@@ -1889,14 +2038,19 @@ impl Rack {
             paint::floating(&p, lr, Some(px(6.0)));
             mini(&p, lr, &blk, sel, true, !blk.on || self.board.dry);
         }
+        self.board.add_rect = add;
         let resp = interact(ui, add, (tag, "add"), Sense::click());
         let hot = resp.hovered();
+        let lit = self.board.slot_lit;
+        if lit {
+            paint::glow(&p, add, th.accent, 6.0, Some(0.5), Some(px(6.0)));
+        }
         p.rect_stroke(
             add,
             px(6.0),
             Stroke::new(
-                1.5,
-                if hot {
+                if lit { 2.0 } else { 1.5 },
+                if hot || lit {
                     th.accent
                 } else {
                     Color32::from_rgb(71, 89, 107)
@@ -1904,6 +2058,14 @@ impl Rack {
             ),
             egui::StrokeKind::Inside,
         );
+        if hot {
+            self.tip = Some((
+                "Add a unit: the browser opens on the gear".into(),
+                "click a unit to open it \u{b7} drag to reorder".into(),
+                pos2(add.center().x, well.max.y + px(4.0)),
+                Align2::CENTER_TOP,
+            ));
+        }
         widgets::draw_round_button(
             &p,
             Rect::from_center_size(add.center(), Vec2::splat(px(18.0))),
@@ -2050,7 +2212,7 @@ impl Rack {
         }
         // the tones row
         let ty = card.min.y + pad_y + head + px(8.0);
-        let song_w = px(62.0);
+        let song_w = follow_w(&ctx, inner_x1 - inner_x0);
         let has_rig = self.board.rig.is_some();
         let follow = pb::follow(&st.config);
         let src = self.source(st);
@@ -2099,7 +2261,9 @@ impl Rack {
                 )
             }
         };
-        let rects = pills(&p, track_r, &labels, sel, 9.0);
+        // (the song's tone names have their whole name in the tooltip below)
+        let named = self.board.rig.as_ref().map_or(0, |r| r.tones.len());
+        let rects = pills_tipped(&p, track_r, &labels, sel, 9.0, named);
         for (i, r) in rects.iter().enumerate() {
             let resp = interact(ui, *r, ("board-tone", i), Sense::click());
             if resp.hovered()
@@ -2195,7 +2359,7 @@ impl Rack {
             let sr = Rect::from_min_max(pos2(inner_x1 - song_w, ty), pos2(inner_x1, ty + tones_h));
             let resp = interact(ui, sr, "board-follow", Sense::click());
             let on = follow && self.board.pick.is_none();
-            lamp_key(&p, sr, "FOLLOW", on, resp.hovered());
+            lamp_key(&p, sr, &["FOLLOW"], on, resp.hovered());
             if resp.hovered() {
                 ctx.set_cursor_icon(CursorIcon::PointingHand);
                 self.tip = Some((
@@ -2262,13 +2426,30 @@ impl Rack {
                     self.set_follow(st, true);
                 }
             }
+            // (playing on a NAM capture: its mark at the line's end, P54.16)
+            let on_nam = b_now
+                .blocks
+                .iter()
+                .any(|x| x.on && x.asset != 0 && matches!(x.def().id, "amp_nam" | "pedal_nam"));
+            let mw = if on_nam {
+                qrs_ui::capmark::badge(
+                    &p,
+                    pos2(inner_x1 - px(4.0), ly + px(17.0)),
+                    Align2::RIGHT_CENTER,
+                    14.0,
+                )
+                .width()
+                    + px(10.0)
+            } else {
+                0.0
+            };
             text::draw(
                 &p,
                 &crate::room::plain::chain_words(&b_now),
                 pos2(inner_x0 + px(4.0), ly + px(17.0)),
                 Align2::LEFT_CENTER,
                 Style::new(10.5, 600, th.caption),
-                Some(inner_x1 - inner_x0 - px(8.0)),
+                Some(inner_x1 - inner_x0 - px(8.0) - mw),
             );
         }
         // the chain
@@ -2351,14 +2532,23 @@ impl Rack {
                         Style::new(13.0, 800, th.text),
                         Some(rk.min.x - kr.max.x - px(16.0)),
                     );
-                    if rk.min.x - nr.max.x > px(70.0) {
+                    // (what it is in plain words, losing whole words from its end, else left off: "Acoustic
+                    // simulator", "Acoustic", P54.36)
+                    let words_st = Style::new(11.0, 600, th.caption);
+                    let room = rk.min.x - nr.max.x - px(14.0);
+                    let words = crate::room::plain::unit_words(&blk);
+                    if rk.min.x - nr.max.x > px(70.0)
+                        && let Some(w) = word_prefixes(&words)
+                            .into_iter()
+                            .find(|w| text::width(&ctx, w, words_st) <= room + 1e-3)
+                    {
                         text::draw(
                             &p,
-                            &crate::room::plain::unit_words(&blk),
+                            &w,
                             pos2(nr.max.x + px(8.0), tr.center().y),
                             Align2::LEFT_CENTER,
-                            Style::new(11.0, 600, th.caption),
-                            Some(rk.min.x - nr.max.x - px(14.0)),
+                            words_st,
+                            Some(room),
                         );
                     }
                     let fr =
@@ -2378,7 +2568,8 @@ impl Rack {
             }
             if !mode {
                 // not playing: say so over the face, with the way to turn it on
-                paint::wash(&p, area, th.screen, 0.72);
+                // (dark enough that the face's knobs and labels don't read through the words, P53.3)
+                paint::wash(&p, area, th.screen, 0.9);
                 // only an amp or modeller makes the sound itself; a microphone or a dry input is just heard as is
                 let modeller = crate::calibrate::current_input(st)
                     .is_some_and(|(id, name)| crate::calibrate::is_modeller_input(&st.config, &id, &name));
@@ -2393,14 +2584,22 @@ impl Rack {
                     }
                     _ => format!("Your tone is {name}, not your rig."),
                 };
-                text::draw(
-                    &p,
-                    &line,
-                    area.center() - vec2(0.0, px(20.0)),
-                    Align2::CENTER_CENTER,
-                    Style::new(13.0, 700, th.text_2),
-                    Some(area.width() - px(20.0)),
-                );
+                // (wrapped: on one line the tile's width cut the sentence off, P53.3)
+                let st_line = Style::new(13.0, 700, th.text_2);
+                let lines = text::wrap(ui.ctx(), &line, st_line, area.width() - px(24.0));
+                let lh = text::line_height(ui.ctx(), st_line);
+                let n = lines.len().min(3);
+                let y_last = area.center().y - px(20.0);
+                for (i, l) in lines.iter().take(n).enumerate() {
+                    text::draw(
+                        &p,
+                        l,
+                        pos2(area.center().x, y_last - (n - 1 - i) as f32 * lh),
+                        Align2::CENTER_CENTER,
+                        st_line,
+                        Some(area.width() - px(20.0)),
+                    );
+                }
                 let bw = px(190.0);
                 let br = Rect::from_center_size(area.center() + vec2(0.0, px(18.0)), vec2(bw, px(36.0)));
                 self.board.inert = inert_was;
@@ -2433,7 +2632,7 @@ impl Rack {
             }
             None => (0.0, 0.0, "NO INPUT".into()),
         };
-        let dry_w = px(62.0);
+        let dry_w = lamp_need(&ctx, "DRY").max(px(62.0));
         let mw = (inner_x1 - inner_x0 - dry_w - px(20.0)) / 2.0;
         meter(
             &p,
@@ -2459,7 +2658,7 @@ impl Rack {
             vec2(dry_w, foot_h - px(6.0)),
         );
         let resp = interact(ui, dr, "board-dry", Sense::click());
-        lamp_key(&p, dr, "DRY", self.board.dry, resp.hovered());
+        lamp_key(&p, dr, &["DRY"], self.board.dry, resp.hovered());
         if resp.hovered() {
             ctx.set_cursor_icon(CursorIcon::PointingHand);
             self.tip = Some((
@@ -2762,10 +2961,13 @@ impl Rack {
                 }
             }
             x = tr.max.x + px(10.0);
-            let fr = Rect::from_min_size(pos2(x, hdr.min.y + px(10.0)), vec2(px(122.0), px(32.0)));
+            let fr = Rect::from_min_size(
+                pos2(x, hdr.min.y + px(10.0)),
+                vec2(lamp_need(&ctx, "FOLLOW SONG").max(px(122.0)), px(32.0)),
+            );
             let on = pb::follow(&st.config) && self.board.pick.is_none();
             let resp = interact(ui, fr, "board-view-follow", Sense::click());
-            lamp_key(&p, fr, "FOLLOW SONG", on, resp.hovered());
+            lamp_key(&p, fr, &["FOLLOW SONG", "FOLLOW"], on, resp.hovered());
             if resp.clicked() {
                 self.set_follow(st, !on);
             }
@@ -3801,6 +4003,59 @@ impl Rack {
 
 /// A chain unit's remove key (top right) and "i" dot (bottom right): apart, so neither covers the other (owner,
 /// P37.6c).
+/// A capture unit with no file on the chain (P54.24): a narrow dashed tile saying so, not a grey slab.
+fn empty_capture(p: &Painter, r: Rect, blk: &Block, sel: bool, hot: bool) {
+    let th = t();
+    let col = if sel || hot { th.accent } else { th.caption };
+    let n = 9;
+    let rr = r.shrink(px(2.0));
+    let pts = [
+        rr.left_top(),
+        rr.right_top(),
+        rr.right_bottom(),
+        rr.left_bottom(),
+        rr.left_top(),
+    ];
+    for w in pts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        for k in 0..n {
+            let t0 = k as f32 / n as f32;
+            let t1 = t0 + 0.5 / n as f32;
+            p.line_segment([a + (b - a) * t0, a + (b - a) * t1], Stroke::new(1.2, col));
+        }
+    }
+    let words: &[&str] = if blk.def().kind == Kind::Cab {
+        &["IR"]
+    } else {
+        &["Capture", "NAM"]
+    };
+    // (whole words or none: at a larger text size "Capture" and "none" were cut to a bare "…", P54.32)
+    let room = r.width() - px(4.0);
+    let ctx = p.ctx();
+    let top = Style::new(9.5, 800, col);
+    if let Some(word) = words.iter().find(|w| text::width(ctx, w, top) <= room) {
+        text::draw(
+            p,
+            word,
+            pos2(r.center().x, r.center().y - px(7.0)),
+            Align2::CENTER_CENTER,
+            top,
+            None,
+        );
+    }
+    let under = Style::new(9.5, 600, th.caption);
+    if text::width(ctx, "none", under) <= room {
+        text::draw(
+            p,
+            "none",
+            pos2(r.center().x, r.center().y + px(7.0)),
+            Align2::CENTER_CENTER,
+            under,
+            None,
+        );
+    }
+}
+
 pub fn chip_keys(r: Rect) -> (Rect, Rect) {
     let d = px(18.0);
     // (the remove key: small, and up above the unit's corner, so it doesn't hide the unit; the owner found the
@@ -4045,5 +4300,140 @@ mod drag_tests {
             assert_eq!(rack.wheel_len(), 30, "frame {frame}");
             ctx.end_pass().textures_delta.clear();
         }
+    }
+}
+
+#[cfg(test)]
+mod lamp_tests {
+    use super::*;
+
+    const ONE: &str = "player::board::lamp_tests::lamp_labels_fit_at_this_text_size";
+
+    /// P54.32: a lamp key's words sit inside its box at every text size and window scale, whole or not at all. The
+    /// text size is global (and other tests measure text at 100), so each size runs in a process of its own.
+    #[test]
+    fn lamp_labels_fit_their_keys_at_every_text_size() {
+        let exe = std::env::current_exe().unwrap();
+        for pct in qrs_ui::text::TEXT_SIZES {
+            let out = std::process::Command::new(&exe)
+                .args(["--ignored", "--exact", ONE, "--test-threads", "1"])
+                .env("QRS_LAMP_TEXT_SIZE", pct.to_string())
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && said.contains("1 passed"),
+                "{pct}%: {said}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "run by lamp_labels_fit_their_keys_at_every_text_size, one process per text size"]
+    fn lamp_labels_fit_at_this_text_size() {
+        let pct: u32 = std::env::var("QRS_LAMP_TEXT_SIZE").unwrap().parse().unwrap();
+        qrs_ui::text::set_text_size(pct);
+        let ctx = egui::Context::default();
+        qrs_ui::text::install(&ctx);
+        let layer = egui::LayerId::background();
+        // (the window scales the app runs at: 980x574 to 4K)
+        for scale in [0.7f32, 0.94, 1.0, 1.14, 1.32, 2.2] {
+            qrs_ui::units::set_scale(scale as f64);
+            ctx.set_pixels_per_point(scale);
+            // (the tile's row from a narrow column to a wide one, then the other lamp keys at their widths)
+            let mut keys: Vec<(f32, Vec<&str>)> = (150..=700)
+                .step_by(10)
+                .map(|row| (follow_w(&ctx, px(row as f32)), vec!["FOLLOW"]))
+                .collect();
+            keys.push((lamp_need(&ctx, "DRY").max(px(62.0)), vec!["DRY"]));
+            keys.push((
+                lamp_need(&ctx, "FOLLOW SONG").max(px(122.0)),
+                vec!["FOLLOW SONG", "FOLLOW"],
+            ));
+            keys.push((px(30.0), vec!["FOLLOW"]));
+            for (w, labels) in keys {
+                for on in [false, true] {
+                    ctx.begin_pass(egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 400.0))),
+                        ..Default::default()
+                    });
+                    let r = Rect::from_min_size(pos2(40.0, 40.0), vec2(w, px(30.0)));
+                    lamp_key(&ctx.layer_painter(layer), r, &labels, on, false);
+                    let words: Vec<(String, Rect)> = ctx.graphics(|g| {
+                        g.get(layer)
+                            .map(|l| {
+                                l.all_entries()
+                                    .filter_map(|c| match &c.shape {
+                                        egui::Shape::Text(t) => {
+                                            Some((t.galley.job.text.clone(), t.visual_bounding_rect()))
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    });
+                    ctx.end_pass().textures_delta.clear();
+                    for (s, b) in &words {
+                        let at = format!("{pct}% scale {scale} key {w:.1}: {s:?} {b:?} in {r:?}");
+                        assert!(
+                            labels.contains(&s.as_str()),
+                            "{at}: not one of the key's labels (cut?)"
+                        );
+                        assert!(!s.contains('\u{2026}'), "{at}");
+                        assert!(
+                            b.min.x >= r.min.x && b.max.x <= r.max.x - px(4.0),
+                            "{at}: out of its box"
+                        );
+                    }
+                    // (the tile's key says FOLLOW whenever the row has a usual width; a narrow key shows the lamp)
+                    if labels == ["FOLLOW"] && w >= lamp_need(&ctx, "FOLLOW") {
+                        assert_eq!(
+                            words.len(),
+                            1,
+                            "{pct}% scale {scale}: FOLLOW missing from a {w:.1} key"
+                        );
+                    }
+                    if w <= px(30.0) {
+                        assert!(
+                            words.is_empty(),
+                            "{pct}% scale {scale}: a 30-point key has no room for words"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod pill_tests {
+    use super::*;
+
+    #[test]
+    fn a_phrase_loses_whole_words() {
+        assert_eq!(
+            word_prefixes("real amp, captured"),
+            ["real amp, captured", "real amp"]
+        );
+        assert_eq!(
+            word_prefixes("Acoustic simulator"),
+            ["Acoustic simulator", "Acoustic"]
+        );
+        assert!(word_prefixes("").is_empty());
+    }
+
+    #[test]
+    fn short_pills_keep_their_room_and_the_longest_give_it_up() {
+        // room to spare: all grown alike
+        assert_eq!(pill_widths(&[10.0, 30.0], 80.0), [20.0, 60.0]);
+        // ACOUSTIC CLEAN YOURS in too little room: CLEAN and YOURS whole, ACOUSTIC takes what's left
+        let w = pill_widths(&[60.0, 40.0, 42.0], 130.0);
+        assert_eq!(&w[1..], [40.0, 42.0]);
+        assert!((w[0] - 48.0).abs() < 1e-4);
+        // nothing fits: all one width
+        let w = pill_widths(&[60.0, 40.0, 42.0], 90.0);
+        assert!(w.iter().all(|x| (x - 30.0).abs() < 1e-4));
+        assert!((pill_widths(&[50.0, 50.0, 10.0], 70.0).iter().sum::<f32>() - 70.0).abs() < 1e-4);
     }
 }

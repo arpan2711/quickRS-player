@@ -205,6 +205,7 @@ fn your_tab_marks_each_chart_note_by_how_it_went() {
     );
 }
 
+#[cfg(feature = "lessons")]
 #[test]
 fn a_lesson_take_passes_by_the_reports_accuracy_at_full_speed() {
     // 9 right of 10 checked (one not checked doesn't count): 90%
@@ -269,4 +270,19 @@ fn bars_are_coloured_by_how_they_went() {
     assert_eq!(bar_tone(Some(0.75)), 1);
     assert_eq!(bar_tone(Some(0.2)), 2);
     assert_eq!(bar_tone(None), 3);
+}
+
+#[test]
+fn a_badge_sits_on_its_string_beside_its_note() {
+    // a note at (100, 200); the next fret on the string ~30 px on, the strings a gap apart: the tab's own gap, 22 px
+    // at 100% and 0.8 of it compact (P53.9). On the note's string line, right of its number (P54.13: raised into
+    // the gap it read as the string above's)
+    let at = pos2(100.0, 200.0);
+    for gap in [22.0f32, 22.0 * 0.8] {
+        let r = take_badge(at, 12.0, gap);
+        assert!((r.center().y - at.y).abs() < 0.01, "on its string's line");
+        assert!(r.min.x > at.x + 4.0, "right of its own number");
+        assert!(r.max.x <= at.x + 30.0 - 6.0, "clear of the next fret's number");
+        assert!(r.height() < gap, "inside its string's band ({gap})");
+    }
 }

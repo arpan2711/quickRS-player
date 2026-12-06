@@ -8,10 +8,16 @@
 //!   click X Y        move there, press, release (on separate frames, as a hand does)
 //!   move X Y         hover
 //!   scroll DY        mouse wheel at the pointer, in points (negative scrolls down)
-//!   key NAME         press and release a key (egui's names: Enter, Escape, Tab, F2, ArrowDown, A, ...)
+//!   key NAME         press and release a key (egui's names: Enter, Escape, Tab, F2, ArrowDown, A, ...), with
+//!                    modifiers before it if wanted: `key Ctrl+R`, `key Shift+Enter`, `key Ctrl+Shift+Z`
 //!   text STRING      type the text
 //!   wait MS          let the app run that long
 //!   shot NAME        save the window as DIR/NAME.png
+//!   unplug / replug  pull the stand-in guitar interface out / plug it back in (the null backend's test hook, P54.41)
+//!   quit             close the window as its close button does (the exit saves run)
+//!   size W H         resize the window to W x H points (P54.41's churn)
+//!   theme NAME       midnight | graphite | daylight, for this run (not saved)
+//!   textsize N       the text size in percent, for this run (not saved)
 //!
 //! File dialogs don't open: the next line of `DIR/pick.txt` is taken as the picked path (none: cancelled), and a
 //! `dialog <title> -> <path>` line is logged. Web pages don't open: `url <address>` is logged instead.
@@ -94,10 +100,40 @@ pub fn check() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `Ctrl+Shift+R` -> the key and its modifiers (P54.41); a bare name has none. `+` alone is the plus key.
+fn key_of(spec: &str) -> Option<(egui::Key, Modifiers)> {
+    let mut m = Modifiers::NONE;
+    let mut parts: Vec<&str> = spec.split('+').collect();
+    let name = match parts.pop()? {
+        "" if spec.ends_with('+') => {
+            parts.pop();
+            "+"
+        }
+        n => n,
+    };
+    for p in parts {
+        match p.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => {
+                m.ctrl = true;
+                m.command = true;
+            }
+            "shift" => m.shift = true,
+            "alt" => m.alt = true,
+            _ => return None,
+        }
+    }
+    egui::Key::from_name(name).map(|k| (k, m))
+}
+
 enum Step {
     Events(Vec<Event>),
+    /// `wait`: its time counts from when the steps before it are done (counted from when it was read, a script's
+    /// waits all ran at once: P51's Mac run paused its song 12 s in instead of 55)
+    Wait(Duration),
     Until(Instant),
     Shot(String),
+    Quit,
+    Size(egui::Vec2),
     Done(String),
 }
 
@@ -122,7 +158,7 @@ impl Driver {
         })
     }
 
-    fn poll(&mut self, ppp: f32) {
+    fn poll(&mut self) {
         if self.last_poll.elapsed() < Duration::from_millis(100) {
             return;
         }
@@ -137,12 +173,12 @@ impl Driver {
             lines.len().saturating_sub(1)
         };
         for line in lines.iter().take(complete).skip(self.read) {
-            self.parse(line.trim(), ppp);
+            self.parse(line.trim());
         }
         self.read = self.read.max(complete);
     }
 
-    fn parse(&mut self, line: &str, ppp: f32) {
+    fn parse(&mut self, line: &str) {
         if line.is_empty() || line.starts_with('#') {
             return;
         }
@@ -151,7 +187,10 @@ impl Driver {
         let (cmd, rest) = line.split_once(' ').unwrap_or((line, ""));
         let nums: Vec<f32> = rest.split_whitespace().filter_map(|s| s.parse().ok()).collect();
         let at = |i: usize| nums.get(i).copied().unwrap_or(0.0);
-        let p = Pos2::new(at(0) / ppp, at(1) / ppp);
+        // (window pixels: made points when the step is sent, at that frame's scale. Made points here, as the script
+        // was read, a click aimed with the first frame's scale: on a Mac that is the screen's 2.0, before quickRS
+        // sets its own zoom, so every click landed 9 % up and left and missed: P54.42, D666)
+        let p = Pos2::new(at(0), at(1));
         let m = Modifiers::NONE;
         match cmd {
             "click" => {
@@ -177,15 +216,15 @@ impl Driver {
                 phase: egui::TouchPhase::Move,
                 modifiers: m,
             }])),
-            "key" => match egui::Key::from_name(rest.trim()) {
-                Some(key) => {
+            "key" => match key_of(rest.trim()) {
+                Some((key, modifiers)) => {
                     for pressed in [true, false] {
                         self.steps.push_back(Step::Events(vec![Event::Key {
                             key,
                             physical_key: None,
                             pressed,
                             repeat: false,
-                            modifiers: m,
+                            modifiers,
                         }]));
                     }
                 }
@@ -197,10 +236,17 @@ impl Driver {
             "text" => self
                 .steps
                 .push_back(Step::Events(vec![Event::Text(rest.to_string())])),
-            "wait" => self.steps.push_back(Step::Until(
-                Instant::now() + Duration::from_millis(at(0).max(0.0) as u64),
-            )),
+            "wait" => self
+                .steps
+                .push_back(Step::Wait(Duration::from_millis(at(0).max(0.0) as u64))),
             "shot" => self.steps.push_back(Step::Shot(rest.trim().to_string())),
+            "quit" => self.steps.push_back(Step::Quit),
+            "size" => self
+                .steps
+                .push_back(Step::Size(egui::vec2(at(0).max(200.0), at(1).max(150.0)))),
+            "theme" => qrs_ui::theme::set_theme(qrs_ui::theme::ThemeName::parse(rest.trim())),
+            "textsize" => qrs_ui::text::set_text_size(at(0).clamp(50.0, 300.0) as u32),
+            "unplug" | "replug" => qrs_audio::backend::null::set_unplugged(cmd == "unplug"),
             _ => {
                 log(&format!("error {} unknown command {line}", self.n));
                 return;
@@ -211,7 +257,7 @@ impl Driver {
 
     /// Before each frame: the next step's input into the frame.
     pub fn input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        self.poll(ctx.pixels_per_point());
+        self.poll();
         // a screenshot being taken: save it when it arrives, nothing else meanwhile
         if let Some(name) = self.shooting.clone() {
             for ev in &raw.events {
@@ -241,13 +287,23 @@ impl Driver {
         }
         while let Some(step) = self.steps.pop_front() {
             match step {
-                Step::Events(evs) => {
-                    for e in &evs {
-                        if let Event::PointerMoved(p) = e {
-                            self.pos = *p;
+                Step::Events(mut evs) => {
+                    let ppp = ctx.pixels_per_point();
+                    for e in &mut evs {
+                        match e {
+                            Event::PointerMoved(p) => {
+                                *p = (p.to_vec2() / ppp).to_pos2();
+                                self.pos = *p;
+                            }
+                            Event::PointerButton { pos, .. } => *pos = (pos.to_vec2() / ppp).to_pos2(),
+                            _ => {}
                         }
                     }
                     raw.events.extend(evs);
+                    return;
+                }
+                Step::Wait(d) => {
+                    self.steps.push_front(Step::Until(Instant::now() + d));
                     return;
                 }
                 Step::Until(t) => {
@@ -263,6 +319,14 @@ impl Driver {
                     self.shooting = Some(name);
                     return;
                 }
+                Step::Size(v) => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(v));
+                    return;
+                }
+                Step::Quit => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
                 Step::Done(line) => log(&line),
             }
         }
@@ -275,5 +339,25 @@ impl Driver {
         } else {
             ctx.request_repaint();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::key_of;
+    use eframe::egui::Key;
+
+    #[test]
+    fn keys_take_modifiers() {
+        assert_eq!(
+            key_of("Enter").map(|(k, m)| (k, m.any())),
+            Some((Key::Enter, false))
+        );
+        let (k, m) = key_of("Ctrl+R").unwrap();
+        assert!(k == Key::R && m.ctrl && m.command && !m.shift);
+        let (k, m) = key_of("Ctrl+Shift+Z").unwrap();
+        assert!(k == Key::Z && m.ctrl && m.shift);
+        assert!(key_of("Hyper+R").is_none());
+        assert!(key_of("Nope").is_none());
     }
 }

@@ -143,13 +143,14 @@ impl PlayerView {
 
     /// The open strings' names with the pitch shift.
     pub(super) fn sounding_string_names(&self) -> Vec<&'static str> {
-        let names: Vec<&'static str> = self
+        let opens: Vec<i32> = self
             .chart
             .arr
             .open_string_midi()
             .into_iter()
-            .map(|m| qrs_formats::model::note_name(m + self.mixer.pitch))
+            .map(|m| m + self.mixer.pitch)
             .collect();
+        let names = qrs_formats::model::open_names(&opens);
         qrs_formats::model::string_labels(&names, self.chart.arr.is_bass)
     }
 

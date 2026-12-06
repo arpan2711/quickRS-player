@@ -24,9 +24,7 @@ use crate::chords_cmd::{self, Item, RATE, Shape};
 #[derive(clap::Subcommand)]
 pub enum Cmd {
     /// Write the exercises (labels, click tracks, SCRIPT.md) into a folder
-    Init {
-        dir: PathBuf,
-    },
+    Init { dir: PathBuf },
     /// Score the recordings in a folder against their labels
     Score(ScoreArgs),
 }
@@ -200,7 +198,12 @@ pub fn exercises() -> Vec<Exercise> {
     let mut ev = Vec::new();
     for (i, (n, s)) in seq.iter().enumerate() {
         for (k, off) in [0.0, 0.25, 0.5].into_iter().enumerate() {
-            ev.push(right(4.0 + i as f64 * 4.0 + off, n, s, if k == 0 { "first" } else { "repeat" }));
+            ev.push(right(
+                4.0 + i as f64 * 4.0 + off,
+                n,
+                s,
+                if k == 0 { "first" } else { "repeat" },
+            ));
         }
     }
     v.push(Exercise {
@@ -213,9 +216,17 @@ pub fn exercises() -> Vec<Exercise> {
 
     // 2. eighth notes
     let mut ev = Vec::new();
-    for (i, (n, s)) in [("D5", D5), ("A5", A5), ("E5", E5), ("G5", G5)].iter().enumerate() {
+    for (i, (n, s)) in [("D5", D5), ("A5", A5), ("E5", E5), ("G5", G5)]
+        .iter()
+        .enumerate()
+    {
         for k in 0..8 {
-            ev.push(right(4.0 + i as f64 * 4.0 + k as f64 * 0.5, n, s, if k == 0 { "first" } else { "eighths" }));
+            ev.push(right(
+                4.0 + i as f64 * 4.0 + k as f64 * 0.5,
+                n,
+                s,
+                if k == 0 { "first" } else { "eighths" },
+            ));
         }
     }
     v.push(Exercise {
@@ -259,11 +270,33 @@ pub fn exercises() -> Vec<Exercise> {
     // 4. wrong shapes and muted strums among right ones, a quarter note apart
     let pairs: Vec<(&str, &[(i32, i32)], Played, &'static str, Truth, String)> = vec![
         ("D5", &D5, Played::AsCharted, "first", Truth::Right, "".into()),
-        ("D5", &D5, Played::Shape(sh(&A5)), "wrong-shape", Truth::Wrong, "strike A5 (wrong on purpose)".into()),
+        (
+            "D5",
+            &D5,
+            Played::Shape(sh(&A5)),
+            "wrong-shape",
+            Truth::Wrong,
+            "strike A5 (wrong on purpose)".into(),
+        ),
         ("E5", &E5, Played::AsCharted, "first", Truth::Right, "".into()),
-        ("E5", &E5, Played::Shape(sh(&D5)), "wrong-shape", Truth::Wrong, "strike D5 (wrong on purpose)".into()),
+        (
+            "E5",
+            &E5,
+            Played::Shape(sh(&D5)),
+            "wrong-shape",
+            Truth::Wrong,
+            "strike D5 (wrong on purpose)".into(),
+        ),
         ("A5", &A5, Played::AsCharted, "first", Truth::Right, "".into()),
-        ("A5", &A5, Played::Muted, "muted", Truth::Wrong, "strum it MUTED (wrong on purpose: lay the fret hand across the strings for a dead \"chk\")".into()),
+        (
+            "A5",
+            &A5,
+            Played::Muted,
+            "muted",
+            Truth::Wrong,
+            "strum it MUTED (wrong on purpose: lay the fret hand across the strings for a dead \"chk\")"
+                .into(),
+        ),
         ("D5", &D5, Played::AsCharted, "first", Truth::Right, "".into()),
         (
             "D5",
@@ -333,17 +366,39 @@ pub fn exercises() -> Vec<Exercise> {
 
     // 5b. the same low note struck again fast, as in the song's chromatic low-E run (B2 A2 B2 Bb2 B2 B2)
     let mut ev = Vec::new();
-    for (i, (string, fret, name)) in [(0, 7, "B2"), (0, 5, "A2"), (0, 6, "Bb2"), (1, 2, "B2")].iter().enumerate() {
+    for (i, (string, fret, name)) in [(0, 7, "B2"), (0, 5, "A2"), (0, 6, "Bb2"), (1, 2, "B2")]
+        .iter()
+        .enumerate()
+    {
         for k in 0..3 {
-            let label = format!("{name} (string {}, fret {fret})", if *string == 0 { "low E" } else { "A" });
-            ev.push(right(4.0 + i as f64 * 4.0 + k as f64 * 0.25, &label, &[(*string, *fret)], if k == 0 { "single" } else { "single-repeat" }));
+            let label = format!(
+                "{name} (string {}, fret {fret})",
+                if *string == 0 { "low E" } else { "A" }
+            );
+            ev.push(right(
+                4.0 + i as f64 * 4.0 + k as f64 * 0.25,
+                &label,
+                &[(*string, *fret)],
+                if k == 0 { "single" } else { "single-repeat" },
+            ));
         }
     }
-    let run = [(0, 7, "B2", 0.0), (0, 5, "A2", 0.25), (0, 7, "B2", 0.75), (0, 6, "Bb2", 1.0), (0, 7, "B2", 1.5), (0, 7, "B2", 1.75)];
+    let run = [
+        (0, 7, "B2", 0.0),
+        (0, 5, "A2", 0.25),
+        (0, 7, "B2", 0.75),
+        (0, 6, "Bb2", 1.0),
+        (0, 7, "B2", 1.5),
+        (0, 7, "B2", 1.75),
+    ];
     for r in 0..3 {
         for (string, fret, name, off) in run {
             let label = format!("{name} (low E, fret {fret})");
-            let tag = if off == 1.75 || off == 0.25 || off == 1.0 { "single-repeat" } else { "single" };
+            let tag = if off == 1.75 || off == 0.25 || off == 1.0 {
+                "single-repeat"
+            } else {
+                "single"
+            };
             ev.push(right(20.0 + r as f64 * 4.0 + off, &label, &[(string, fret)], tag));
         }
     }
@@ -377,11 +432,21 @@ pub fn exercises() -> Vec<Exercise> {
     let mut ev = Vec::new();
     let mut beat = 4.0;
     for round in 0..2 {
-        for (string, fret, name) in [(1, 5, "A string"), (0, 5, "low E string"), (2, 7, "D string"), (3, 5, "G string"), (1, 9, "A string")] {
+        for (string, fret, name) in [
+            (1, 5, "A string"),
+            (0, 5, "low E string"),
+            (2, 7, "D string"),
+            (3, 5, "G string"),
+            (1, 9, "A string"),
+        ] {
             let label = format!("{name}, fret {fret}");
             ev.push(right(beat, &label, &[(string, fret)], "single"));
             beat += 1.0;
-            let off = if (round + fret as usize).is_multiple_of(2) { 1 } else { -1 };
+            let off = if (round + fret as usize).is_multiple_of(2) {
+                1
+            } else {
+                -1
+            };
             ev.push(wrong(
                 beat,
                 &label,
@@ -413,7 +478,12 @@ pub fn exercises() -> Vec<Exercise> {
     let mut ev = Vec::new();
     for (i, (n, f)) in chords.iter().enumerate() {
         for k in 0..4 {
-            let mut e = right(4.0 + i as f64 * 2.0 + k as f64 * 0.5, n, &open(f), if k == 0 { "first" } else { "open" });
+            let mut e = right(
+                4.0 + i as f64 * 2.0 + k as f64 * 0.5,
+                n,
+                &open(f),
+                if k == 0 { "first" } else { "open" },
+            );
             e.say = format!("strum {n} ({f})");
             ev.push(e);
         }
@@ -423,6 +493,71 @@ pub fn exercises() -> Vec<Exercise> {
         sub: 2,
         bpm: 90.0,
         about: "Open chords strummed on four eighth notes each (down, down, up, up if you like).",
+        events: ev,
+    });
+
+    // 9. single notes left ringing where the chart asks for them again: an open string struck again or not, and
+    // across three strings a note left ringing while another string is picked in its place
+    let mut ev = Vec::new();
+    for (i, (string, name, pat)) in [
+        (1, "open A", "RNRN"),
+        (1, "open A", "RRNN"),
+        (2, "open D", "RNNR"),
+        (0, "open low E", "RNRR"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        for (k, c) in pat.chars().enumerate() {
+            let beat = 4.0 + i as f64 * 4.0 + k as f64;
+            let label = format!("{name} string");
+            if c == 'R' {
+                ev.push(right(
+                    beat,
+                    &label,
+                    &[(*string, 0)],
+                    if k == 0 { "single" } else { "single-repeat" },
+                ));
+            } else {
+                ev.push(held(beat, &label, &[(*string, 0)]));
+            }
+        }
+    }
+    for (bar, last) in [(4.0, 'W'), (5.0, 'N')] {
+        let notes = [
+            (1, 7, "A string, fret 7"),
+            (2, 5, "D string, fret 5"),
+            (3, 5, "G string, fret 5"),
+        ];
+        for (k, (string, fret, label)) in notes.iter().enumerate() {
+            ev.push(right(
+                4.0 + bar * 4.0 + k as f64,
+                label,
+                &[(*string, *fret)],
+                "single",
+            ));
+        }
+        let beat = 4.0 + bar * 4.0 + 3.0;
+        let want = [(2, 5)];
+        if last == 'W' {
+            ev.push(wrong(
+                beat,
+                "D string, fret 5",
+                &want,
+                "letring-other-string",
+                Played::Shape(vec![(3, 5)]),
+                "pick the G string, fret 5 again INSTEAD, and let the D string ring (wrong on purpose)"
+                    .into(),
+            ));
+        } else {
+            ev.push(held(beat, "D string, fret 5", &want));
+        }
+    }
+    v.push(Exercise {
+        name: "single-letring",
+        sub: 1,
+        bpm: 70.0,
+        about: "Single notes where the card sometimes says \"do NOT strike\": let the last note ring instead of picking it again. Then three strings picked in turn (A, D, G), where the D string note comes back and is left ringing, or another string is picked in its place: the game must not give credit for a note that was not picked again.",
         events: ev,
     });
     v
@@ -531,7 +666,9 @@ fn single_tab(ex: &Exercise) -> Option<String> {
     let counts = ["1", "e", "&", "a"];
     let mut out = String::new();
     out.push_str("Read it like guitar tab: each line is a string, each number the fret, one number per tock you hear; ");
-    out.push_str("`---` is a silent slot, and `*` marks a note one fret off ON PURPOSE (play it as written).");
+    out.push_str(
+        "`---` is a silent slot, and `*` marks a note one fret off ON PURPOSE (play it as written).",
+    );
     out.push(nl);
     out.push(nl);
     out.push_str("```");
@@ -543,7 +680,10 @@ fn single_tab(ex: &Exercise) -> Option<String> {
         let mut count = String::from("   ");
         for b in bar..=last {
             for k in 0..slots {
-                head.push_str(&format!("{:<3}", if k == 0 { format!("b{b}") } else { String::new() }));
+                head.push_str(&format!(
+                    "{:<3}",
+                    if k == 0 { format!("b{b}") } else { String::new() }
+                ));
                 let c = if k % sub == 0 {
                     ((k / sub) + 1).to_string()
                 } else if sub == 4 {
@@ -612,7 +752,11 @@ fn script(exs: &[Exercise]) -> String {
          G5 = low E 3, A 5, D 5. C5 = A string 3, D 5, G 5. Power chords: strike only those three strings.\n\n",
     );
     for (i, ex) in exs.iter().enumerate() {
-        let bars = ex.events.last().map(|e| (e.beat / 4.0).floor() as i32).unwrap_or(1);
+        let bars = ex
+            .events
+            .last()
+            .map(|e| (e.beat / 4.0).floor() as i32)
+            .unwrap_or(1);
         let sub = ex.sub.max(1) as usize;
         s.push_str(&format!(
             "## {}. `{}` ({} bpm; {} bars of 4 beats, about {:.0} seconds after the count-in)
@@ -640,13 +784,19 @@ fn script(exs: &[Exercise]) -> String {
         let mut head = format!("{:<14}", "beat");
         for beat in 0..4 {
             for (k, n) in slot_names.iter().enumerate() {
-                let n = if k == 0 { (beat + 1).to_string() } else { n.to_string() };
+                let n = if k == 0 {
+                    (beat + 1).to_string()
+                } else {
+                    n.to_string()
+                };
                 head.push_str(&format!("{n} "));
             }
             head.push_str("| ");
         }
-        s.push_str("```
-");
+        s.push_str(
+            "```
+",
+        );
         s.push_str(head.trim_end());
         s.push('\n');
         for bar in 1..=bars {
@@ -668,16 +818,22 @@ fn script(exs: &[Exercise]) -> String {
             s.push_str(line.trim_end());
             s.push('\n');
         }
-        s.push_str("```
+        s.push_str(
+            "```
 
-");
+",
+        );
         s.push_str("X = strike, o = do NOT strike (let the last chord ring), W = strike the deliberately wrong thing, . = silent. ");
         s.push_str("Each X (and W) is one tock you will hear; the silent slots have none, so you simply do not play there. The grid is only a map of the tocks, and the list under it says which chord goes with each. Each bar is four beats long.
 
 ");
         // what to play in each bar
         for bar in 1..=bars {
-            let evs: Vec<&Ev> = ex.events.iter().filter(|e| (e.beat / 4.0).floor() as i32 == bar).collect();
+            let evs: Vec<&Ev> = ex
+                .events
+                .iter()
+                .filter(|e| (e.beat / 4.0).floor() as i32 == bar)
+                .collect();
             let mut parts: Vec<(Vec<String>, String)> = Vec::new();
             for e in evs {
                 let pos = beat_name(e.beat);
@@ -686,9 +842,15 @@ fn script(exs: &[Exercise]) -> String {
                     _ => parts.push((vec![pos], e.say.clone())),
                 }
             }
-            let text: Vec<String> = parts.iter().map(|(p, say)| format!("[{}] {}", p.join(" "), say)).collect();
-            s.push_str(&format!("- bar {bar}: {}
-", text.join("; ")));
+            let text: Vec<String> = parts
+                .iter()
+                .map(|(p, say)| format!("[{}] {}", p.join(" "), say))
+                .collect();
+            s.push_str(&format!(
+                "- bar {bar}: {}
+",
+                text.join("; ")
+            ));
         }
         s.push('\n');
     }
@@ -700,8 +862,23 @@ fn init(dir: &Path) -> anyhow::Result<()> {
     let exs = exercises();
     for ex in &exs {
         let end = ex.t(ex.events.last().map(|e| e.beat).unwrap_or(4.0) + 4.0);
-        std::fs::write(dir.join(format!("{}.json", ex.name)), serde_json::to_string_pretty(&labels_json(ex))?)?;
-        qrs_analysis::take::write_wav_mono(&dir.join(format!("{}.click.wav", ex.name)), RATE, &click_track(ex.bpm, &ex.events.iter().filter(|e| e.truth != Truth::None).map(|e| ex.t(e.beat)).collect::<Vec<_>>(), end))?;
+        std::fs::write(
+            dir.join(format!("{}.json", ex.name)),
+            serde_json::to_string_pretty(&labels_json(ex))?,
+        )?;
+        qrs_analysis::take::write_wav_mono(
+            &dir.join(format!("{}.click.wav", ex.name)),
+            RATE,
+            &click_track(
+                ex.bpm,
+                &ex.events
+                    .iter()
+                    .filter(|e| e.truth != Truth::None)
+                    .map(|e| ex.t(e.beat))
+                    .collect::<Vec<_>>(),
+                end,
+            ),
+        )?;
     }
     std::fs::write(dir.join("SCRIPT.md"), script(&exs))?;
     println!(
@@ -709,7 +886,10 @@ fn init(dir: &Path) -> anyhow::Result<()> {
         exs.len(),
         dir.display()
     );
-    println!("record each as NAME.wav (see SCRIPT.md), then: quickrs-cli corpus score {}", dir.display());
+    println!(
+        "record each as NAME.wav (see SCRIPT.md), then: quickrs-cli corpus score {}",
+        dir.display()
+    );
     Ok(())
 }
 
@@ -740,7 +920,8 @@ struct Labelled {
 }
 
 fn read_labels(path: &Path) -> anyhow::Result<Vec<Labelled>> {
-    let v: Value = serde_json::from_str(&std::fs::read_to_string(path)?).with_context(|| path.display().to_string())?;
+    let v: Value =
+        serde_json::from_str(&std::fs::read_to_string(path)?).with_context(|| path.display().to_string())?;
     let mut out = Vec::new();
     for e in v["events"].as_array().context("no events")? {
         out.push(Labelled {
@@ -810,7 +991,11 @@ pub fn snap_to_plucks(nominal: &[f64], truths: &[Truth], plucks: &[f64]) -> Snap
         }
         let best = (0..plucks.len())
             .filter(|&j| !used[j] && (plucks[j] - nominal[i]).abs() <= 0.10 && plucks[j] > last + 0.05)
-            .min_by(|&a, &b| (plucks[a] - nominal[i]).abs().total_cmp(&(plucks[b] - nominal[i]).abs()));
+            .min_by(|&a, &b| {
+                (plucks[a] - nominal[i])
+                    .abs()
+                    .total_cmp(&(plucks[b] - nominal[i]).abs())
+            });
         let Some(mut j) = best else { continue };
         while j > 0 && !used[j - 1] && plucks[j] - plucks[j - 1] < 0.07 {
             j -= 1; // the strum's first string
@@ -830,7 +1015,11 @@ pub fn snap_to_plucks(nominal: &[f64], truths: &[Truth], plucks: &[f64]) -> Snap
                 && (0..plucks.len()).any(|j| !used[j] && (plucks[j] - nominal[i]).abs() <= 0.08)
         })
         .collect();
-    Snapped { times, found, struck_anyway }
+    Snapped {
+        times,
+        found,
+        struck_anyway,
+    }
 }
 
 fn score_one(wav: &Path, labels: &Path, a: &ScoreArgs) -> anyhow::Result<(Vec<EvResult>, String)> {
@@ -841,14 +1030,22 @@ fn score_one(wav: &Path, labels: &Path, a: &ScoreArgs) -> anyhow::Result<(Vec<Ev
     };
     let ev = read_labels(labels)?;
     let (x, rate) = crate::take_cmd::load_mono(wav)?;
-    let x = if rate == RATE { x } else { chords_cmd::resample(&x, rate, RATE) };
+    let x = if rate == RATE {
+        x
+    } else {
+        chords_cmd::resample(&x, rate, RATE)
+    };
     // plucks as the live detector finds them
     let mut det = qrs_audio::rt::onset::OnsetDetector::new(RATE);
     let mut plucks = Vec::new();
     for (k, c) in x.chunks(128).enumerate() {
         det.feed(c, (k * 128) as u64, |i, _| plucks.push(i as f64 / RATE as f64));
     }
-    let strikes: Vec<f64> = ev.iter().filter(|e| e.truth != Truth::None).map(|e| e.t).collect();
+    let strikes: Vec<f64> = ev
+        .iter()
+        .filter(|e| e.truth != Truth::None)
+        .map(|e| e.t)
+        .collect();
     let (shift, matched) = match a.shift {
         Some(s) => (s, 0),
         None => find_shift(&strikes, &plucks).context("no strikes or no plucks to line up")?,
@@ -873,7 +1070,12 @@ fn score_one(wav: &Path, labels: &Path, a: &ScoreArgs) -> anyhow::Result<(Vec<Ev
     let arr = chords_cmd::chart(&items);
     let (judged, plucks_i) = chords_cmd::score(&arr, &x, None);
     if judged.len() != ev.len() {
-        bail!("{}: {} chart groups for {} labelled events", name, judged.len(), ev.len());
+        bail!(
+            "{}: {} chart groups for {} labelled events",
+            name,
+            judged.len(),
+            ev.len()
+        );
     }
     let len = x.len() as f64 / RATE as f64;
     let report: Option<Vec<bool>> = if a.take {
@@ -895,8 +1097,12 @@ fn score_one(wav: &Path, labels: &Path, a: &ScoreArgs) -> anyhow::Result<(Vec<Ev
             samples: x.clone(),
             timing: qrs_analysis::take::TakeTiming::linear(RATE, 0.0, 1.0),
         };
-        qrs_analysis::take::analyse(&input, &|_| {}, &std::sync::atomic::AtomicBool::new(false))
-            .map(|r| r.events.iter().map(|e| e.status == qrs_analysis::take::Status::Hit).collect())
+        qrs_analysis::take::analyse(&input, &|_| {}, &std::sync::atomic::AtomicBool::new(false)).map(|r| {
+            r.events
+                .iter()
+                .map(|e| e.status == qrs_analysis::take::Status::Hit)
+                .collect()
+        })
     } else {
         None
     };
@@ -935,11 +1141,17 @@ fn score_one(wav: &Path, labels: &Path, a: &ScoreArgs) -> anyhow::Result<(Vec<Ev
     }
     let note = format!(
         "{stem}: shift {shift:+.3} s{}, {} plucks, {} strikes{}",
-        if a.shift.is_some() { String::new() } else { format!(" ({matched} of {} strikes lined up)", strikes.len()) },
+        if a.shift.is_some() {
+            String::new()
+        } else {
+            format!(" ({matched} of {} strikes lined up)", strikes.len())
+        },
         plucks.len(),
         strikes.len(),
         if struck > 0 {
-            format!("; {struck} \"do NOT strike\" slots left out because a strike is there (you struck where the card said not to)")
+            format!(
+                "; {struck} \"do NOT strike\" slots left out because a strike is there (you struck where the card said not to)"
+            )
         } else {
             String::new()
         }
@@ -969,7 +1181,13 @@ impl Tally {
         }
     }
     fn line(&self) -> String {
-        let pc = |a: u32, b: u32| if b == 0 { "   -  ".to_string() } else { format!("{:5.1}%", 100.0 * a as f64 / b as f64) };
+        let pc = |a: u32, b: u32| {
+            if b == 0 {
+                "   -  ".to_string()
+            } else {
+                format!("{:5.1}%", 100.0 * a as f64 / b as f64)
+            }
+        };
         format!(
             "right accepted {:>3}/{:<3} {}  (strike found {})   |   wrong accepted {:>3}/{:<3} {}",
             self.right_ok,
@@ -1004,7 +1222,10 @@ fn score_dir(a: &ScoreArgs) -> anyhow::Result<()> {
         wavs.retain(|p| p.to_string_lossy().contains(o.as_str()));
     }
     if wavs.is_empty() {
-        bail!("no recordings in {} (record NAME.wav for the exercises written by `corpus init`)", a.dir.display());
+        bail!(
+            "no recordings in {} (record NAME.wav for the exercises written by `corpus init`)",
+            a.dir.display()
+        );
     }
     let mut all: Vec<EvResult> = Vec::new();
     for w in &wavs {
@@ -1038,8 +1259,12 @@ fn score_dir(a: &ScoreArgs) -> anyhow::Result<()> {
     all.iter().for_each(|r| total.add(r));
     println!("\n== everything\n  {:<18} {}", "all", total.line());
     if a.take {
-        println!("{}== the take report (what the app shows after a recording) on the same recordings", char::from(10u8));
-        let mut m: std::collections::BTreeMap<String, (u32, u32, u32, u32)> = std::collections::BTreeMap::new();
+        println!(
+            "{}== the take report (what the app shows after a recording) on the same recordings",
+            char::from(10u8)
+        );
+        let mut m: std::collections::BTreeMap<String, (u32, u32, u32, u32)> =
+            std::collections::BTreeMap::new();
         for r in &all {
             let Some(hit) = r.report else { continue };
             let e = m.entry(r.tag.clone()).or_default();
@@ -1055,13 +1280,20 @@ fn score_dir(a: &ScoreArgs) -> anyhow::Result<()> {
             println!("  {k:<18} right called right {ok:>3}/{n:<3}   |   wrong called right {fk:>3}/{fn_:<3}");
         }
         if a.why {
-            for r in all.iter().filter(|r| r.report.is_some_and(|h| h != (r.truth == Truth::Right))) {
+            for r in all
+                .iter()
+                .filter(|r| r.report.is_some_and(|h| h != (r.truth == Truth::Right)))
+            {
                 println!(
                     "  {} {:>7.2} s {:<28} the report says {}",
                     r.rec,
                     r.t,
                     r.label,
-                    if r.truth == Truth::Right { "NOT right" } else { "right" }
+                    if r.truth == Truth::Right {
+                        "NOT right"
+                    } else {
+                        "right"
+                    }
                 );
             }
         }
@@ -1072,10 +1304,18 @@ fn score_dir(a: &ScoreArgs) -> anyhow::Result<()> {
             println!(
                 "  {}{} {:>7.2} s {:<22} {}: {}",
                 r.rec,
-                if r.tone == "usual" { String::new() } else { format!("@{}", r.tone) },
+                if r.tone == "usual" {
+                    String::new()
+                } else {
+                    format!("@{}", r.tone)
+                },
                 r.t,
                 r.label,
-                if r.truth == Truth::Right { "REFUSED (was right)" } else { "ACCEPTED (was not right)" },
+                if r.truth == Truth::Right {
+                    "REFUSED (was right)"
+                } else {
+                    "ACCEPTED (was not right)"
+                },
                 r.why
             );
         }
@@ -1109,7 +1349,10 @@ fn score_dir(a: &ScoreArgs) -> anyhow::Result<()> {
             });
         }
         println!("\n== against the baseline ({})", p.display());
-        let (b, n) = (tally_by(&before, |r| r.tag.clone()), tally_by(&all, |r| r.tag.clone()));
+        let (b, n) = (
+            tally_by(&before, |r| r.tag.clone()),
+            tally_by(&all, |r| r.tag.clone()),
+        );
         for (k, t) in &n {
             let o = b.iter().find(|(bk, _)| bk == k).map(|x| x.1).unwrap_or_default();
             println!(
@@ -1175,7 +1418,13 @@ mod tests {
             assert!(!ex.events.is_empty());
             for w in ex.events.windows(2) {
                 // groups closer than 100 ms would merge in the chart
-                assert!(ex.t(w[1].beat) - ex.t(w[0].beat) > 0.12, "{}: {} -> {}", ex.name, w[0].beat, w[1].beat);
+                assert!(
+                    ex.t(w[1].beat) - ex.t(w[0].beat) > 0.12,
+                    "{}: {} -> {}",
+                    ex.name,
+                    w[0].beat,
+                    w[1].beat
+                );
             }
             for e in &ex.events {
                 assert!(!e.want.is_empty());
@@ -1211,7 +1460,12 @@ mod tests {
 
     #[test]
     fn the_shift_is_found_whatever_the_lead() {
-        let strikes = [4.0 * 0.6316, 4.0 * 0.6316 + 0.158, 4.0 * 0.6316 + 0.316, 4.0 * 0.6316 + 2.526];
+        let strikes = [
+            4.0 * 0.6316,
+            4.0 * 0.6316 + 0.158,
+            4.0 * 0.6316 + 0.316,
+            4.0 * 0.6316 + 2.526,
+        ];
         for lead in [0.4, 2.0, 3.7] {
             // a stray pluck (a touched string) first
             let mut plucks = vec![0.2];
@@ -1235,13 +1489,24 @@ mod tests {
                 right(4.25, "D5", &D5, "repeat"),
                 held(4.5, "D5", &D5),
                 right(6.0, "A5", &A5, "first"),
-                wrong(7.0, "E5", &E5, "wrong-shape", Played::Shape(sh(&D5)), String::new()),
+                wrong(
+                    7.0,
+                    "E5",
+                    &E5,
+                    "wrong-shape",
+                    Played::Shape(sh(&D5)),
+                    String::new(),
+                ),
                 wrong(8.0, "A5", &A5, "muted", Played::Muted, String::new()),
                 right(9.0, "E5", &E5, "first"),
             ],
         };
         let dir = tmp("score");
-        std::fs::write(dir.join("t.json"), serde_json::to_string(&labels_json(&ex)).unwrap()).unwrap();
+        std::fs::write(
+            dir.join("t.json"),
+            serde_json::to_string(&labels_json(&ex)).unwrap(),
+        )
+        .unwrap();
         qrs_analysis::take::write_wav_mono(&dir.join("t@crunch.wav"), RATE, &play(&ex, 3.7, 5)).unwrap();
         let a = ScoreArgs {
             dir: dir.clone(),

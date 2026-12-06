@@ -5,12 +5,14 @@
 //! scale, and every size here is the Python number.
 
 pub mod anim;
+pub mod capmark;
 pub mod glass;
 pub mod hall;
 pub mod icons;
 pub mod keys;
 pub mod knob_art;
 pub mod knobs;
+pub mod liquid;
 pub mod material;
 pub mod paint;
 pub mod pyfont;

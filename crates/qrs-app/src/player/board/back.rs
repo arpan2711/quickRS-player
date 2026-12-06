@@ -723,7 +723,7 @@ impl Rack {
         let g = &mut self.board.glow;
         *g += (target - *g) * 0.25;
         if (target - *g).abs() > 0.01 {
-            ui.ctx().request_repaint();
+            crate::repaint::request_moving(ui.ctx());
         } else {
             *g = target;
         }
@@ -1124,7 +1124,7 @@ impl Rack {
             };
             value_pill(
                 pos2(
-                    tx.clamp(xs[1] + px(40.0), xs[1] + ws[1] - px(40.0)),
+                    tx.min(xs[1] + ws[1] - px(40.0)).max(xs[1] + px(40.0)),
                     cy - px(22.0),
                 ),
                 &format!("{} \u{b7} {word}", kd.text(blk.v[k])),
@@ -1158,15 +1158,26 @@ impl Rack {
             let k = kt;
             let own = gi::tip(def.id, "tubes").map(|t| t.sweet.0.round() as usize);
             title(xs[2], "Power tubes");
+            // (beside the title while there's room: then "own: EL34", else not at all; P54.35)
             if let Some(o) = own.and_then(|o| catalog::TUBES.get(o)) {
-                text::draw(
-                    &p,
-                    &format!("the amp's own: {o}"),
-                    pos2(xs[2] + ws[2], inner.min.y + px(10.0)),
-                    Align2::RIGHT_CENTER,
-                    Style::new(10.5, 700, th.caption),
-                    None,
-                );
+                let os = Style::new(10.5, 700, th.caption);
+                let room =
+                    ws[2] - text::width(&ctx, "Power tubes", Style::new(14.0, 800, th.text)) - px(12.0);
+                let long = format!("the amp's own: {o}");
+                let short = format!("own: {o}");
+                if let Some(w) = [long, short]
+                    .into_iter()
+                    .find(|w| text::width(&ctx, w, os) <= room)
+                {
+                    text::draw(
+                        &p,
+                        &w,
+                        pos2(xs[2] + ws[2], inner.min.y + px(10.0)),
+                        Align2::RIGHT_CENTER,
+                        os,
+                        None,
+                    );
+                }
             }
             let n = catalog::TUBES.len();
             let rows_h = inner.max.y - ctl_top;

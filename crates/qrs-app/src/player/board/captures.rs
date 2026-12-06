@@ -43,6 +43,63 @@ impl Dialog {
     }
 }
 
+/// MODELLED / NAM drawn (P54.16, D310): MODELLED as the board's other pills (a key while it's the one), NAM with
+/// its glyph, violet-tinted while it's the one (the NAM mark's colour, not the bright key). Returns the two halves.
+fn nam_switch(p: &egui::Painter, track: Rect, sel: Option<usize>) -> [Rect; 2] {
+    let th = t();
+    let ctx = p.ctx();
+    paint::inset(p, track, Some(10.0), 2.0, paint::Fill::Base);
+    let inner = track.shrink(px(3.0));
+    let size = 10.0;
+    let cs = text::Style::caps(size, th.caption);
+    let gw = px(size * 1.7);
+    let w0 = text::width(ctx, "MODELLED", cs) + px(14.0);
+    let w1 = text::width(ctx, "NAM", cs) + gw + px(20.0);
+    let k = inner.width() / (w0 + w1);
+    let r0 = Rect::from_min_size(inner.min, vec2(w0 * k, inner.height()));
+    let r1 = Rect::from_min_max(pos2(r0.max.x, inner.min.y), inner.max);
+    if sel == Some(0) {
+        qrs_ui::keys::key_face(p, r0, Some(7.0), false, false);
+    }
+    text::caps(
+        p,
+        "MODELLED",
+        r0.center(),
+        size,
+        if sel == Some(0) {
+            qrs_ui::keys::key_ink(false)
+        } else {
+            th.caption
+        },
+        Align2::CENTER_CENTER,
+        Some(r0.width() - px(4.0)),
+    );
+    let on = sel == Some(1);
+    if on {
+        p.rect_filled(r1, px(7.0), qrs_ui::capmark::tint());
+        p.rect_stroke(
+            r1,
+            px(7.0),
+            egui::Stroke::new(1.0, qrs_ui::capmark::edge()),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let ink = if on { qrs_ui::capmark::ink() } else { th.caption };
+    let tw = text::width(ctx, "NAM", cs);
+    let x0 = r1.center().x - (gw + px(5.0) + tw) / 2.0;
+    qrs_ui::capmark::glyph(p, pos2(x0 + gw / 2.0, r1.center().y), px(size * 1.05), ink);
+    text::caps(
+        p,
+        "NAM",
+        pos2(x0 + gw + px(5.0), r1.center().y),
+        size,
+        ink,
+        Align2::LEFT_CENTER,
+        None,
+    );
+    [r0, r1]
+}
+
 fn is_file(b: &Block, id: &str) -> bool {
     b.def().id == id
 }
@@ -252,8 +309,11 @@ impl Rack {
         self.board.sel = Some(uid);
         if nam && blk.asset == 0 {
             self.board.captures = Some(Dialog::new(CKind::Nam, Some(uid)));
+            // (nothing plays in it yet: not "Added NAM capture", P54.13)
+            self.say("Added an empty NAM unit", "  \u{b7}  choose a capture for it");
+        } else {
+            self.say(format!("Added {}", MODELS[model].shown_name()), "");
         }
-        self.say(format!("Added {}", MODELS[model].shown_name()), "");
     }
 
     /// Put a capture (or IR) on a block, and let it take over.
@@ -292,7 +352,7 @@ impl Rack {
             _ => None,
         };
         let p = ui.painter().clone();
-        let rs = super::pills(&p, r, &["MODELLED".to_string(), "NAM".to_string()], sel, 10.0);
+        let rs = nam_switch(&p, r, sel);
         for (k, pr) in rs.iter().enumerate() {
             let resp = interact(ui, *pr, ("amp-switch", k), Sense::click());
             if resp.hovered() {
@@ -378,18 +438,25 @@ impl Rack {
             Align2::LEFT_CENTER,
             None,
         );
-        text::draw(
+        let tr = text::draw(
             &p,
             match d.kind {
-                CKind::Nam => "NAM amps",
-                CKind::Pedal => "NAM pedals",
-                CKind::Ir => "IR cabs",
+                CKind::Nam => "Amps",
+                CKind::Pedal => "Pedals",
+                CKind::Ir => "Cab IRs",
             },
             pos2(inner.min.x, inner.min.y + px(32.0)),
             Align2::LEFT_CENTER,
             Style::new(20.0, 800, th.text),
             None,
         );
+        // (the mark after it: NAM, or a grey IR, D310)
+        let at = pos2(tr.max.x + px(10.0), tr.center().y);
+        if d.kind == CKind::Ir {
+            qrs_ui::capmark::ir_badge(&p, at, Align2::LEFT_CENTER, 18.0);
+        } else {
+            qrs_ui::capmark::badge(&p, at, Align2::LEFT_CENTER, 18.0);
+        }
         let xr = Rect::from_min_size(
             pos2(inner.max.x - px(34.0), inner.min.y),
             vec2(px(34.0), px(34.0)),
@@ -507,7 +574,7 @@ impl Rack {
                 &it.name,
                 pos2(rr.min.x + px(12.0), rr.min.y + px(15.0)),
                 Align2::LEFT_CENTER,
-                Style::new(14.0, 800, if on { th.accent } else { th.text }),
+                Style::new(14.0, 800, if on { th.accent_ink } else { th.text }),
                 Some(name_w),
             );
             text::draw(
@@ -566,40 +633,32 @@ impl Rack {
             add,
             "captures-add",
             if d.kind == CKind::Ir {
-                "Add a .wav IR\u{2026}"
+                "Add .wav IRs\u{2026}"
             } else {
-                "Add a .nam file\u{2026}"
+                "Add .nam files\u{2026}"
             },
             "",
             ButtonStyle::default(),
         )
         .clicked()
         {
+            // (as many as you pick: P54.16, D314; the first one goes on the block)
             let (what, ext) = if d.kind == CKind::Ir {
-                ("Impulse response", "wav")
+                ("Impulse responses", "wav")
             } else {
-                ("NAM capture", "nam")
+                ("NAM captures", "nam")
             };
             let title = match d.kind {
-                CKind::Nam => "Add a NAM capture",
-                CKind::Pedal => "Add a NAM pedal",
-                CKind::Ir => "Add an IR cab",
+                CKind::Nam => "Add NAM captures of amps",
+                CKind::Pedal => "Add NAM captures of pedals",
+                CKind::Ir => "Add IR cabs",
             };
-            let picked = crate::drive::pick(title).unwrap_or_else(|| {
-                rfd::FileDialog::new()
-                    .set_title(title)
-                    .add_filter(what, &[ext])
-                    .pick_file()
-            });
-            if let Some(path) = picked {
-                match captures::with(|l| l.add_path_as(&path, Some(d.kind))) {
-                    Ok(it) => {
-                        d.note = Some(format!("Added {}", it.name));
-                        if let Some(f) = for_blk {
-                            self.set_asset(st, f.uid, it.id);
-                        }
-                    }
-                    Err(e) => d.note = Some(e),
+            let picked = crate::dialogs::pick_capture_files_of(title, Some((what, ext)));
+            if !picked.is_empty() {
+                let rep = captures::add_files(&picked, Some(d.kind));
+                d.note = Some(rep.words());
+                if let (Some(it), Some(f)) = (rep.added.first(), for_blk) {
+                    self.set_asset(st, f.uid, it.id);
                 }
             }
         }
@@ -635,7 +694,7 @@ impl Rack {
                 d.pick = Some(crate::downloads::start(k, d.kind, None));
                 d.note = None;
             } else {
-                d.note = Some("TONE3000 needs your key first (below).".into());
+                d.note = Some("TONE3000 needs your key first: the box below.".into());
             }
         }
         // the pick's progress (the card over the page shows it; here a line, and the block gets the capture)
@@ -643,6 +702,13 @@ impl Rack {
             match crate::downloads::view(id).map(|v| (v.short(), v.phase)) {
                 Some((_, tone3000::Phase::Done(it))) => {
                     d.note = Some(format!("Added {} from TONE3000", it.name));
+                    // (the key works: no more "check your key" hints)
+                    if let Some(k) = key.as_ref()
+                        && st.config.get("tone3000_key_ok").and_then(serde_json::Value::as_str) != Some(k)
+                    {
+                        st.config.set("tone3000_key_ok", serde_json::Value::from(k.as_str()));
+                        st.save_config();
+                    }
                     if let Some(f) = for_blk {
                         self.set_asset(st, f.uid, it.id);
                     }
@@ -653,12 +719,23 @@ impl Rack {
                     d.pick = None;
                 }
                 Some((_, tone3000::Phase::Cancelled { .. })) | None => {
-                    d.note = Some("Nothing picked.".into());
+                    // (a key that has never worked: TONE3000's page would have said if it's wrong; quickRS can't
+                    // check a key by itself, P54.13)
+                    let proven = key.as_deref().is_some_and(|k| {
+                        st.config.get("tone3000_key_ok").and_then(serde_json::Value::as_str) == Some(k)
+                    });
+                    d.note = Some(if proven {
+                        "Nothing picked.".into()
+                    } else {
+                        "Nothing picked. If TONE3000's page said the key is wrong, copy it again from \
+                         TONE3000 › Settings › API Keys."
+                            .into()
+                    });
                     d.pick = None;
                 }
                 Some((_, tone3000::Phase::InBrowser)) => {
                     d.note = Some(
-                        "Pick the tone on the TONE3000 page (sign in there the first time); quickRS downloads it here."
+                        "Pick the tone on TONE3000's page (sign in there the first time); quickRS downloads it here."
                             .into(),
                     )
                 }
@@ -667,27 +744,63 @@ impl Rack {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
         if let Some(n) = &d.note {
-            text::draw(
-                &p,
-                n,
-                pos2(t3.max.x + px(14.0), fy + px(18.0)),
-                Align2::LEFT_CENTER,
-                Style::new(12.0, 600, th.text_2),
-                Some(inner.max.x - t3.max.x - px(14.0)),
-            );
+            // (wrapped onto two lines beside the keys, not cut short with "…", P54.13)
+            let ns = Style::new(12.0, 600, th.text_2);
+            let nw = inner.max.x - t3.max.x - px(14.0);
+            let lines = text::wrap_max(&ctx, n, ns, nw, 2);
+            let lh = text::line_height(&ctx, ns);
+            let mut ly = fy + px(18.0) - lh * lines.len() as f32 / 2.0;
+            for l in &lines {
+                ly = text::draw(&p, l, pos2(t3.max.x + px(14.0), ly), Align2::LEFT_TOP, ns, None)
+                    .max
+                    .y;
+            }
         }
+        // (the downloads chip would sit over these keys: this dialog shows the pick itself)
+        crate::downloads::hide_this_frame();
         // no key yet: where to get it, and a field for it
         let ky = fy + px(52.0);
         if key.is_none() {
-            text::draw(
-                &p,
-                "Your TONE3000 key: on tone3000.com, Settings > API Keys > create one, then paste its \
-                 publishable key here.",
-                pos2(inner.min.x, ky),
-                Align2::LEFT_CENTER,
-                Style::new(11.5, 600, th.caption),
-                Some(inner.width()),
+            // (P54.16, D313: the steps, the page's button and the box, here where the pick needs it)
+            let site = Rect::from_min_size(
+                pos2(inner.max.x - px(130.0), ky - px(13.0)),
+                vec2(px(130.0), px(26.0)),
             );
+            {
+                // (two lines if it needs them, not cut short, P54.13)
+                let ks = Style::new(11.5, 600, th.caption);
+                let lines = text::wrap_max(
+                    &ctx,
+                    "First, a free key (once): TONE3000 › Settings › API Keys › Create, copy the publishable key \
+                     (t3k_pub_…) and paste it here.",
+                    ks,
+                    site.min.x - inner.min.x - px(10.0),
+                    2,
+                );
+                let lh = text::line_height(&ctx, ks);
+                let mut ly = ky - lh * lines.len() as f32 / 2.0 - px(2.0);
+                for l in &lines {
+                    ly = text::draw(&p, l, pos2(inner.min.x, ly), Align2::LEFT_TOP, ks, None)
+                        .max
+                        .y;
+                }
+            }
+            if widgets::button(
+                ui,
+                site,
+                "captures-key-site",
+                "Open TONE3000",
+                "",
+                ButtonStyle {
+                    size: 11.5,
+                    plain: true,
+                    ..Default::default()
+                },
+            )
+            .clicked()
+            {
+                crate::update::open_url(tone3000::KEYS_PAGE);
+            }
             let fr = Rect::from_min_size(
                 pos2(inner.min.x, ky + px(16.0)),
                 vec2(inner.width() - px(110.0), px(30.0)),
@@ -705,7 +818,7 @@ impl Rack {
                     );
                 });
             let sr = Rect::from_min_size(pos2(fr.max.x + px(10.0), fr.min.y), vec2(px(100.0), px(30.0)));
-            let k = d.key.trim().to_string();
+            let k = tone3000::clean_key(&d.key).unwrap_or_default();
             if widgets::button(
                 ui,
                 sr,
@@ -713,7 +826,8 @@ impl Rack {
                 "Save key",
                 "",
                 ButtonStyle {
-                    enabled: k.starts_with("t3k_pub_"),
+                    enabled: !k.is_empty(),
+                    primary: !k.is_empty(),
                     ..Default::default()
                 },
             )
@@ -721,7 +835,9 @@ impl Rack {
             {
                 st.config.set("tone3000_client_id", serde_json::Value::from(k));
                 st.save_config();
-                d.note = Some("Key saved: Pick on TONE3000 is ready.".into());
+                // (TONE3000 has no way to check a key without a sign-in: its page says if it's wrong, P54.13)
+                d.note =
+                    Some("Key saved. TONE3000 checks it when you pick: its page says if it's wrong.".into());
             }
         }
         // the free tier's credit (a click opens the site)

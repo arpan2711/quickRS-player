@@ -10,10 +10,13 @@
 use crate::crypto;
 use crate::error::{Error, Result};
 use crate::keys::Keys;
-use crate::model::{Anchor, Arrangement, Beat, Chord, HandShape, Note, Section, Techs, ToneChange};
-use crate::psarc::{Platform, inflate};
+use crate::ladder::{Ladder, LadderLevel, LadderPhrase, cap_level};
+use crate::model::{Anchor, Arrangement, Beat, Chord, Dna, HandShape, Note, Section, Techs, ToneChange};
+use crate::psarc::{Platform, inflate_limited};
 
 pub const SNG_MAGIC: u32 = 0x4A;
+/// The largest plain SNG `decrypt_sng` accepts (real charts are well under 1 MB).
+pub const MAX_SNG: usize = 64 << 20;
 
 // --- note mask bits ---------------------------------------------------------------------------------------
 pub const MASK_CHORD: u32 = 0x2;
@@ -45,6 +48,12 @@ pub const MASK_PARENT: u32 = 0x8000000;
 pub const MASK_CHORD_PANEL: u32 = 0x80000000;
 
 pub const BEAT_FIRST_OF_MEASURE: i32 = 0x1;
+/// A note's `flags` bit: RS shows its fret number (Rocksmith2014.NET `NoteFlags.Numbered`).
+pub const NOTE_FLAG_NUMBERED: u32 = 0x1;
+/// DNA ids (what the part plays from a time on): 0 none, 1 solo, 2 riff, 3 chords.
+pub const DNA_SOLO: i32 = 1;
+pub const DNA_RIFF: i32 = 2;
+pub const DNA_CHORD: i32 = 3;
 
 const NOTE_TECHNIQUE_BITS: [(u32, Techs); 18] = [
     (MASK_HAMMER_ON, Techs::HAMMER_ON),
@@ -115,6 +124,8 @@ pub struct SngBeat {
 
 #[derive(Clone, Debug)]
 pub struct SngPhrase {
+    /// RS marks the phrase a solo.
+    pub solo: bool,
     pub max_difficulty: i32,
     pub name: String,
 }
@@ -149,6 +160,15 @@ pub struct SngPhraseIteration {
     pub phrase_id: i32,
     pub start: f32,
     pub end: f32,
+    /// RS's Easy / Medium / Hard level for this iteration (its "hero levels"; all 0 when the chart doesn't say).
+    pub hero: [i32; 3],
+}
+
+/// Phrases RS levels together (the SNG's "new linked difficulty"): the same riff written as several phrases.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SngLinked {
+    pub level_break: i32,
+    pub phrases: Vec<i32>,
 }
 
 #[derive(Clone, Debug)]
@@ -162,6 +182,8 @@ pub struct SngSection {
 #[derive(Clone, Debug)]
 pub struct SngNote {
     pub mask: u32,
+    /// Bit 0 ([`NOTE_FLAG_NUMBERED`]): RS prints this note's fret number (the first note at a new hand position).
+    pub flags: u32,
     pub time: f32,
     pub string: i8,
     pub fret: i8,
@@ -239,8 +261,14 @@ pub struct Sng {
     pub chord_notes: Vec<SngChordNotes>,
     pub vocals: Vec<SngVocal>,
     pub phrase_iterations: Vec<SngPhraseIteration>,
+    /// Phrases whose levels move together.
+    pub linked: Vec<SngLinked>,
     /// (time, tone id 0..3 = Tone_A..Tone_D)
     pub tones: Vec<(f32, i32)>,
+    /// (time, DNA id: 0 none, 1 solo, 2 riff, 3 chords): what the part plays from then on.
+    pub dna: Vec<(f32, i32)>,
+    /// RS's events: (time, code), e.g. "E3", "B1", "dna_solo", "tone_a" (P54.29).
+    pub events: Vec<(f32, String)>,
     pub sections: Vec<SngSection>,
     pub levels: Vec<SngLevel>,
     pub metadata: SngMetadata,
@@ -268,8 +296,20 @@ pub fn decrypt_sng(data: &[u8], key: &[u8; 32]) -> Result<Vec<u8>> {
         return Err(Error::Sng("SNG too short".into()));
     }
     let expected = u32::from_le_bytes(plain[0..4].try_into().unwrap()) as usize;
-    let out = inflate(&plain[4..])
-        .map_err(|_| Error::Sng("SNG decompression failed (wrong SNG key, or not a PC file?)".into()))?;
+    if expected > MAX_SNG {
+        return Err(Error::Sng(format!(
+            "SNG header says {expected} bytes, more than the {} MB a chart may have (wrong SNG key?)",
+            MAX_SNG >> 20
+        )));
+    }
+    // inflate no further than the declared size (P54.1: a crafted stream can't inflate to gigabytes)
+    let out = inflate_limited(&plain[4..], expected).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::FileTooLarge {
+            Error::Sng(format!("SNG inflates past the {expected} bytes its header says"))
+        } else {
+            Error::Sng("SNG decompression failed (wrong SNG key, or not a PC file?)".into())
+        }
+    })?;
     if out.len() != expected {
         return Err(Error::Sng(format!(
             "SNG size mismatch: header says {expected} bytes, got {}",
@@ -434,11 +474,16 @@ pub fn parse_sng(data: &[u8]) -> Result<Sng> {
         });
     }
     for _ in 0..r.count(PHRASE_SIZE, "phrases")? {
-        r.skip(4)?; // solo, disparity, ignore, padding
+        let solo = r.i8()? != 0;
+        r.skip(3)?; // disparity, ignore, padding
         let max_difficulty = r.i32()?;
         let _links = r.i32()?;
         let name = r.cstr(32)?;
-        sng.phrases.push(SngPhrase { max_difficulty, name });
+        sng.phrases.push(SngPhrase {
+            solo,
+            max_difficulty,
+            name,
+        });
     }
     for _ in 0..r.count(CHORD_SIZE, "chord templates")? {
         let mask = r.u32()?;
@@ -482,26 +527,40 @@ pub fn parse_sng(data: &[u8]) -> Result<Sng> {
         let phrase_id = r.i32()?;
         let start = r.f32()?;
         let end = r.f32()?;
-        r.skip(12)?;
+        let hero = [r.i32()?, r.i32()?, r.i32()?];
         sng.phrase_iterations.push(SngPhraseIteration {
             phrase_id,
             start,
             end,
+            hero,
         });
     }
     r.skip_records(PHRASE_EXTRA_INFO_SIZE, "phrase extra info")?;
     for _ in 0..r.count(8, "linked difficulties")? {
-        r.u32()?; // level break
-        r.skip_records(4, "linked difficulty phrases")?;
+        let level_break = r.i32()?;
+        let n = r.count(4, "linked difficulty phrases")?;
+        let mut phrases = Vec::with_capacity(n);
+        for _ in 0..n {
+            phrases.push(r.i32()?);
+        }
+        sng.linked.push(SngLinked { level_break, phrases });
     }
     r.skip_records(ACTION_SIZE, "actions")?;
-    r.skip_records(EVENT_SIZE, "events")?;
+    for _ in 0..r.count(EVENT_SIZE, "events")? {
+        let t = r.f32()?;
+        let code = r.cstr(256)?;
+        sng.events.push((t, code));
+    }
     for _ in 0..r.count(TONE_SIZE, "tones")? {
         let t = r.f32()?;
         let id = r.i32()?;
         sng.tones.push((t, id));
     }
-    r.skip_records(DNA_SIZE, "DNAs")?;
+    for _ in 0..r.count(DNA_SIZE, "DNAs")? {
+        let t = r.f32()?;
+        let id = r.i32()?;
+        sng.dna.push((t, id));
+    }
     for _ in 0..r.count(SECTION_SIZE, "sections")? {
         let name = r.cstr(32)?;
         let number = r.i32()?;
@@ -631,7 +690,8 @@ fn read_level(r: &mut Reader) -> Result<SngLevel> {
     let mut notes = Vec::new();
     for _ in 0..r.count(NOTE_SIZE, "notes")? {
         let mask = r.u32()?;
-        r.skip(8)?; // flags, hash
+        let flags = r.u32()?;
+        r.skip(4)?; // hash
         let time = r.f32()?;
         let string = r.i8()?;
         let fret = r.i8()?;
@@ -655,6 +715,7 @@ fn read_level(r: &mut Reader) -> Result<SngLevel> {
         let bends = read_bends(r, n)?;
         notes.push(SngNote {
             mask,
+            flags,
             time,
             string,
             fret,
@@ -693,12 +754,15 @@ pub fn py_round(x: f64) -> i32 {
 
 impl Sng {
     fn level_for(&self, max_diff: i32) -> &SngLevel {
-        for d in (0..=max_diff).rev() {
-            if let Some(l) = self.levels.iter().find(|l| l.difficulty == d) {
-                return l;
+        // the hardest level at or under max_diff (the first of equals), else the first: one pass, so a huge
+        // max difficulty from the file costs nothing (round-3 E1; it used to count down from it)
+        let mut best: Option<&SngLevel> = None;
+        for l in &self.levels {
+            if (0..=max_diff).contains(&l.difficulty) && best.is_none_or(|b| l.difficulty > b.difficulty) {
+                best = Some(l);
             }
         }
-        &self.levels[0]
+        best.unwrap_or(&self.levels[0])
     }
 
     fn hardest(&self) -> &SngLevel {
@@ -819,6 +883,12 @@ fn note_to_model(n: &SngNote) -> Note {
         slide_unpitch_to: n.slide_unpitch_to as i32,
         bend: (n.max_bend as f64).max(0.0),
         bend_curve: bend_curve(&n.bends),
+        finger: if (0..=4).contains(&n.left_hand) {
+            n.left_hand as i32
+        } else {
+            -1
+        },
+        numbered: n.flags & NOTE_FLAG_NUMBERED != 0,
     }
 }
 
@@ -866,6 +936,8 @@ fn chord_to_model(sng: &Sng, n: &SngNote) -> Result<Chord> {
             slide_unpitch_to,
             bend,
             bend_curve: curve,
+            finger: -1,
+            numbered: false,
         });
     }
     Ok(Chord {
@@ -942,19 +1014,7 @@ pub fn sng_to_arrangement(sng: &Sng, meta: &ArrMeta, mastery: f64) -> Result<Arr
         .collect();
     crate::model::anchors_end_at_next(&mut arr.anchors);
     for h in sng.handshapes_at_mastery(mastery) {
-        if let Some(t) = usize::try_from(h.chord_id)
-            .ok()
-            .and_then(|k| sng.chord_templates.get(k))
-        {
-            arr.handshapes.push(HandShape {
-                start: h.start as f64,
-                end: h.end as f64,
-                name: t.name.clone(),
-                frets: t.frets.iter().map(|&f| f as i32).collect(),
-                fingers: t.fingers.iter().map(|&f| f as i32).collect(),
-                arpeggio: h.arpeggio,
-            });
-        }
+        arr.handshapes.extend(shape_to_model(sng, h));
     }
     for n in sng.notes_at_mastery(mastery) {
         if n.is_chord() {
@@ -973,5 +1033,102 @@ pub fn sng_to_arrangement(sng: &Sng, meta: &ArrMeta, mastery: f64) -> Result<Arr
             name: format!("Tone_{}", (b'A' + id.clamp(0, 3) as u8) as char),
         })
         .collect();
+    arr.dna = dna_spans(sng.dna.iter().map(|&(t, id)| (t as f64, Dna::from_id(id))));
+    arr.events = sng.events.iter().map(|(t, c)| (*t as f64, c.clone())).collect();
     Ok(arr)
+}
+
+fn shape_to_model(sng: &Sng, h: &SngShape) -> Option<HandShape> {
+    let t = usize::try_from(h.chord_id)
+        .ok()
+        .and_then(|k| sng.chord_templates.get(k))?;
+    Some(HandShape {
+        start: h.start as f64,
+        end: h.end as f64,
+        name: t.name.clone(),
+        frets: t.frets.iter().map(|&f| f as i32).collect(),
+        fingers: t.fingers.iter().map(|&f| f as i32).collect(),
+        arpeggio: h.arpeggio,
+    })
+}
+
+/// The chart's ladder (P54.28): every phrase iteration at each of its levels, RS's hero levels and linked phrases.
+/// None for a chart without phrase iterations or with one level.
+pub fn sng_ladder(sng: &Sng) -> Result<Option<Ladder>> {
+    if sng.phrase_iterations.is_empty() || !sng.has_levels() {
+        return Ok(None);
+    }
+    let pis = &sng.phrase_iterations;
+    let mut ladder = Ladder::default();
+    for (i, pi) in pis.iter().enumerate() {
+        let lo = if i == 0 {
+            f64::NEG_INFINITY
+        } else {
+            pi.start as f64
+        };
+        let hi = pis.get(i + 1).map(|n| n.start as f64).unwrap_or(f64::INFINITY);
+        let phrase = usize::try_from(pi.phrase_id)
+            .ok()
+            .and_then(|k| sng.phrases.get(k));
+        let top = cap_level(phrase.map_or(0, |p| p.max_difficulty) as i64);
+        let mut levels = Vec::with_capacity(top as usize + 1);
+        for d in 0..=top {
+            let level = sng.level_for(d);
+            let a = level.notes.partition_point(|n| (n.time as f64) < lo);
+            let b = level.notes.partition_point(|n| (n.time as f64) < hi);
+            let mut out = LadderLevel::default();
+            for n in &level.notes[a..b.max(a)] {
+                if n.is_chord() {
+                    out.chords.push(chord_to_model(sng, n)?);
+                } else {
+                    out.notes.push(note_to_model(n));
+                }
+            }
+            let within = |t: f32| lo <= t as f64 && (t as f64) < hi;
+            out.anchors = level
+                .anchors
+                .iter()
+                .filter(|a| within(a.start))
+                .map(|a| Anchor {
+                    start: a.start as f64,
+                    end: a.end as f64,
+                    fret: a.fret as i32,
+                    width: a.width,
+                })
+                .collect();
+            out.handshapes = level
+                .handshapes
+                .iter()
+                .filter(|h| within(h.start))
+                .filter_map(|h| shape_to_model(sng, h))
+                .collect();
+            levels.push(out);
+        }
+        ladder.phrases.push(LadderPhrase {
+            start: pi.start as f64,
+            end: pi.end as f64,
+            phrase: pi.phrase_id,
+            name: phrase.map(|p| p.name.clone()).unwrap_or_default(),
+            top,
+            hero: pi.hero,
+            group: 0,
+            link: None,
+            levels,
+        });
+    }
+    let linked: Vec<(i32, Vec<i32>)> = sng
+        .linked
+        .iter()
+        .map(|l| (l.level_break, l.phrases.clone()))
+        .collect();
+    ladder.link_with_breaks(&linked);
+    Ok(Some(ladder))
+}
+
+/// DNA marks sorted by time, a mark that repeats the one before it dropped.
+pub fn dna_spans(marks: impl IntoIterator<Item = (f64, Dna)>) -> Vec<(f64, Dna)> {
+    let mut v: Vec<(f64, Dna)> = marks.into_iter().filter(|m| m.0.is_finite()).collect();
+    v.sort_by(|a, b| a.0.total_cmp(&b.0));
+    v.dedup_by(|b, a| a.1 == b.1);
+    v
 }

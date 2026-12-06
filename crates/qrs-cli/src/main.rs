@@ -13,7 +13,9 @@
 //!   quickrs-cli transcribe recording.wav [--from s] [--to s]
 //!   quickrs-cli jam render [-o DIR] [--key A --scale natural-minor --chords "i VI III VII" --bpm N] / jam scale
 //!   quickrs-cli nam info|bench|render capture.nam [--ir cab.wav] / nam standard test.nam
-//!   quickrs-cli sums quickRS-0.2.0-windows-x64.zip [more.zip ...] [-o SHA256SUMS.txt]
+//!   quickrs-cli sums quickRS-0.2.0-windows-x64.zip [more.zip ...] [-o SHA256SUMS.txt] [--sign release-key.p8]
+//!   quickrs-cli release-key new release-key.p8   (once: the key that signs releases; prints its public half)
+//!   quickrs-cli keys [--find [FILE ...]] [--save] [--check]
 //!
 //! tab and json also accept a loose .sng or .xml arrangement file.
 
@@ -25,19 +27,24 @@ use clap::{Parser, Subcommand};
 use qrs_formats::{Keys, Package, ascii_tab, load_keys, package::Format, psarc::Psarc, sng};
 
 mod audio_cmds;
+#[cfg(feature = "dev")]
 mod board_cmd;
+#[cfg(feature = "dev")]
 mod board_rigs;
+#[cfg(feature = "dev")]
 mod chordname_cmd;
+#[cfg(feature = "dev")]
 mod chords_cmd;
+#[cfg(feature = "dev")]
 mod corpus_cmd;
+#[cfg(feature = "dev")]
 mod idle_cmd;
 mod jam_cmd;
 #[cfg(feature = "lessons")]
 mod lessons_cmd;
 mod library_cmd;
+#[cfg(feature = "dev")]
 mod listen_cmd;
-#[cfg(feature = "nux")]
-mod mg300_cmd;
 mod nam_cmd;
 mod sections_cmd;
 mod take_cmd;
@@ -50,7 +57,8 @@ mod verify;
     about = "quickRS song toolkit: RS2014 psarc and feedpak songs."
 )]
 struct Cli {
-    /// keys.json to use (default: $RSPLAY_KEYS_FILE, ./keys.json, next to the program, ~/.config/rsplay/keys.json)
+    /// keys.json to use (default: the keys quickRS found and saved in its data folder, or a keys.json in this folder
+    /// or next to the program; `quickrs-cli keys` says which is in use)
     #[arg(long, global = true, value_name = "PATH")]
     keys: Option<PathBuf>,
     #[command(subcommand)]
@@ -139,6 +147,7 @@ enum Cmd {
     Synth(audio_cmds::SynthArgs),
     /// The pedalboard: list its models, or render a listening set (riffs through every model and starting
     /// board, or a song's part through its own tones) as WAVs
+    #[cfg(feature = "dev")]
     Board(board_cmd::Args),
     /// NAM captures and IR cabs: a capture's details, its CPU cost, a riff through it
     #[command(subcommand)]
@@ -156,11 +165,14 @@ enum Cmd {
     /// Every pluck in a recording with its pitch and a string/fret (no chart)
     Transcribe(take_cmd::TranscribeArgs),
     /// The chord-scoring bench: strummed chords on the synth (sloppy, partial, distorted, wrong) scored live
+    #[cfg(feature = "dev")]
     Chords(chords_cmd::Args),
     /// Labelled recordings to measure note and chord detection: `corpus init DIR` writes the exercises and a recording script, `corpus score DIR` scores your recordings
+    #[cfg(feature = "dev")]
     #[command(subcommand)]
     Corpus(corpus_cmd::Cmd),
     /// The note widget's chord names: the synth's strums (clean, sloppy, overdriven) or a take, named live
+    #[cfg(feature = "dev")]
     Chordname(chordname_cmd::Args),
     /// Scan the library folders like the app (psarc and feedpak), group duplicates, report
     Library(library_cmd::Args),
@@ -168,10 +180,6 @@ enum Cmd {
     #[cfg(feature = "lessons")]
     #[command(subcommand)]
     Lessons(lessons_cmd::Cmd),
-    /// The NUX MG-300 MKII: status, backup, decode a backup, switch preset, restore
-    #[cfg(feature = "nux")]
-    #[command(subcommand)]
-    Mg300(mg300_cmd::Cmd),
     /// Convert one .psarc song to a feedpak (spec 1.19.0): every part with its difficulty ladder, the audio
     /// rewrapped losslessly, preview, lyrics, cover. Port of `python -m rsfeedpak convert`.
     Feedpak {
@@ -188,7 +196,8 @@ enum Cmd {
     },
     /// Convert every .psarc song under a folder (its subfolders too, every song of a multi-song pack) to
     /// feedpaks in another folder. Songs already converted there are skipped, so it can be run again after
-    /// adding songs; one that fails is reported and the rest carry on.
+    /// adding songs (a pack an older converter made is made again); one that fails is reported and the rest
+    /// carry on.
     ConvertFolder {
         /// the folder with the .psarc files (RS's dlc folder, say)
         from: PathBuf,
@@ -204,6 +213,21 @@ enum Cmd {
     /// Load every song in the library folders (psarc and feedpak), every part at several difficulties, and
     /// report problems. With --python, also compare each chart with the Python reference's output.
     VerifyLibrary(verify::Args),
+    /// Where RS's keys are read from; --find looks for them in the RS tools installed here (RSMods, the Toolkit,
+    /// CFSM, DLC Builder: D198) or in the files given, --save saves them where quickRS reads them. Keys are never
+    /// printed.
+    Keys {
+        /// look for the keys (in FILES when given, else in the usual places)
+        #[arg(long)]
+        find: bool,
+        /// save the keys found as keys.json in quickRS's data folder (as Settings > Library does)
+        #[arg(long)]
+        save: bool,
+        /// fail (exit code 1) unless psarc songs can be read: the keys in use, else those found here (saved)
+        #[arg(long)]
+        check: bool,
+        files: Vec<PathBuf>,
+    },
     /// Write SHA256SUMS.txt for release assets (the updater checks each download against it, P20.1):
     /// `<sha256 hex>  <file name>` per line, sha256sum's format
     Sums {
@@ -213,6 +237,16 @@ enum Cmd {
         /// where to write it (default: SHA256SUMS.txt next to the first file; "-" prints it)
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// also sign it with this key (`release-key new` made it): writes SHA256SUMS.txt.sig beside it, which builds
+        /// made with QUICKRS_UPDATE_PUBKEY require before they update (D411)
+        #[arg(long, value_name = "KEYFILE")]
+        sign: Option<PathBuf>,
+    },
+    /// Make the key that signs releases (once; keep the file private, never in a repo): `release-key new FILE`
+    ReleaseKey {
+        /// "new"
+        action: String,
+        file: PathBuf,
     },
 }
 
@@ -240,6 +274,105 @@ fn keys_dirs() -> Vec<PathBuf> {
 
 pub fn keys(path: Option<&Path>) -> anyhow::Result<Keys> {
     Ok(load_keys(path, &keys_dirs())?)
+}
+
+/// The folders near the RS install (the library's song folders) the key finder starts from.
+fn rs_dirs() -> Vec<PathBuf> {
+    let data = qrs_library::DataDir::locate();
+    qrs_library::Config::load(data.config()).scan_dirs()
+}
+
+fn cmd_keys(explicit: Option<&Path>, find: bool, save: bool, files: &[PathBuf]) -> anyhow::Result<()> {
+    use qrs_library::keyfind;
+    let data = qrs_library::DataDir::locate();
+    match load_keys(explicit, &keys_dirs()) {
+        Ok(k) => {
+            let n = [k.psarc, k.sng, k.sng_mac].iter().filter(|k| k.is_some()).count();
+            match &k.source {
+                Some(s) => println!("keys in use: {n} of 3, from {}", s.display()),
+                None if n > 0 => println!("keys in use: {n} of 3, from the environment"),
+                None => println!(
+                    "no keys in use (looked for keys.json in the working folder, the program's folder and {})",
+                    data.root.display()
+                ),
+            }
+        }
+        Err(e) => println!("keys in use: none ({e})"),
+    }
+    if !find {
+        return Ok(());
+    }
+    let t = std::time::Instant::now();
+    let found = if files.is_empty() {
+        // (where it looks, in order, with the time each stretch took: P54.39d)
+        let mut last: Option<(String, std::time::Instant)> = None;
+        let found = keyfind::find_with(&rs_dirs(), |name, _| {
+            if let Some((n, t0)) = last.take() {
+                println!("  looked in {n} ({:.2} s)", t0.elapsed().as_secs_f64());
+            }
+            if !name.is_empty() {
+                last = Some((name.to_string(), std::time::Instant::now()));
+            }
+        });
+        println!("{} ({:.2} s)", found.summary(), t.elapsed().as_secs_f64());
+        if found.count() == 0 {
+            println!(
+                "no RS tool files here (RocksmithToolkitLib.dll from RSMods, the Toolkit or CFSM; DLC Builder's dlls)"
+            );
+        }
+        found
+    } else {
+        let found = keyfind::scan_files(files, &keyfind::RS_KEY_HASHES);
+        println!(
+            "{} ({} file{} read, {:.2} s)",
+            found.summary(),
+            files.len(),
+            if files.len() == 1 { "" } else { "s" },
+            t.elapsed().as_secs_f64()
+        );
+        found
+    };
+    if save {
+        let path = data.keys();
+        keyfind::save(&path, &found).map_err(|e| anyhow::anyhow!("not saved: {e}"))?;
+        println!("saved as {}", path.display());
+    }
+    Ok(())
+}
+
+const NO_KEYS: &str = "RS's keys aren't set up, and no RS tool with them was found here (RSMods, the Toolkit, CFSM). In quickRS: Settings > Library > Find my keys, or paste them there; or put keys.json next to this program (see Keys in README.txt).";
+
+/// `keys --check`: Ok when psarc songs can be read (the keys in use, else those found here, saved for next time).
+fn check_keys(explicit: Option<&Path>) -> anyhow::Result<()> {
+    let k = keys(explicit).unwrap_or_default();
+    if k.can_read_psarc() {
+        match &k.source {
+            Some(s) => println!("RS's keys: from {}", s.display()),
+            None => println!("RS's keys: from the environment"),
+        }
+        return Ok(());
+    }
+    if find_keys_for_convert(k).can_read_psarc() {
+        return Ok(());
+    }
+    anyhow::bail!("{NO_KEYS}")
+}
+
+/// convert-folder without keys: RS's keys from the tools installed here, saved in quickRS's data folder.
+fn find_keys_for_convert(keys: Keys) -> Keys {
+    use qrs_library::keyfind;
+    let found = keyfind::find(&rs_dirs());
+    if !found.can_read_psarc() {
+        return keys;
+    }
+    let path = qrs_library::DataDir::locate().keys();
+    match keyfind::save(&path, &found) {
+        Ok(k) => {
+            println!("RS's keys: {}; saved as {}", found.summary(), path.display());
+            k
+        }
+        Err(_) => found.keys(),
+    }
 }
 
 fn size(n: u64) -> String {
@@ -436,10 +569,32 @@ fn load(
 }
 
 fn run(cli: Cli) -> anyhow::Result<()> {
-    if let Cmd::Sums { files, output } = &cli.command {
-        return cmd_sums(files, output.as_deref());
+    if let Cmd::Sums { files, output, sign } = &cli.command {
+        return cmd_sums(files, output.as_deref(), sign.as_deref());
     }
-    let keys = keys(cli.keys.as_deref())?;
+    if let Cmd::ReleaseKey { action, file } = &cli.command {
+        return cmd_release_key(action, file);
+    }
+    if let Cmd::Keys {
+        find,
+        save,
+        check,
+        files,
+    } = &cli.command
+    {
+        if *check {
+            return check_keys(cli.keys.as_deref());
+        }
+        return cmd_keys(cli.keys.as_deref(), *find || !files.is_empty(), *save, files);
+    }
+    let mut keys = keys(cli.keys.as_deref())?;
+    if matches!(cli.command, Cmd::ConvertFolder { .. }) && !keys.can_read_psarc() {
+        // (no keys yet: look for them in the RS tools installed here, and keep them for next time)
+        keys = find_keys_for_convert(keys);
+        if !keys.can_read_psarc() {
+            anyhow::bail!("{NO_KEYS}");
+        }
+    }
     match cli.command {
         Cmd::Info { file, files } => cmd_info(&keys, &file, files),
         Cmd::Feedpak {
@@ -548,8 +703,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Library(args) => library_cmd::run(&keys, args),
         #[cfg(feature = "lessons")]
         Cmd::Lessons(c) => lessons_cmd::run(&keys, c),
-        #[cfg(feature = "nux")]
-        Cmd::Mg300(c) => mg300_cmd::run(c),
+        #[cfg(feature = "dev")]
         Cmd::Board(args) => board_cmd::run(&keys, args),
         Cmd::Nam(args) => nam_cmd::run(args),
         Cmd::Jam(args) => jam_cmd::run(args),
@@ -570,6 +724,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             take_cmd::check(arr, args)
         }
         Cmd::Transcribe(args) => take_cmd::transcribe(args),
+        #[cfg(feature = "dev")]
         Cmd::Chords(args) => {
             let song = match &args.song {
                 Some(f) => Some(load(&keys, f, args.arr.as_deref(), 1.0)?),
@@ -577,10 +732,12 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             };
             chords_cmd::run_bench(song, &args)
         }
+        #[cfg(feature = "dev")]
         Cmd::Corpus(cmd) => corpus_cmd::run(cmd),
+        #[cfg(feature = "dev")]
         Cmd::Chordname(args) => chordname_cmd::run(&args),
         Cmd::VerifyLibrary(args) => verify::run(&keys, args),
-        Cmd::Sums { .. } => Ok(()), // (done before the keys are read: a release machine has none)
+        Cmd::Sums { .. } | Cmd::Keys { .. } | Cmd::ReleaseKey { .. } => Ok(()), // (done before the keys are read: a release machine has none)
     }
 }
 
@@ -627,15 +784,20 @@ fn cmd_convert_folder(keys: &Keys, from: &Path, to: &Path, dir: bool, force: boo
                 );
             }
             Event::Made(i, name) => println!("[{i}/{n}] {name}"),
+            Event::Updated(i, name) => println!("[{i}/{n}] {name} (updated from an older converter)"),
             Event::Skipped(..) => {}
             Event::Failed(i, name, why) => println!("[{i}/{n}] {name}: FAILED ({why})"),
         }
     };
     let s = convert_folder(keys, from, to, dir, force, &stop, &on).map_err(anyhow::Error::msg)?;
     println!(
-        "done: {} converted, {} already there, {} failed",
-        s.made, s.skipped, s.failed
+        "done: {} converted, {} updated, {} already there, {} failed",
+        s.made, s.updated, s.skipped, s.failed
     );
+    // (a script can tell: songs that failed make the exit code an error, as verify-library's problems do; P54.41)
+    if s.failed > 0 {
+        anyhow::bail!("{} song(s) couldn't be converted (listed above)", s.failed);
+    }
     Ok(())
 }
 
@@ -653,7 +815,7 @@ fn main() -> ExitCode {
 }
 
 /// SHA256SUMS.txt for a release (the format `qrs-app`'s update.rs `parse_sums` reads).
-fn cmd_sums(files: &[PathBuf], output: Option<&Path>) -> anyhow::Result<()> {
+fn cmd_sums(files: &[PathBuf], output: Option<&Path>, sign: Option<&Path>) -> anyhow::Result<()> {
     use sha2::{Digest, Sha256};
     let mut text = String::new();
     for f in files {
@@ -681,5 +843,56 @@ fn cmd_sums(files: &[PathBuf], output: Option<&Path>) -> anyhow::Result<()> {
     };
     std::fs::write(&out, &text)?;
     println!("wrote {} ({} files)", out.display(), files.len());
+    if let Some(key) = sign {
+        let pkcs8 = std::fs::read(key).map_err(|e| anyhow::anyhow!("{}: {e}", key.display()))?;
+        let pair = ring::signature::Ed25519KeyPair::from_pkcs8(&pkcs8)
+            .map_err(|_| anyhow::anyhow!("{} isn't a key `release-key new` made", key.display()))?;
+        let sig: String = pair
+            .sign(text.as_bytes())
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let mut sig_path = out.as_os_str().to_owned();
+        sig_path.push(".sig");
+        std::fs::write(
+            &sig_path,
+            format!(
+                "{sig}
+"
+            ),
+        )?;
+        println!("signed: {}", Path::new(&sig_path).display());
+    }
+    Ok(())
+}
+
+/// The release-signing key (D411): a new Ed25519 key in a PKCS#8 file, its public half printed for
+/// QUICKRS_UPDATE_PUBKEY.
+fn cmd_release_key(action: &str, file: &Path) -> anyhow::Result<()> {
+    use ring::signature::KeyPair as _;
+    anyhow::ensure!(
+        action == "new",
+        "release-key: only \"new\" (release-key new FILE)"
+    );
+    anyhow::ensure!(
+        !file.exists(),
+        "{} is there already: not overwritten",
+        file.display()
+    );
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 =
+        ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).map_err(|_| anyhow::anyhow!("no key made"))?;
+    let pair = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
+        .map_err(|_| anyhow::anyhow!("bad key"))?;
+    std::fs::write(file, pkcs8.as_ref())?;
+    let public: String = pair
+        .public_key()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    println!("wrote {} (private: keep it out of every repo)", file.display());
+    println!("QUICKRS_UPDATE_PUBKEY={public}");
     Ok(())
 }

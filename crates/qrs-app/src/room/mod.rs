@@ -11,8 +11,11 @@
 //! R (or the Record key) records what you hear to a file, R pauses, Shift R stops and saves (`crate::recording`, P23.9); leaving the
 //! room stops and saves it. The Rig tab's key is G.
 
+mod browser;
 mod catalogue;
 pub(crate) mod draw;
+mod header;
+mod inspector;
 pub mod noise;
 pub(crate) mod plain;
 pub mod rig;
@@ -23,38 +26,33 @@ mod stage;
 mod strip;
 #[cfg(test)]
 mod tests;
+pub(crate) mod tutorial;
 
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use egui::{Align2, Color32, Event, Key, Pos2, Rect, Ui, pos2, vec2};
+use egui::{Event, Key, Pos2, Rect, Ui, pos2, vec2};
 use qrs_audio::board::{self, Board, Kind};
 use qrs_audio::tone::ToneSpec;
 use qrs_library::Config;
-use qrs_ui::paint;
-use qrs_ui::text::{self, Style};
 use qrs_ui::theme::t;
 use qrs_ui::units::px;
 use qrs_ui::widgets;
 
 use crate::listen::Listen;
 use crate::pedalboard as pb;
+#[cfg(feature = "shots")]
+use crate::player::board::UnitPage;
 use crate::player::board::{Pick, Rack};
 use crate::state::AppState;
-use draw::KeyLook;
 use rigs::{Rig, RoomState, SCENES};
-
-/// The room's tabs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tab {
-    Rig,
-    Sounds,
-}
 
 /// Where typed text goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Typing {
-    Shelf,
+    /// The browser's Gear search.
+    Gear,
+    /// The browser's Sounds search.
     Sounds,
     SaveName,
     /// A scene's name (double-click on it in the strip).
@@ -95,7 +93,6 @@ pub fn rig_label(cfg: &Config) -> String {
 pub struct RoomView {
     pub rack: Rack,
     pub listen: Listen,
-    pub tab: Tab,
     pub state: RoomState,
     /// Your saved sounds (read again when the user data changes).
     saved: Vec<Rig>,
@@ -108,16 +105,17 @@ pub struct RoomView {
     toast_undo: bool,
     /// A/B: hearing the saved sound instead of the rig as it is now.
     pub ab: bool,
-    /// The shelf's family, its search, and where it adds (after the selected unit unless a + said where).
-    pub shelf_kind: Kind,
-    pub shelf_query: String,
-    shelf_at: Option<usize>,
-    /// The shelf's page (its cells don't all fit in a row: hundreds of NAM captures, P33.6).
-    pub shelf_page: usize,
+    /// The one browser (Sounds and Gear, P54.24), the knob panel, the tutorial.
+    pub browser: browser::Browser,
+    pub insp: inspector::Insp,
+    pub tutorial: tutorial::Tutorial,
+    /// Where the tutorial's targets are this frame (by id).
+    anchors: Vec<(&'static str, Rect)>,
+    /// How much the header dropped to fit this frame.
+    header_fit: header::Fit,
     typing: Option<Typing>,
     pub save: Option<save::Sheet>,
     pub sounds: sounds::Sounds,
-    dice: rigs::Dice,
     pub closed: bool,
     /// Screenshots: hold still (no engine, no clock).
     pub shot: bool,
@@ -137,13 +135,22 @@ pub struct RoomView {
     pub want_settings: Option<&'static str>,
     /// Opened from a song's Pedalboard tile: the song's tones are here (SONG TONE), and leaving goes back to it.
     pub song: bool,
-    /// The Catalogue page over the rig (P37.13, D127), and the "i" dot's info card over the room.
-    pub cat: Option<catalogue::Cat>,
+    /// The "i" dot's info card over the room.
     pub info: Option<stage::Entry>,
     /// Where the recording badge's right end goes this frame (the chain card's header), when there's a chain.
     pub badge_at: Option<Pos2>,
     /// The strip's "Learn noise" listening (P41.1).
     pub noise: noise::LearnNoise,
+    /// The room's own undo steps (`room_step`): (tag, its state before, after), newest last.
+    marks: Vec<(u64, RoomState, RoomState)>,
+    next_mark: u64,
+    /// Your sound as it was when Blank went on (the My sound chip gives it back, P53.6).
+    before_blank: Option<(Board, RoomState)>,
+    #[cfg_attr(not(feature = "shots"), allow(dead_code))]
+    /// Screenshots: the staged sound, put back before each shot (P53.6: one shot's rig leaked into the next).
+    shot_base: Option<(Board, RoomState)>,
+    /// Where the TONE3000 badge goes this frame (left centre: the Sounds drawer's header, past its tabs), when there.
+    pub t3k_at: Option<Pos2>,
 }
 
 impl RoomView {
@@ -158,7 +165,6 @@ impl RoomView {
         let mut v = RoomView {
             rack,
             listen: Listen::default(),
-            tab: Tab::Rig,
             state,
             saved: Vec::new(),
             saved_ver: u64::MAX,
@@ -166,16 +172,21 @@ impl RoomView {
             monitor_before: None,
             toast: None,
             noise: noise::LearnNoise::default(),
+            marks: Vec::new(),
+            next_mark: 0,
+            before_blank: None,
+            shot_base: None,
+            t3k_at: None,
             toast_undo: false,
             ab: false,
-            shelf_kind: Kind::Drive,
-            shelf_query: String::new(),
-            shelf_at: None,
-            shelf_page: 0,
+            browser: browser::Browser::new(st.instrument().is_bass()),
+            insp: inspector::Insp::default(),
+            tutorial: tutorial::Tutorial::default(),
+            anchors: Vec::new(),
+            header_fit: header::Fit(0),
             typing: None,
             save: None,
             sounds: sounds::Sounds::default(),
-            dice: rigs::Dice::from_clock(),
             closed: false,
             shot: false,
             area: Rect::NOTHING,
@@ -184,7 +195,6 @@ impl RoomView {
             wheel_at: None,
             rec_at: Rect::NOTHING,
             rig_ui: rig::RigUi::default(),
-            cat: None,
             info: None,
             badge_at: None,
             strip_drag: None,
@@ -200,18 +210,17 @@ impl RoomView {
             });
         }
         v.refresh_saved(st);
-        // (no sounds of your own: the drawer opens on the starters)
-        if v.saved.is_empty() {
-            v.rig_ui.seg = rig::Seg::Starters;
-        }
-        // (P37.6c: the first time, with no sounds of your own yet, the room opens on its Sounds drawer: picking a
-        // sound by ear before any knob)
+        // (no sounds of your own: the browser opens on the starters)
+        v.browser.seg = if v.saved.is_empty() {
+            sounds::Seg::Starters
+        } else {
+            sounds::Seg::Mine
+        };
+        // (P37.6c, P54.24: the first time the browser opens on Sounds › Starters with the START HERE cards on top;
+        // the room no longer jumps to another page, and the knob panel says the Tutorial is there)
         if st.config.get("room_seen").is_none() {
-            // (P41.3: and the starters first in it, as big cards over the song tones)
             v.sounds.starters_first = true;
-            if v.saved.is_empty() && st.audio_mode != crate::state::AudioMode::Shots {
-                v.go(st, Tab::Sounds);
-            }
+            v.browser.seg = sounds::Seg::Starters;
             st.config.set("room_seen", serde_json::json!(true));
             st.save_config();
         }
@@ -238,7 +247,7 @@ impl RoomView {
         let mut v = RoomView::open(st);
         v.song = true;
         v.rack.for_song(st, song, pick, song_tone);
-        v.rig_ui.seg = rig::Seg::Song;
+        v.browser.seg = sounds::Seg::Song;
         v.rack.board_send(st);
         v
     }
@@ -294,7 +303,7 @@ impl RoomView {
     fn edited(&mut self, st: &AppState) -> bool {
         let now = self.rack.board_now(st);
         match self.saved_rig() {
-            Some(r) => !rigs::same_sound(&r.board, &now),
+            Some(r) => !rigs::unedited(r, self.state.scene, &now),
             None => true,
         }
     }
@@ -319,27 +328,47 @@ impl RoomView {
         rig: Option<String>,
         based_on: String,
     ) {
+        self.load_named(st, b, scenes, Default::default(), rig, based_on);
+    }
+
+    /// `load` with the sound's scene names.
+    fn load_named(
+        &mut self,
+        st: &mut AppState,
+        b: Board,
+        scenes: [Option<Board>; SCENES],
+        names: [String; SCENES],
+        rig: Option<String>,
+        based_on: String,
+    ) {
         // (P38.2: a capture whose file is gone gives way to a model of ours, never the guitar dry)
         let mut b = b;
         let healed = crate::captures::heal(&mut b);
+        // (edits so far kept where they were made, before the source changes)
+        self.rack.board_commit(st);
         self.ab = false;
         self.rack.board.audition = None;
+        self.before_blank = None;
         // (a whole rig goes on your sound, never over a song's tone)
         self.rack.board.pick = Some(Pick::Mine);
         let name = rig.clone().unwrap_or_else(|| based_on.clone());
-        self.rack.load_board(st, &name, b);
+        // (one undo step that puts the board and the room's state back, P53.6)
+        self.room_step(st, format!("putting on {name}"), |room, st| {
+            room.rack.load_board(st, &name, b);
+            room.state.rig = rig;
+            room.state.based_on = based_on;
+            room.state.scenes = scenes;
+            room.state.names = names;
+            room.state.scene = 0;
+            // the first scene the sound has, if it has one, is what plays
+            if let Some(s) = room.state.scenes[0].clone() {
+                let cur = room.rack.board_now(st);
+                let out = rigs::scene_board(&cur, &s);
+                room.rack.board_edit(st, |x| *x = out);
+                room.rack.board_commit(st);
+            }
+        });
         self.rack.said.clear();
-        self.state.rig = rig;
-        self.state.based_on = based_on;
-        self.state.scenes = scenes;
-        self.state.scene = 0;
-        // the first scene the sound has, if it has one, is what plays
-        if let Some(s) = self.state.scenes[0].clone() {
-            let cur = self.rack.board_now(st);
-            let out = rigs::scene_board(&cur, &s);
-            self.rack.board_edit(st, |x| *x = out);
-            self.rack.board_commit(st);
-        }
         self.rack.board.sel = None;
         self.rack.title = Some(self.title());
         if healed > 0 {
@@ -351,16 +380,88 @@ impl RoomView {
         self.state.save(&mut st.config);
         st.save_config();
         self.say(format!("{name} on"), "  \u{b7}  Ctrl Z takes it back");
+        if self.state.rig.is_none() && rigs::starters().iter().any(|(n, _)| *n == self.state.based_on) {
+            self.tut_event(tutorial::Event::StarterLoaded);
+        }
     }
 
     pub fn load_saved(&mut self, st: &mut AppState, r: &Rig) {
-        self.load(
+        self.load_named(
             st,
             r.board.clone(),
             r.scenes.clone(),
+            r.names.clone(),
             Some(r.name.clone()),
             r.based_on.clone(),
         );
+    }
+
+    /// A step of the room's own (a whole rig put on, a scene switch, your sound back from Blank) as one undo step
+    /// that puts the room's state back with the board (P53.6: undo put only the board back, so after undoing a
+    /// load Ctrl S saved the old chain under the new sound's name, and an undone scene switch left the room on the
+    /// new scene, whose slot the next switch then overwrote). The source (`pick`) is set before.
+    fn room_step(&mut self, st: &mut AppState, label: String, f: impl FnOnce(&mut Self, &mut AppState)) {
+        self.rack.board_commit(st);
+        // (a sound put on over a song's tone: the step goes on your board's history, not into one cleared next frame)
+        self.rack.history_here(st);
+        let from = self.rack.hist_len();
+        let board_before = self.rack.board_now(st);
+        let before = self.state.clone();
+        f(self, st);
+        self.rack.board_commit(st);
+        let after = self.state.clone();
+        if after == before && rigs::same_sound(&board_before, &self.rack.board_now(st)) {
+            return;
+        }
+        self.next_mark += 1;
+        let tag = self.next_mark;
+        self.marks.push((tag, before, after));
+        if self.marks.len() > 100 {
+            self.marks.remove(0);
+        }
+        self.rack.step_as_one(st, from, board_before, label, tag);
+    }
+
+    /// A room step just undone or redone (by any undo: the keys, the top line, the toast, the editor's): the
+    /// room's state as it was before it, or after.
+    fn restore_step(&mut self, st: &mut AppState) {
+        let Some((tag, redo)) = self.rack.board.stepped.take() else {
+            return;
+        };
+        let Some((_, before, after)) = self.marks.iter().find(|m| m.0 == tag) else {
+            return;
+        };
+        // (a scene name the step didn't change keeps what's typed since: P53.9, undoing a scene switch wiped a
+        // rename made after it)
+        let mut next = if redo { after.clone() } else { before.clone() };
+        for (i, name) in next.names.iter_mut().enumerate() {
+            if before.names[i] == after.names[i] {
+                *name = self.state.names[i].clone();
+            }
+        }
+        self.state = next;
+        self.ab = false;
+        self.state.save(&mut st.config);
+        st.save_config();
+        self.rack.title = Some(self.title());
+    }
+
+    pub fn undo(&mut self, st: &mut AppState) {
+        if !self.rack.can_undo() {
+            return;
+        }
+        self.rack.undo_edit(st);
+        self.restore_step(st);
+        self.tut_event(tutorial::Event::Undo);
+    }
+
+    pub fn redo(&mut self, st: &mut AppState) {
+        if !self.rack.can_redo() {
+            return;
+        }
+        self.rack.redo_edit(st);
+        self.restore_step(st);
+        self.tut_event(tutorial::Event::Redo);
     }
 
     /// The playing scene's settings into it (before switching away, saving, leaving).
@@ -370,19 +471,23 @@ impl RoomView {
     }
 
     /// Scene `n` (0-3): its on/off and knobs on the rig, in place (no gap: the engine changes knobs and bypasses).
+    /// One undo step, which puts the scene back too.
     pub fn scene(&mut self, st: &mut AppState, n: usize) {
         if n >= SCENES || n == self.state.scene {
             return;
         }
         self.rack.board_commit(st);
         self.keep_scene(st);
-        if let Some(s) = self.state.scenes[n].clone() {
-            let cur = self.rack.board_now(st);
-            let out = rigs::scene_board(&cur, &s);
-            self.rack.board_edit(st, |x| *x = out);
-            self.rack.board_commit(st);
-        }
-        self.state.scene = n;
+        let label = format!("the switch to {}", rigs::scene_label(&self.state.names, n));
+        self.room_step(st, label, |room, st| {
+            if let Some(s) = room.state.scenes[n].clone() {
+                let cur = room.rack.board_now(st);
+                let out = rigs::scene_board(&cur, &s);
+                room.rack.board_edit(st, |x| *x = out);
+                room.rack.board_commit(st);
+            }
+            room.state.scene = n;
+        });
         self.state.save(&mut st.config);
         st.save_config();
         self.rack.said.clear();
@@ -398,10 +503,12 @@ impl RoomView {
         self.keep_scene(st);
         r.board = self.rack.board_now(st);
         r.scenes = self.state.scenes.clone();
+        r.names = self.state.names.clone();
         r.saved = now_secs();
         rigs::store(&mut st.userdata, &r);
         self.refresh_saved(st);
         self.say(format!("Saved \u{201c}{}\u{201d}", r.name), "");
+        self.tut_event(tutorial::Event::Saved);
     }
 
     pub fn open_save(&mut self, st: &mut AppState) {
@@ -417,12 +524,6 @@ impl RoomView {
             &now,
         ));
         self.typing = Some(Typing::SaveName);
-    }
-
-    pub(super) fn shuffle(&mut self, st: &mut AppState) {
-        let b = rigs::shuffle(&mut self.dice);
-        let name = format!("Shuffle: {}", rigs::shuffle_name(&b));
-        self.load(st, b, Default::default(), None, name);
     }
 
     /// Every rig you can step through: your sounds, then the starting rigs.
@@ -473,20 +574,20 @@ impl RoomView {
         }
     }
 
-    /// The Catalogue page on or off (the C key, the top line's key).
-    pub fn toggle_catalogue(&mut self, st: &mut AppState) {
-        if self.cat.take().is_none() {
-            self.go(st, Tab::Rig);
-            self.cat = Some(catalogue::Cat::new(st.instrument().is_bass()));
-        }
+    /// The browser's Gear tab found on a capture by its name (the downloads card's Open in the amp room, P38.3).
+    pub fn show_capture(&mut self, st: &mut AppState, name: &str) {
+        self.browser.cat = catalogue::Cat::new(st.instrument().is_bass());
+        self.browser.cat.query = name.to_string();
+        self.browser.slot = None;
+        self.open_gear();
     }
 
-    /// The Catalogue page found on a capture by its name (the downloads card's Open in the amp room, P38.3).
-    pub fn show_capture(&mut self, st: &mut AppState, name: &str) {
-        self.go(st, Tab::Rig);
-        let mut c = catalogue::Cat::new(st.instrument().is_bass());
-        c.query = name.to_string();
-        self.cat = Some(c);
+    /// The compare stopped by an edit (`board_edit` drops the audition): the room hears Now again (P53.6: it kept
+    /// showing Last saved, and the next press only flipped it back).
+    fn sync_ab(&mut self) {
+        if self.ab && self.rack.board.audition.is_none() {
+            self.ab = false;
+        }
     }
 
     fn toggle_ab(&mut self, st: &mut AppState) {
@@ -521,13 +622,10 @@ impl RoomView {
             self.say("Nothing saved to compare with", "  \u{b7}  save the rig first");
             return;
         };
+        self.sync_ab();
         self.ab = !self.ab;
         self.rack.board.audition = if self.ab {
-            let mut b = r.board.clone();
-            if let Some(s) = &r.scenes[self.state.scene] {
-                b = rigs::scene_board(&b, s);
-            }
-            Some(b.renewed())
+            Some(rigs::scene_sound(&r, self.state.scene).renewed())
         } else {
             None
         };
@@ -544,14 +642,14 @@ impl RoomView {
 
     // -- keys ---------------------------------------------------------------------------------------------------------
 
+    /// The room's keys (P54.24 moved them with the controls, D380): L the browser's Sounds, C its Gear, G back to the
+    /// rig (the add mode and the browser's focus end), E steps through the open unit's pages (it opened the editor
+    /// overlay), Esc ends the newest thing (typing, the info card, the tutorial, the add mode, a sound heard, the
+    /// open unit) before it leaves the room. PgUp / PgDn are ◀ ▶.
     pub fn handle(&mut self, st: &mut AppState, ev: &Event) {
-        // the info card, then the Catalogue, take the keys while they're open
+        // the info card takes the keys while it's open
         if self.info.is_some() {
             catalogue::info_handle(self, ev);
-            return;
-        }
-        if self.cat.is_some() && self.save.is_none() && !self.rack.board.editing && self.tab == Tab::Rig {
-            catalogue::handle(self, st, ev);
             return;
         }
         // typing first
@@ -560,7 +658,7 @@ impl RoomView {
                 Event::Text(s) => {
                     let s = s.clone();
                     match t {
-                        Typing::Shelf => push_text(&mut self.shelf_query, &s, 24),
+                        Typing::Gear => catalogue::gear_type(self, &s),
                         Typing::Sounds => {
                             push_text(&mut self.sounds.query, &s, 40);
                             self.sounds.moved();
@@ -580,8 +678,9 @@ impl RoomView {
                     ..
                 } => {
                     match t {
-                        Typing::Shelf => {
-                            self.shelf_query.pop();
+                        Typing::Gear => {
+                            self.browser.cat.query.pop();
+                            self.browser.cat.sel = 0;
                         }
                         Typing::Sounds => {
                             self.sounds.query.pop();
@@ -600,8 +699,15 @@ impl RoomView {
                 }
                 // (letters and digits typed are the text's, not keys)
                 Event::Key { key, modifiers, .. }
-                    if !matches!(key, Key::Escape | Key::Enter | Key::ArrowUp | Key::ArrowDown)
-                        && !modifiers.command =>
+                    if !matches!(
+                        key,
+                        Key::Escape
+                            | Key::Enter
+                            | Key::ArrowUp
+                            | Key::ArrowDown
+                            | Key::ArrowLeft
+                            | Key::ArrowRight
+                    ) && !modifiers.command =>
                 {
                     return;
                 }
@@ -617,14 +723,18 @@ impl RoomView {
         {
             let notches = crate::library::wheel_notches(*unit, delta.y);
             let pos = st.ctx.input(|i| i.pointer.hover_pos()).unwrap_or_default();
-            if self.tab == Tab::Rig && self.rack.board_wheel(st, pos, notches, modifiers.shift) {
+            if self.rack.board_wheel(st, pos, notches, modifiers.shift) {
                 return;
             }
             if self.wheel(st, pos, notches, modifiers.shift) {
                 return;
             }
-            if self.tab == Tab::Sounds {
-                self.sounds.wheel(pos, notches);
+            if !self.browser.folded {
+                if self.browser.tab == browser::Tab::Gear {
+                    catalogue::gear_wheel(self, pos, notches);
+                } else {
+                    self.sounds.wheel(pos, notches);
+                }
             }
             return;
         }
@@ -650,17 +760,6 @@ impl RoomView {
             }
             return;
         }
-        if self.rack.board.editing {
-            if *key == Key::Escape {
-                self.rack.board_commit(st);
-                self.rack.board.editing = false;
-            } else if ctrl && *key == Key::Z {
-                self.rack.undo_edit(st);
-            } else if ctrl && *key == Key::Y {
-                self.rack.redo_edit(st);
-            }
-            return;
-        }
         if let Some(Typing::Scene(_)) = self.typing
             && matches!(key, Key::Enter | Key::Escape)
         {
@@ -669,30 +768,34 @@ impl RoomView {
             st.save_config();
             return;
         }
-        match key {
-            Key::Escape => {
-                if self.typing.is_some() {
-                    self.typing = None;
-                    if self.tab == Tab::Sounds && !self.sounds.query.is_empty() {
-                        self.sounds.query.clear();
-                        self.sounds.moved();
+        // the browser's own keys while it has the focus: arrows move, Enter loads or adds
+        let browsing = !self.browser.folded
+            && (self.browser.focus || self.browser.slot.is_some() || self.typing.is_some())
+            && matches!(
+                key,
+                Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight | Key::Enter | Key::I
+            );
+        if browsing {
+            match self.browser.tab {
+                browser::Tab::Gear => {
+                    if catalogue::gear_key(self, st, *key, *modifiers) {
+                        return;
                     }
-                } else if self.tab == Tab::Sounds && self.sounds.previewing() {
-                    self.sounds.stop(&mut self.rack, st);
-                    self.say("Back to your rig", "");
-                } else if self.tab != Tab::Rig {
-                    self.go(st, Tab::Rig);
-                } else if self.shelf_at.is_some() {
-                    self.shelf_at = None;
-                } else {
-                    self.closed = true;
                 }
+                browser::Tab::Sounds if !matches!(key, Key::I | Key::ArrowLeft | Key::ArrowRight) => {
+                    sounds::key(self, st, *key, *modifiers);
+                    return;
+                }
+                _ => {}
             }
+        }
+        match key {
+            Key::Escape => self.escape(st),
             Key::S if ctrl && modifiers.shift => self.open_save(st),
             Key::S if ctrl => self.save_now(st),
-            Key::Z if ctrl => self.rack.undo_edit(st),
-            Key::Y if ctrl => self.rack.redo_edit(st),
-            // R records what you hear, pauses, resumes; Shift R stops and saves (P23.9); the Rig tab is G
+            Key::Z if ctrl => self.undo(st),
+            Key::Y if ctrl => self.redo(st),
+            // R records what you hear, pauses, resumes; Shift R stops and saves (P23.9)
             Key::R if !ctrl => {
                 let said = if modifiers.shift {
                     crate::recording::finish(st)
@@ -703,11 +806,21 @@ impl RoomView {
                     self.say(a, b);
                 }
             }
-            Key::G if !ctrl => self.go(st, Tab::Rig),
-            Key::L if !ctrl => self.go(st, Tab::Sounds),
+            // (G was the Rig tab: the rig is always there now, so G hands the keys back to it)
+            Key::G if !ctrl => {
+                self.browser.slot = None;
+                self.browser.focus = false;
+                self.typing = None;
+            }
+            Key::L if !ctrl => self.open_sounds(st),
+            Key::C if !ctrl => self.open_gear(),
             Key::F if ctrl => {
-                self.go(st, Tab::Sounds);
-                self.typing = Some(Typing::Sounds);
+                if self.browser.tab == browser::Tab::Gear && !self.browser.folded {
+                    self.typing = Some(Typing::Gear);
+                } else {
+                    self.open_sounds(st);
+                    self.typing = Some(Typing::Sounds);
+                }
             }
             Key::Num1 | Key::Num2 | Key::Num3 | Key::Num4 => {
                 let n = match key {
@@ -716,20 +829,21 @@ impl RoomView {
                     Key::Num3 => 2,
                     _ => 3,
                 };
-                if self.tab == Tab::Sounds && self.sounds.previewing() && modifiers.shift {
+                if self.sounds.previewing() && modifiers.shift {
                     sounds::load_into_scene(self, st, n);
                 } else {
                     self.scene(st, n);
                 }
             }
             Key::Backtick => self.toggle_ab(st),
-            Key::C if !ctrl => self.toggle_catalogue(st),
-            Key::E if self.tab == Tab::Rig && !ctrl => {
-                if self.rack.board.sel.is_some() {
-                    self.rack.board.editing = true;
+            Key::E if !ctrl => {
+                let b = self.rack.board_now(st);
+                if let Some(i) = self.rack.board.sel.and_then(|u| b.index_of(u)) {
+                    self.insp.whole = false;
+                    self.insp.page = inspector::next_page(&b.blocks[i], self.insp.page);
                 }
             }
-            Key::Tab if self.tab == Tab::Rig => {
+            Key::Tab => {
                 let b = self.rack.board_now(st);
                 if !b.blocks.is_empty() {
                     let i = self.rack.board.sel.and_then(|u| b.index_of(u)).unwrap_or(0);
@@ -740,30 +854,52 @@ impl RoomView {
                         (i + 1) % n
                     };
                     self.rack.board.sel = Some(b.blocks[j].uid);
+                    self.browser.focus = false;
                 }
             }
-            Key::Space if self.tab == Tab::Rig => {
+            Key::Space => {
                 if let Some(u) = self.rack.board.sel {
                     self.rack.toggle_block(st, u);
                 }
             }
-            // (Page Up / Down step the rigs; the arrows used to, and threw unsaved edits away: B13)
-            Key::PageUp if self.tab == Tab::Rig => self.step_rig(st, -1),
-            Key::PageDown if self.tab == Tab::Rig => self.step_rig(st, 1),
-            _ if self.tab == Tab::Sounds => sounds::key(self, st, *key, *modifiers),
+            // (Page Up / Down are ◀ ▶: the previous or next sound; the arrows used to, and threw edits away: B13)
+            Key::PageUp => self.step_sound(st, -1),
+            Key::PageDown => self.step_sound(st, 1),
             _ => {}
         }
         self.rack.said.clear();
     }
 
-    pub fn go(&mut self, st: &mut AppState, tab: Tab) {
-        if self.tab == Tab::Sounds && tab != Tab::Sounds && self.sounds.previewing() {
+    /// Esc: the newest thing ends; with nothing left, the room closes.
+    fn escape(&mut self, st: &mut AppState) {
+        if self.typing.is_some() {
+            self.typing = None;
+            if !self.sounds.query.is_empty() {
+                self.sounds.query.clear();
+                self.sounds.moved();
+            }
+        } else if self.tutorial.menu {
+            self.tutorial.menu = false;
+        } else if self.tutorial.running() {
+            // (Esc is Skip: it asks nothing, the tutorial can be played again)
+            self.tutorial.stop(&mut st.config);
+            st.save_config();
+        } else if self.rig_ui.explain.is_some() {
+            self.rig_ui.explain = None;
+        } else if self.browser.slot.is_some() {
+            self.browser.slot = None;
+        } else if self.sounds.previewing() {
             self.sounds.stop(&mut self.rack, st);
-        }
-        self.tab = tab;
-        self.typing = None;
-        if tab == Tab::Sounds {
-            self.sounds.moved();
+            self.say("Back to your rig", "");
+        } else if self.rack.board.audition.is_some() && !self.ab {
+            // (a song tone heard from its row)
+            self.rack.board.audition = None;
+            self.rack.board_send(st);
+        } else if self.rack.board.sel.is_some() {
+            self.rack.board.sel = None;
+            self.browser.focus = false;
+        } else {
+            self.closed = true;
         }
     }
 
@@ -790,6 +926,7 @@ impl RoomView {
             based_on: sh.based_on.clone(),
             board: self.rack.board_now(st),
             scenes: self.state.scenes.clone(),
+            names: self.state.names.clone(),
             saved: now_secs(),
         };
         rigs::store(&mut st.userdata, &r);
@@ -803,13 +940,12 @@ impl RoomView {
             format!("Saved \u{201c}{}\u{201d}", r.name),
             "  \u{b7}  in your sounds",
         );
+        self.tut_event(tutorial::Event::Saved);
     }
 
     /// The wheel over the room's own controls (the selected unit's knobs, the gate, the trim, the master).
     fn wheel(&mut self, st: &mut AppState, pos: Pos2, notches: f32, shift: bool) -> bool {
-        if self.tab == Tab::Rig
-            && (stage::wheel(self, st, pos, notches, shift) || rig::wheel(self, st, pos, notches, shift))
-        {
+        if stage::wheel(self, st, pos, notches, shift) || rig::wheel(self, st, pos, notches, shift) {
             return true;
         }
         strip::wheel(self, st, pos, notches, shift)
@@ -828,9 +964,13 @@ impl RoomView {
         self.rack.title = Some(self.title());
         self.rack.begin_frame(ui.ctx());
         self.rack.board_update(st);
+        // (an undo from the rack's own keys, the editor's, last frame: the room's state with it)
+        self.restore_step(st);
+        self.sync_ab();
+        self.t3k_at = None;
         self.listen.set_instrument(st.instrument());
         let live = self.listen.update(self.rack.engine.as_deref());
-        if live || self.rack.board.editing {
+        if live || self.tutorial.running() {
             ui.ctx().request_repaint_after(Duration::from_millis(33));
         } else {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
@@ -844,35 +984,17 @@ impl RoomView {
             self.wheel_at = None;
             self.rack.board_commit(st);
         }
+        self.anchors.clear();
         let (top, body, strip_r) = room_rects(area);
-        self.top_bar(ui, st, top);
-        // (the editor over the stage: the stage is drawn only, B1/B4)
-        self.rack.board.inert = self.rack.board.editing && self.tab == Tab::Rig;
-        match self.tab {
-            Tab::Rig if self.cat.is_some() => catalogue::page(self, ui, st, body),
-            Tab::Rig => rig::page(self, ui, st, body),
-            Tab::Sounds => sounds::page(self, ui, st, body),
-        }
+        self.header(ui, st, top);
+        rig::page(self, ui, st, body);
         noise::update(self, st);
         strip::strip(self, ui, st, strip_r);
-        // the detailed editor, over the stage and cards
-        self.rack.board.inert = false;
-        if self.rack.board.editing && self.tab == Tab::Rig {
-            paint::dim(&p, area, Some(150));
-            let panel = body;
-            p.rect_filled(panel, 24.0, th.base);
-            paint::floating(&p, panel, Some(24.0));
-            self.rack.editor_view(ui, st, panel.shrink(px(20.0)), 0.0);
-            if !self.rack.board.open {
-                // (its close key: back to the room)
-                self.rack.board.open = true;
-                self.rack.board.editing = false;
-            }
-        }
         // the captures dialog (NAM captures and IR cabs, P31), over the room
         self.rack.captures_ui(ui, st, area);
         catalogue::info_card(self, ui, area);
         if let Some(sh) = &mut self.save {
+            self.anchors.push(("room-save-sheet", save::panel_rect(area)));
             let act = sh.ui(ui, st, area);
             match act {
                 save::Act::None => {}
@@ -917,17 +1039,14 @@ impl RoomView {
         if let Some((msg, tail, until)) = self.toast.clone() {
             if Instant::now() < until {
                 let at = pos2(body.center().x, body.max.y - px(40.0));
-                widgets::toast(&p, &msg, at, &tail);
+                let tr = widgets::toast(&p, &msg, at, &tail);
                 if self.toast_undo {
-                    let ts = Style::new(16.0, 700, th.text);
-                    let w = text::width(ui.ctx(), &msg, ts) + text::width(ui.ctx(), &tail, ts) + px(44.0);
-                    let tr = Rect::from_center_size(at, vec2(w, px(46.0)));
                     let resp = widgets::interact(ui, tr, "room-toast-undo", egui::Sense::click());
                     if resp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
                     if resp.clicked() {
-                        self.rack.undo_edit(st);
+                        self.undo(st);
                         self.toast = None;
                         self.toast_undo = false;
                     }
@@ -938,6 +1057,8 @@ impl RoomView {
                 self.toast_undo = false;
             }
         }
+        // the tutorial over everything (its card and light), then the tooltip
+        self.tutorial_ui(ui, st, area);
         if let Some((text_, key, pos, anchor)) = self.rack.tip.take() {
             crate::player::draw_tip(&p, &text_, &key, pos, anchor, area);
         }
@@ -955,340 +1076,9 @@ impl RoomView {
         }
     }
 
-    /// The top line says what you hear and where it came from (P37.1, D102): the song's tone (which, of how many),
-    /// your sound or a blank rig; edited; A/B against the original; Save as; Save (the room's one bright key).
-    fn top_bar(&mut self, ui: &Ui, st: &mut AppState, r: Rect) {
-        let p = ui.painter().clone();
-        let th = t();
-        let ctx = ui.ctx().clone();
-        let h = r.height();
-        let home = Rect::from_min_size(r.min, vec2(px(44.0), h));
-        if draw::key(
-            ui,
-            home,
-            "room-home",
-            KeyLook::Dark,
-            "",
-            "",
-            Some(&|p: &egui::Painter, c: Pos2, s: f32, col: Color32| draw::icon_chev(p, c, s, col, -1.0)),
-        )
-        .clicked()
-        {
-            self.closed = true;
-        }
-        // the right group: undo, redo, Record, A/B, Save as, Save
-        let mut x = r.max.x;
-        let place = |x: &mut f32, w: f32| {
-            let rr = Rect::from_min_size(pos2(*x - w, r.min.y), vec2(w, h));
-            *x = rr.min.x - px(8.0);
-            rr
-        };
-        let save_r = place(&mut x, draw::key_w(&ctx, "Save", "Ctrl S", true));
-        let saveas_r = place(&mut x, draw::key_w(&ctx, "Save as\u{2026}", "", false));
-        let src = self.source_now(st);
-        // (A/B: A is the sound as you're changing it, B the saved sound or the song's original)
-        let b_word = if src == Source::Song {
-            "Original"
-        } else {
-            "Last saved"
-        };
-        let ab_r = place(&mut x, draw::ab_w(&ctx, b_word));
-        x -= px(6.0);
-        let recording = st.rec.status();
-        let rec_r = place(&mut x, h);
-        self.rec_at = rec_r;
-        let redo_r = place(&mut x, h);
-        let undo_r = place(&mut x, h);
-        x -= px(6.0);
-        // the catalogue's key says how much is in it, so it's noticed (P41.5, owner request)
-        let cat_label = format!("Catalogue · {} units", catalogue::unit_count());
-        let cat_r = place(&mut x, draw::key_w(&ctx, &cat_label, "C", true));
-        let cat_on = self.cat.is_some();
-        let grid = |p: &egui::Painter, c: Pos2, s: f32, col: Color32| draw::icon_grid(p, c, s, col);
-        let cat = draw::key(
-            ui,
-            cat_r,
-            "room-catalogue",
-            if cat_on { KeyLook::Lit } else { KeyLook::Dark },
-            &cat_label,
-            "C",
-            Some(&grid),
-        );
-        if cat.hovered() {
-            self.rack.tip = Some((
-                "Every amp, cab, pedal and capture you have, to find and add".into(),
-                "C".into(),
-                pos2(cat_r.center().x, cat_r.max.y + px(4.0)),
-                Align2::CENTER_TOP,
-            ));
-        }
-        if cat.clicked() {
-            self.toggle_catalogue(st);
-        }
-        if draw::key(
-            ui,
-            save_r,
-            "room-save",
-            KeyLook::Amber,
-            "Save",
-            "Ctrl S",
-            Some(&draw::icon_save),
-        )
-        .clicked()
-        {
-            self.save_now(st);
-        }
-        if draw::key(
-            ui,
-            saveas_r,
-            "room-saveas",
-            KeyLook::Dark,
-            "Save as\u{2026}",
-            "",
-            None,
-        )
-        .clicked()
-        {
-            self.open_save(st);
-        }
-        let ab_on = self.ab || (src == Source::Song && self.rack.board.audition.is_some());
-        let ab = draw::ab_switch(ui, ab_r, "room-ab", b_word, ab_on);
-        if ab.hovered() {
-            self.rack.tip = Some((
-                if src == Source::Song {
-                    "Compare: now (this tone as you've changed it) \u{b7} original (the song's own tone)"
-                        .into()
-                } else {
-                    "Compare: now (your rig as it is) \u{b7} last saved (the sound as you saved it)".into()
-                },
-                format!("{AB_KEY} flips between them"),
-                pos2(ab_r.center().x, ab_r.max.y + px(4.0)),
-                Align2::CENTER_TOP,
-            ));
-        }
-        if ab.clicked() {
-            self.toggle_ab(st);
-        }
-        let dot =
-            |p: &egui::Painter, c: Pos2, s: f32, _: Color32| crate::recording::icon_dot(p, c, s, t().miss);
-        let rec = draw::key(
-            ui,
-            rec_r,
-            "room-rec",
-            if recording.is_some() {
-                KeyLook::Rec
-            } else {
-                KeyLook::Dark
-            },
-            "",
-            "",
-            Some(&dot),
-        );
-        if rec.hovered() {
-            self.rack.tip = Some((
-                if recording.is_some() {
-                    "Stop recording".into()
-                } else {
-                    "Record what you hear".into()
-                },
-                "R".into(),
-                pos2(rec_r.center().x, rec_r.max.y + px(4.0)),
-                Align2::CENTER_TOP,
-            ));
-        }
-        if rec.clicked()
-            && let Some((a, b)) = crate::recording::toggle(st, crate::recording::Page::Room, &self.title())
-        {
-            self.say(a, b);
-        }
-        let (can_undo, can_redo) = (self.rack.can_undo(), self.rack.can_redo());
-        let redo = draw::key(
-            ui,
-            redo_r,
-            "room-redo",
-            KeyLook::Dark,
-            "",
-            "",
-            Some(&draw::icon_redo),
-        );
-        if redo.clicked() && can_redo {
-            self.rack.redo_edit(st);
-        }
-        let undo = draw::key(
-            ui,
-            undo_r,
-            "room-undo",
-            KeyLook::Dark,
-            "",
-            "",
-            Some(&draw::icon_undo),
-        );
-        if undo.clicked() && can_undo {
-            self.rack.undo_edit(st);
-        }
-        for (resp, rr, what, key, can) in [
-            (&undo, undo_r, "Undo", "Ctrl Z", can_undo),
-            (&redo, redo_r, "Redo", "Ctrl Y", can_redo),
-        ] {
-            if resp.hovered() {
-                self.rack.tip = Some((
-                    if can {
-                        format!("{what} the last change")
-                    } else {
-                        format!("Nothing to {}", what.to_lowercase())
-                    },
-                    key.into(),
-                    pos2(rr.center().x, rr.max.y + px(4.0)),
-                    Align2::CENTER_TOP,
-                ));
-            }
-        }
-        if !can_undo {
-            paint::wash(&p, undo_r, th.base, 0.45);
-        }
-        if !can_redo {
-            paint::wash(&p, redo_r, th.base, 0.45);
-        }
-        // the sources: SONG TONE (in a song) | MY SOUND | BLANK, and "edited"
-        let mut chips: Vec<(Source, &str)> = Vec::new();
-        if self.rack.board.rig.is_some() {
-            chips.push((Source::Song, "Song tone"));
-        }
-        chips.push((Source::Mine, "My sound"));
-        chips.push((Source::Blank, "Blank"));
-        let cw: f32 = chips
-            .iter()
-            .map(|c| draw::chip_w(&ctx, c.1, true, 11.5) + px(6.0))
-            .sum();
-        // ("edited" goes on the small caps line over the title: beside the chips it ran into Catalogue, issue #6)
-        let edited = self.tab == Tab::Rig && self.edited(st) && self.rack.can_undo();
-        let cx0 = (cat_r.min.x - px(24.0) - cw).max(r.min.x + px(420.0));
-        let mut cx = cx0;
-        if self.tab == Tab::Sounds {
-            if link_key(
-                ui,
-                pos2(cx, r.center().y),
-                "room-back-rig",
-                "\u{2039} The rig (G)",
-            )
-            .clicked()
-            {
-                self.go(st, Tab::Rig);
-            }
-        } else {
-            for (s, l) in &chips {
-                let w = draw::chip_w(&ctx, l, true, 11.5);
-                let cr = Rect::from_min_size(pos2(cx, r.center().y - px(14.0)), vec2(w, px(28.0)));
-                cx = cr.max.x + px(6.0);
-                if draw::chip(ui, cr, ("room-src", *l), l, None, src == *s, 11.5).clicked() && src != *s {
-                    self.set_source(st, *s);
-                }
-            }
-        }
-        // the title: what you hear, and where it came from
-        let tx0 = home.max.x + px(16.0);
-        let room_w = cx0 - tx0 - px(16.0);
-        let (sub, title) = self.what_you_hear(st, src);
-        let sub_r = text::caps(
-            &p,
-            &sub,
-            pos2(tx0, r.min.y + px(6.0)),
-            10.5,
-            th.caption,
-            Align2::LEFT_CENTER,
-            Some(room_w),
-        );
-        if edited {
-            // after the line, in the accent, as much as there's room for
-            let left = tx0 + room_w - sub_r.max.x;
-            let long = "  \u{b7}  EDITED  \u{b7}  CTRL Z UNDOES";
-            let fits = |s: &str| text::width(&ctx, s, Style::caps(10.5, th.accent_ink)) <= left;
-            let note = if fits(long) { long } else { "  \u{b7}  EDITED" };
-            if fits(note) {
-                text::caps(
-                    &p,
-                    note,
-                    pos2(sub_r.max.x, r.min.y + px(6.0)),
-                    10.5,
-                    th.accent_ink,
-                    Align2::LEFT_CENTER,
-                    None,
-                );
-            }
-        }
-        text::draw(
-            &p,
-            &title,
-            pos2(tx0, r.min.y + px(29.0)),
-            Align2::LEFT_CENTER,
-            Style::new(20.0, 800, th.text),
-            Some(room_w.max(px(60.0))),
-        );
-    }
-
-    /// The top line's words: (the small caps over it, the line).
-    fn what_you_hear(&mut self, st: &AppState, src: Source) -> (String, String) {
-        if self.tab == Tab::Sounds && self.sounds.previewing() {
-            return (
-                "AMP ROOM  \u{b7}  SOUNDS  \u{b7}  PREVIEWING".into(),
-                self.sounds.preview_name(),
-            );
-        }
-        match src {
-            Source::Song => {
-                let rig = self.rack.board.rig.as_ref();
-                let n = rig.map(|r| r.tones.len()).unwrap_or(0);
-                let i = match self.rack.board.pick {
-                    Some(Pick::Tone(i)) => i,
-                    _ => self.rack.board.song_tone,
-                }
-                .min(n.saturating_sub(1));
-                let (label, yours) = rig
-                    .and_then(|r| r.tones.get(i))
-                    .map(|t| (t.label.to_uppercase(), t.edited))
-                    .unwrap_or_default();
-                let how = if self.rack.board.pick.is_none() && crate::pedalboard::follow(&st.config) {
-                    "FOLLOWING THE SONG"
-                } else {
-                    "HELD"
-                };
-                (
-                    format!("AMP ROOM  \u{b7}  SONG TONE  \u{b7}  {how}"),
-                    format!(
-                        "{} \u{b7} {} \u{b7} song tone {} of {n} ({label}){}",
-                        self.rack.song.display_title,
-                        self.rack.song.part_name,
-                        i + 1,
-                        if yours { " \u{b7} yours" } else { "" }
-                    ),
-                )
-            }
-            Source::Mine => {
-                let sub = match (&self.state.rig, self.state.based_on.is_empty()) {
-                    (Some(_), true) => "AMP ROOM  \u{b7}  MY SOUND".into(),
-                    (Some(_), false) => format!(
-                        "AMP ROOM  \u{b7}  MY SOUND  \u{b7}  BASED ON {}",
-                        self.state.based_on.to_uppercase()
-                    ),
-                    (None, false) => format!(
-                        "AMP ROOM  \u{b7}  NOT SAVED  \u{b7}  BASED ON {}",
-                        self.state.based_on.to_uppercase()
-                    ),
-                    (None, true) => "AMP ROOM  \u{b7}  NOT SAVED".into(),
-                };
-                let scene = rigs::scene_label(&self.state.names, self.state.scene);
-                (sub, format!("{} \u{b7} {scene}", self.title()))
-            }
-            // (P38.1: what to do with it, in the small caps over its name)
-            Source::Blank => (
-                "AMP ROOM  \u{b7}  BLANK  \u{b7}  + IN THE CHAIN ADDS A UNIT".into(),
-                "A blank rig".into(),
-            ),
-        }
-    }
-
     /// Change where the sound comes from (the top line's chips).
     fn set_source(&mut self, st: &mut AppState, s: Source) {
+        let from = self.source_now(st);
         self.rack.board_commit(st);
         self.rack.board.audition = None;
         self.ab = false;
@@ -1300,10 +1090,33 @@ impl RoomView {
             Source::Mine => {
                 self.rack.board.pick = Some(Pick::Mine);
                 self.rack.board.sel = None;
+                // (from Blank: the sound you had before it, P53.6; the chip did nothing there)
+                if from == Source::Blank {
+                    match self.before_blank.take() {
+                        Some((b, state)) => {
+                            self.room_step(st, "your sound back".into(), |room, st| {
+                                room.rack.board_edit(st, |x| *x = b);
+                                room.rack.board_commit(st);
+                                room.state = state;
+                            });
+                            self.state.save(&mut st.config);
+                            st.save_config();
+                            self.rack.title = Some(self.title());
+                            self.say("Your sound is back", "  \u{b7}  Ctrl Z takes it back");
+                        }
+                        None => self.say(
+                            "Your sound is this blank rig",
+                            "  \u{b7}  load a sound, or + adds a unit",
+                        ),
+                    }
+                }
             }
             Source::Blank => {
                 self.rack.board.pick = Some(Pick::Mine);
+                let mine = self.rack.board_now(st);
+                let kept = (!mine.blocks.is_empty()).then(|| (mine, self.state.clone()));
                 self.load(st, Board::default(), Default::default(), None, "Blank".into());
+                self.before_blank = kept;
             }
         }
     }
@@ -1335,20 +1148,7 @@ enum Source {
     Blank,
 }
 
-/// A quiet text key in the top line.
-fn link_key(ui: &Ui, pos: Pos2, id: &str, s: &str) -> egui::Response {
-    let th = t();
-    let st = Style::new(13.0, 800, th.accent_ink);
-    let w = text::width(ui.ctx(), s, st);
-    let r = Rect::from_min_size(pos2(pos.x, pos.y - px(12.0)), vec2(w, px(24.0)));
-    let resp = widgets::interact(ui, r, id, egui::Sense::click());
-    text::draw(ui.painter(), s, r.left_center(), Align2::LEFT_CENTER, st, None);
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp
-}
-
+#[cfg(feature = "shots")]
 /// Screenshot mode: four saved sounds (in the favourite slots) and the room on one of them with an edit, as the
 /// mockups; songs' tones from the library's first songs when none have been read.
 pub fn stage_data(st: &mut AppState) {
@@ -1383,6 +1183,7 @@ pub fn stage_data(st: &mut AppState) {
             based_on: based.into(),
             board,
             scenes: Default::default(),
+            names: Default::default(),
             saved: now_secs() - 86_400.0 * slot as f64,
         };
         let mut scenes: [Option<Board>; SCENES] = Default::default();
@@ -1473,24 +1274,43 @@ pub fn stage_data(st: &mut AppState) {
 }
 
 impl RoomView {
+    #[cfg(feature = "shots")]
     /// Screenshot mode: the room in a state ("rig", "sounds", "save", "editor"), the guitar heard at a good
     /// level playing A2.
     pub fn stage_shot(&mut self, st: &mut AppState, what: &str) {
         self.shot = true;
-        self.tab = Tab::Rig;
+        // (each shot starts with the browser on your sounds, the knob panel on the whole sound, no tutorial)
+        self.browser = browser::Browser::new(false);
+        self.insp = inspector::Insp::default();
+        self.tutorial = tutorial::Tutorial {
+            shot: true,
+            ..Default::default()
+        };
+        self.sounds.starters_first = false;
         self.listen.stage(-16.0, 45.04, false);
         self.save = None;
         self.typing = None;
-        self.rack.board.editing = false;
         // (each shot starts on the guitar's room, the drawer on your sounds)
         self.rig_ui = rig::RigUi::default();
         // (no shot's A/B or scenes leak into the next)
         self.ab = false;
         self.rack.board.audition = None;
+        // (each shot starts on the staged sound: an earlier shot's rig, a blank one or a bass chain, never leaks
+        // into the next, P53.6)
+        match self.shot_base.clone() {
+            None => self.shot_base = Some((self.rack.board_now(st), self.state.clone())),
+            Some((b, s)) => {
+                self.rack.board.pick = Some(Pick::Mine);
+                self.rack.board_edit(st, |x| *x = b);
+                self.rack.board_commit(st);
+                self.state = s;
+                self.rack.said.clear();
+                self.toast = None;
+            }
+        }
         self.state.names = Default::default();
         self.state.scenes = Default::default();
         self.state.scene = 0;
-        self.cat = None;
         self.info = None;
         if let Some((id, _)) = crate::calibrate::current_input(st) {
             let mut cal = crate::calibrate::load(&st.config, &id);
@@ -1511,21 +1331,20 @@ impl RoomView {
             .map(|x| x.uid);
         match what {
             "sounds" => {
-                self.go(st, Tab::Sounds);
+                self.open_sounds(st);
+                self.browser.seg = sounds::Seg::Mine;
+                self.sounds.moved();
                 let saved = self.saved.clone();
+                self.sounds.filter = sounds::Seg::Mine.filter();
                 self.sounds.build(&saved, st);
                 sounds::select(self, st, 0);
             }
-            "save" => {
-                self.go(st, Tab::Rig);
-                self.open_save(st);
-            }
-            "editor" => {
-                self.go(st, Tab::Rig);
-                self.rack.board.editing = true;
-            }
+            "save" => self.open_save(st),
+            // (the editor overlay is the knob panel's pages now: the amp's back panel)
+            "editor" => self
+                .insp
+                .show(self.rack.board.sel, inspector::Page::Unit(UnitPage::Back)),
             "silver" | "silver_empty" => {
-                self.go(st, Tab::Rig);
                 let newest = |k| {
                     crate::captures::with(|l| {
                         if l.items.is_empty() {
@@ -1556,9 +1375,10 @@ impl RoomView {
                 self.rack.board_edit(st, |x| *x = rig);
                 self.rack.board_commit(st);
                 self.rack.board.sel = Some(uid);
+                self.state.rig = None;
+                self.state.based_on = String::new();
             }
             "gear" | "bass" => {
-                self.go(st, Tab::Rig);
                 if what == "bass"
                     && let Some((_, b)) = board::presets()
                         .into_iter()
@@ -1569,13 +1389,14 @@ impl RoomView {
                     self.rack.board_edit(st, |x| *x = b);
                     self.rack.board_commit(st);
                     self.rack.board.sel = sel;
+                    // (the bass chain isn't the staged guitar sound: its name went with it)
+                    self.state.rig = None;
+                    self.state.based_on = "Bass".into();
                 }
-                self.rig_ui.seg = rig::Seg::Gear;
-                self.shelf_kind = Kind::Amp;
-                self.shelf_page = 0;
+                self.open_gear();
+                self.browser.cat.group = Some(if what == "bass" { 1 } else { 0 });
             }
             "modeller" => {
-                self.go(st, Tab::Rig);
                 if let Some((id, _)) = crate::calibrate::current_input(st) {
                     let mut cal = crate::calibrate::load(&st.config, &id);
                     cal.kind = crate::calibrate::Kind::Modeller;
@@ -1584,7 +1405,6 @@ impl RoomView {
             }
             // P37.13: a rig of this model (a gate and it, it open); a capture with the newest file of its kind
             w if w.starts_with("unit:") || w == "cab" || w == "gate" || w == "empty" => {
-                self.go(st, Tab::Rig);
                 let b = |id: &str| board::Block::of(id).expect("catalogue model");
                 let blocks = match w {
                     "empty" => vec![],
@@ -1628,9 +1448,10 @@ impl RoomView {
                 self.rack.board_edit(st, |x| *x = rig);
                 self.rack.board_commit(st);
                 self.rack.board.sel = sel;
+                self.state.rig = None;
+                self.state.based_on = String::new();
             }
             "scenes" | "ab" => {
-                self.go(st, Tab::Rig);
                 self.state.names = [
                     "Verse".into(),
                     "Big chorus lead".into(),
@@ -1646,7 +1467,6 @@ impl RoomView {
             }
             // the Catalogue: everything, the amps, a search; the info card for a model and for a capture
             w if w.starts_with("catalogue") || w.starts_with("info") => {
-                self.go(st, Tab::Rig);
                 if w.starts_with("catalogue") {
                     let mut c = catalogue::Cat::new(false);
                     match w {
@@ -1655,7 +1475,8 @@ impl RoomView {
                         "catalogue_captures" => c.mode = rig::ShelfMode::Captures,
                         _ => {}
                     }
-                    self.cat = Some(c);
+                    self.browser.cat = c;
+                    self.open_gear();
                 } else if w == "info_capture" {
                     let id = crate::captures::with(|l| {
                         if l.items.is_empty() {
@@ -1667,12 +1488,71 @@ impl RoomView {
                             .or(l.items.first())
                             .map(|i| i.id)
                     });
-                    self.info = id.map(stage::Entry::Capture);
+                    // (no captures in the library: the capture unit's own card)
+                    self.info = id
+                        .map(stage::Entry::Capture)
+                        .or_else(|| board::catalog::find("amp_nam").map(stage::Entry::Model));
                 } else {
                     self.info = board::catalog::find("amp_crunch").map(stage::Entry::Model);
                 }
             }
-            _ => self.go(st, Tab::Rig),
+            // P54.24: the knob panel's tabs and pages, the browser's add mode, folded, a first visit, the tutorial
+            "whole" => {
+                self.insp.show(self.rack.board.sel, inspector::Page::Face);
+                self.insp.whole = true;
+            }
+            "unit_info" => self
+                .insp
+                .show(self.rack.board.sel, inspector::Page::Unit(UnitPage::Info)),
+            "unit_starts" => self
+                .insp
+                .show(self.rack.board.sel, inspector::Page::Unit(UnitPage::Starts)),
+            "unit_list" => self.rig_ui.list_open = true,
+            "slot" | "swap" => {
+                let b = self.rack.board_now(st);
+                let slot = match (what, self.rack.board.sel.and_then(|u| b.index_of(u))) {
+                    ("swap", Some(i)) => browser::Slot::Swap { uid: b.blocks[i].uid },
+                    (_, Some(i)) => browser::Slot::Add { at: i + 1 },
+                    _ => browser::Slot::Add { at: b.blocks.len() },
+                };
+                self.start_slot(st, slot);
+            }
+            "folded" => self.browser.folded = true,
+            "first" => {
+                self.sounds.starters_first = true;
+                self.browser.seg = sounds::Seg::Starters;
+                self.rack.board.sel = None;
+            }
+            w if w.starts_with("tutorial_") || w.starts_with("tour_") || w == "tutorial_menu" => {
+                self.rack.board.sel = None;
+                if w == "tutorial_menu" {
+                    self.tutorial.menu = true;
+                } else {
+                    let (kind, n) = match w.strip_prefix("tour_") {
+                        Some(n) => (tutorial::Kind::Tour, n),
+                        None => (tutorial::Kind::Build, &w[9..]),
+                    };
+                    let n: usize = n.trim_end_matches('b').parse::<usize>().unwrap_or(1).max(1) - 1;
+                    self.tutorial.start(kind);
+                    self.tutorial.go(n);
+                    if kind == tutorial::Kind::Build {
+                        match n {
+                            1 => self.sounds.starters_first = true,
+                            // (step 5 with the add mode open: the light on the browser)
+                            4 if w.ends_with("5b") => {
+                                let b = self.rack.board_now(st);
+                                self.start_slot(st, browser::Slot::Add { at: b.blocks.len() });
+                            }
+                            5 => {
+                                let b = self.rack.board_now(st);
+                                self.rack.board.sel = b.first(Kind::Delay).map(|i| b.blocks[i].uid);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
         // (QUICKRS_BOARD_CHAIN / QUICKRS_BOARD_SEL: a board of these models on the stage, one selected, as the player's)
         if std::env::var("QUICKRS_BOARD_CHAIN").is_ok() {

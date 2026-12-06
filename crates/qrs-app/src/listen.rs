@@ -2,6 +2,7 @@
 //! P22.2): its level on a VU needle with real ballistics, the peak lamp, and the note played (the tuner's pitch
 //! reading, as the player's). New code (no Python source).
 
+use crate::calibrate::db;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -63,10 +64,6 @@ impl Default for Listen {
             instrument: qrs_analysis::instrument::Instrument::Guitar,
         }
     }
-}
-
-fn db(v: f32) -> f32 {
-    20.0 * v.max(1e-6).log10()
 }
 
 /// Where the needle points for a level (dBFS RMS): 0..1.

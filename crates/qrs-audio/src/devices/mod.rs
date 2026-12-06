@@ -66,6 +66,11 @@ pub struct AudioPrefs {
     /// Use the RS2014 setup (RS_ASIO.ini, Rocksmith.ini) where nothing else is chosen.
     #[serde(rename = "use_rocksmith")]
     pub use_rs_setup: bool,
+    /// Automatic output plays on the guitar's audio interface when it has an output (P54.8, D232): on for new
+    /// settings and when Automatic is picked; a config.json from before it reads false (the system's default
+    /// output, as it always was), so nobody's sound moves by itself.
+    #[serde(default)]
+    pub output_follows_input: bool,
 }
 
 impl Default for AudioPrefs {
@@ -77,8 +82,28 @@ impl Default for AudioPrefs {
             exclusive: false,
             buffer: None,
             use_rs_setup: true,
+            output_follows_input: true,
         }
     }
+}
+
+/// The output of the guitar's audio interface, for Automatic (D232): an interface that is its own output too (an
+/// ASIO driver, a Core Audio device), else the same box's output endpoint (WASAPI lists them apart: the same USB
+/// ids or adapter name). Not for a Real Tone Cable or a microphone, which have no output to hear.
+fn interface_output(input: Option<&RankedInput>, devices: &[DeviceInfo]) -> Option<DeviceInfo> {
+    let i = input.filter(|i| i.kind == InputKind::Interface)?;
+    if i.device.output_channels > 0 {
+        return Some(i.device.clone());
+    }
+    let (hw, backend) = (&i.device.hardware, i.device.id.backend);
+    devices
+        .iter()
+        .filter(|d| d.id.backend == backend && d.output_channels > 0 && !rank::is_virtual(d))
+        .find(|d| {
+            (hw.usb.is_some() && d.hardware.usb == hw.usb)
+                || (!hw.adapter_name.is_empty() && d.hardware.adapter_name == hw.adapter_name)
+        })
+        .cloned()
 }
 
 /// What `plan` decided, and why.
@@ -201,6 +226,10 @@ pub fn plan(prefs: &AudioPrefs, devices: &[DeviceInfo], rs: Option<&RsSetup>) ->
                 {
                     Some(i.device.clone())
                 }
+                // (RS's own setup names the output when its RS_ASIO input is the one in use: that, as RS does)
+                _ if prefs.output_follows_input && !input_is_rs_asio => {
+                    interface_output(input.as_ref(), devices).or_else(default_out)
+                }
                 _ => default_out(),
             }
         }
@@ -279,6 +308,8 @@ struct State {
     channel_locked: bool,
     /// Automatic lost the guitar interface it was using: wait for it rather than fall to a microphone.
     waiting_for: Option<RankedInput>,
+    /// The first listing and route are done (`Audio::start`).
+    ready: bool,
 }
 
 fn guitar_like(k: InputKind) -> bool {
@@ -323,6 +354,8 @@ pub struct Audio {
 enum Msg {
     Prefs(AudioPrefs),
     Rescan,
+    /// The folders RS's own setup is looked for beside, changed (an RS install found later).
+    SetupDirs(Vec<PathBuf>),
     Stop,
 }
 
@@ -336,21 +369,21 @@ fn scan(previous: &[DeviceInfo], asio_busy: bool) -> Vec<DeviceInfo> {
 }
 
 impl Audio {
-    /// Start on the best devices for these preferences.
+    /// Start on the best devices for these preferences. It returns at once: the devices are listed and the route
+    /// opened on the device manager's thread, which says `DevicesChanged` when they are (P54.8, D233: listing the
+    /// ASIO drivers loads each in a helper process, seconds with a slow or busy driver, and the app's window
+    /// waited for it). Until then there are no devices and no route.
     pub fn start(prefs: AudioPrefs, library_dirs: Vec<PathBuf>) -> Audio {
         let engine = Arc::new(Engine::new());
-        let devices = scan(&[], false);
-        let rs_setup = rs_setup::find_setup(&library_dirs);
-        let plan = plan(&prefs, &devices, rs_setup.as_ref());
-        engine.open(plan.route.clone());
         let state = Arc::new(Mutex::new(State {
             prefs,
             library_dirs,
-            devices,
-            rs_setup,
-            plan,
+            devices: Vec::new(),
+            rs_setup: None,
+            plan: Plan::default(),
             channel_locked: false,
             waiting_for: None,
+            ready: false,
         }));
         let (tx, rx) = unbounded();
         let (ev_tx, ev_rx) = unbounded();
@@ -372,6 +405,23 @@ impl Audio {
         self.state.lock().prefs.clone()
     }
 
+    /// Whether the devices have been listed and the route opened (it's done on the device manager's thread).
+    pub fn ready(&self) -> bool {
+        self.state.lock().ready
+    }
+
+    /// Wait (up to `timeout`) until `ready` (the command line's tools, which use the route straight away).
+    pub fn wait_ready(&self, timeout: Duration) -> bool {
+        let t0 = Instant::now();
+        while !self.ready() {
+            if t0.elapsed() > timeout {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+
     /// New preferences: re-plan and reopen if the route changes.
     pub fn set_prefs(&self, p: AudioPrefs) {
         let _ = self.tx.send(Msg::Prefs(p));
@@ -379,6 +429,11 @@ impl Audio {
 
     pub fn rescan(&self) {
         let _ = self.tx.send(Msg::Rescan);
+    }
+
+    /// Look for RS's own setup beside these folders from now on (an RS install found after the start: 0.6.0 QA).
+    pub fn set_setup_dirs(&self, dirs: Vec<PathBuf>) {
+        let _ = self.tx.send(Msg::SetupDirs(dirs));
     }
 
     pub fn devices(&self) -> Vec<DeviceInfo> {
@@ -473,6 +528,18 @@ fn manager(engine: Arc<Engine>, state: Arc<Mutex<State>>, rx: Receiver<Msg>, eve
     let mut last_poll = Instant::now();
     let mut asio_names = backend::asio_driver_names();
     let mut channel_votes: (i32, u32) = (i32::MIN, 0);
+    // the first listing and route (`Audio::start`): the lock isn't held while the devices are listed
+    let dirs = state.lock().library_dirs.clone();
+    let (devices, rs) = (scan(&[], false), rs_setup::find_setup(&dirs));
+    {
+        let mut s = state.lock();
+        s.devices = devices;
+        s.rs_setup = rs;
+        s.plan = plan(&s.prefs, &s.devices, s.rs_setup.as_ref());
+        engine.open(s.plan.route.clone());
+        s.ready = true;
+    }
+    let _ = events.send(AudioEvent::DevicesChanged);
     loop {
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(Msg::Stop) => return,
@@ -481,6 +548,14 @@ fn manager(engine: Arc<Engine>, state: Arc<Mutex<State>>, rx: Receiver<Msg>, eve
                 s.prefs = p;
                 s.waiting_for = None; // a choice you just made: take what's there now
                 apply(&engine, &mut s, &events, false);
+            }
+            Ok(Msg::SetupDirs(dirs)) => {
+                let rs = rs_setup::find_setup(&dirs);
+                let mut s = state.lock();
+                s.library_dirs = dirs;
+                s.rs_setup = rs;
+                apply(&engine, &mut s, &events, false);
+                let _ = events.send(AudioEvent::DevicesChanged);
             }
             Ok(Msg::Rescan) => {
                 let mut s = state.lock();
@@ -688,6 +763,51 @@ mod tests {
         rs.rs_asio.as_mut().unwrap().output_driver = "NUX Audio".into();
         let p = plan(&AudioPrefs::default(), &owner(), Some(&rs));
         assert_eq!(p.route.output, Some(p.route.input.unwrap().device));
+    }
+
+    /// D232: Automatic output follows the guitar's interface (its ASIO driver, or the same box's WASAPI output);
+    /// a config from before reads the old way (the default output), and a Real Tone Cable or a mic never moves it.
+    #[test]
+    fn automatic_output_follows_the_interface() {
+        let nux = |p: &Plan| p.output.as_ref().map(|o| o.name.clone()).unwrap_or_default();
+        // ASIO in: the same driver out
+        let p = plan(&AudioPrefs::default(), &owner(), None);
+        assert_eq!(p.input.as_ref().unwrap().device.id.backend, Backend::Asio);
+        assert_eq!(nux(&p), "NUX Audio");
+        assert_eq!(p.route.output, Some(p.route.input.unwrap().device));
+        // WASAPI in (no ASIO driver): the box's own speakers endpoint, by its adapter name
+        let mut usb = owner();
+        usb.retain(|d| d.id.backend != Backend::Asio);
+        for d in usb.iter_mut().filter(|d| d.name.contains("NUX")) {
+            d.hardware.adapter_name = "NUX Audio".into();
+        }
+        assert_eq!(
+            nux(&plan(&AudioPrefs::default(), &usb, None)),
+            "Speakers (NUX Audio)"
+        );
+        // an old config.json (no key): the default output, as before
+        let old: AudioPrefs = serde_json::from_str(r#"{"output": {"mode": "auto"}}"#).unwrap();
+        assert!(!old.output_follows_input);
+        assert_eq!(nux(&plan(&old, &owner(), None)), "Speakers (Realtek(R) Audio)");
+        // RS's own setup in use: its output, as RS plays
+        assert_eq!(
+            nux(&plan(&AudioPrefs::default(), &owner(), Some(&rs_asio()))),
+            "Speakers (Realtek(R) Audio)"
+        );
+        // a Real Tone Cable has no output: the default one
+        let mut rtc = owner();
+        rtc.retain(|d| !d.name.contains("NUX"));
+        rtc.push(dev(
+            Backend::Wasapi,
+            "Rocksmith Guitar Adapter",
+            1,
+            0,
+            false,
+            Bus::Usb,
+        ));
+        let p = plan(&AudioPrefs::default(), &rtc, None);
+        assert_eq!(p.input.as_ref().unwrap().kind, InputKind::RealToneCable);
+        assert_eq!(nux(&p), "Speakers (Realtek(R) Audio)");
     }
 
     #[test]

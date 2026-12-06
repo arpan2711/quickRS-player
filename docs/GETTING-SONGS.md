@@ -4,26 +4,28 @@ quickRS plays two kinds of song file:
 
 * **feedpak** (`.feedpak`): an open format, one plain file per song with its
   parts, audio, stems and lyrics. Not encrypted, so it needs no keys.
-* **psarc** (`.psarc`): Rocksmith 2014's own format. Encrypted, so quickRS
-  needs Rocksmith's two keys to read it. One psarc can hold one song or many
+* **psarc** (`.psarc`): RS 2014's own format. Encrypted, so quickRS
+  needs RS's two keys to read it. One psarc can hold one song or many
   (the game's `songs.psarc` holds its base songs).
 
 No songs come with quickRS. It plays the ones you own and custom songs (CDLC).
 
-The [first-time setup](INSTALL.md#the-first-start)'s *Keys and folders* page
-does the first part of this page (song folders, keys, the recordings folder);
-everything here is also in Settings (`F2`) > *Library*.
+The [first-time setup](INSTALL.md#the-first-start)'s *Your songs* page does
+the first part of this page (song folders and keys); everything here is also
+in Settings (`F2`) > *Library*.
 
 * [Song folders](#song-folders)
+* [Finding a song](#finding-a-song)
 * [Feedpaks](#feedpaks)
 * [Psarcs and the keys](#psarcs-and-the-keys)
+* [Custom songs (CDLC)](#custom-songs-cdlc)
 * [The converter](#the-converter)
 
 
 ### Song folders
 
 Settings (`F2`) > *Library* > *SONG FOLDERS* lists every folder quickRS reads
-songs from, and where each came from: *added by you*, or Rocksmith's `dlc`
+songs from, and where each came from: *added by you*, or RS's `dlc`
 folder (and a `feedpak` folder next to it) found by itself.
 
 ![Settings > Library, labelled](../screenshots/settings-library-labelled.png)
@@ -34,8 +36,8 @@ folder (and a `feedpak` folder next to it) found by itself.
   removed until you add it again.
 * *Rescan folders* (or `F5` anywhere in the library) reads the folders again
   and picks up new files.
-* *Search Rocksmith's dlc folder* (on by default): quickRS looks for
-  Rocksmith's `dlc` folder in every Steam library on the computer. With Steam
+* *Search RS's dlc folder* (on by default): quickRS looks for
+  RS's `dlc` folder in every Steam library on the computer. With Steam
   on Windows it is usually:
 
   ```
@@ -48,6 +50,10 @@ folder (and a `feedpak` folder next to it) found by itself.
   ~/Library/Application Support/Steam/steamapps/common/Rocksmith2014/dlc
   ```
 
+  On Linux, with RS installed through Steam (Proton), it's found the same
+  way. Without Steam, copy the `dlc` folder from a Windows install (or point
+  quickRS at a Windows drive Linux can see) and add it with *Add folder...*.
+
   Turn it off when you have converted your songs to feedpaks and only want
   those: the `dlc` folder and `songs.psarc` are then left alone, while a
   `feedpak` folder next to `dlc` and the folders you added are still read.
@@ -59,6 +65,31 @@ Settings > Library picks which copy plays (*The psarc* or *The feedpak*). Your
 scores are shared by both copies.
 
 ![The library, labelled](../screenshots/library-labelled.png)
+
+
+### Finding a song
+
+In the library, just type: the list narrows as you go. `Enter` plays the
+selected song, `Shift+Enter` picks the part first, `Ctrl+D` makes it a
+favourite. A custom song you rename or move on disk keeps its favourites,
+playlists and scores.
+
+The sidebar sorts your songs for you:
+
+* *All songs*, *Favourites*, *Recently played*, and your own playlists.
+* *PROGRESS*: *Played*, *Not played yet*, *Due again* (songs you've played
+  but not for two weeks, and haven't got to 90% on yet, the longest-waiting
+  first), and *65%*, *80%* and *90% and up*.
+* *DIFFICULTY*: easy, medium and hard songs for the instrument you play.
+* *TUNING*: one entry per tuning, and *Capo songs*.
+* *TECHNIQUES*: songs whose part has bends, slides, tapping, harmonics and
+  so on, when you want to practise one thing.
+
+In the list, *PARTS* shows which parts a song has (a legend at the foot says
+what the letters mean), *LEVEL* its difficulty, and *BEST* your best run: a
+slow or simplified best shows with its speed or level ("88% at 75%") until
+you have one at full speed. Home adds *Good to start with*, a shelf of easy
+songs, while you're new.
 
 
 ### Feedpaks
@@ -75,23 +106,53 @@ them all together, and *Controls* > *PITCH & STEMS* sets each one's level. See
 
 ### Psarcs and the keys
 
-Rocksmith encrypts its psarc files. quickRS needs two keys to read them:
+RS encrypts its psarc files. quickRS needs two keys to read them:
 
 * the **PSARC key**, and
 * the **SNG key for PC** (for psarcs from a Mac install, the **SNG key for
   Mac**, see [keys.json](#or-make-keysjson)).
 
 Each key is 64 characters long, made of `0`-`9` and `A`-`F`. They are the same
-in every copy of Rocksmith. They are not a licence key and have nothing to do
+in every copy of RS. They are not a licence key and have nothing to do
 with your Steam account. quickRS can't include them. They are published in
-open-source Rocksmith modding tools.
+open-source RS modding tools: if you have none, install
+[RSMods](https://github.com/Lovrom8/RSMods/releases) (free, for RS on Steam)
+and press *Find my keys*.
 
 Without keys, psarc songs are listed but marked *needs keys*, with `?` for the
-tuning and `0:00` for the length.
+tuning and `0:00` for the length, and Home says how many songs are waiting.
+
+#### Find my keys
+
+If an RS modding tool is installed on this PC, quickRS can read the keys from
+it: RSMods (in the RS folder), the Custom Song Toolkit, CFSM (CustomsForge
+Song Manager) or DLC Builder. Press *Find my keys*: in the setup's *Your
+songs* page, on Home beside "N songs need RS's keys", or in Settings (`F2`) >
+*Library* > *RS KEYS*. It says where it found them ("Found 3 of 3 keys in
+RSMods\RocksmithToolkitLib.dll") and saves them; the waiting songs are read
+straight away. quickRS also looks by itself once when it starts with songs
+waiting and no keys.
+
+It looks in your song folders and the folders above them and Steam's RS
+folder first, then a `Rocksmith...` folder at the top of each of the PC's own
+drives (never a network drive), then Program Files, AppData, your Downloads and
+Desktop, and stops once it has all three keys. While it looks it says where
+("Looking in Program Files... found 2 of 3"); with RSMods in the RS folder it
+takes well under a second. A tool somewhere else: *Load keys
+file...* and pick the tool's `RocksmithToolkitLib.dll` (or a `keys.json`).
+
+**On a Mac or Linux.** The tools that hold the keys are Windows programs, so
+there's often nothing to find. On a Mac *Find my keys* looks in Applications,
+Downloads and the Desktop; on Linux it also looks in `~/.wine` and in RS's
+Proton folder, in case a tool is installed there. If it finds nothing, copy
+your `keys.json` over from a Windows PC and use *Load keys file...*, or paste
+the keys in (below). Or convert your songs to feedpaks on the Windows PC and
+copy those: feedpaks need no keys.
 
 #### Paste them in Settings
 
-1. Press `F2` (Settings) and open *Library*. Scroll down to *RS KEYS*.
+1. Press `F2` (Settings) and open *Library*. Scroll down to *RS KEYS*. (In
+   the first-time setup: *Type them in...*.)
 2. Paste the PSARC key into *PSARC key*, and the SNG key into *SNG key*. Each
    box checks the key as you type. If you have a whole `keys.json` text,
    paste it into any box and they are all filled. Songs from RS's Mac edition
@@ -102,7 +163,8 @@ tuning and `0:00` for the length.
    were waiting for keys straight away. There's no need to restart or press
    `F5`.
 
-*Load keys file...* uses a `keys.json` you already have instead.
+*Load keys file...* uses a `keys.json` you already have instead (or a modding
+tool's file, see [Find my keys](#find-my-keys)).
 
 The top of the card says what quickRS found: *Keys found: psarc songs play*
 (with *the Mac key too* when it has that one, and which file), *No keys yet* (and where it looked), *Only one of the two
@@ -149,28 +211,56 @@ change `keys.json` while it runs, it reads the keys and the waiting songs
 without a restart.
 
 
+### Custom songs (CDLC)
+
+Custom songs ("CDLC") are songs fans have charted themselves and share, for
+example on CustomsForge. They are psarc files like RS's own, locked with the
+same keys, so once your keys work they play like any other song:
+
+* Put them in RS's `dlc` folder (or a folder inside it), or in any folder you
+  add in Settings > *Library* > *SONG FOLDERS*. Then press `F5` in the library.
+* A file whose name ends in `_p.psarc` is for PC, `_m.psarc` for Mac (that one
+  needs the Mac SNG key, see above). quickRS plays both.
+* They are made by fans, so some differ from RS's own charts (fewer difficulty
+  levels, techniques written another way). If one looks wrong in quickRS but
+  right in RS, please [report it](TROUBLESHOOTING.md#reporting-a-bug).
+
+
 ### The converter
 
-The converter turns your psarcs into feedpaks. It is optional. It reads your
-psarc files and never changes them, so Rocksmith keeps working. It needs the
-keys, because it has to read the psarcs.
+The converter turns your psarcs into feedpaks. It is part of quickRS:
+Settings (`F2`) > *Library* > *Convert songs to feedpaks*, and *Convert my
+songs* in the setup's *Your songs* page. It is optional: quickRS plays psarcs
+as they are. It reads your psarc files and never changes them, so RS keeps
+working. It needs the keys this one time, because it has to read the psarcs;
+it uses the ones saved in quickRS (see [Find my keys](#find-my-keys)). After
+that the feedpaks play without keys.
 
-![quickRS Converter](../screenshots/converter.png)
+**How long and how much disk:** about 2-3 seconds a song on a usual PC, so
+about 40 minutes for 1,000 songs; you can keep playing meanwhile. A feedpak is
+about the same size as its psarc (about 5 MB a song; 1,328 psarcs of 6.5 GB
+made 6.9 GB of feedpaks), so you need about as much free space as your `dlc`
+folder takes. You can stop it and run it again later: songs already converted
+are skipped. (Feedpaks made by an older quickRS are made again once, so they
+carry what newer versions use: each phrase's levels, the light show and the
+section marks.)
 
-1. Double-click `quickRS Converter.exe` in the quickRS folder (on a Mac,
-   `quickrs-convert` inside `quickRS.app/Contents/MacOS`).
-2. The top line should say *Keys found: ready to convert*. If not, it says
-   what is wrong with your keys.
-3. Box 1, *Your Rocksmith songs (.psarc)*, is your `dlc` folder. It's filled in
-   if Rocksmith is in Steam's usual place; otherwise *Browse...* to it.
-4. Box 2, *Where the feedpaks go*, defaults to a `feedpak` folder next to
-   `dlc`. Leave it: quickRS finds that folder by itself. Anywhere else, add the
-   folder in Settings > Library once.
-5. Press *Convert*. Run it again after you buy songs; only new ones are
-   converted.
+![Settings > Library > Convert songs to feedpaks](../screenshots/converter.png)
 
-Without the window, `Convert songs.bat` asks the same two questions in a
-console. From a command prompt:
+1. Open Settings (`F2`) > *Library* and click *Convert songs to feedpaks*.
+2. *From* is your song folders that hold psarcs (your `dlc` folder, usually).
+   *Choose...* picks another folder; *Default* goes back.
+3. *To* defaults to a `feedpak` folder next to `dlc`, which quickRS reads by
+   itself. *Change...* picks another; it's added to your song folders when the
+   conversion is done.
+4. Press *Convert*. The line beside it counts the songs; *Stop* stops after
+   the songs being converted. When it's done the feedpaks are in your library,
+   and any song that couldn't be converted is listed with the reason. Run it
+   again after you buy songs; only new ones are converted.
+
+Without the window, from a command prompt in the quickRS folder (on a Mac,
+`quickRS.app/Contents/MacOS/quickrs-cli`; on Linux,
+`./quickRS-*.AppImage cli`):
 
 ```
 quickrs-cli.exe convert-folder "C:\...\Rocksmith2014\dlc" "C:\...\Rocksmith2014\feedpak"

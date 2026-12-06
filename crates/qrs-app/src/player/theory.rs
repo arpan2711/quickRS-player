@@ -22,7 +22,7 @@ use qrs_ui::units::px;
 use qrs_ui::widgets::interact;
 
 use super::coach::{Coach, Step};
-use super::{COUNTDOWN, Chart, LOOP_LEAD_IN, PlayerView};
+use super::{COUNTDOWN, Chart, PlayerView};
 use crate::library::{caps, draw_fade, txt};
 
 /// A note's weight in the emphasis: its length (its ring, else the time to the next note) held to these, and the
@@ -163,7 +163,8 @@ pub fn emphasis_of(chart: &Chart, a: f64, b: f64) -> Emphasis {
         notes.push(ENote {
             t: n.time,
             string: n.string,
-            fret: n.fret,
+            // (where it sounds on the neck: an open string under a capo at the capo's fret, P54.14)
+            fret: arr.sounding_fret(n.fret),
             sus,
             bend: peak,
             releases: releases(&n.bend_curve),
@@ -293,14 +294,14 @@ impl PlayerView {
             self.loop_a = Some(a);
             self.loop_b = Some(b);
             self.set_ear(true);
-            self.seek((a - LOOP_LEAD_IN).max(0.0));
+            self.seek_lead_in(a);
             self.countdown_until = Some(Instant::now() + Duration::from_secs_f32(COUNTDOWN));
             self.run_scored = false;
         } else {
             self.loop_a = Some(ia);
             self.loop_b = Some(ib);
             self.set_ear(false);
-            self.seek((ia - LOOP_LEAD_IN).max(0.0));
+            self.seek_lead_in(ia);
         }
     }
 
@@ -845,7 +846,7 @@ impl PlayerView {
                 }
                 if due == Some(i) {
                     let pulse = 0.5 + 0.5 * (now * 5.0).sin();
-                    p.ctx().request_repaint();
+                    crate::repaint::request_moving(p.ctx());
                     p.circle_stroke(
                         at,
                         rad + px(3.0) + pulse * px(2.0),
@@ -881,7 +882,7 @@ impl PlayerView {
                     icons::icon(p, Icon::Check, at, 12.0, dark);
                 } else {
                     let pulse = 0.5 + 0.5 * (now * 3.0).sin();
-                    p.ctx().request_repaint();
+                    crate::repaint::request_moving(p.ctx());
                     p.circle_stroke(
                         at,
                         rad + px(3.0) + pulse * px(1.5),
@@ -912,7 +913,7 @@ impl PlayerView {
                 p.circle_stroke(pos, rad + px(2.0), Stroke::new(px(2.5), col.gamma_multiply(k)));
             }
             if !c.jam.is_empty() {
-                p.ctx().request_repaint();
+                crate::repaint::request_moving(p.ctx());
             }
         }
     }

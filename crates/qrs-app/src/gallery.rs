@@ -502,13 +502,13 @@ impl Gallery {
             Style::new(22.0, 800, th.text),
             None,
         );
-        knobs::arc_gauge(&p, r(920.0, 494.0, 260.0, 100.0), Some(18.0), th.late);
+        knobs::arc_gauge(&p, r(920.0, 494.0, 260.0, 100.0), Some(18.0), th.warn);
         text::draw(
             &p,
             "+18¢ · tune down",
             at(1050.0, 612.0),
             Align2::CENTER_TOP,
-            Style::new(14.0, 700, th.late),
+            Style::new(14.0, 700, th.warn),
             None,
         );
         knobs::led_meter(&p, 0.3, r(1200.0, 520.0, 140.0, 10.0), 12);
@@ -576,7 +576,7 @@ impl Gallery {
         );
         text::caps(
             &p,
-            "NOTE · NEXT IN 0.4S",
+            "NOTE · IN 0.4S",
             at(620.0, 772.0),
             12.0,
             th.caption,

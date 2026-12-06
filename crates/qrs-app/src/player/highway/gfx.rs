@@ -36,6 +36,13 @@ pub fn scale(c: Color32, k: f32) -> Color32 {
     rgb(f(c.r()), f(c.g()), f(c.b()))
 }
 
+/// Premultiplied light (or colour) `c` at strength k (0..1): every channel, alpha too.
+pub fn dim_light(c: Color32, k: f32) -> Color32 {
+    let k = k.clamp(0.0, 1.0);
+    let f = |v: u8| (v as f32 * k).round() as u8;
+    Color32::from_rgba_premultiplied(f(c.r()), f(c.g()), f(c.b()), f(c.a()))
+}
+
 pub fn smooth(u: f32) -> f32 {
     let u = u.clamp(0.0, 1.0);
     u * u * (3.0 - 2.0 * u)
@@ -50,9 +57,40 @@ pub struct Pen<'a> {
     pub gems: Option<TextureId>,
     /// The note boxes' size (P43.3: Settings > Display, 1.0 = RS's).
     pub gem: f32,
+    /// The ambient glows' strength (P54.21, Settings › Display's Glow; 1 = as measured): scales every `halo`.
+    pub glow: f32,
+    /// The material pictures' tint (P54.21: Soft notes grey them a little; 1 = as rendered).
+    pub gem_k: f32,
+    /// A light highway (P54.29, D480): light can't be added to a light stage, so what glows on the dark ones is
+    /// drawn as ink (`light`), and the floor, board and numbers take `floor`'s light set.
+    pub ink: bool,
+    pub floor: &'static FloorPal,
 }
 
 impl Pen<'_> {
+    /// Light `c` at strength k: added on a dark stage; on a light one, `c` deepened to read on it, laid on.
+    pub fn light(&self, c: Color32, k: f32) -> Color32 {
+        if self.ink { ink(c, k) } else { add(c, k) }
+    }
+
+    /// A white sheen over something solid (a lit gem): added on a dark stage, laid on as white on a light one.
+    pub fn sheen(&self, k: f32) -> Color32 {
+        if self.ink {
+            alpha(Color32::WHITE, 0.75 * k)
+        } else {
+            add(Color32::WHITE, k)
+        }
+    }
+
+    /// A word over the strings (MISS, LATE), in its string's colour: lightened on a dark stage, deepened on a light.
+    pub fn word(&self, c: Color32) -> Color32 {
+        if self.ink {
+            deepen(c)
+        } else {
+            mix(c, Color32::WHITE, 0.5)
+        }
+    }
+
     fn pts(&self, q: &[V3]) -> Option<Vec<Pos2>> {
         q.iter().map(|x| self.v.pt(*x)).collect()
     }
@@ -238,9 +276,14 @@ impl Pen<'_> {
 
     /// A soft additive halo `w` px wide around a convex screen polygon.
     pub fn halo(&self, s: &[Pos2], w: f32, col: Color32) {
-        if w < 0.5 || s.len() < 3 {
+        if w < 0.5 || s.len() < 3 || self.glow <= 0.0 {
             return;
         }
+        let col = if self.glow < 1.0 {
+            dim_light(col, self.glow)
+        } else {
+            col
+        };
         let n = s.len() as f32;
         let c = pos2(
             s.iter().map(|p| p.x).sum::<f32>() / n,
@@ -332,6 +375,150 @@ pub fn text_sharp(p: &Painter, s: &str, pos: Pos2, st: Style) -> f32 {
     }
     x - pos.x
 }
+
+/// Relative luminance (WCAG, sRGB), 0..1.
+pub fn luminance(c: Color32) -> f32 {
+    let f = |v: u8| {
+        let x = v as f32 / 255.0;
+        if x <= 0.04045 {
+            x / 12.92
+        } else {
+            ((x + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+}
+
+/// WCAG contrast ratio of two colours (1..21).
+#[cfg(test)]
+pub fn contrast(a: Color32, b: Color32) -> f32 {
+    let (x, y) = (luminance(a), luminance(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+/// The darkest a light highway's ink is allowed to be lit: a colour is brought down to this luminance (keeping its
+/// hue) so it reads on the light stage; a near-white (a flash's core) becomes a deep slate.
+const INK_MAX_L: f32 = 0.11;
+
+/// `c` deepened for a light stage (P54.29, D480): its saturation doubled (darkening alone runs the strings' hues
+/// together into browns), then its luminance brought to at most `INK_MAX_L`, hue kept; greys and near-whites go to a
+/// slate.
+pub fn deepen(c: Color32) -> Color32 {
+    // (memoised: a frame asks for the same few palette colours many times)
+    thread_local! {
+        static SEEN: std::cell::RefCell<std::collections::HashMap<[u8; 3], Color32>> = Default::default();
+    }
+    let key = [c.r(), c.g(), c.b()];
+    if let Some(d) = SEEN.with(|m| m.borrow().get(&key).copied()) {
+        return d;
+    }
+    let d = deepen_now(c);
+    SEEN.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() > 4096 {
+            m.clear();
+        }
+        m.insert(key, d);
+    });
+    d
+}
+
+fn deepen_now(c: Color32) -> Color32 {
+    let (mx, mn) = (c.r().max(c.g()).max(c.b()), c.r().min(c.g()).min(c.b()));
+    if mx.saturating_sub(mn) < 48 && mn > 150 {
+        return rgb(46, 54, 74);
+    }
+    let y = 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
+    let f = |v: u8| (y + (v as f32 - y) * 2.0).round().clamp(0.0, 255.0) as u8;
+    let c = rgb(f(c.r()), f(c.g()), f(c.b()));
+    if luminance(c) <= INK_MAX_L {
+        return rgb(c.r(), c.g(), c.b());
+    }
+    // (luminance isn't linear in a channel scale: halving steps find the scale)
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..14 {
+        let k = (lo + hi) / 2.0;
+        if luminance(scale(c, k)) > INK_MAX_L {
+            hi = k;
+        } else {
+            lo = k;
+        }
+    }
+    scale(c, lo)
+}
+
+/// Light `c` at strength k as ink on a light stage: deepened and laid on (alpha), never fully opaque.
+pub fn ink(c: Color32, k: f32) -> Color32 {
+    alpha(deepen(c), (k * 0.85).min(0.92))
+}
+
+/// The floor, board and neck's colours (scene.rs): the measured dark set, and a light set for a light stage.
+pub struct FloorPal {
+    pub lane_unlit: Color32,
+    pub lane_lit: Color32,
+    pub hump: [(f32, Color32); 4],
+    pub beat: Color32,
+    pub bar_top: Color32,
+    pub bar_body: Color32,
+    pub floor_num: [Color32; 3],
+    pub neck_num_in: Color32,
+    pub neck_num_out: Color32,
+    pub inlay_in: Color32,
+    pub inlay_out: Color32,
+    pub post_in: Color32,
+    pub post_out: Color32,
+    pub board: Color32,
+    /// The hump's opacity (0.8 on the dark: a dark zone on a dark floor; lighter on light).
+    pub hump_a: f32,
+}
+
+/// RS's (05 §5).
+pub static DARK_FLOOR: FloorPal = FloorPal {
+    lane_unlit: rgb(45, 100, 125),
+    lane_lit: rgb(65, 240, 250),
+    hump: [
+        (0.0, rgb(0, 10, 25)),
+        (0.08, rgb(1, 16, 43)),
+        (0.23, rgb(6, 37, 70)),
+        (0.40, rgb(17, 56, 90)),
+    ],
+    beat: rgb(90, 150, 190),
+    bar_top: rgb(117, 200, 219),
+    bar_body: rgb(71, 150, 169),
+    floor_num: [rgb(142, 232, 252), rgb(12, 188, 190), rgb(21, 122, 119)],
+    neck_num_in: rgb(220, 168, 56),
+    neck_num_out: rgb(27, 55, 51),
+    inlay_in: rgb(145, 120, 65),
+    inlay_out: rgb(44, 66, 62),
+    post_in: rgb(81, 67, 51),
+    post_out: rgb(37, 31, 19),
+    board: rgb(30, 24, 20),
+    hump_a: 0.8,
+};
+
+/// The light stage's: the same roles in deeper teals and a pale blue zone, a light maple board, dark numbers.
+pub static LIGHT_FLOOR: FloorPal = FloorPal {
+    lane_unlit: rgb(120, 150, 172),
+    lane_lit: rgb(0, 120, 150),
+    hump: [
+        (0.0, rgb(176, 214, 232)),
+        (0.08, rgb(160, 204, 226)),
+        (0.23, rgb(138, 190, 218)),
+        (0.40, rgb(118, 176, 208)),
+    ],
+    beat: rgb(52, 92, 126),
+    bar_top: rgb(20, 120, 146),
+    bar_body: rgb(40, 140, 164),
+    floor_num: [rgb(0, 84, 110), rgb(20, 104, 116), rgb(78, 120, 128)],
+    neck_num_in: rgb(150, 92, 0),
+    neck_num_out: rgb(92, 108, 116),
+    inlay_in: rgb(176, 128, 40),
+    inlay_out: rgb(150, 160, 162),
+    post_in: rgb(120, 96, 64),
+    post_out: rgb(150, 142, 128),
+    board: rgb(214, 196, 166),
+    hump_a: 0.7,
+};
 
 // Colours, low E (string 0) first. Measured on RS (research/spec 02, 04, 05), sRGB as decoded.
 
@@ -541,9 +728,10 @@ pub static TUBE: Pal = Pal {
 pub const STR_SIGMA: [f32; 6] = [0.052, 0.039, 0.040, 0.036, 0.027, 0.030];
 pub const STR_TAU: [f32; 6] = [0.27, 0.25, 0.17, 0.23, 0.20, 0.26];
 
-/// A string's colour index (bass strings past 6 reuse the guitar's).
+/// A string's colour index: the six game colours, a 7th string wrapping round to the first (red beside the top
+/// string's purple, so its lane reads as its own).
 pub fn si(s: i32) -> usize {
-    s.clamp(0, 5) as usize
+    s.max(0) as usize % 6
 }
 
 #[cfg(test)]

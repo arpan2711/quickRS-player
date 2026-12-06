@@ -364,6 +364,7 @@ dependencies = [
  "cc",
  "num-derive",
  "num-traits",
+ "sha2",
  "walkdir",
 ]
 
@@ -2527,8 +2528,6 @@ dependencies = [
 [[package]]
 name = "nam-rs"
 version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cedc1ae256d0510dd48463bbd6df12a743bba06aa5a27270496c3d1d5b3bf886"
 dependencies = [
  "serde",
  "serde_json",
@@ -2703,6 +2702,7 @@ checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
 dependencies = [
  "bitflags 2.13.2",
  "block2 0.6.2",
+ "libc",
  "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-core-graphics",
@@ -3360,7 +3360,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "qrs-analysis"
-version = "0.5.6"
+version = "0.6.0"
 dependencies = [
  "qrs-formats",
  "realfft",
@@ -3369,13 +3369,15 @@ dependencies = [
 
 [[package]]
 name = "qrs-app"
-version = "0.5.6"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "chrono",
  "eframe",
+ "flate2",
  "getrandom 0.3.4",
  "image",
+ "objc2-app-kit 0.3.2",
  "qrs-analysis",
  "qrs-audio",
  "qrs-formats",
@@ -3383,19 +3385,22 @@ dependencies = [
  "qrs-ui",
  "raw-window-handle",
  "rfd",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "tiny-skia 0.12.0",
  "ureq",
  "windows",
  "winresource",
+ "zbus",
  "zip",
 ]
 
 [[package]]
 name = "qrs-audio"
-version = "0.5.6"
+version = "0.6.0"
 dependencies = [
  "asio-sys",
  "cpal",
@@ -3419,7 +3424,7 @@ dependencies = [
 
 [[package]]
 name = "qrs-cli"
-version = "0.5.6"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3428,6 +3433,7 @@ dependencies = [
  "qrs-formats",
  "qrs-library",
  "realfft",
+ "ring",
  "rtrb",
  "serde",
  "serde_json",
@@ -3435,21 +3441,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "qrs-convert"
-version = "0.5.6"
-dependencies = [
- "eframe",
- "image",
- "qrs-formats",
- "qrs-library",
- "qrs-ui",
- "rfd",
- "winresource",
-]
-
-[[package]]
 name = "qrs-formats"
-version = "0.5.6"
+version = "0.6.0"
 dependencies = [
  "aes",
  "flate2",
@@ -3464,7 +3457,7 @@ dependencies = [
 
 [[package]]
 name = "qrs-library"
-version = "0.5.6"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "directories",
@@ -3472,12 +3465,15 @@ dependencies = [
  "qrs-formats",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
+ "windows",
  "zip",
 ]
 
 [[package]]
 name = "qrs-ui"
-version = "0.5.6"
+version = "0.6.0"
 dependencies = [
  "egui",
  "harfrust",
@@ -4215,9 +4211,7 @@ dependencies = [
  "symphonia-bundle-flac",
  "symphonia-bundle-mp3",
  "symphonia-codec-pcm",
- "symphonia-codec-vorbis",
  "symphonia-core",
- "symphonia-format-ogg",
  "symphonia-format-riff",
  "symphonia-metadata",
 ]
@@ -4256,17 +4250,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "symphonia-codec-vorbis"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73d90b4fcf796137cc683c538282804ff9629f8ad9dbfd881fcbba331ac4e986"
-dependencies = [
- "log",
- "symphonia-common",
- "symphonia-core",
-]
-
-[[package]]
 name = "symphonia-common"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4289,18 +4272,6 @@ dependencies = [
  "log",
  "num-complex",
  "smallvec",
-]
-
-[[package]]
-name = "symphonia-format-ogg"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b5495e7f7e3c7035328d82b6d6e377eef289bb0c4105bdeb557fc93a833f994"
-dependencies = [
- "log",
- "symphonia-common",
- "symphonia-core",
- "symphonia-metadata",
 ]
 
 [[package]]

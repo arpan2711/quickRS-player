@@ -1,6 +1,7 @@
-//! The Sounds tab (PLAN.md P22.3, Room-Library): your sounds (favourite slots first), the starting rigs, and every
-//! song's own tone (the gear index: search by song, artist, part or tone). Selecting one previews it (you play
-//! through it; your rig is kept), Esc goes back to yours, Enter loads it, Shift 1-4 loads it into a scene.
+//! The browser's Sounds tab (PLAN.md P22.3, Room-Library; since P54.24 a tab of the room's one browser, not a page of
+//! its own): the starting rigs, your sounds (favourite slots first), this song's tones and every song's own tone
+//! (the gear index: search by song, artist, part or tone). Selecting one previews it (you play through it; your rig
+//! is kept), Esc goes back to yours, Enter loads it, Shift 1-4 loads it into a scene.
 
 use eframe::egui;
 use egui::{Align2, Color32, CursorIcon, Key, Modifiers, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
@@ -9,20 +10,19 @@ use qrs_ui::paint::{self, Fill};
 use qrs_ui::text::{self, Style};
 use qrs_ui::theme::t;
 use qrs_ui::units::px;
-use qrs_ui::widgets::interact;
+use qrs_ui::widgets::{self, Segmented, interact};
 
 use super::draw::{self, KeyLook};
 use super::rigs::{self, COLOURS};
 use super::save::tag_colour;
 use super::{RoomView, Typing};
-use crate::ampbutton::{rgb, rgba};
+use crate::ampbutton::rgb;
 use crate::gearindex::{self, SongTone};
-use crate::pedalfaces as faces;
-use crate::player::board::Rack;
+use crate::player::board::{Pick, Rack};
 use crate::state::AppState;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-enum Filter {
+pub(super) enum Filter {
     #[default]
     All,
     Mine,
@@ -42,7 +42,7 @@ pub enum Item {
 
 pub struct Sounds {
     pub query: String,
-    filter: Filter,
+    pub(super) filter: Filter,
     tag: Option<&'static str>,
     items: Vec<Item>,
     /// (song tones found, your sounds, starting rigs) before the filter.
@@ -81,8 +81,6 @@ impl Default for Sounds {
     }
 }
 
-const CHARACTER: [&str; 5] = ["Clean", "Crunch", "Lead", "Ambient", "Bass"];
-
 fn chars_of(label: &str) -> Vec<&'static str> {
     let l = label.to_lowercase();
     let mut v: Vec<&'static str> = Vec::new();
@@ -120,10 +118,6 @@ impl Sounds {
 
     pub fn previewing(&self) -> bool {
         self.preview.is_some()
-    }
-
-    pub fn preview_name(&self) -> String {
-        self.preview.as_ref().map(|p| p.0.clone()).unwrap_or_default()
     }
 
     /// Back to your rig.
@@ -247,7 +241,7 @@ fn about(room: &RoomView, it: &Item) -> (String, Board, String) {
     }
 }
 
-/// A starter's one line, for a newcomer (P41.3).
+/// A starter's one line, for a newcomer (P41.3; every starter has one, P53.6).
 pub fn starter_line(name: &str) -> Option<&'static str> {
     Some(match name {
         "Clean" => "bright and clean, for chords and picking",
@@ -257,16 +251,49 @@ pub fn starter_line(name: &str) -> Option<&'static str> {
         "Metal" => "tight and heavy, for chugging riffs",
         "Blues" => "warm, a little hairy, for bends",
         "Ambient" => "clean with long echoes, for swells",
+        "Fuzz" => "thick, woolly fuzz, for big riffs and solos",
+        "Acoustic" => "an acoustic guitar's body, for strumming",
+        "Jangle" => "chiming and bright, for open chords",
+        "Dotted 8th" => "clean with a dotted-eighth echo, for rhythmic delays",
+        "Bass Motown" => "warm and thumpy, for fingerstyle grooves",
+        "Bass Rock pick" => "punchy and growling, for picked rock lines",
+        "Bass Slap" => "bright and snappy, for slap and pop",
+        "Bass Metal grind" => "gritty and tight, for heavy riffs",
+        "Bass Funk" => "a quacking envelope filter, for funk",
+        "Bass Dub" => "deep and dark with echoes, for dub",
+        "Bass Octave fuzz" => "an octave down into fuzz, for huge lines",
         _ => return None,
     })
 }
 
+/// A starting rig's mark in its row's well: a small amp (a cabinet, its control strip and two knobs), where your
+/// sounds have a star and song tones a note (P53.6: it was a bare bar).
+fn starter_glyph(p: &egui::Painter, c: Pos2, col: Color32) {
+    let r = Rect::from_center_size(c, vec2(px(18.0), px(13.0)));
+    p.rect_stroke(r, px(2.0), Stroke::new(px(1.4), col), egui::StrokeKind::Inside);
+    let y = r.min.y + px(4.5);
+    p.line_segment(
+        [pos2(r.min.x + px(1.5), y), pos2(r.max.x - px(1.5), y)],
+        Stroke::new(px(1.0), col),
+    );
+    for dx in [-3.5, 0.5] {
+        p.circle_filled(pos2(c.x + px(dx), r.min.y + px(2.4)), px(0.9), col);
+    }
+    for i in 0..3 {
+        let gy = y + px(2.2) + px(2.2) * i as f32;
+        p.line_segment(
+            [pos2(r.min.x + px(3.5), gy), pos2(r.max.x - px(3.5), gy)],
+            Stroke::new(px(0.7), col.gamma_multiply(0.6)),
+        );
+    }
+}
+
 /// The starters as cards (Clean, Crunch, Lead, Bass; Bass first on a bass): the name, its line, Hear. A click on one
 /// previews it as a row of the list does (Enter loads it).
-fn starter_cards(room: &mut RoomView, ui: &Ui, st: &AppState, x0: f32, x1: f32, y: f32) {
+fn starter_cards(room: &mut RoomView, ui: &Ui, st: &AppState, x0: f32, x1: f32, y: f32) -> f32 {
     let p = ui.painter().clone();
     let th = t();
-    draw::caps(
+    let hr = draw::caps(
         &p,
         "START HERE",
         pos2(x0, y),
@@ -274,27 +301,42 @@ fn starter_cards(room: &mut RoomView, ui: &Ui, st: &AppState, x0: f32, x1: f32, 
         th.caption,
         Align2::LEFT_CENTER,
     );
-    draw::label(
-        &p,
-        "four sounds to begin with \u{b7} Hear one, then Load (Enter)",
-        pos2(x0 + px(96.0), y),
-        11.0,
-        600,
-        th.caption,
-        Align2::LEFT_CENTER,
-    );
+    // (after the heading's own width, whole or shorter or not at all: a fixed offset ran it into the heading at
+    // some sizes, P54.35)
+    let ls = Style::new(11.0, 600, th.caption);
+    let lx = hr.max.x + px(10.0);
+    if let Some(line) = [
+        "four sounds to begin with \u{b7} Hear one, then Load",
+        "Hear one, then Load",
+    ]
+    .into_iter()
+    .find(|l| text::width(ui.ctx(), l, ls) <= x1 - lx)
+    {
+        text::draw(&p, line, pos2(lx, y), Align2::LEFT_CENTER, ls, None);
+    }
     let mut names = ["Clean", "Crunch", "Lead", "Bass"];
     if st.instrument().is_bass() {
         names.rotate_right(1);
     }
-    let presets = board::presets();
+    let presets = rigs::starters();
     let y = y + px(14.0);
-    let sw = (x1 - x0 - px(3.0) * px(10.0)) / 4.0;
+    // (four across when there's room, else two by two: the browser is narrower than the old page, P54.24)
+    let cols = if x1 - x0 > px(620.0) { 4 } else { 2 };
+    let sw = (x1 - x0 - (cols - 1) as f32 * px(10.0)) / cols as f32;
+    let mut bottom = y;
     for (n, name) in names.iter().enumerate() {
         let Some(k) = presets.iter().position(|(x, _)| x == name) else {
             continue;
         };
-        let cr = Rect::from_min_size(pos2(x0 + n as f32 * (sw + px(10.0)), y), vec2(sw, px(58.0)));
+        let (c, row) = (n % cols, n / cols);
+        let cr = Rect::from_min_size(
+            pos2(x0 + c as f32 * (sw + px(10.0)), y + row as f32 * px(66.0)),
+            vec2(sw, px(58.0)),
+        );
+        bottom = cr.max.y;
+        if *name == "Crunch" {
+            room.anchor("room-starter-crunch", cr);
+        }
         let at = room
             .sounds
             .items
@@ -371,6 +413,7 @@ fn starter_cards(room: &mut RoomView, ui: &Ui, st: &AppState, x0: f32, x1: f32, 
             }
         }
     }
+    bottom
 }
 
 pub(super) fn select(room: &mut RoomView, st: &AppState, i: usize) {
@@ -465,33 +508,101 @@ fn keep_in_view(room: &mut RoomView, i: usize) {
     }
 }
 
-pub fn page(room: &mut RoomView, ui: &Ui, st: &mut AppState, body: Rect) {
-    let saved = room.saved.clone();
-    room.sounds.build(&saved, st);
-    let split = body.min.x + (body.width() * 0.628).round();
-    let left = Rect::from_min_max(body.min, pos2(split - px(6.0), body.max.y));
-    let right = Rect::from_min_max(pos2(split + px(6.0), body.min.y), body.max);
-    list_panel(room, ui, st, left);
-    preview_panel(room, ui, st, right);
+// -- the browser's Sounds tab (P54.24) --------------------------------------------------------------------------------
+
+/// The Sounds tab's lists, one set of names (the review's §6.3): Starters · Mine · This song · Songs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seg {
+    Starters,
+    Mine,
+    Song,
+    Songs,
 }
 
-fn list_panel(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
+impl Seg {
+    pub(super) fn filter(self) -> Filter {
+        match self {
+            Seg::Starters => Filter::Start,
+            Seg::Mine => Filter::Mine,
+            Seg::Song | Seg::Songs => Filter::Songs,
+        }
+    }
+}
+
+/// The Sounds tab in `r` (under the browser's tabs): its lists, the search, the START HERE cards on a first visit,
+/// your favourite slots over Mine, the rows (a click hears one, Load or a double-click puts it on), and what you're
+/// hearing at its foot with Load / Into scene / Yours.
+pub fn tab(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
     let p = ui.painter().clone();
     let th = t();
     let ctx = ui.ctx().clone();
-    draw::card(&p, r, px(20.0));
-    let x0 = r.min.x + px(16.0);
-    let x1 = r.max.x - px(16.0);
+    let n_song = room.rack.board.rig.as_ref().map(|x| x.tones.len()).unwrap_or(0);
+    if room.browser.seg == Seg::Song && n_song == 0 {
+        room.browser.seg = Seg::Mine;
+    }
+    let seg = room.browser.seg;
+    if room.sounds.filter != seg.filter() {
+        room.sounds.filter = seg.filter();
+        room.sounds.moved();
+    }
+    let saved = room.saved.clone();
+    room.sounds.build(&saved, st);
+    let (cs, cm, cst) = room.sounds.counts;
+    // the lists, as a segmented control (counts dropped when they don't fit)
+    let mut segs: Vec<(Seg, String, String)> = vec![
+        (Seg::Starters, "Starters".into(), "Starters".into()),
+        (Seg::Mine, format!("Mine ({cm})"), "Mine".into()),
+    ];
+    if n_song > 0 {
+        segs.push((Seg::Song, format!("This song ({n_song})"), "This song".into()));
+    }
+    segs.push((Seg::Songs, format!("Songs ({cs})"), "Songs".into()));
+    let _ = cst;
+    let row = Rect::from_min_size(r.min, vec2(r.width(), px(32.0)));
+    let long: Vec<&str> = segs.iter().map(|s| s.1.as_str()).collect();
+    let short: Vec<&str> = segs.iter().map(|s| s.2.as_str()).collect();
+    let need: f32 = widgets::segment_widths(&ctx, &long, 11.5, 5.0)
+        .iter()
+        .sum::<f32>()
+        + px(16.0);
+    let labels = if need <= row.width() { long } else { short };
+    let sel = segs.iter().position(|s| s.0 == seg);
+    let o = Segmented {
+        size: 11.5,
+        r: 14.0,
+        inner_r: 10.0,
+        pad: 4.0,
+        gap: 3.0,
+        ..Segmented::new(&labels, sel)
+    };
+    let (rects, hit) = widgets::segmented(ui, row, "room-sounds-seg", &o);
+    if let Some(i) = hit
+        && Some(i) != sel
+    {
+        room.browser.seg = segs[i].0;
+        room.sounds.stop(&mut room.rack, st);
+        room.sounds.moved();
+    }
+    if let Some(i) = segs.iter().position(|s| s.0 == Seg::Starters)
+        && let Some(sr) = rects.get(i)
+    {
+        room.anchor("room-browser-starters", *sr);
+    }
+    let mut y = row.max.y + px(10.0);
+    if seg == Seg::Song {
+        song_rows(room, ui, st, Rect::from_min_max(pos2(r.min.x, y), r.max));
+        return;
+    }
     // the search
-    let sr = Rect::from_min_size(pos2(x0, r.min.y + px(14.0)), vec2(x1 - x0, px(50.0)));
+    let sr = Rect::from_min_size(pos2(r.min.x, y), vec2(r.width(), px(32.0)));
     let typing = room.typing == Some(Typing::Sounds);
     let resp = interact(ui, sr, "room-sounds-find", Sense::click());
-    paint::inset(&p, sr, Some(px(14.0)), 2.0, Fill::Base);
+    paint::inset(&p, sr, Some(px(12.0)), 1.5, Fill::Base);
     if typing {
         p.rect_stroke(
             sr,
-            px(14.0),
-            Stroke::new(2.0, th.accent),
+            px(12.0),
+            Stroke::new(1.5, th.accent),
             egui::StrokeKind::Inside,
         );
     }
@@ -503,538 +614,418 @@ fn list_panel(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
     }
     draw::icon_search(
         &p,
-        pos2(sr.min.x + px(26.0), sr.center().y),
-        px(18.0),
+        pos2(sr.min.x + px(16.0), sr.center().y),
+        px(14.0),
         if typing { th.accent } else { th.caption },
     );
-    let qr = draw::label(
-        &p,
-        &room.sounds.query,
-        pos2(sr.min.x + px(48.0), sr.center().y),
-        18.0,
-        800,
-        th.text,
-        Align2::LEFT_CENTER,
-    );
-    if typing {
-        draw::caret(
+    let tx = sr.min.x + px(32.0);
+    if room.sounds.query.is_empty() && !typing {
+        draw::label_w(
             &p,
-            if room.sounds.query.is_empty() {
-                sr.min.x + px(48.0)
-            } else {
-                qr.max.x
+            match seg {
+                Seg::Songs => "Find a song's tone: song, artist or part",
+                _ => "Find a sound: name, tag or gear",
             },
-            sr.center().y,
-            px(22.0),
-            th.accent,
+            pos2(tx, sr.center().y),
+            12.0,
+            600,
+            th.caption,
+            Align2::LEFT_CENTER,
+            sr.width() - px(44.0),
+        );
+    } else {
+        let qr = draw::label_w(
+            &p,
+            &room.sounds.query,
+            pos2(tx, sr.center().y),
+            13.0,
+            800,
+            th.text,
+            Align2::LEFT_CENTER,
+            sr.width() - px(44.0),
+        );
+        if typing {
+            draw::caret(
+                &p,
+                if room.sounds.query.is_empty() {
+                    tx
+                } else {
+                    qr.max.x
+                },
+                sr.center().y,
+                px(16.0),
+                th.accent,
+            );
+        }
+    }
+    y = sr.max.y + px(10.0);
+    // the foot: what you're hearing (Load, Into scene, Yours)
+    let foot_h = if room.sounds.preview.is_some() {
+        px(78.0)
+    } else {
+        0.0
+    };
+    let bottom = r.max.y - foot_h;
+    // START HERE (a first visit, the room tall enough), or your favourite slots over Mine
+    if seg == Seg::Starters && room.sounds.starters_first && bottom - y > px(330.0) {
+        y = starter_cards(room, ui, st, r.min.x, r.max.x, y + px(6.0)) + px(12.0);
+    } else if seg == Seg::Mine && room.saved.iter().any(|x| x.slot > 0) && bottom - y > px(220.0) {
+        y = slots(room, ui, st, r.min.x, r.max.x, y) + px(10.0);
+    }
+    list(
+        room,
+        ui,
+        st,
+        Rect::from_min_max(pos2(r.min.x - px(4.0), y), pos2(r.max.x + px(4.0), bottom)),
+    );
+    if foot_h > 0.0 {
+        foot(
+            room,
+            ui,
+            st,
+            Rect::from_min_max(pos2(r.min.x, bottom + px(6.0)), r.max),
         );
     }
-    let ph_x = if room.sounds.query.is_empty() {
-        sr.min.x + px(52.0)
-    } else {
-        qr.max.x + px(28.0)
-    };
-    draw::label(
+}
+
+/// Your four favourite slots as small cards (a click hears it, as a row does).
+fn slots(room: &mut RoomView, ui: &Ui, st: &AppState, x0: f32, x1: f32, y: f32) -> f32 {
+    let p = ui.painter().clone();
+    let th = t();
+    draw::caps(
         &p,
-        "song, artist, tag or gear",
-        pos2(ph_x, sr.center().y + px(1.0)),
-        13.0,
-        600,
+        "FAVOURITE SLOTS",
+        pos2(x0, y + px(6.0)),
+        10.0,
         th.caption,
         Align2::LEFT_CENTER,
     );
-    let total = room.sounds.counts.0 + room.sounds.counts.1 + room.sounds.counts.2;
-    let reading = gearindex::reading()
-        .map(|(a, b)| format!("reading your songs' tones {a} / {b}"))
-        .unwrap_or_else(|| format!("searching {}", crate::home::songs(st.groups.len())));
-    draw::label(
-        &p,
-        &format!("{total} sounds \u{b7} {reading}"),
-        pos2(sr.max.x - px(18.0), sr.center().y),
-        12.0,
-        600,
-        th.text_2,
-        Align2::RIGHT_CENTER,
-    );
-    // filters
-    let fy = sr.max.y + px(12.0);
-    let mut x = x0;
-    let (cs, cm, cst) = room.sounds.counts;
-    for (f, label) in [
-        (Filter::All, format!("All  {total}")),
-        (Filter::Mine, format!("My sounds  {cm}")),
-        (Filter::Start, format!("Starting rigs  {cst}")),
-        (Filter::Songs, format!("From your songs  {cs}")),
-    ] {
-        let w = draw::chip_w(&ctx, &label, false, 12.0);
-        let cr = Rect::from_min_size(pos2(x, fy), vec2(w, px(28.0)));
-        x = cr.max.x + px(6.0);
-        if draw::chip(
-            ui,
+    let y = y + px(16.0);
+    let sw = (x1 - x0 - px(3.0) * px(8.0)) / 4.0;
+    for slot in 1..=4u8 {
+        let cr = Rect::from_min_size(
+            pos2(x0 + (slot - 1) as f32 * (sw + px(8.0)), y),
+            vec2(sw, px(36.0)),
+        );
+        let Some(i) = room.saved.iter().position(|r| r.slot == slot) else {
+            paint::inset(&p, cr, Some(px(10.0)), 1.5, Fill::Base);
+            draw::label(
+                &p,
+                &format!("{slot} \u{b7} empty"),
+                cr.center(),
+                11.0,
+                700,
+                th.caption,
+                Align2::CENTER_CENTER,
+            );
+            continue;
+        };
+        let rg = room.saved[i].clone();
+        let col = rgb(COLOURS[rg.color.min(COLOURS.len() - 1)]);
+        let current = room
+            .state
+            .rig
+            .as_ref()
+            .is_some_and(|n| n.eq_ignore_ascii_case(&rg.name));
+        let resp = interact(ui, cr, ("room-slot", slot), Sense::click());
+        // (the slot's colour as a 3 pt edge at its left, the one on now ringed in the text colour, not amber: amber is
+        // the room's Save and its selected unit, P54.39a, D567; round 3 M7)
+        p.rect_filled(cr, px(10.0), col.gamma_multiply(0.08));
+        p.rect_filled(
+            Rect::from_min_max(
+                pos2(cr.min.x + px(3.0), cr.min.y + px(6.0)),
+                pos2(cr.min.x + px(6.0), cr.max.y - px(6.0)),
+            ),
+            px(1.5),
+            col,
+        );
+        p.rect_stroke(
             cr,
-            ("room-sounds-filter", label.as_str()),
-            &label,
-            None,
-            room.sounds.filter == f,
-            12.0,
-        )
-        .clicked()
-        {
-            room.sounds.filter = f;
-            room.sounds.moved();
-        }
-    }
-    let mut tx = x1;
-    for tag in CHARACTER.iter().rev() {
-        let w = draw::chip_w(&ctx, tag, true, 12.0);
-        let cr = Rect::from_min_size(pos2(tx - w, fy), vec2(w, px(28.0)));
-        tx = cr.min.x - px(6.0);
-        if tx < x {
-            break;
-        }
-        let on = room.sounds.tag == Some(*tag);
-        if draw::chip(
+            px(10.0),
+            Stroke::new(
+                if current { 1.5 } else { 1.0 },
+                if current { th.text_2 } else { th.line },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        // (the name as wide as the card leaves beside its number, on one line, cut with its whole name in the card's
+        // tooltip: P54.35 wrapped a long one onto two ~9 px lines, too small to read, round 3 M6, D572)
+        let nw = text::width(ui.ctx(), &slot.to_string(), Style::new(10.5, 800, col));
+        let room_w = cr.width() - px(14.0) - px(9.0) - nw - px(6.0);
+        draw::name_w(
             ui,
-            cr,
-            ("room-sounds-tag", *tag),
-            tag,
-            Some(tag_colour(tag)),
-            on,
-            12.0,
-        )
-        .clicked()
-        {
-            room.sounds.tag = if on { None } else { Some(*tag) };
-            room.sounds.moved();
-        }
-    }
-    // the favourite slots; with none set yet, the four starters as big cards (P41.3, D171)
-    let mut y = fy + px(44.0);
-    if !room.saved.iter().any(|r| r.slot > 0) {
-        starter_cards(room, ui, st, x0, x1, y);
-        y += px(14.0);
-    } else {
-        draw::caps(
             &p,
-            "FAVOURITE SLOTS",
-            pos2(x0, y),
-            10.5,
-            th.caption,
+            &mut room.rack.tip,
+            cr,
+            &rg.name,
+            pos2(cr.min.x + px(14.0), cr.center().y),
+            Style::new(12.0, 800, th.text),
             Align2::LEFT_CENTER,
+            room_w,
         );
         draw::label(
             &p,
-            "your four go-to sounds \u{b7} set one when you save",
-            pos2(x0 + px(124.0), y),
-            11.0,
-            600,
-            th.caption,
-            Align2::LEFT_CENTER,
+            &slot.to_string(),
+            pos2(cr.max.x - px(9.0), cr.center().y),
+            10.5,
+            800,
+            col,
+            Align2::RIGHT_CENTER,
         );
-        y += px(14.0);
-        let sw = (x1 - x0 - px(3.0) * px(10.0)) / 4.0;
-        for slot in 1..=4u8 {
-            let cr = Rect::from_min_size(
-                pos2(x0 + (slot - 1) as f32 * (sw + px(10.0)), y),
-                vec2(sw, px(58.0)),
-            );
-            let rig = room.saved.iter().position(|r| r.slot == slot);
-            let resp = interact(ui, cr, ("room-slot", slot), Sense::click());
-            match rig {
-                Some(i) => {
-                    let rg = &room.saved[i];
-                    let col = rgb(COLOURS[rg.color.min(COLOURS.len() - 1)]);
-                    let current = room
-                        .state
-                        .rig
-                        .as_ref()
-                        .is_some_and(|n| n.eq_ignore_ascii_case(&rg.name));
-                    p.rect_filled(cr, px(14.0), col.gamma_multiply(0.12));
-                    p.rect_stroke(
-                        cr,
-                        px(14.0),
-                        Stroke::new(
-                            if current { 2.0 } else { 1.0 },
-                            if current {
-                                th.accent
-                            } else {
-                                col.gamma_multiply(0.6)
-                            },
-                        ),
-                        egui::StrokeKind::Inside,
-                    );
-                    p.rect_filled(
-                        Rect::from_min_size(
-                            pos2(cr.min.x + px(3.0), cr.min.y + px(12.0)),
-                            vec2(px(3.0), px(34.0)),
-                        ),
-                        px(1.5),
-                        col,
-                    );
-                    draw::label_w(
-                        &p,
-                        &rg.name,
-                        pos2(cr.min.x + px(16.0), cr.min.y + px(17.0)),
-                        13.0,
-                        800,
-                        th.text,
-                        Align2::LEFT_CENTER,
-                        cr.width() - px(40.0),
-                    );
-                    draw::label(
-                        &p,
-                        &slot.to_string(),
-                        pos2(cr.max.x - px(12.0), cr.min.y + px(14.0)),
-                        11.0,
-                        800,
-                        col,
-                        Align2::RIGHT_CENTER,
-                    );
-                    draw::chain_icons(
-                        &p,
-                        &rg.board,
-                        cr.min.x + px(16.0),
-                        cr.min.y + px(40.0),
-                        px(18.0),
-                        8,
-                    );
-                    if current {
-                        text::caps(
-                            &p,
-                            "CURRENT",
-                            pos2(cr.max.x - px(10.0), cr.max.y - px(12.0)),
-                            8.5,
-                            th.accent_ink,
-                            Align2::RIGHT_CENTER,
-                            None,
-                        );
-                    }
-                    if resp.hovered() {
-                        ctx.set_cursor_icon(CursorIcon::PointingHand);
-                    }
-                    if resp.clicked() {
-                        if let Some(j) = room
-                            .sounds
-                            .items
-                            .iter()
-                            .position(|it| matches!(it, Item::Mine(k) if *k == i))
-                        {
-                            select(room, st, j);
-                        } else {
-                            let r = room.saved[i].clone();
-                            room.load_saved(st, &r);
-                        }
-                    }
-                }
-                None => {
-                    paint::inset(&p, cr, Some(px(14.0)), 1.5, Fill::Base);
-                    draw::label(
-                        &p,
-                        &format!("{slot}  \u{b7}  empty"),
-                        cr.center(),
-                        12.0,
-                        700,
-                        th.caption,
-                        Align2::CENTER_CENTER,
-                    );
-                }
-            }
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if resp.clicked()
+            && let Some(j) = room
+                .sounds
+                .items
+                .iter()
+                .position(|it| matches!(it, Item::Mine(k) if *k == i))
+        {
+            select(room, st, j);
         }
     }
-    // the list
-    let list = Rect::from_min_max(
-        pos2(r.min.x + px(6.0), y + px(70.0)),
-        pos2(r.max.x - px(6.0), r.max.y - px(34.0)),
-    );
-    room.sounds.list = list;
-    let clip = list;
-    let lp = p.with_clip_rect(clip);
-    let mut yy = list.min.y - room.sounds.scroll;
+    y + px(36.0)
+}
+
+/// The list's rows in `r`: an icon, the name and a line under it, Load at the right. A click hears it (your rig is
+/// kept), a double-click or Load puts it on.
+fn list(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
+    let p = ui.painter().clone();
+    let th = t();
+    let ctx = ui.ctx().clone();
+    room.sounds.list = r;
     room.sounds.rows.clear();
+    let lp = p.with_clip_rect(r.intersect(ui.clip_rect()));
     let items = room.sounds.items.clone();
-    let mut last_sec: Option<u8> = None;
-    let sec_of = |it: &Item| match it {
-        Item::Song(_) => 0u8,
-        Item::Mine(_) => 1,
-        Item::Start(_) => 2,
-    };
     if items.is_empty() {
         draw::label_w(
             &p,
-            if gearindex::reading().is_some() {
-                "Nothing yet: your songs' tones are still being read"
-            } else {
-                "No sound matches"
+            match room.sounds.filter {
+                Filter::Mine if room.sounds.query.is_empty() => {
+                    "No sounds saved yet: Save (Ctrl S) keeps the rig as one."
+                }
+                Filter::Songs if gearindex::reading().is_some() => "Your songs' tones are still being read",
+                _ => "No sound matches",
             },
-            list.center(),
-            13.0,
+            r.center(),
+            12.5,
             600,
             th.caption,
             Align2::CENTER_CENTER,
-            list.width() - px(40.0),
+            r.width() - px(30.0),
         );
+        return;
     }
-    let mut add_load: Option<usize> = None;
+    let rh = px(46.0);
+    let mut load: Option<usize> = None;
+    let mut yy = r.min.y - room.sounds.scroll;
     for (i, it) in items.iter().enumerate() {
-        let sec = sec_of(it);
-        if last_sec != Some(sec) {
-            last_sec = Some(sec);
-            let (head, note, n) = match sec {
-                0 => (
-                    "FROM YOUR SONGS",
-                    "each song's own tone from RS, on our amps",
-                    room.sounds.counts.0,
-                ),
-                1 => (
-                    "MY SOUNDS",
-                    "saved here, with your playlists",
-                    room.sounds.counts.1,
-                ),
-                _ => (
-                    "STARTING RIGS",
-                    "built in \u{b7} a good place to begin",
-                    room.sounds.counts.2,
-                ),
-            };
-            yy += px(8.0);
-            let hr = draw::caps(
-                &lp,
-                head,
-                pos2(x0, yy + px(10.0)),
-                10.5,
-                th.caption,
-                Align2::LEFT_CENTER,
-            );
-            draw::label(
-                &lp,
-                &n.to_string(),
-                pos2(hr.max.x + px(10.0), yy + px(10.0)),
-                10.5,
-                800,
-                th.caption,
-                Align2::LEFT_CENTER,
-            );
-            draw::label(
-                &lp,
-                note,
-                pos2(x1, yy + px(10.0)),
-                11.0,
-                600,
-                th.caption,
-                Align2::RIGHT_CENTER,
-            );
-            yy += px(26.0);
-        }
-        let row = Rect::from_min_size(pos2(r.min.x + px(14.0), yy), vec2(r.width() - px(28.0), px(48.0)));
-        yy += px(52.0);
+        let row = Rect::from_min_size(pos2(r.min.x + px(4.0), yy), vec2(r.width() - px(8.0), rh));
+        yy += rh + px(4.0);
         room.sounds.rows.push((i, row));
-        if row.max.y < clip.min.y || row.min.y > clip.max.y {
+        if row.max.y < r.min.y || row.min.y > r.max.y {
             continue;
         }
-        let vis = row.intersect(clip);
+        let vis = row.intersect(r);
         let resp = interact(ui, vis, ("room-sound", i), Sense::click());
         let sel = room.sounds.sel == Some(i);
         if sel {
-            lp.rect_filled(row, px(14.0), th.accent.gamma_multiply(0.08));
+            lp.rect_filled(row, px(12.0), th.accent.gamma_multiply(0.08));
             lp.rect_stroke(
                 row,
-                px(14.0),
+                px(12.0),
                 Stroke::new(1.5, th.accent),
                 egui::StrokeKind::Inside,
             );
         } else if resp.hovered() {
-            lp.rect_filled(row, px(14.0), th.base_hi.gamma_multiply(0.5));
+            lp.rect_filled(row, px(12.0), th.base_hi.gamma_multiply(0.5));
         }
         if resp.hovered() {
             ctx.set_cursor_icon(CursorIcon::PointingHand);
         }
-        // the icon well
         let ir = Rect::from_center_size(
-            pos2(row.min.x + px(28.0), row.center().y),
-            vec2(px(34.0), px(34.0)),
+            pos2(row.min.x + px(22.0), row.center().y),
+            vec2(px(30.0), px(30.0)),
         );
-        paint::inset(&lp, ir, Some(px(9.0)), 1.5, Fill::Base);
-        let (title, sub, tags, b): (String, String, Vec<&'static str>, Board) = match it {
+        paint::inset(&lp, ir, Some(px(8.0)), 1.5, Fill::Base);
+        let (title, sub) = match it {
             Item::Song(s) => {
                 text::draw(
                     &lp,
                     "\u{266b}",
                     ir.center(),
                     Align2::CENTER_CENTER,
-                    Style::new(15.0, 700, th.text_2),
+                    Style::new(14.0, 700, th.text_2),
                     None,
                 );
                 (
-                    format!("{} - {} \u{b7} {}", s.title, s.artist, s.part),
+                    format!("{} \u{b7} {}", s.title, s.part),
                     format!("{} \u{b7} {}", s.label, super::plain::chain_words(&s.board)),
-                    chars_of(&s.label),
-                    s.board.clone(),
                 )
             }
             Item::Mine(k) => {
                 let rg = &room.saved[*k];
                 let col = rgb(COLOURS[rg.color.min(COLOURS.len() - 1)]);
-                lp.rect_stroke(ir, px(9.0), Stroke::new(1.5, col), egui::StrokeKind::Inside);
+                lp.rect_stroke(ir, px(8.0), Stroke::new(1.5, col), egui::StrokeKind::Inside);
                 text::draw(
                     &lp,
                     "\u{2605}",
                     ir.center(),
                     Align2::CENTER_CENTER,
-                    Style::new(14.0, 700, col),
+                    Style::new(13.0, 700, col),
                     None,
                 );
-                let mut sub = if rg.based_on.is_empty() {
-                    "your sound".to_string()
-                } else {
-                    format!("based on {}", rg.based_on)
-                };
+                let mut sub = super::plain::chain_words(&rg.board);
                 if !rg.tags.is_empty() {
-                    sub.push_str(&format!(" \u{b7} {}", rg.tags.join(", ").to_lowercase()));
+                    sub = format!("{} \u{b7} {sub}", rg.tags.join(", ").to_lowercase());
                 }
-                let tags: Vec<&'static str> = CHARACTER
-                    .iter()
-                    .copied()
-                    .filter(|c| rg.tags.iter().any(|t| t.eq_ignore_ascii_case(c)))
-                    .collect();
-                (rg.name.clone(), sub, tags, rg.board.clone())
+                (rg.name.clone(), sub)
             }
             Item::Start(k) => {
-                let (n, b) = board::presets().swap_remove(*k);
-                lp.rect_filled(
-                    Rect::from_center_size(ir.center(), vec2(px(14.0), px(10.0))),
-                    px(2.0),
-                    th.text_2,
-                );
+                let (n, b) = rigs::starters()[*k].clone();
+                starter_glyph(&lp, ir.center(), th.text_2);
                 (
                     n.to_string(),
                     starter_line(n).map_or_else(|| super::plain::chain_words(&b), str::to_string),
-                    chars_of(n),
-                    b,
                 )
             }
         };
-        let tx = ir.max.x + px(14.0);
-        let mid = row.min.x + row.width() * 0.47;
-        draw::label_w(
+        let hearing = sel && room.sounds.preview.is_some();
+        let lw = text::width(&ctx, "Load", Style::new(11.5, 800, th.accent_ink));
+        let lr = Rect::from_min_size(
+            pos2(row.max.x - px(12.0) - lw, row.center().y - px(11.0)),
+            vec2(lw, px(22.0)),
+        );
+        let tx = ir.max.x + px(10.0);
+        let tw = (lr.min.x - px(12.0) - tx).max(px(20.0));
+        draw::name_w(
+            ui,
             &lp,
+            &mut room.rack.tip,
+            vis,
             &title,
-            pos2(tx, row.center().y - px(9.0)),
-            14.0,
-            800,
-            th.text,
+            pos2(tx, row.center().y - px(8.0)),
+            Style::new(13.0, 800, th.text),
             Align2::LEFT_CENTER,
-            mid - tx - px(10.0),
+            tw,
         );
         draw::label_w(
             &lp,
-            &sub,
+            &if hearing {
+                format!("hearing \u{b7} {sub}")
+            } else {
+                sub
+            },
             pos2(tx, row.center().y + px(10.0)),
-            11.5,
+            10.5,
             600,
-            th.caption,
+            if hearing { th.accent_ink } else { th.caption },
             Align2::LEFT_CENTER,
-            mid - tx - px(10.0),
+            tw,
         );
-        let mut cx = mid;
-        for tg in tags.iter().take(2) {
-            let col = tag_colour(tg);
-            let w = text::width(&ctx, &tg.to_uppercase(), Style::caps(9.5, col)) + px(14.0);
-            let cr = Rect::from_min_size(pos2(cx, row.center().y - px(10.0)), vec2(w, px(20.0)));
-            lp.rect_filled(cr, px(6.0), col.gamma_multiply(0.12));
-            text::caps(
+        if vis.contains_rect(lr) {
+            let lresp = interact(ui, lr, ("room-sound-load", i), Sense::click());
+            let hot = lresp.hovered();
+            if hot {
+                ctx.set_cursor_icon(CursorIcon::PointingHand);
+            }
+            text::draw(
                 &lp,
-                &tg.to_uppercase(),
-                cr.center(),
-                9.5,
-                col,
-                Align2::CENTER_CENTER,
+                "Load",
+                lr.left_center(),
+                Align2::LEFT_CENTER,
+                Style::new(11.5, 800, if hot || sel { th.accent_ink } else { th.text_2 }),
                 None,
             );
-            cx = cr.max.x + px(6.0);
-        }
-        let mx = mid + px(120.0);
-        draw::chain_icons(&lp, &b, mx, row.center().y, px(24.0), 8);
-        if sel {
-            let lr = Rect::from_min_size(
-                pos2(row.max.x - px(78.0), row.center().y - px(16.0)),
-                vec2(px(70.0), px(32.0)),
-            );
-            if draw::key(ui, lr, ("room-sound-load", i), KeyLook::Ivory, "Load", "", None).clicked() {
-                add_load = Some(i);
+            if lresp.clicked() {
+                load = Some(i);
             }
         }
-        if resp.clicked() && !sel {
+        if resp.double_clicked() {
+            load = Some(i);
+        } else if resp.clicked() && !sel {
             select(room, st, i);
-        } else if resp.double_clicked() {
-            add_load = Some(i);
         }
     }
-    // (the list's end, for the wheel)
-    let content = yy + room.sounds.scroll - list.min.y;
-    room.sounds.scroll = room.sounds.scroll.min((content - list.height()).max(0.0));
-    if let Some(i) = add_load {
+    let content = yy + room.sounds.scroll - r.min.y;
+    room.sounds.scroll = room.sounds.scroll.min((content - r.height()).max(0.0));
+    if let Some(i) = load {
         room.sounds.sel = Some(i);
         load_sel(room, st);
     }
-    draw::label(
-        &p,
-        "\u{2191}\u{2193} move, you hear it \u{b7} Enter loads \u{b7} Shift 1-4 loads into a scene \u{b7} Esc back to yours",
-        pos2(x0, r.max.y - px(17.0)),
-        11.0,
-        600,
-        th.caption,
-        Align2::LEFT_CENTER,
-    );
 }
 
-fn preview_panel(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
+/// What you're hearing, at the tab's foot: its name and line; Load, Into scene N, Yours; Delete for yours.
+fn foot(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
     let p = ui.painter().clone();
     let th = t();
-    draw::card(&p, r, px(20.0));
-    let x0 = r.min.x + px(16.0);
-    let x1 = r.max.x - px(16.0);
-    let Some((name, b, line)) = room.sounds.preview.clone() else {
-        draw::caps(
-            &p,
-            "PREVIEW",
-            pos2(x0, r.min.y + px(24.0)),
-            10.5,
-            th.caption,
-            Align2::LEFT_CENTER,
-        );
-        draw::label_w(
-            &p,
-            "Select a sound to hear it: you play through it at once, and your rig is kept until you load one.",
-            pos2(r.center().x, r.center().y),
-            14.0,
-            600,
-            th.caption,
-            Align2::CENTER_CENTER,
-            r.width() - px(60.0),
-        );
+    let ctx = ui.ctx().clone();
+    let Some((name, _, line)) = room.sounds.preview.clone() else {
         return;
     };
+    paint::inset(&p, r, Some(px(12.0)), 1.5, Fill::Base);
+    let x0 = r.min.x + px(12.0);
+    let x1 = r.max.x - px(12.0);
     let green = Color32::from_rgb(0x3e, 0xc4, 0x6d);
-    // the level bars beside PREVIEWING
-    for i in 0..4 {
-        let h = px(4.0 + 3.0 * i as f32);
-        p.rect_filled(
-            Rect::from_min_size(
-                pos2(x0 + i as f32 * px(4.0), r.min.y + px(28.0) - h),
-                vec2(px(2.5), h),
-            ),
-            1.0,
-            green,
-        );
-    }
-    draw::caps(
+    let hr = draw::caps(
         &p,
-        "PREVIEWING  \u{b7}  YOU'RE PLAYING THROUGH IT",
-        pos2(x0 + px(22.0), r.min.y + px(22.0)),
-        10.5,
+        "HEARING",
+        pos2(x0, r.min.y + px(14.0)),
+        9.5,
         green,
         Align2::LEFT_CENTER,
     );
+    draw::label_w(
+        &p,
+        &format!("{name} \u{b7} {line}"),
+        pos2(hr.max.x + px(8.0), r.min.y + px(14.0)),
+        11.5,
+        700,
+        th.text,
+        Align2::LEFT_CENTER,
+        x1 - hr.max.x - px(8.0),
+    );
+    let ky = r.min.y + px(28.0);
+    let kh = px(34.0);
+    let mut x = x0;
+    let mut place = |label: &str, cap: &str| {
+        let w = draw::key_w(&ctx, label, cap, false);
+        let kr = Rect::from_min_size(pos2(x, ky), vec2(w, kh));
+        x = kr.max.x + px(6.0);
+        (kr, kr.max.x <= x1 + 0.5)
+    };
+    let (lr, _) = place("Load", "Enter");
+    let n = room.state.scene;
+    let sl = format!("Into scene {}", n + 1);
+    let (sr, s_fits) = place(&sl, "");
+    let (br, b_fits) = place("Yours", "Esc");
+    if draw::key(ui, lr, "room-preview-load", KeyLook::Ivory, "Load", "Enter", None).clicked() {
+        load_sel(room, st);
+        return;
+    }
+    if s_fits {
+        let resp = draw::key(ui, sr, "room-preview-scene", KeyLook::Dark, &sl, "", None);
+        if resp.hovered() {
+            room.rack.tip = Some((
+                format!(
+                    "Put it in scene {} of your sound (Shift 1-4 picks the scene)",
+                    n + 1
+                ),
+                String::new(),
+                pos2(sr.center().x, sr.min.y - px(4.0)),
+                Align2::CENTER_BOTTOM,
+            ));
+        }
+        if resp.clicked() {
+            load_into_scene(room, st, n);
+            return;
+        }
+    }
+    if b_fits && draw::key(ui, br, "room-preview-back", KeyLook::Dark, "Yours", "Esc", None).clicked() {
+        room.sounds.stop(&mut room.rack, st);
+        return;
+    }
     // one of your sounds can be forgotten (click twice)
     let mine = room
         .sounds
@@ -1044,23 +1035,22 @@ fn preview_panel(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
             Item::Mine(k) => room.saved.get(*k).map(|r| r.name.clone()),
             _ => None,
         });
-    let mut name_w = x1 - x0;
     if let Some(n) = mine {
         let asking = room.sounds.confirm.as_deref() == Some(n.as_str());
         let label = if asking { "Delete it?" } else { "Delete\u{2026}" };
-        let w = draw::key_w(&ui.ctx().clone(), label, "", false);
-        let dr = Rect::from_min_size(pos2(x1 - w, r.min.y + px(38.0)), vec2(w, px(30.0)));
-        name_w -= w + px(10.0);
-        if draw::key(
-            ui,
-            dr,
-            "room-sound-delete",
-            if asking { KeyLook::Lit } else { KeyLook::Dark },
-            label,
-            "",
-            None,
-        )
-        .clicked()
+        let w = draw::key_w(&ctx, label, "", false);
+        let dr = Rect::from_min_size(pos2(x1 - w, ky), vec2(w, kh));
+        if dr.min.x >= x - px(2.0)
+            && draw::key(
+                ui,
+                dr,
+                "room-sound-delete",
+                if asking { KeyLook::Lit } else { KeyLook::Dark },
+                label,
+                "",
+                None,
+            )
+            .clicked()
         {
             if asking {
                 rigs::delete(&mut st.userdata, &n);
@@ -1082,194 +1072,101 @@ fn preview_panel(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
             room.sounds.confirm = Some(n);
         }
     }
-    draw::label_w(
-        &p,
-        &name,
-        pos2(x0, r.min.y + px(52.0)),
-        24.0,
-        800,
-        th.text,
-        Align2::LEFT_CENTER,
-        name_w,
-    );
-    draw::label_w(
-        &p,
-        &line,
-        pos2(x0, r.min.y + px(76.0)),
-        12.0,
-        600,
-        th.caption,
-        Align2::LEFT_CENTER,
-        x1 - x0,
-    );
-    // the rig, on a small stage
-    let pic = Rect::from_min_max(
-        pos2(x0, r.min.y + px(94.0)),
-        pos2(x1, r.min.y + px(94.0) + px(264.0)),
-    );
-    crate::ampbutton::rounded_vgrad(
-        &p,
-        pic,
-        px(16.0),
-        rgb([0x1b, 0x1c, 0x20]),
-        rgb([0x0e, 0x0f, 0x11]),
-    );
-    let lv = text::caps(
-        &p,
-        "LIVE",
-        pos2(pic.min.x + px(18.0), pic.min.y + px(22.0)),
-        10.0,
-        green,
-        Align2::LEFT_CENTER,
-        None,
-    );
-    // (P41.3: the rig in plain words over its picture)
-    text::draw(
-        &p,
-        &super::plain::chain_words(&b),
-        pos2(lv.max.x + px(12.0), lv.center().y),
-        Align2::LEFT_CENTER,
-        Style::new(11.5, 700, Color32::from_rgb(0xd8, 0xd6, 0xd0)),
-        Some(pic.max.x - lv.max.x - px(30.0)),
-    );
-    let sizes: Vec<egui::Vec2> = b.blocks.iter().map(faces::board_size).collect();
-    let tw: f32 = sizes.iter().map(|s| s.x).sum::<f32>() + px(14.0) * sizes.len() as f32;
-    let k = ((pic.width() - px(40.0)) / tw.max(1.0))
-        .min((pic.height() - px(70.0)) / 200.0)
-        .min(1.0);
-    let mut fx = pic.center().x - tw * k / 2.0;
-    let base = pic.max.y - px(26.0);
-    for (blk, s) in b.blocks.iter().zip(&sizes) {
-        let sz = *s * k;
-        let fr = Rect::from_min_size(pos2(fx, base - sz.y), sz);
-        p.rect_filled(fr.translate(vec2(0.0, px(4.0))), px(6.0), rgba(0, 0, 0, 0.4));
-        faces::miniature(&p, fr, blk, 0.0);
-        if !blk.on {
-            paint::wash(&p, fr, Color32::BLACK, 0.45);
+}
+
+/// This song's tones (a song-opened room): each a row with where it plays, Hear, Load and RS gear › (song tone
+/// explained).
+fn song_rows(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
+    let p = ui.painter().clone();
+    let th = t();
+    let ctx = ui.ctx().clone();
+    let Some(rig) = room.rack.board.rig.clone() else {
+        return;
+    };
+    let rh = px(48.0);
+    let playing = match room.rack.board.pick {
+        Some(Pick::Tone(i)) => Some(i),
+        Some(Pick::Mine) => None,
+        None => Some(room.rack.board.song_tone),
+    };
+    let end = room.rack.song.btimes.last().copied().unwrap_or(0.0);
+    let spans = super::rig::tone_spans(&rig, end);
+    for (i, tone) in rig.tones.iter().enumerate() {
+        let rr = Rect::from_min_size(
+            pos2(r.min.x, r.min.y + i as f32 * (rh + px(4.0))),
+            vec2(r.width(), rh),
+        );
+        if rr.max.y > r.max.y + px(2.0) {
+            break;
         }
-        fx = fr.max.x + px(14.0) * k;
-    }
-    // what each unit is set to
-    let mut y = pic.max.y + px(22.0);
-    for blk in b.blocks.iter().take(6) {
-        let def = blk.def();
-        p.rect_filled(
-            Rect::from_center_size(pos2(x0 + px(4.0), y), vec2(px(8.0), px(8.0))),
-            px(2.0),
-            faces::kind_colour(def.kind),
+        paint::inset(&p, rr, Some(px(10.0)), 1.0, Fill::Base);
+        if playing == Some(i) {
+            p.rect_stroke(
+                rr,
+                px(10.0),
+                Stroke::new(1.5, th.accent),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let from = spans.iter().find(|c| c.2 == i).map(|c| c.0).unwrap_or(0.0);
+        let ls = Style::new(11.5, 800, th.accent_ink);
+        let links = ["RS gear \u{203a}", "Load", "Hear"];
+        let mut lx = rr.max.x - px(12.0);
+        let mut hits = [false; 3];
+        for (k, l) in links.iter().enumerate() {
+            let w = text::width(&ctx, l, ls);
+            let lr = Rect::from_min_size(pos2(lx - w, rr.center().y - px(11.0)), vec2(w, px(22.0)));
+            lx = lr.min.x - px(12.0);
+            let resp = interact(ui, lr, ("song-row", i, k), Sense::click());
+            if resp.hovered() {
+                ctx.set_cursor_icon(CursorIcon::PointingHand);
+            }
+            text::draw(&p, l, lr.left_center(), Align2::LEFT_CENTER, ls, None);
+            hits[k] = resp.clicked();
+        }
+        let tw = (lx - rr.min.x - px(14.0)).max(px(20.0));
+        let label = format!(
+            "{}{}{}",
+            tone.label,
+            if tone.edited { " \u{b7} yours" } else { "" },
+            if playing == Some(i) { " \u{b7} playing" } else { "" }
         );
-        // (a capture by its own name, and the gear it stands in for: B20)
-        let name = match crate::player::board::Rack::file_name(blk) {
-            Some(n) if def.file => super::rig::short_capture_name(&n),
-            _ => def.name.to_string(),
-        };
-        let skin = def
-            .file
-            .then(|| crate::player::board::captures::skin_of(blk.asset))
-            .flatten();
-        // (P41.3: what it is in plain words, then its name; the knobs are the rig's once it's loaded)
-        let what = super::plain::unit_words(blk);
-        let what = {
-            let mut c = what.chars();
-            c.next()
-                .map(|f| f.to_uppercase().chain(c).collect::<String>())
-                .unwrap_or_default()
-        };
-        let wr = draw::label_w(
-            &p,
-            &what,
-            pos2(x0 + px(18.0), y),
-            13.0,
-            800,
-            if blk.on { th.text } else { th.caption },
-            Align2::LEFT_CENTER,
-            (x1 - x0) * 0.5,
-        );
-        let like = skin
-            .as_deref()
-            .and_then(qrs_audio::board::catalog::find)
-            .map(|m| format!(" \u{b7} sounds like our {}", qrs_audio::board::MODELS[m].name))
-            .unwrap_or_default();
         draw::label_w(
             &p,
-            &if blk.on {
-                format!("{name}{like}")
-            } else {
-                format!("{name} \u{b7} off")
-            },
-            pos2(wr.max.x + px(12.0), y),
-            12.0,
-            600,
-            th.text_2,
+            &label,
+            pos2(rr.min.x + px(12.0), rr.center().y - px(8.0)),
+            12.5,
+            800,
+            th.text,
             Align2::LEFT_CENTER,
-            (x1 - wr.max.x - px(12.0)).max(px(20.0)),
+            tw,
         );
-        p.line_segment(
-            [pos2(x0, y + px(16.0)), pos2(x1, y + px(16.0))],
-            Stroke::new(1.0, th.divider),
-        );
-        y += px(32.0);
-    }
-    if b.blocks.len() > 6 {
-        draw::label(
+        draw::label_w(
             &p,
-            &format!("+{} more", b.blocks.len() - 6),
-            pos2(x0, y),
-            11.0,
-            700,
+            &format!(
+                "from {}:{:02}{} \u{b7} {}",
+                (from / 60.0) as u32,
+                (from % 60.0) as u32,
+                super::rig::tone_source(&tone.board),
+                super::plain::chain_words(&tone.board)
+            ),
+            pos2(rr.min.x + px(12.0), rr.center().y + px(10.0)),
+            10.5,
+            600,
             th.caption,
             Align2::LEFT_CENTER,
+            tw,
         );
-    }
-    // your rig is kept
-    let kr = Rect::from_min_max(pos2(x0, r.max.y - px(150.0)), pos2(x1, r.max.y - px(86.0)));
-    paint::inset(&p, kr, Some(px(14.0)), 1.5, Fill::Base);
-    let edited = if room.state.rig.is_some() {
-        ""
-    } else {
-        " (not saved)"
-    };
-    text::draw_runs(
-        &p,
-        &[
-            ("Your rig is kept: ", Style::new(12.5, 700, th.text_2)),
-            (
-                &format!("{}{edited}", room.title()),
-                Style::new(12.5, 800, th.text),
-            ),
-        ],
-        pos2(kr.min.x + px(18.0), kr.min.y + px(22.0)),
-        Align2::LEFT_CENTER,
-    );
-    draw::label(
-        &p,
-        "Esc, or moving off the list, puts it straight back",
-        pos2(kr.min.x + px(18.0), kr.min.y + px(43.0)),
-        11.0,
-        600,
-        th.caption,
-        Align2::LEFT_CENTER,
-    );
-    // the keys
-    let ky = r.max.y - px(16.0) - px(48.0);
-    let ctx = ui.ctx().clone();
-    let lw = draw::key_w(&ctx, "Load", "Enter", false) + px(24.0);
-    let lr = Rect::from_min_size(pos2(x0, ky), vec2(lw, px(48.0)));
-    if draw::key(ui, lr, "room-preview-load", KeyLook::Ivory, "Load", "Enter", None).clicked() {
-        load_sel(room, st);
-        return;
-    }
-    let n = room.state.scene;
-    let sl = format!("Load into scene {}", n + 1);
-    let sw = draw::key_w(&ctx, &sl, "", false) + px(24.0);
-    let srr = Rect::from_min_size(pos2(lr.max.x + px(10.0), ky), vec2(sw, px(48.0)));
-    if draw::key(ui, srr, "room-preview-scene", KeyLook::Dark, &sl, "", None).clicked() {
-        load_into_scene(room, st, n);
-        return;
-    }
-    let bw = (x1 - srr.max.x - px(10.0)).max(px(60.0));
-    let br = Rect::from_min_size(pos2(x1 - bw, ky), vec2(bw, px(48.0)));
-    if draw::key(ui, br, "room-preview-back", KeyLook::Dark, "Yours", "Esc", None).clicked() {
-        room.sounds.stop(&mut room.rack, st);
+        if hits[0] {
+            room.rig_ui.explain = Some(i);
+        }
+        if hits[1] {
+            room.rack.board.pick = Some(Pick::Tone(i));
+            room.rack.board.sel = None;
+        }
+        if hits[2] {
+            room.rack.board.audition = Some(tone.board.renewed());
+            room.rack.board_send(st);
+        }
     }
 }

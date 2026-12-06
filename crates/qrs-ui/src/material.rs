@@ -297,11 +297,6 @@ impl Sheet {
     }
 }
 
-/// Build a sheet at `scale` (no caching).
-pub fn build_sheet(mat: Mat, scale: f32) -> Sheet {
-    build_sheet64(mat, crate::paint::sc(scale))
-}
-
 /// Build a sheet at the scale as the Python float it is there (its samples sit at (x + 0.5) / scale).
 pub fn build_sheet64(mat: Mat, scale: f64) -> Sheet {
     let m = mat.get();
@@ -429,7 +424,7 @@ mod tests {
     #[test]
     fn sheets_tile_and_stay_in_their_ramp() {
         for m in [Mat::Tortoise, Mat::Abalone, Mat::Aluminium] {
-            let s = build_sheet(m, 0.25);
+            let s = build_sheet64(m, crate::paint::sc(0.25));
             assert_eq!((s.w, s.h), (90, 35));
             for px in &s.rgb {
                 assert!(px.iter().all(|v| (0.0..=255.0).contains(v)));

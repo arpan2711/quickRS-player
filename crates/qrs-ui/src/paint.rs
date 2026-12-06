@@ -10,7 +10,7 @@ use std::hash::{Hash, Hasher};
 
 use egui::{Color32, Mesh, Painter, Pos2, Rect, Shape, TextureHandle, TextureOptions, Vec2, pos2};
 
-use crate::raster::{Image, Layers, Mask, pg};
+use crate::raster::{Image, Layers, Mask};
 use crate::theme::{self, t};
 
 // -- caches -------------------------------------------------------------------------------------------------------
@@ -183,22 +183,6 @@ pub fn texture(
 thread_local! {
     /// Patches kept on the CPU to build faces from (keyed with the theme and scale they were made in).
     static CPU_PATCHES: RefCell<HashMap<u64, std::sync::Arc<Image>>> = RefCell::new(HashMap::new());
-}
-
-/// A patch from the CPU cache, made by `make` the first time.
-fn cpu_patch(key: u64, make: impl FnOnce() -> Image) -> std::sync::Arc<Image> {
-    if let Some(img) = CPU_PATCHES.with(|c| c.borrow().get(&key).cloned()) {
-        return img;
-    }
-    let img = std::sync::Arc::new(make());
-    CPU_PATCHES.with(|c| {
-        let mut c = c.borrow_mut();
-        if c.len() > 192 {
-            c.clear();
-        }
-        c.insert(key, img.clone());
-    });
-    img
 }
 
 pub fn key_of(v: impl Hash) -> u64 {
@@ -543,281 +527,6 @@ pub enum Fill {
 // them): they're built per size, and the inside, where the face is all there is, is a mesh with the gradient's
 // colours (linear, within a level of the grid's).
 
-/// The surfaces `_get` blits whole (neu.SMALL pixels or fewer).
-const SMALL: i32 = 24000;
-
-/// `_face_grad`'s grids in the current theme: what to add and what to take away, 24 x 24.
-fn grad_grids(sunk: bool) -> (pg::Surf, pg::Surf) {
-    let th = t();
-    let n = 24;
-    let f3 = |c: Color32| [c.r() as f32, c.g() as f32, c.b() as f32];
-    let (hi, lo, mid) = (f3(th.base_hi), f3(th.base_lo), f3(th.base));
-    let mut add = pg::Surf::new(n, n);
-    let mut sub = pg::Surf::new(n, n);
-    for y in 0..n {
-        for x in 0..n {
-            // np.linspace(0, 1, 24) in f32, t = clip(0.57 xs + 0.43 ys)
-            let (xs, ys) = (x as f32 / (n - 1) as f32, y as f32 / (n - 1) as f32);
-            let mut tt = (0.57 * xs + 0.43 * ys).clamp(0.0, 1.0);
-            if sunk {
-                tt = 1.0 - tt;
-            }
-            let d: [f32; 3] = std::array::from_fn(|i| (hi[i] - mid[i]) + (lo[i] - hi[i]) * tt);
-            let a: [u8; 3] = std::array::from_fn(|i| (d[i] + 0.5).clamp(0.0, 255.0) as u8);
-            let b: [u8; 3] = std::array::from_fn(|i| (-d[i] + 0.5).clamp(0.0, 255.0) as u8);
-            add.px[(y * n + x) as usize] = [a[0], a[1], a[2], 255];
-            sub.px[(y * n + x) as usize] = [b[0], b[1], b[2], 255];
-        }
-    }
-    (add, sub)
-}
-
-/// The gradient over a face `w` x `h` (smoothscale's filters): across once for the whole face, down per pixel.
-struct FaceGrad {
-    h: i32,
-    add: pg::Surf,
-    sub: pg::Surf,
-    /// Down still to do (taller than the grid: the bilinear expand, row by row as asked).
-    down: bool,
-}
-
-impl FaceGrad {
-    fn new(w: i32, h: i32, sunk: bool) -> FaceGrad {
-        let (ga, gs) = grad_grids(sunk);
-        if h > 24 {
-            FaceGrad {
-                h,
-                add: ga.smoothscale(w, 24),
-                sub: gs.smoothscale(w, 24),
-                down: true,
-            }
-        } else {
-            FaceGrad {
-                h,
-                add: ga.smoothscale(w, h),
-                sub: gs.smoothscale(w, h),
-                down: false,
-            }
-        }
-    }
-
-    /// (what to add, what to take away) at the face's pixel (x, y).
-    fn at(&self, x: i32, y: i32) -> ([u8; 3], [u8; 3]) {
-        let pick = |s: &pg::Surf| -> [u8; 3] {
-            if !self.down {
-                let p = s.at(x, y);
-                return [p[0], p[1], p[2]];
-            }
-            // filter_expand_Y_SSE2 for one pixel
-            let i = y * 23 / self.h;
-            let m1 = (0x100 * ((y * 23) % self.h) / self.h) as u16;
-            let m0 = 0x100 - m1;
-            let (a, b) = (s.at(x, i), s.at(x, i + 1));
-            std::array::from_fn(|c| (((a[c] as u16) * m0 + (b[c] as u16) * m1) >> 8) as u8)
-        };
-        (pick(&self.add), pick(&self.sub))
-    }
-}
-
-/// `_get`'s patch for a surface `sw` x `sh` with corners `c`: its size, and whether each axis is sliced.
-fn patch_plan(sw: i32, sh: i32, c: i32) -> (usize, usize, bool, bool) {
-    let n = (2 * c + 1) as usize;
-    if sw >= 2 * c && sh >= 2 * c {
-        (n, n, true, true)
-    } else if sw >= 2 * c {
-        (n, sh as usize, true, false)
-    } else if sh >= 2 * c {
-        (sw as usize, n, false, true)
-    } else {
-        (sw as usize, sh as usize, false, false)
-    }
-}
-
-/// `_nine` / `_three` along one axis: the patch's index for the surface's `v` of `n` (corners `c`).
-fn slice_at(v: i32, n: i32, c: i32, sliced: bool) -> i32 {
-    if !sliced || v < c {
-        v
-    } else if v >= n - c {
-        v - (n - c) + c + 1
-    } else {
-        c
-    }
-}
-
-/// A material-faced surface `sw` x `sh` with its top left at (x0, y0) (pixels): `_get` with the face's gradient
-/// over `face` (in the surface), then `_blit` (corners `c`, edge bands `band` wide). `make(pw, ph)` makes the
-/// patch, every layer and the face's flat colour in it.
-#[allow(clippy::too_many_arguments)]
-fn base_surface(
-    p: &Painter,
-    key: u64,
-    (x0, y0): (i32, i32),
-    (sw, sh): (i32, i32),
-    c: i32,
-    band: i32,
-    face: PxRect,
-    sunk: bool,
-    make: &dyn Fn(usize, usize) -> Image,
-) {
-    if sw < 1 || sh < 1 {
-        return;
-    }
-    let ppp = p.pixels_per_point();
-    let (pw, ph, slx, sly) = patch_plan(sw, sh, c);
-    let patch: std::cell::OnceCell<std::sync::Arc<Image>> = std::cell::OnceCell::new();
-    let grad: std::cell::OnceCell<FaceGrad> = std::cell::OnceCell::new();
-    let pkey = key_of((key, pw, ph, theme::generation(), ppp.to_bits()));
-    let pixel = |x: i32, y: i32| -> [u8; 4] {
-        let img = patch.get_or_init(|| cpu_patch(pkey, || make(pw, ph)));
-        let (px_, py_) = (slice_at(x, sw, c, slx), slice_at(y, sh, c, sly));
-        let i = (py_ as usize * img.w + px_ as usize) * 4;
-        let mut o = [img.rgba[i], img.rgba[i + 1], img.rgba[i + 2], img.rgba[i + 3]];
-        let (fx, fy) = (x - face.x, y - face.y);
-        if fx >= 0 && fy >= 0 && fx < face.w && fy < face.h {
-            let (a, s) = grad
-                .get_or_init(|| FaceGrad::new(face.w, face.h, sunk))
-                .at(fx, fy);
-            for ch in 0..3 {
-                o[ch] = (o[ch] as i32 + a[ch] as i32)
-                    .min(255)
-                    .saturating_sub(s[ch] as i32)
-                    .max(0) as u8;
-            }
-        }
-        o
-    };
-    let whole = sw * sh <= SMALL || 2 * band >= sw.min(sh);
-    let parts: Vec<PxRect> = if whole {
-        vec![PxRect {
-            x: 0,
-            y: 0,
-            w: sw,
-            h: sh,
-        }]
-    } else {
-        vec![
-            PxRect {
-                x: 0,
-                y: 0,
-                w: sw,
-                h: band,
-            },
-            PxRect {
-                x: 0,
-                y: sh - band,
-                w: sw,
-                h: band,
-            },
-            PxRect {
-                x: 0,
-                y: band,
-                w: band,
-                h: sh - 2 * band,
-            },
-            PxRect {
-                x: sw - band,
-                y: band,
-                w: band,
-                h: sh - 2 * band,
-            },
-        ]
-    };
-    for (n, part) in parts.iter().enumerate() {
-        let k = key_of((key, sw, sh, face, sunk, n, theme::generation()));
-        let (tex, size) = texture(p.ctx(), Store::Face, k, || {
-            let mut img = Image::new(part.w as usize, part.h as usize);
-            for y in 0..part.h {
-                for x in 0..part.w {
-                    let i = ((y * part.w + x) * 4) as usize;
-                    img.rgba[i..i + 4].copy_from_slice(&pixel(part.x + x, part.y + y));
-                }
-            }
-            img
-        });
-        blit(
-            p,
-            tex,
-            size,
-            (x0 + part.x) as f32,
-            (y0 + part.y) as f32,
-            Color32::WHITE,
-        );
-    }
-    if !whole {
-        // the inside: the face and nothing else, its gradient's colours at the pixels' corners (the grid's value
-        // for pixel x is the one at x / w)
-        let fr = PxRect {
-            x: x0 + face.x,
-            y: y0 + face.y,
-            w: face.w,
-            h: face.h,
-        };
-        let (ax, ay, bx, by) = (x0 + band, y0 + band, x0 + sw - band, y0 + sh - band);
-        let mut mesh = Mesh::default();
-        for (vx, vy) in [(ax, ay), (bx, ay), (bx, by), (ax, by)] {
-            let col = face_color(fr, vx as f32 - 0.5, vy as f32 - 0.5, sunk);
-            mesh.colored_vertex(pos2(vx as f32 / ppp, vy as f32 / ppp), col);
-        }
-        mesh.add_triangle(0, 1, 2);
-        mesh.add_triangle(0, 2, 3);
-        p.add(Shape::mesh(mesh));
-    }
-}
-
-/// `_make_raised`: the patch with both shadows, the face's flat `fill` and the 1 px lights.
-fn make_raised(
-    pw: usize,
-    ph: usize,
-    rr: i32,
-    rec: (i32, i32, i32, f64, f64),
-    m: i32,
-    fill: Color32,
-) -> Image {
-    let th = t();
-    let (oh, sx, sy, sgh, sgs) = rec;
-    let shape = Mask::rrect(
-        (pw as i32 - 2 * m) as f32,
-        (ph as i32 - 2 * m) as f32,
-        rr as f32,
-        m as f32,
-        m as f32,
-        pw,
-        ph,
-    );
-    let mut l = Layers::new(pw, ph);
-    l.over_c(th.shade, &shape.blur64(sgs).shift(sx, sy).scale(th.sh_a));
-    l.over_c(th.hilite, &shape.blur64(sgh).shift(-oh, -oh).scale(th.hi_a));
-    l.over_c(fill, &shape);
-    l.over_c(th.rim, &shape.minus(&shape.shift(1, 1)).scale(th.rim_a));
-    l.over_c(th.rim_lo, &shape.minus(&shape.shift(-1, -1)).scale(th.rimlo_a));
-    l.image(None)
-}
-
-/// `_make_inset`: the patch with its flat `fill` and both inner shadows, clipped to the shape.
-fn make_inset(pw: usize, ph: usize, rr: i32, rec: (i32, i32, f64, f64), fill: Color32) -> Image {
-    let th = t();
-    let (osh, ohi, sgs, sgh) = rec;
-    let pad = (osh as f64 + 3.0 * sgs).max(ohi as f64 + 3.0 * sgh).ceil() as i32 + 1;
-    let (bw, bh) = (pw + 2 * pad as usize, ph + 2 * pad as usize);
-    let big = Mask::rrect(pw as f32, ph as f32, rr as f32, pad as f32, pad as f32, bw, bh);
-    let p0 = pad as usize;
-    let dark = big
-        .blur64(sgs)
-        .shift(osh, osh)
-        .crop(p0, p0, pw, ph)
-        .map(|v| 1.0 - v);
-    let light = big
-        .blur64(sgh)
-        .shift(-ohi, -ohi)
-        .crop(p0, p0, pw, ph)
-        .map(|v| 1.0 - v);
-    let mut l = Layers::new(pw, ph);
-    l.over_all(crate::raster::rgbf(fill), 1.0);
-    l.over_c(th.hilite, &light.scale(th.hi_a));
-    l.over_c(th.shade, &dark.scale(th.sh_a));
-    l.image(Some(&big.crop(p0, p0, pw, ph)))
-}
-
 // -- round 3: rubber wells and glass panels (mg300-mods/design/settings-dock-glass.html) ----------------------------
 
 /// How deep every well is pressed into the rubber (the mock's 0-1 `--depth`; the owner picked Shallow).
@@ -899,76 +608,6 @@ fn make_pad(pw: usize, ph: usize, rr: i32, rec: (i32, f64), m: i32, face: Color3
     l.image(None)
 }
 
-/// (drop dy, drop sigma, drop spread in, contact dy, contact sigma, glow sigma) in pixels, from the mock's
-/// `0 26L 50L -10L`, `0 4L 10L` and `0 0 (10+40L)` shadows.
-fn rec_glass(s: f64) -> (i32, f64, i32, i32, f64, f64) {
-    let l = GLASS_LIFT;
-    (
-        pxd(26.0 * l, s).max(1),
-        (25.0 * l * s).max(0.8),
-        pxd(10.0 * l, s).max(0),
-        pxd(4.0 * l, s).max(1),
-        (5.0 * l * s).max(0.6),
-        ((10.0 + 40.0 * l) / 2.0 * s).max(1.0),
-    )
-}
-
-/// The glass panel's frame, its face left clear: shadows and glow outside the shape only (the face is
-/// see-through), a 1 px edge and a light along the top.
-fn make_glass(pw: usize, ph: usize, rr: i32, rec: (i32, f64, i32, i32, f64, f64), m: i32) -> Image {
-    let th = t();
-    let lf = GLASS_LIFT as f32;
-    let (ddy, dsg, ins, cdy, csg, gsg) = rec;
-    let (iw, ih) = (pw as i32 - 2 * m, ph as i32 - 2 * m);
-    let shape = Mask::rrect(iw as f32, ih as f32, rr as f32, m as f32, m as f32, pw, ph);
-    let outside = shape.map(|v| 1.0 - v);
-    let drop = Mask::rrect(
-        (iw - 2 * ins) as f32,
-        (ih - 2 * ins) as f32,
-        (rr - ins).max(0) as f32,
-        (m + ins) as f32,
-        (m + ins) as f32,
-        pw,
-        ph,
-    );
-    let edge = Mask::rrect(
-        (iw + 2) as f32,
-        (ih + 2) as f32,
-        (rr + 1) as f32,
-        (m - 1) as f32,
-        (m - 1) as f32,
-        pw,
-        ph,
-    );
-    let mut l = Layers::new(pw, ph);
-    l.over_c(
-        th.hilite,
-        &shape.blur64(gsg).times(&outside).scale(0.03 + 0.17 * lf),
-    );
-    l.over_c(
-        th.float_sh,
-        &drop
-            .blur64(dsg)
-            .shift(0, ddy)
-            .times(&outside)
-            .scale(0.25 + 0.45 * lf),
-    );
-    l.over_c(
-        th.float_sh,
-        &shape
-            .blur64(csg)
-            .shift(0, cdy)
-            .times(&outside)
-            .scale(0.15 + 0.2 * lf),
-    );
-    l.over_c(th.float_rim, &edge.minus(&shape).scale(0.07 + 0.07 * lf));
-    l.over_c(
-        Color32::WHITE,
-        &shape.minus(&shape.shift(0, 1)).scale(0.04 + 0.08 * lf),
-    );
-    l.image(None)
-}
-
 thread_local! {
     /// The page behind a panel, blurred heavily for glass, and the window rect it covers (this pass only).
     static FROST: std::cell::Cell<Option<(egui::TextureId, Rect, u64)>> = const { std::cell::Cell::new(None) };
@@ -986,23 +625,25 @@ fn frost(ctx: &egui::Context) -> Option<(egui::TextureId, Rect)> {
         .map(|f| (f.0, f.1))
 }
 
-/// A floating panel in glass: the blurred page through a tinted face (a nearly solid one where nothing blurred is
-/// behind it, since egui can't blur the live page), then its frame.
+/// A floating panel in liquid glass (P54.17, D292): the blurred page bent by the panel's lens (`liquid::lens`, the
+/// frosted capture behind it) through a tinted face (a nearly solid one where nothing blurred is behind it, since
+/// egui can't sample the live page), then the glass's rim light, sheen and shadow.
 fn glass_px(p: &Painter, pr: PxRect, r: Option<f64>) {
     let s = p.pixels_per_point();
     let th = t();
     let rr = radius_px(pr.w, pr.h, r, s);
+    let rect = pr.to_rect(s);
+    let rad = rr as f32 / s;
+    let prm = crate::liquid::Params::panel();
     let frosted = frost(p.ctx());
     if let Some((tex, win)) = frosted {
-        rrect_mesh(
-            p,
-            pr,
-            rr as f32,
-            |_, _| Color32::WHITE,
-            Some((tex, PxRect::of(win, s))),
-        );
+        crate::liquid::lens(p, rect, rad, &prm, tex, win);
     }
-    let a = if frosted.is_some() {
+    // (a light page's covers and text are bright against its face: a light theme's glass is more frosted, as
+    // Apple's bigger glass is, so the panel's own words stay clear)
+    let a = if frosted.is_some() && !th.dark {
+        0.8
+    } else if frosted.is_some() {
         0.42 + 0.14 * (1.0 - GLASS_LIFT as f32)
     } else {
         0.9
@@ -1014,62 +655,7 @@ fn glass_px(p: &Painter, pr: PxRect, r: Option<f64>) {
         (a * 255.0).round() as u8,
     );
     rrect_mesh(p, pr, rr as f32, |_, _| tint, None);
-    let rec = rec_glass(sc(s));
-    let (ddy, dsg, _, _, _, gsg) = rec;
-    let m = (ddy as f64 + 3.0 * dsg).max(3.0 * gsg).ceil() as i32 + 2;
-    let key = (
-        "glass",
-        rr,
-        ddy,
-        dsg.to_bits(),
-        gsg.to_bits(),
-        m,
-        theme::generation(),
-    );
-    sliced(
-        p,
-        key,
-        (rr + 2 * m + 1) as usize,
-        pr.x - m,
-        pr.y - m,
-        pr.w + 2 * m,
-        pr.h + 2 * m,
-        Color32::WHITE,
-        |pw, ph| make_glass(pw, ph, rr, rec, m),
-    );
-}
-
-/// `_make_float`: the panel's drop and contact shadows, its 1 px edge, its face and the light along its top.
-fn make_float(pw: usize, ph: usize, rr: i32, rec: (i32, f64, i32, f64, i32), m: i32) -> Image {
-    let th = t();
-    let (cdy, csg, ddy, dsg, ins) = rec;
-    let (iw, ih) = (pw as i32 - 2 * m, ph as i32 - 2 * m);
-    let shape = Mask::rrect(iw as f32, ih as f32, rr as f32, m as f32, m as f32, pw, ph);
-    let drop = Mask::rrect(
-        (iw - 2 * ins) as f32,
-        (ih - 2 * ins) as f32,
-        (rr - ins).max(0) as f32,
-        (m + ins) as f32,
-        (m + ins) as f32,
-        pw,
-        ph,
-    );
-    let edge = Mask::rrect(
-        (iw + 2) as f32,
-        (ih + 2) as f32,
-        (rr + 1) as f32,
-        (m - 1) as f32,
-        (m - 1) as f32,
-        pw,
-        ph,
-    );
-    let mut l = Layers::new(pw, ph);
-    l.over_c(th.float_sh, &drop.blur64(dsg).shift(0, ddy).scale(th.f_sh2_a));
-    l.over_c(th.float_sh, &shape.blur64(csg).shift(0, cdy).scale(th.f_sh1_a));
-    l.over_c(th.float_edge, &edge.minus(&shape).scale(th.f_edge_a));
-    l.over_c(th.base, &shape);
-    l.over_c(th.float_rim, &shape.minus(&shape.shift(0, 1)).scale(th.f_rim_a));
-    l.image(None)
+    crate::liquid::plate(p, rect, rad, &prm);
 }
 
 // -- recipes --------------------------------------------------------------------------------------------------------
@@ -1077,31 +663,6 @@ fn make_float(pw: usize, ph: usize, rr: i32, rec: (i32, f64, i32, f64, i32), m: 
 /// `int(round(v * s))` of a value Python works out in f64 (`px(0.62 * depth)`).
 fn pxd(v: f64, s: f64) -> i32 {
     (v * s).round_ties_even() as i32
-}
-
-/// (light offset, dark dx, dark dy, light sigma, dark sigma) in pixels: -5/-5 blur 12 and 6/7 blur 14 at depth 8
-/// (cards), -3 blur 6 and 3/4 blur 8 at depth 4 (buttons).
-fn rec_raised(depth: f32, s: f64) -> (i32, i32, i32, f64, f64) {
-    let d = depth as f64;
-    (
-        pxd(0.62 * d, s).max(1),
-        pxd(0.75 * d, s).max(1),
-        pxd(0.88 * d, s).max(1),
-        (0.75 * d * s).max(0.6),
-        (0.875 * d * s).max(0.6),
-    )
-}
-
-/// (dark offset, light offset, dark sigma, light sigma): 4/4 blur 9 and -3/-3 blur 8 at depth 6 (wells), 2/2 blur 4 at
-/// depth 3 (grooves). Screens blur a little more.
-fn rec_inset(depth: f32, s: f64, screen: bool) -> (i32, i32, f64, f64) {
-    let d = depth as f64;
-    (
-        pxd(0.67 * d, s).max(1),
-        pxd(0.5 * d, s).max(1),
-        ((if screen { 0.83 } else { 0.75 }) * d * s).max(0.6),
-        ((if screen { 0.58 } else { 0.67 }) * d * s).max(0.6),
-    )
 }
 
 /// A shape standing up out of the material: light shadow top left, dark shadow bottom right, a 1 px light along
@@ -1120,84 +681,35 @@ pub fn raised(p: &Painter, rect: Rect, r: Option<f32>, depth: f32, fill: Fill, l
 }
 
 /// `raised` on a rect in whole pixels, `lift` pixels up.
-pub(crate) fn raised_px(p: &Painter, pr: PxRect, r: Option<f64>, depth: f32, fill: Fill, lift: i32) {
+pub(crate) fn raised_px(p: &Painter, pr: PxRect, r: Option<f64>, _depth: f32, fill: Fill, lift: i32) {
     let ppp = p.pixels_per_point();
     let s64 = sc(ppp);
     if pr.w < 1 || pr.h < 1 {
         return;
     }
     let rr = radius_px(pr.w, pr.h, r, ppp);
-    if !theme::classic() {
-        let th = t();
-        let face = match fill {
-            Fill::Base => th.base,
-            Fill::Color(col) => col,
-        };
-        let face = mix(face, th.hilite, PAD_LIGHTER);
-        let rec = rec_pad(s64);
-        let m = (rec.0 as f64 + 3.0 * rec.1).ceil() as i32 + 1;
-        let pr = pr.moved(0, -lift);
-        let c = rr + 2 * m + 1;
-        let key = ("pad", rr, rec.0, rec.1.to_bits(), m, theme::generation());
-        sliced(
-            p,
-            (key, ck(face)),
-            c as usize,
-            pr.x - m,
-            pr.y - m,
-            pr.w + 2 * m,
-            pr.h + 2 * m,
-            Color32::WHITE,
-            |pw, ph| make_pad(pw, ph, rr, rec, m, face),
-        );
-        return;
-    }
-    let rec = rec_raised(depth, s64);
-    let (oh, sx, sy, sgh, sgs) = rec;
-    let m = ((oh as f64 + 3.0 * sgh).max(sx.max(sy) as f64 + 3.0 * sgs)).ceil() as i32 + 1;
+    let th = t();
+    let face = match fill {
+        Fill::Base => th.base,
+        Fill::Color(col) => col,
+    };
+    let face = mix(face, th.hilite, PAD_LIGHTER);
+    let rec = rec_pad(s64);
+    let m = (rec.0 as f64 + 3.0 * rec.1).ceil() as i32 + 1;
     let pr = pr.moved(0, -lift);
     let c = rr + 2 * m + 1;
-    let key = (
-        "raised",
-        rr,
-        oh,
-        sx,
-        sy,
-        sgh.to_bits(),
-        sgs.to_bits(),
-        m,
-        theme::generation(),
+    let key = ("pad", rr, rec.0, rec.1.to_bits(), m, theme::generation());
+    sliced(
+        p,
+        (key, ck(face)),
+        c as usize,
+        pr.x - m,
+        pr.y - m,
+        pr.w + 2 * m,
+        pr.h + 2 * m,
+        Color32::WHITE,
+        |pw, ph| make_pad(pw, ph, rr, rec, m, face),
     );
-    let (x0, y0, sw, sh) = (pr.x - m, pr.y - m, pr.w + 2 * m, pr.h + 2 * m);
-    match fill {
-        Fill::Base => base_surface(
-            p,
-            key_of(key),
-            (x0, y0),
-            (sw, sh),
-            c,
-            m + rr,
-            PxRect {
-                x: m,
-                y: m,
-                w: pr.w,
-                h: pr.h,
-            },
-            false,
-            &|pw, ph| make_raised(pw, ph, rr, rec, m, t().base),
-        ),
-        Fill::Color(col) => sliced(
-            p,
-            (key, ck(col)),
-            c as usize,
-            x0,
-            y0,
-            sw,
-            sh,
-            Color32::WHITE,
-            |pw, ph| make_raised(pw, ph, rr, rec, m, col),
-        ),
-    }
 }
 
 /// A shape pressed into the material: inner shadow along the top-left edges, inner light along the bottom right.
@@ -1212,8 +724,8 @@ pub fn inset(p: &Painter, rect: Rect, r: Option<f32>, depth: f32, fill: Fill) {
 }
 
 /// `inset` on a rect in whole pixels.
-pub(crate) fn inset_px(p: &Painter, pr: PxRect, r: Option<f64>, depth: f32, fill: Fill) {
-    sunk(p, pr, r, depth, fill, false);
+pub(crate) fn inset_px(p: &Painter, pr: PxRect, r: Option<f64>, _depth: f32, fill: Fill) {
+    sunk(p, pr, r, fill);
 }
 
 /// A readout's screen: sunk in, darker than the material and flat (the tab, the tiles, values).
@@ -1222,8 +734,8 @@ pub fn display(p: &Painter, rect: Rect, r: Option<f32>, depth: f32) {
 }
 
 /// `display` on a rect in whole pixels.
-pub(crate) fn display_px(p: &Painter, pr: PxRect, r: Option<f64>, depth: f32) {
-    sunk(p, pr, r, depth, Fill::Color(t().screen), true);
+pub(crate) fn display_px(p: &Painter, pr: PxRect, r: Option<f64>, _depth: f32) {
+    sunk(p, pr, r, Fill::Color(t().screen));
 }
 
 /// The quiet look's well (P37.3, D110): a dip pressed `d` deep (0-1) into the panel with a flat `floor`, a shadow
@@ -1259,77 +771,32 @@ pub(crate) fn quiet_well_px(p: &Painter, pr: PxRect, r: Option<f64>, d: f32, flo
     );
 }
 
-fn sunk(p: &Painter, pr: PxRect, r: Option<f64>, depth: f32, fill: Fill, is_screen: bool) {
+fn sunk(p: &Painter, pr: PxRect, r: Option<f64>, fill: Fill) {
     let ppp = p.pixels_per_point();
     if pr.w < 1 || pr.h < 1 {
         return;
     }
     let rr = radius_px(pr.w, pr.h, r, ppp);
-    if !theme::classic() {
-        let th = t();
-        let face = match fill {
-            Fill::Base => th.base,
-            Fill::Color(col) => col,
-        };
-        let floor = mix(face, th.screen, 0.25 + 0.35 * RUBBER_DEPTH as f32);
-        let rec = rec_rubber(sc(ppp));
-        let c = rr + (rec.0 as f64 + 3.0 * rec.1).ceil() as i32 + 2;
-        let key = ("rubber", rr, rec.0, rec.1.to_bits(), theme::generation());
-        sliced(
-            p,
-            (key, ck(floor)),
-            c as usize,
-            pr.x,
-            pr.y,
-            pr.w,
-            pr.h,
-            Color32::WHITE,
-            |pw, ph| make_rubber(pw, ph, rr, rec, floor),
-        );
-        return;
-    }
-    let rec = rec_inset(depth, sc(ppp), is_screen);
-    let (osh, ohi, sgs, sgh) = rec;
-    let reach = (osh as f64 + 3.0 * sgs).max(ohi as f64 + 3.0 * sgh).ceil() as i32;
-    let c = rr + reach + 2;
-    let key = (
-        "inset",
-        rr,
-        osh,
-        ohi,
-        sgs.to_bits(),
-        sgh.to_bits(),
-        theme::generation(),
+    let th = t();
+    let face = match fill {
+        Fill::Base => th.base,
+        Fill::Color(col) => col,
+    };
+    let floor = mix(face, th.screen, 0.25 + 0.35 * RUBBER_DEPTH as f32);
+    let rec = rec_rubber(sc(ppp));
+    let c = rr + (rec.0 as f64 + 3.0 * rec.1).ceil() as i32 + 2;
+    let key = ("rubber", rr, rec.0, rec.1.to_bits(), theme::generation());
+    sliced(
+        p,
+        (key, ck(floor)),
+        c as usize,
+        pr.x,
+        pr.y,
+        pr.w,
+        pr.h,
+        Color32::WHITE,
+        |pw, ph| make_rubber(pw, ph, rr, rec, floor),
     );
-    match fill {
-        Fill::Base => base_surface(
-            p,
-            key_of(key),
-            (pr.x, pr.y),
-            (pr.w, pr.h),
-            c,
-            c,
-            PxRect {
-                x: 0,
-                y: 0,
-                w: pr.w,
-                h: pr.h,
-            },
-            true,
-            &|pw, ph| make_inset(pw, ph, rr, rec, t().base),
-        ),
-        Fill::Color(col) => sliced(
-            p,
-            (key, ck(col)),
-            c as usize,
-            pr.x,
-            pr.y,
-            pr.w,
-            pr.h,
-            Color32::WHITE,
-            |pw, ph| make_inset(pw, ph, rr, rec, col),
-        ),
-    }
 }
 
 /// Cards, panels, dialogs: raised, radius 22.
@@ -1448,6 +915,51 @@ pub(crate) fn rrect_px(p: &Painter, r: PxRect, radius: i32, color: Color32) {
 
 /// A small anti-aliased filled circle (`neu.dot`: pygame's aacircle at the rounded centre; the radius in points,
 /// `int(radius * s)` pixels as the screens pass it, at least 1).
+/// A judgement told by shape as well as colour (P54.7, D240), over a mark (a tab chip, a notehead, a mini tab's
+/// number) in `r`: a hit is the plain mark; late and early get a short bar along the mark's foot (late from the
+/// middle to the right, early to the left: the side the note came on); a miss is struck through, bottom left to
+/// top right. `kind` is "hit", "late", "early" or "miss" (anything else: nothing).
+pub fn judge_mark(p: &Painter, r: Rect, kind: &str, color: Color32) {
+    let w = crate::units::px_line(1.6).max(1.0);
+    match kind {
+        "late" | "early" => {
+            let y = r.max.y - w / 2.0;
+            let (x0, x1) = if kind == "late" {
+                (r.center().x, r.max.x - r.height() * 0.25)
+            } else {
+                (r.min.x + r.height() * 0.25, r.center().x)
+            };
+            p.line_segment([pos2(x0, y), pos2(x1, y)], egui::Stroke::new(w, color));
+        }
+        "miss" => {
+            let i = r.height() * 0.12;
+            p.line_segment(
+                [pos2(r.min.x + i, r.max.y - i), pos2(r.max.x - i, r.min.y + i)],
+                egui::Stroke::new(w, color),
+            );
+        }
+        _ => {}
+    }
+}
+
+/// A judged note too small for its number (a dot in a dense run), by shape as well as colour (D240): a hit a solid
+/// dot, late or early a ring, a miss a small cross.
+pub fn judge_dot(p: &Painter, center: Pos2, radius: f32, kind: &str, color: Color32) {
+    let w = crate::units::px_line(1.2).max(1.0);
+    match kind {
+        "late" | "early" => {
+            p.circle_stroke(center, radius + w / 2.0, egui::Stroke::new(w, color));
+        }
+        "miss" => {
+            let d = radius + w / 2.0;
+            let st = egui::Stroke::new(w, color);
+            p.line_segment([center + Vec2::new(-d, -d), center + Vec2::new(d, d)], st);
+            p.line_segment([center + Vec2::new(-d, d), center + Vec2::new(d, -d)], st);
+        }
+        _ => dot(p, center, radius, color),
+    }
+}
+
 pub fn dot(p: &Painter, center: Pos2, radius: f32, color: Color32) {
     let ppp = p.pixels_per_point();
     let round = |v: f32| (v as f64 * ppp as f64).round_ties_even() as i32;
@@ -1633,17 +1145,6 @@ pub fn dim(p: &Painter, rect: Rect, alpha: Option<u8>) {
     );
 }
 
-/// (contact dy, contact sigma, drop dy, drop sigma, drop inset) in pixels: 0 2px 4px, 0 18px 36px -12px.
-fn rec_float(s: f64) -> (i32, f64, i32, f64, i32) {
-    (
-        pxd(2.0, s).max(1),
-        (2.0 * s).max(0.8),
-        pxd(18.0, s).max(2),
-        (12.0 * s).max(2.0),
-        pxd(12.0, s).max(0),
-    )
-}
-
 /// A panel floating above the page (settings, the results card, dialogs): its face, a 1 px edge and one tight drop
 /// shadow under it, with no light shadow, so the page around it stays clear.
 pub fn floating(p: &Painter, rect: Rect, r: Option<f32>) {
@@ -1653,54 +1154,17 @@ pub fn floating(p: &Painter, rect: Rect, r: Option<f32>) {
 /// `floating` for a small card over busy content (a menu, a notice over the song tiles): the frosted glass on the
 /// dark themes let the text under it read through, words over words (P37.4b), so the page's base goes under it first.
 pub fn floating_opaque(p: &Painter, rect: Rect, r: Option<f32>) {
-    if theme::is_dark() && !theme::classic() {
-        let rr = crate::units::px(r.unwrap_or(16.0));
-        p.rect_filled(rect.shrink(1.0), rr, t().base);
-    }
+    let rr = crate::units::px(r.unwrap_or(16.0));
+    p.rect_filled(rect.shrink(1.0), rr, t().base);
     floating(p, rect, r);
 }
 
 /// `floating` on a rect in whole pixels.
 pub(crate) fn floating_px(p: &Painter, pr: PxRect, r: Option<f64>) {
-    let s = p.pixels_per_point();
     if pr.w < 1 || pr.h < 1 {
         return;
     }
-    if theme::is_dark() && !theme::classic() {
-        glass_px(p, pr, r);
-        return;
-    }
-    let rr = radius_px(pr.w, pr.h, r, s);
-    let rec = rec_float(sc(s));
-    let (cdy, csg, ddy, dsg, ins) = rec;
-    let m = (ddy as f64 + 3.0 * dsg).ceil() as i32 + 2;
-    let key = (
-        "float",
-        rr,
-        cdy,
-        csg.to_bits(),
-        ddy,
-        dsg.to_bits(),
-        ins,
-        m,
-        theme::generation(),
-    );
-    base_surface(
-        p,
-        key_of(key),
-        (pr.x - m, pr.y - m),
-        (pr.w + 2 * m, pr.h + 2 * m),
-        rr + 2 * m + 1,
-        m + rr,
-        PxRect {
-            x: m,
-            y: m,
-            w: pr.w,
-            h: pr.h,
-        },
-        false,
-        &|pw, ph| make_float(pw, ph, rr, rec, m),
-    );
+    glass_px(p, pr, r);
 }
 
 /// Album art (a texture) in a sunken frame with rounded, anti-aliased corners (just the frame while there's none).
@@ -1826,10 +1290,9 @@ mod tests {
         [img.rgba[i], img.rgba[i + 1], img.rgba[i + 2], img.rgba[i + 3]]
     }
 
-    /// Round 3: a rubber well is darkest under its top lip, its floor flat, its bottom lip caught by the light; a
-    /// glass panel's frame leaves its face clear and casts its shadow below.
+    /// Round 3: a rubber well is darkest under its top lip, its floor flat, its bottom lip caught by the light.
     #[test]
-    fn rubber_and_glass() {
+    fn rubber_well() {
         // (the rubber reads the theme: hold it while knobs' tests switch to Daylight)
         let _lock = crate::raster::THEME_LOCK.lock();
         let (w, h) = (80, 40);
@@ -1839,56 +1302,11 @@ mod tests {
         assert_eq!(&mid[..3], &floor.to_array()[..3]);
         assert!(rgba(&img, 40, 0)[2] < mid[2]);
         assert!(rgba(&img, 40, h - 1)[2] > mid[2]);
-        let rec = rec_glass(1.0);
-        let m = 40;
-        let g = make_glass(200 + 2 * m as usize, 100 + 2 * m as usize, 16, rec, m);
-        assert_eq!(rgba(&g, 100 + m as usize, 50 + m as usize)[3], 0);
-        assert!(rgba(&g, 100 + m as usize, 100 + m as usize + rec.0 as usize)[3] > 0);
     }
 
     const MIDNIGHT_FLOOR: Color32 = Color32::from_rgb(15, 28, 39);
 
-    /// `_face_grad` as the Python app leaves a flat BASE face `w` x `h` (sunk: the other way round): the 24 x 24
-    /// grid of what to add and what to take away, each smoothscaled up and blended in (BLEND_RGB_ADD / SUB).
-    fn face_grad_exact(w: i32, h: i32, sunk: bool) -> Image {
-        use crate::raster::pg::Surf;
-        let th = t();
-        let n = 24;
-        let (hi, lo, mid) = (rgbf3(th.base_hi), rgbf3(th.base_lo), rgbf3(th.base));
-        let mut add = Surf::new(n, n);
-        let mut sub = Surf::new(n, n);
-        for y in 0..n {
-            for x in 0..n {
-                let (xs, ys) = (x as f32 / (n - 1) as f32, y as f32 / (n - 1) as f32);
-                let mut tt = (0.57 * xs + 0.43 * ys).clamp(0.0, 1.0);
-                if sunk {
-                    tt = 1.0 - tt;
-                }
-                let d: [f32; 3] = std::array::from_fn(|i| (hi[i] - mid[i]) + (lo[i] - hi[i]) * tt);
-                let a: [u8; 3] = std::array::from_fn(|i| (d[i] + 0.5).clamp(0.0, 255.0) as u8);
-                let b: [u8; 3] = std::array::from_fn(|i| (-d[i] + 0.5).clamp(0.0, 255.0) as u8);
-                add.px[(y * n + x) as usize] = [a[0], a[1], a[2], 255];
-                sub.px[(y * n + x) as usize] = [b[0], b[1], b[2], 255];
-            }
-        }
-        let (add, sub) = (add.smoothscale(w, h), sub.smoothscale(w, h));
-        let base = th.base;
-        let mut img = Image::new(w as usize, h as usize);
-        for i in 0..(w * h) as usize {
-            for (ch, v) in [base.r(), base.g(), base.b()].iter().enumerate() {
-                let up = (*v as i32 + add.px[i][ch] as i32).min(255);
-                img.rgba[i * 4 + ch] = (up - sub.px[i][ch] as i32).max(0) as u8;
-            }
-            img.rgba[i * 4 + 3] = 255;
-        }
-        img
-    }
-
-    fn rgbf3(c: Color32) -> [f32; 3] {
-        [c.r() as f32, c.g() as f32, c.b() as f32]
-    }
-
-    /// The patches, glows and the face's gradient against rsplay.neu's own (QRS_NEU_DUMPS, see keys.rs).
+    /// The glows against rsplay.neu's own (QRS_NEU_DUMPS, see keys.rs).
     #[test]
     fn neu_parity_surfaces() {
         let Ok(dir) = std::env::var("QRS_NEU_DUMPS") else {
@@ -1898,7 +1316,6 @@ mod tests {
         let s = 1440.0f64 / 1400.0;
         let mut bad = Vec::new();
         let mut n = 0;
-        let mut grad_worst = Vec::new();
         for thn in ThemeName::ALL {
             theme::set_theme(thn);
             let th = t();
@@ -1924,126 +1341,9 @@ mod tests {
                     bad.push(e);
                 }
             }
-            for depth in [8.0f32, 4.0, 3.0, 12.0] {
-                let (oh, sx, sy, sgh, sgs) = rec_raised(depth, s);
-                let m = ((oh as f64 + 3.0 * sgh).max(sx.max(sy) as f64 + 3.0 * sgs)).ceil() as i32 + 1;
-                for r in [22, 14, 8] {
-                    let c = (r + 2 * m + 1) as usize;
-                    let pw = 2 * c + 1;
-                    let side = (pw as i32 - 2 * m) as f32;
-                    let shape = Mask::rrect(side, side, r as f32, m as f32, m as f32, pw, pw);
-                    let mut l = Layers::new(pw, pw);
-                    l.over_c(th.shade, &shape.blur64(sgs).shift(sx, sy).scale(th.sh_a));
-                    l.over_c(th.hilite, &shape.blur64(sgh).shift(-oh, -oh).scale(th.hi_a));
-                    l.over_c(th.base, &shape);
-                    l.over_c(th.rim, &shape.minus(&shape.shift(1, 1)).scale(th.rim_a));
-                    l.over_c(th.rim_lo, &shape.minus(&shape.shift(-1, -1)).scale(th.rimlo_a));
-                    n += 1;
-                    let name = format!("{tk}_raised_{}_{r}", depth as i32);
-                    if let Some(e) = crate::raster::tests_cmp(&dir, &name, &l.image(None)) {
-                        bad.push(e);
-                    }
-                }
-            }
-            for (depth, scr) in [
-                (6.0f32, false),
-                (3.0, false),
-                (2.0, false),
-                (6.0, true),
-                (3.0, true),
-            ] {
-                let (osh, ohi, sgs, sgh) = rec_inset(depth, s, scr);
-                let reach = (osh as f64 + 3.0 * sgs).max(ohi as f64 + 3.0 * sgh).ceil() as i32;
-                for r in [22, 18, 6] {
-                    let c = (r + reach + 2) as usize;
-                    let pw = 2 * c + 1;
-                    let pad = reach + 1;
-                    let bw = pw + 2 * pad as usize;
-                    let big = Mask::rrect(pw as f32, pw as f32, r as f32, pad as f32, pad as f32, bw, bw);
-                    let p0 = pad as usize;
-                    let dark = big
-                        .blur64(sgs)
-                        .shift(osh, osh)
-                        .crop(p0, p0, pw, pw)
-                        .map(|v| 1.0 - v);
-                    let light = big
-                        .blur64(sgh)
-                        .shift(-ohi, -ohi)
-                        .crop(p0, p0, pw, pw)
-                        .map(|v| 1.0 - v);
-                    let mut l = Layers::new(pw, pw);
-                    l.over_all(rgbf3(if scr { th.screen } else { th.base }), 1.0);
-                    l.over_c(th.hilite, &light.scale(th.hi_a));
-                    l.over_c(th.shade, &dark.scale(th.sh_a));
-                    n += 1;
-                    let name = format!("{tk}_inset_{}_{}_{r}", depth as i32, scr as u8);
-                    let got = l.image(Some(&big.crop(p0, p0, pw, pw)));
-                    if let Some(e) = crate::raster::tests_cmp(&dir, &name, &got) {
-                        bad.push(e);
-                    }
-                }
-            }
-            let (cdy, csg, ddy, dsg, ins) = rec_float(s);
-            let m = (ddy as f64 + 3.0 * dsg).ceil() as i32 + 2;
-            for r in [28, 26] {
-                let c = (r + 2 * m + 1) as usize;
-                let pw = 2 * c + 1;
-                let iw = pw as i32 - 2 * m;
-                let shape = Mask::rrect(iw as f32, iw as f32, r as f32, m as f32, m as f32, pw, pw);
-                let drop = Mask::rrect(
-                    (iw - 2 * ins) as f32,
-                    (iw - 2 * ins) as f32,
-                    (r - ins).max(0) as f32,
-                    (m + ins) as f32,
-                    (m + ins) as f32,
-                    pw,
-                    pw,
-                );
-                let edge = Mask::rrect(
-                    (iw + 2) as f32,
-                    (iw + 2) as f32,
-                    (r + 1) as f32,
-                    (m - 1) as f32,
-                    (m - 1) as f32,
-                    pw,
-                    pw,
-                );
-                let mut l = Layers::new(pw, pw);
-                l.over_c(th.float_sh, &drop.blur64(dsg).shift(0, ddy).scale(th.f_sh2_a));
-                l.over_c(th.float_sh, &shape.blur64(csg).shift(0, cdy).scale(th.f_sh1_a));
-                l.over_c(th.float_edge, &edge.minus(&shape).scale(th.f_edge_a));
-                l.over_c(th.base, &shape);
-                l.over_c(th.float_rim, &shape.minus(&shape.shift(0, 1)).scale(th.f_rim_a));
-                n += 1;
-                let name = format!("{tk}_float_{r}");
-                if let Some(e) = crate::raster::tests_cmp(&dir, &name, &l.image(None)) {
-                    bad.push(e);
-                }
-            }
-            for (w, h, sunk) in [(154, 99, false), (120, 45, true), (600, 170, false)] {
-                n += 1;
-                let name = format!("{tk}_grad_{w}_{h}_{}", sunk as u8);
-                let exact = face_grad_exact(w, h, sunk);
-                if let Some(e) = crate::raster::tests_cmp(&dir, &name, &exact) {
-                    bad.push(e);
-                }
-                // how far the face mesh's colours (linear, rounded at its vertices) are from it
-                let r = PxRect { x: 0, y: 0, w, h };
-                let mut worst = 0;
-                for y in 0..h {
-                    for x in 0..w {
-                        let c = face_color(r, x as f32 + 0.5, y as f32 + 0.5, sunk);
-                        let i = ((y * w + x) * 4) as usize;
-                        for (ch, v) in [c.r(), c.g(), c.b()].iter().enumerate() {
-                            worst = worst.max((*v as i32 - exact.rgba[i + ch] as i32).abs());
-                        }
-                    }
-                }
-                grad_worst.push(format!("{name}: face_color within {worst}"));
-            }
         }
         theme::set_theme(ThemeName::Midnight);
-        eprintln!("neu surfaces parity: {n} cases; {}", grad_worst.join(", "));
+        eprintln!("neu surfaces parity: {n} cases");
         assert!(bad.is_empty(), "{} of {n} differ:\n{}", bad.len(), bad.join("\n"));
     }
 }

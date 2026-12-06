@@ -10,31 +10,12 @@ use super::Cache;
 use super::gfx::*;
 use super::notes;
 use super::skin;
+use super::stage;
 use super::view::{FLOOR, V3, View, fret_w, slot, v3, wire};
 
 const INLAYS: [i32; 10] = [3, 5, 7, 9, 12, 15, 17, 19, 21, 24];
 
-// 05 §5 palette
-const LANE_UNLIT: Color32 = rgb(45, 100, 125);
-const LANE_LIT: Color32 = rgb(65, 240, 250);
-const HUMP: [(f32, Color32); 4] = [
-    (0.0, rgb(0, 10, 25)),
-    (0.08, rgb(1, 16, 43)),
-    (0.23, rgb(6, 37, 70)),
-    (0.40, rgb(17, 56, 90)),
-];
-const BEAT: Color32 = rgb(90, 150, 190);
-const BAR_TOP: Color32 = rgb(117, 200, 219);
-const BAR_BODY: Color32 = rgb(71, 150, 169);
-const FLOOR_NUM_IN: Color32 = rgb(142, 232, 252);
-const FLOOR_NUM_NEAR: Color32 = rgb(12, 188, 190);
-const FLOOR_NUM_FAR: Color32 = rgb(21, 122, 119);
-const NECK_NUM_IN: Color32 = rgb(220, 168, 56);
-const NECK_NUM_OUT: Color32 = rgb(27, 55, 51);
-const INLAY_IN: Color32 = rgb(145, 120, 65);
-const INLAY_OUT: Color32 = rgb(44, 66, 62);
-const POST_IN: Color32 = rgb(81, 67, 51);
-const POST_OUT: Color32 = rgb(37, 31, 19);
+// (the palette, 05 §5, is `gfx::DARK_FLOOR`; a light stage draws `LIGHT_FLOOR`, P54.29)
 /// The game's near fades (00 C1, in its units: `View::units`): anchor zones and beat lines over the last 50.
 const ZONE_NEAR: f32 = 50.0;
 
@@ -44,11 +25,15 @@ pub(super) struct Skin<'a> {
     /// The amp's glow (0..2).
     pub glow: f32,
     pub clock: f64,
-    /// Live, Still or Plain (the setting).
+    /// The background (the setting).
     pub backdrop: skin::Backdrop,
     /// The note colours (P43.2) and the note boxes' size (P43.3), the settings.
     pub colours: skin::NoteColours,
     pub gem: f32,
+    /// The quiet looks (P54.21): the notes' brightness, the background's shade, the glow.
+    pub tune: skin::Tune,
+    /// RS's stage data shown (P54.29).
+    pub stage: stage::StageOpts,
 }
 
 pub(super) fn draw(p: &Painter, v: &View, c: &Cache, marks: &[Option<(Judgement, f32)>], sk: &Skin) {
@@ -57,18 +42,33 @@ pub(super) fn draw(p: &Painter, v: &View, c: &Cache, marks: &[Option<(Judgement,
     let bare = skin::plain();
     let backdrop = if bare { skin::Backdrop::Plain } else { sk.backdrop };
     let live = backdrop == skin::Backdrop::Live;
+    let light = backdrop.is_light();
+    let base = if bare { &GAME } else { c.look.pal(sk.colours) };
+    let tuned = (sk.tune.sat != 1.0 || sk.tune.val != 1.0).then(|| sk.tune.pal(base));
     let pen = Pen {
         p,
         v,
-        pal: if bare { &GAME } else { c.look.pal(sk.colours) },
+        pal: tuned.as_ref().unwrap_or(base),
         gems: if bare {
             None
         } else {
             c.look.gems(sk.colours).map(|m| sk.tex.gems(m))
         },
         gem: sk.gem,
+        glow: sk.tune.glow,
+        gem_k: sk.tune.val.min(1.0),
+        ink: light,
+        floor: if light { &LIGHT_FLOOR } else { &DARK_FLOOR },
     };
     skin::background(p, v.well, sk.tex, &c.look, backdrop);
+    sk.tune.veil(p, v.well, light);
+    // RS's light show and crowd over the stage, under the floor (P54.29)
+    if sk.stage.lights {
+        stage::lights(p, v.well, &c.stage, v.now, light);
+    }
+    if sk.stage.crowd {
+        stage::crowd(p, v.well, &c.stage, v.now, light);
+    }
     // the frets whose wires show at the strings (plus one each side)
     let on = |f: i32| {
         v.pt(v3(wire(f as f32), 0.0, 0.0)).is_some_and(|q| {
@@ -78,18 +78,40 @@ pub(super) fn draw(p: &Painter, v: &View, c: &Cache, marks: &[Option<(Judgement,
     let frets: Vec<i32> = (0..=24).filter(|&f| on(f)).collect();
     let win = c.window_now(v.now);
     floor(&pen, c, &frets);
-    if backdrop != skin::Backdrop::Plain {
-        skin::amp(p, v, sk.tex, sk.glow, c.look.dim(), live);
+    if sk.stage.sections {
+        stage::sections(&pen, c, &c.stage);
+    }
+    if sk.stage.tones {
+        stage::tones(&pen, c, &c.stage);
+    }
+    if sk.stage.beats {
+        stage::beats(&pen, c);
+    }
+    if !backdrop.bare() {
+        skin::amp(
+            p,
+            v,
+            sk.tex,
+            sk.glow * sk.tune.glow,
+            c.look.dim() * sk.tune.amp_dim(),
+            live,
+        );
     }
     board(&pen, &frets, win);
     let out = notes::draw(&pen, c, marks);
     strings(&pen, c);
     posts(&pen, &frets, win);
+    capo(&pen, c.capo, &frets);
     notes::flashes(&pen, &out);
     neck_numbers(&pen, &frets, win);
     notes::overlays(&pen, c, &out);
     if live {
-        skin::embers(p, v.well, sk.clock, (c.look.heat - 2.0).clamp(0.0, 1.0));
+        skin::embers(
+            p,
+            v.well,
+            sk.clock,
+            (c.look.heat - 2.0).clamp(0.0, 1.0) * sk.tune.glow,
+        );
     }
 }
 
@@ -119,8 +141,8 @@ fn floor(pen: &Pen, c: &Cache, frets: &[i32]) {
                 v3(x, FLOOR, b),
                 w,
                 0.0,
-                alpha(LANE_UNLIT, v.fade(a)),
-                alpha(LANE_UNLIT, v.fade(b)),
+                alpha(pen.floor.lane_unlit, v.fade(a)),
+                alpha(pen.floor.lane_unlit, v.fade(b)),
                 1.0,
             );
         }
@@ -137,10 +159,11 @@ fn floor(pen: &Pen, c: &Cache, frets: &[i32]) {
         let mut xs: Vec<(f32, Color32)> = Vec::new();
         for f in a.2..a.2 + a.3 {
             let (l, r) = (wire((f - 1) as f32), wire(f as f32));
-            let stops = HUMP
+            let hump = &pen.floor.hump;
+            let stops = hump
                 .iter()
                 .copied()
-                .chain(HUMP.iter().rev().map(|&(u, c)| (1.0 - u, c)));
+                .chain(hump.iter().rev().map(|&(u, c)| (1.0 - u, c)));
             for (u, col) in stops {
                 if f > a.2 && u == 0.0 {
                     continue;
@@ -155,7 +178,7 @@ fn floor(pen: &Pen, c: &Cache, frets: &[i32]) {
         let cols: Vec<Vec<Color32>> = zs
             .iter()
             .map(|&z| {
-                let k = 0.8 * v.fade(z) * near_fade(z);
+                let k = pen.floor.hump_a * v.fade(z) * near_fade(z);
                 xs.iter().map(|&(_, col)| alpha(col, k)).collect()
             })
             .collect();
@@ -171,8 +194,8 @@ fn floor(pen: &Pen, c: &Cache, frets: &[i32]) {
                     v3(x, FLOOR, zb),
                     w,
                     w,
-                    add(LANE_LIT, v.fade(za) * near_fade(za).max(0.25)),
-                    add(LANE_LIT, v.fade(zb) * near_fade(zb).max(0.25)),
+                    pen.light(pen.floor.lane_lit, v.fade(za) * near_fade(za).max(0.25)),
+                    pen.light(pen.floor.lane_lit, v.fade(zb) * near_fade(zb).max(0.25)),
                     1.0,
                 );
             }
@@ -192,7 +215,7 @@ fn floor(pen: &Pen, c: &Cache, frets: &[i32]) {
                         v3(r, FLOOR, zb),
                         v3(l, FLOOR, zb),
                     ],
-                    alpha(BAR_BODY, fa),
+                    alpha(pen.floor.bar_body, fa),
                 );
                 pen.poly(
                     &[
@@ -201,7 +224,7 @@ fn floor(pen: &Pen, c: &Cache, frets: &[i32]) {
                         v3(r, FLOOR + 0.12, zb + d * 4.0),
                         v3(l, FLOOR + 0.12, zb + d * 4.0),
                     ],
-                    alpha(BAR_TOP, fa),
+                    alpha(pen.floor.bar_top, fa),
                 );
             }
             for f in INLAYS {
@@ -211,11 +234,11 @@ fn floor(pen: &Pen, c: &Cache, frets: &[i32]) {
                 let inside = f >= a.2 && f < a.2 + a.3;
                 let dist = if f < a.2 { a.2 - f } else { f - (a.2 + a.3 - 1) };
                 let col = if inside {
-                    FLOOR_NUM_IN
+                    pen.floor.floor_num[0]
                 } else if dist <= 3 {
-                    FLOOR_NUM_NEAR
+                    pen.floor.floor_num[1]
                 } else {
-                    FLOOR_NUM_FAR
+                    pen.floor.floor_num[2]
                 };
                 pen.text(
                     &f.to_string(),
@@ -239,14 +262,14 @@ fn floor(pen: &Pen, c: &Cache, frets: &[i32]) {
         let (l, r) = (wire((wf - 1) as f32), wire((wf - 1 + ww) as f32));
         let fw = fret_w(wf as f32);
         let (th, a) = if b.1 { (0.03 * fw, 0.6) } else { (0.02 * fw, 0.25) };
-        let col = alpha(BEAT, a * k);
+        let col = alpha(pen.floor.beat, a * k);
         pen.line(v3(l, FLOOR, z), v3(r, FLOOR, z), th * 3.0, 0.0, col, col, 1.0);
     }
 }
 
 /// The board behind the strings and its inlays (gold in the hand's window, teal outside).
 fn board(pen: &Pen, frets: &[i32], win: Option<(i32, i32)>) {
-    let (l, r) = (wire(-6.0), wire(44.0));
+    let (l, r) = (wire(NECK_FROM), wire(44.0));
     pen.grad(
         [
             v3(l, 5.6, 0.0),
@@ -255,10 +278,10 @@ fn board(pen: &Pen, frets: &[i32], win: Option<(i32, i32)>) {
             v3(l, -0.6, 0.0),
         ],
         [
-            alpha(rgb(30, 24, 20), 0.35),
-            alpha(rgb(30, 24, 20), 0.35),
-            alpha(rgb(30, 24, 20), 0.55),
-            alpha(rgb(30, 24, 20), 0.55),
+            alpha(pen.floor.board, 0.35),
+            alpha(pen.floor.board, 0.35),
+            alpha(pen.floor.board, 0.55),
+            alpha(pen.floor.board, 0.55),
         ],
     );
     let in_win = |f: i32| win.is_some_and(|(a, w)| f >= a && f < a + w);
@@ -266,7 +289,11 @@ fn board(pen: &Pen, frets: &[i32], win: Option<(i32, i32)>) {
         if !INLAYS.contains(&f) {
             continue;
         }
-        let col = if in_win(f) { INLAY_IN } else { INLAY_OUT };
+        let col = if in_win(f) {
+            pen.floor.inlay_in
+        } else {
+            pen.floor.inlay_out
+        };
         let ys: &[f32] = if f % 12 == 0 { &[1.5, 3.5] } else { &[2.5] };
         for &y in ys {
             let at = v3(slot(f), y, 0.0);
@@ -281,11 +308,11 @@ fn board(pen: &Pen, frets: &[i32], win: Option<(i32, i32)>) {
 
 /// A string's state: 1 lit (it carries the next note, is sounding or just was), 0.8 active (used in the phrase),
 /// 0.3 inactive (04 §1.2, §3).
-fn string_levels(c: &Cache, now: f64) -> [(f32, bool); 6] {
-    let mut out = [(0.3f32, false); 6];
+fn string_levels(c: &Cache, now: f64) -> [(f32, bool); super::MAX_STRINGS] {
+    let mut out = [(0.3f32, false); super::MAX_STRINGS];
     // used in the current phrase
     let k = c.phrase_masks.partition_point(|p| p.0 <= now + 1e-3);
-    let mask = if k > 0 { c.phrase_masks[k - 1].1 } else { 0x3f };
+    let mask = if k > 0 { c.phrase_masks[k - 1].1 } else { 0x7f };
     for (s, o) in out.iter_mut().enumerate() {
         if mask & (1 << s) != 0 {
             o.0 = 0.8;
@@ -294,7 +321,7 @@ fn string_levels(c: &Cache, now: f64) -> [(f32, bool); 6] {
     let i0 = c.notes.partition_point(|n| n.t < now - 12.0);
     let mut next: Option<f64> = None;
     for n in &c.notes[i0..] {
-        let s = n.string.clamp(0, 5) as usize;
+        let s = n.string.clamp(0, super::MAX_STRINGS as i32 - 1) as usize;
         let end = n.t + n.sus;
         if n.t <= now && now <= end + 0.28 {
             out[s] = (1.0, true);
@@ -311,19 +338,26 @@ fn string_levels(c: &Cache, now: f64) -> [(f32, bool); 6] {
     out
 }
 
+/// Where the board and strings start, in frets below the nut: far enough that a 21:9 window's left edge never
+/// shows their ends (P53.4; was -6).
+const NECK_FROM: f32 = -20.0;
+
 fn strings(pen: &Pen, c: &Cache) {
     let v = pen.v;
     let levels = string_levels(c, v.now);
-    let xs: Vec<f32> = (0..=60).map(|i| wire(-6.0 + 50.0 * i as f32 / 60.0)).collect();
+    let xs: Vec<f32> = (0..=72)
+        .map(|i| wire(NECK_FROM + (44.0 - NECK_FROM) * i as f32 / 72.0))
+        .collect();
     for s in 0..v.n_str as i32 {
         let k = si(s);
-        let (level, lit) = levels[k];
+        let (level, lit) = levels[(s as usize).min(super::MAX_STRINGS - 1)];
         let core = pen.pal.str_lit[k];
         // (a touch wider than the 4K deconvolved cores and halos: the footage at 1080-1440 reads thicker)
         let (sg, tau) = (STR_SIGMA[k] * 1.5, STR_TAU[k] * 1.2);
         let y = v.sy(s);
         let pts: Vec<V3> = xs.iter().map(|&x| v3(x, y, 0.0)).collect();
-        let halo = if lit { 1.0 } else { 0.0 };
+        // (the Glow setting scales the halo and bloom; the lit core keeps its brightness either way)
+        let halo = if lit { pen.glow } else { 0.0 };
         let i = |u: f32| {
             let g = (-0.5 * (u / sg).powi(2)).exp();
             g * level * (1.0 - 0.55 * halo) + halo * 0.55 * (-u / tau).exp()
@@ -343,19 +377,19 @@ fn strings(pen: &Pen, c: &Cache) {
                     if last {
                         Color32::TRANSPARENT
                     } else {
-                        add(core, i(u))
+                        pen.light(core, i(u))
                     },
                 )
             })
             .collect();
         pen.band(&pts, &stops);
-        if lit {
+        if lit && pen.glow > 0.0 {
             // the bloom around a lit string (05 §4.2: bright emissives bloom ≈1-2% of the screen)
             pen.band(
                 &pts,
                 &[
-                    (0.0, add(core, 0.14)),
-                    (0.25, add(core, 0.07)),
+                    (0.0, pen.light(core, 0.14 * pen.glow)),
+                    (0.25, pen.light(core, 0.07 * pen.glow)),
                     (0.6, Color32::TRANSPARENT),
                 ],
             );
@@ -366,7 +400,11 @@ fn strings(pen: &Pen, c: &Cache) {
 fn posts(pen: &Pen, frets: &[i32], win: Option<(i32, i32)>) {
     for &f in frets {
         let inside = win.is_some_and(|(a, w)| f >= a - 1 && f <= a - 1 + w);
-        let col = if inside { POST_IN } else { POST_OUT };
+        let col = if inside {
+            pen.floor.post_in
+        } else {
+            pen.floor.post_out
+        };
         let x = wire(f as f32);
         pen.line(v3(x, -0.45, 0.0), v3(x, 5.45, 0.0), 0.07, 0.02, col, col, 1.0);
         // a warm highlight down the posts of the hand's window, and a small pointed cap
@@ -389,7 +427,32 @@ fn posts(pen: &Pen, frets: &[i32], win: Option<(i32, i32)>) {
     }
 }
 
+/// A capo song's capo (P54.14): a dark bar across the strings just behind its fret's wire, a pale edge on its top, as
+/// RS shows it; the open strings' notes sound there.
+fn capo(pen: &Pen, capo: i32, frets: &[i32]) {
+    if capo <= 0 || !frets.contains(&capo) {
+        return;
+    }
+    let x = wire(capo as f32) - 0.32 * fret_w(capo as f32);
+    // (a rubber-dark body with a pale steel rim on each side: quiet, but read at a glance over the strings)
+    let rim = alpha(rgb(176, 178, 188), 0.75);
+    pen.line(v3(x, -0.55, 0.0), v3(x, 5.55, 0.0), 0.5, 0.03, rim, rim, 4.0);
+    let body = rgb(34, 34, 40);
+    pen.line(v3(x, -0.5, -0.01), v3(x, 5.5, -0.01), 0.4, 0.03, body, body, 3.0);
+    let shine = alpha(rgb(200, 202, 210), 0.35);
+    pen.line(
+        v3(x - 0.08, -0.45, -0.02),
+        v3(x - 0.08, 5.45, -0.02),
+        0.05,
+        0.0,
+        shine,
+        shine,
+        1.0,
+    );
+}
+
 fn neck_numbers(pen: &Pen, frets: &[i32], win: Option<(i32, i32)>) {
+    let v = pen.v;
     for &f in frets {
         if f < 1 {
             continue;
@@ -399,10 +462,35 @@ fn neck_numbers(pen: &Pen, frets: &[i32], win: Option<(i32, i32)>) {
             continue;
         }
         let at = v3(slot(f), -0.75, 0.0);
+        // (a number the well's bottom would cut in half is left out: a wide window's corners lie outside the frame
+        // `keep_numbers` keeps; P53.4)
+        // (and one its sides would cut: a tall window's narrow well, P54.15; a digit is about 0.6 of its height)
+        let half = 0.6 * 1.35 * v.scale(at) * f.to_string().len() as f32 / 2.0;
+        if v.pt(at).is_none_or(|q| {
+            q.y + 1.2 * 1.35 * v.scale(at) > v.well.max.y
+                || q.x - half < v.well.min.x
+                || q.x + half > v.well.max.x
+        }) {
+            continue;
+        }
         if inside {
-            pen.text(&f.to_string(), at, 1.35, Align2::CENTER_TOP, 800, NECK_NUM_IN);
+            pen.text(
+                &f.to_string(),
+                at,
+                1.35,
+                Align2::CENTER_TOP,
+                800,
+                pen.floor.neck_num_in,
+            );
         } else {
-            pen.text(&f.to_string(), at, 1.35, Align2::CENTER_TOP, 800, NECK_NUM_OUT);
+            pen.text(
+                &f.to_string(),
+                at,
+                1.35,
+                Align2::CENTER_TOP,
+                800,
+                pen.floor.neck_num_out,
+            );
         }
     }
 }

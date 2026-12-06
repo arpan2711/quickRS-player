@@ -12,7 +12,8 @@
 //! Rules kept (the free tier's): downloads only when you pick a tone; nothing cached or mirrored but the files you
 //! picked; "Powered by TONE3000", the creator and the licence shown (`ui`). The client id is the owner's TONE3000
 //! publishable key (`t3k_pub_...`, Settings > API Keys on tone3000.com), config.json `tone3000_client_id` (or
-//! QUICKRS_T3K_CLIENT_ID); none is built in yet. The token lives in memory for the one pick and is never written
+//! QUICKRS_T3K_CLIENT_ID), else one built in with `QUICKRS_T3K_KEY` at build time (`BUILT_IN`, D313; no build has
+//! one until the owner OKs it). The token lives in memory for the one pick and is never written
 //! or logged.
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -40,19 +41,69 @@ const ARCHITECTURES: [&str; 3] = ["1", "2", "custom"];
 /// The sizes tried, in order (the standard network sounds best; the smaller ones if it's missing).
 const SIZES: [&str; 5] = ["standard", "lite", "feather", "nano", "custom"];
 
+/// Where you make a key: TONE3000's settings page (its API Keys section; their docs give no deeper address).
+pub const KEYS_PAGE: &str = "https://www.tone3000.com/settings";
+
+/// quickRS's own publishable key, when the build was given one (P54.16, D313): `QUICKRS_T3K_KEY` at build time, never
+/// in the source. Used only when you have no key of your own. None in builds made without it (all of them until the
+/// owner OKs a key of his TONE3000 account for shipping).
+pub const BUILT_IN: Option<&str> = option_env!("QUICKRS_T3K_KEY");
+
+/// Where the key in use came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeySource {
+    /// QUICKRS_T3K_CLIENT_ID (tests, tools).
+    Env,
+    /// Yours: pasted here (config.json `tone3000_client_id`) or beside the library (captures/tone3000.json).
+    Yours,
+    /// quickRS's own, built in.
+    BuiltIn,
+}
+
 /// The publishable key, if there is one.
 pub fn client_id(config: &qrs_library::Config) -> Option<String> {
-    std::env::var("QUICKRS_T3K_CLIENT_ID")
-        .ok()
-        .or_else(|| {
-            config
-                .get("tone3000_client_id")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .or_else(|| super::with(|l| l.key()))
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    key(config).map(|(k, _)| k)
+}
+
+/// The key in use and where it came from: the environment's, then yours, then the built-in one.
+pub fn key(config: &qrs_library::Config) -> Option<(String, KeySource)> {
+    pick_key(
+        std::env::var("QUICKRS_T3K_CLIENT_ID").ok(),
+        config
+            .get("tone3000_client_id")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        super::with(|l| l.key()),
+        BUILT_IN,
+    )
+}
+
+/// `key`'s order, on the values given: each one cleaned as a paste is (`clean_key`), so only a publishable key is
+/// ever used: a `t3k_cs_` secret typed into config.json or the environment by hand is passed over and never reaches
+/// the browser's address bar (P54.13); an empty one is passed over too.
+pub fn pick_key(
+    env: Option<String>,
+    config: Option<String>,
+    beside: Option<String>,
+    built_in: Option<&str>,
+) -> Option<(String, KeySource)> {
+    let some = |v: Option<String>| v.as_deref().and_then(clean_key);
+    some(env)
+        .map(|k| (k, KeySource::Env))
+        .or_else(|| some(config).map(|k| (k, KeySource::Yours)))
+        .or_else(|| some(beside).map(|k| (k, KeySource::Yours)))
+        .or_else(|| built_in.and_then(clean_key).map(|k| (k, KeySource::BuiltIn)))
+}
+
+/// The publishable key in what was pasted: the `t3k_pub_...` word in it, whatever is around it (quotes, spaces, a
+/// "client_id: " label, the whole line copied from the page). None when there's none.
+pub fn clean_key(pasted: &str) -> Option<String> {
+    let at = pasted.find("t3k_pub_")?;
+    let k: String = pasted[at..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    (k.len() > "t3k_pub_".len() + 3).then_some(k)
 }
 
 /// Why a pick didn't end in a capture.
@@ -221,6 +272,7 @@ impl Pick {
         self.s.wait.saturating_sub(self.s.started.elapsed())
     }
 
+    #[cfg(any(test, feature = "shots"))]
     /// A pick shown as it would be, with no thread behind it (screenshots, tests).
     pub fn staged(phase: Phase, title: Option<&str>, progress: Progress) -> Pick {
         let s = Shared::new(phase, WAIT);
@@ -246,7 +298,7 @@ impl Env {
         Env {
             api: API.into(),
             open: Box::new(crate::update::open_url),
-            add: Box::new(|k, n, b, it| super::with(|l| l.add(k, n, b, it))),
+            add: Box::new(super::add_bytes),
             measure: Box::new(|| {
                 let n = crate::namcheck::calibrate(false);
                 if n > 0 {
@@ -437,7 +489,8 @@ fn run(client_id: &str, kind: Kind, unit: Option<&'static Unit>, env: &Env, s: &
             files: order.len(),
             name: name.clone(),
         });
-        let bytes = download(file_url, &token, s)?;
+        // (the sign-in token goes only to TONE3000 itself: a file elsewhere is fetched without it, P54.13)
+        let bytes = download(file_url, token_ok(api, file_url).then_some(token.as_str()), s)?;
         let mut it = meta.clone();
         it.size = size.filter(|s| s != "custom");
         match (env.add)(kind, &name, &bytes, it) {
@@ -622,11 +675,41 @@ fn get_json(api: &str, url: &str, token: &str) -> Result<Value, End> {
     serde_json::from_str(&text).map_err(|e| fail(Why::Site, format!("TONE3000's answer didn't read: {e}")))
 }
 
-/// A file, its bytes counted into the pick as they come (a cancel stops it between reads).
-fn download(url: &str, token: &str, s: &Shared) -> Result<Vec<u8>, End> {
-    let r = agent()
-        .get(url)
-        .header("Authorization", format!("Bearer {token}"))
+/// An address's scheme and host ("https", "www.tone3000.com"), lower case; None when it has a user part
+/// (`https://tone3000.com@evil.example/`) or isn't http(s).
+fn scheme_host(url: &str) -> Option<(&'static str, String)> {
+    let (scheme, rest) = if let Some(r) = url.strip_prefix("https://") {
+        ("https", r)
+    } else {
+        ("http", url.strip_prefix("http://")?)
+    };
+    let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if auth.contains('@') || auth.is_empty() {
+        return None;
+    }
+    Some((scheme, auth.to_ascii_lowercase()))
+}
+
+/// Whether the sign-in token may go with a request to `url`: TONE3000's own site over https (www, api or another
+/// of its subdomains), or the API's own host (a test's local server). A `model_url` naming any other host gets no
+/// token (P54.13: the address comes from TONE3000's answer, and the token is the user's sign-in).
+fn token_ok(api: &str, url: &str) -> bool {
+    let Some((scheme, host)) = scheme_host(url) else {
+        return false;
+    };
+    let name = host.split(':').next().unwrap_or("");
+    (scheme == "https" && (name == "tone3000.com" || name.ends_with(".tone3000.com")))
+        || scheme_host(api).is_some_and(|a| a == (scheme, host.clone()))
+}
+
+/// A file, its bytes counted into the pick as they come (a cancel stops it between reads). `token`: the sign-in,
+/// only for TONE3000's own hosts (`token_ok`).
+fn download(url: &str, token: Option<&str>, s: &Shared) -> Result<Vec<u8>, End> {
+    let mut req = agent().get(url);
+    if let Some(token) = token {
+        req = req.header("Authorization", format!("Bearer {token}"));
+    }
+    let r = req
         .call()
         .map_err(|e| fail(Why::Network, format!("the download didn't start: {e}")))?;
     let status = r.status().as_u16();
@@ -738,6 +821,82 @@ fn dec(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_key_in_use() {
+        let s = |v: &str| Some(v.to_string());
+        // yours wins over the built-in one; the environment over both
+        assert_eq!(
+            pick_key(None, s("t3k_pub_mine1234"), None, Some("t3k_pub_ours5678")),
+            Some(("t3k_pub_mine1234".into(), KeySource::Yours))
+        );
+        assert_eq!(
+            pick_key(s(" t3k_pub_env0000 "), s("t3k_pub_mine1234"), None, None),
+            Some(("t3k_pub_env0000".into(), KeySource::Env))
+        );
+        // the one beside the library (captures/tone3000.json) is yours too
+        assert_eq!(
+            pick_key(None, s("  "), s("t3k_pub_file9999"), Some("t3k_pub_ours5678")),
+            Some(("t3k_pub_file9999".into(), KeySource::Yours))
+        );
+        // none of yours: the built-in one, if it's a publishable key
+        assert_eq!(
+            pick_key(None, None, None, Some("t3k_pub_ours5678")),
+            Some(("t3k_pub_ours5678".into(), KeySource::BuiltIn))
+        );
+        assert_eq!(pick_key(None, None, None, Some("t3k_cs_secret123")), None);
+        // the token goes to TONE3000's own hosts only
+        assert!(token_ok(API, "https://www.tone3000.com/api/v1/models/1"));
+        assert!(token_ok(API, "https://cdn.tone3000.com/x.nam"));
+        assert!(token_ok(
+            "http://127.0.0.1:5000/api",
+            "http://127.0.0.1:5000/files/1.nam"
+        ));
+        assert!(
+            !token_ok(API, "http://www.tone3000.com/x.nam"),
+            "not over plain http"
+        );
+        assert!(!token_ok(API, "https://evil.example/x.nam"));
+        assert!(!token_ok(API, "https://tone3000.com.evil.example/x.nam"));
+        assert!(!token_ok(API, "https://www.tone3000.com@evil.example/x.nam"));
+        assert!(!token_ok(API, "https://eviltone3000.com/x.nam"));
+        // a secret typed in by hand anywhere is never used (P54.13); a pasted line is cleaned
+        assert_eq!(
+            pick_key(
+                s("t3k_cs_secret123"),
+                s("t3k_cs_secret456"),
+                s("t3k_cs_x1234"),
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            pick_key(None, s("client_id: \"t3k_pub_mine1234\""), None, None),
+            Some(("t3k_pub_mine1234".into(), KeySource::Yours))
+        );
+        assert_eq!(pick_key(None, None, None, Some("")), None);
+        assert_eq!(pick_key(None, None, None, None), None);
+        // (this build has none unless it was made with QUICKRS_T3K_KEY)
+        if let Some(k) = BUILT_IN {
+            assert!(clean_key(k).is_some(), "a built-in key must be a publishable one");
+        }
+    }
+
+    #[test]
+    fn a_pasted_key_is_cleaned() {
+        assert_eq!(clean_key("t3k_pub_AbC123xyz"), Some("t3k_pub_AbC123xyz".into()));
+        assert_eq!(
+            clean_key("  \"t3k_pub_AbC123xyz\",\n"),
+            Some("t3k_pub_AbC123xyz".into())
+        );
+        assert_eq!(
+            clean_key("Publishable key (client_id): t3k_pub_a-b_c99 Copy"),
+            Some("t3k_pub_a-b_c99".into())
+        );
+        assert_eq!(clean_key("t3k_cs_secret_abc123"), None, "never the secret key");
+        assert_eq!(clean_key("t3k_pub_"), None);
+        assert_eq!(clean_key(""), None);
+    }
 
     #[test]
     fn pkce_pieces() {

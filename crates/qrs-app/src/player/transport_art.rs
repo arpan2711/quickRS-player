@@ -23,76 +23,76 @@ use eframe::egui::{
 };
 use std::sync::{Arc, Mutex};
 
-use qrs_ui::units::px;
+use qrs_ui::units::{px, px_line};
 
 use super::transport_room::Room;
 
-macro_rules! png {
+macro_rules! sprite {
     ($name:literal) => {
         (
             $name,
-            include_bytes!(concat!("../../../../assets/transport/", $name, ".png")).as_slice(),
+            include_bytes!(concat!("../../../../assets/transport/", $name, ".webp")).as_slice(),
         )
     };
 }
 
 /// Every texture, in `Tex` field order.
 const FILES: [(&str, &[u8]); 36] = [
-    png!("gem_lit_pause_normal"),
-    png!("gem_lit_pause_hover"),
-    png!("gem_lit_pause_pressed"),
-    png!("gem_lit_play_normal"),
-    png!("gem_lit_play_hover"),
-    png!("gem_lit_play_pressed"),
-    png!("gem_dark_pause_normal"),
-    png!("gem_dark_pause_hover"),
-    png!("gem_dark_pause_pressed"),
-    png!("gem_dark_play_normal"),
-    png!("gem_dark_play_hover"),
-    png!("gem_dark_play_pressed"),
-    png!("gem_glow"),
-    png!("gem_glow_dark"),
-    png!("key_base_normal"),
-    png!("key_base_hover"),
-    png!("key_base_pressed"),
-    png!("key_delta"),
-    png!("thumb_base_normal"),
-    png!("thumb_base_hover"),
-    png!("thumb_base_pressed"),
-    png!("thumb_delta_139"),
-    png!("thumb_delta_300"),
-    png!("thumb_delta_587"),
-    png!("panel_spill"),
-    png!("track_left"),
-    png!("track_tile"),
-    png!("track_right"),
-    png!("fill_left"),
-    png!("fill_tile"),
-    png!("fill_cut"),
-    png!("fill_lead"),
-    png!("fill_light_left"),
-    png!("fill_light_tile"),
-    png!("fill_light_cut"),
-    png!("fill_light_lead"),
+    sprite!("gem_lit_pause_normal"),
+    sprite!("gem_lit_pause_hover"),
+    sprite!("gem_lit_pause_pressed"),
+    sprite!("gem_lit_play_normal"),
+    sprite!("gem_lit_play_hover"),
+    sprite!("gem_lit_play_pressed"),
+    sprite!("gem_dark_pause_normal"),
+    sprite!("gem_dark_pause_hover"),
+    sprite!("gem_dark_pause_pressed"),
+    sprite!("gem_dark_play_normal"),
+    sprite!("gem_dark_play_hover"),
+    sprite!("gem_dark_play_pressed"),
+    sprite!("gem_glow"),
+    sprite!("gem_glow_dark"),
+    sprite!("key_base_normal"),
+    sprite!("key_base_hover"),
+    sprite!("key_base_pressed"),
+    sprite!("key_delta"),
+    sprite!("thumb_base_normal"),
+    sprite!("thumb_base_hover"),
+    sprite!("thumb_base_pressed"),
+    sprite!("thumb_delta_139"),
+    sprite!("thumb_delta_300"),
+    sprite!("thumb_delta_587"),
+    sprite!("panel_spill"),
+    sprite!("track_left"),
+    sprite!("track_tile"),
+    sprite!("track_right"),
+    sprite!("fill_left"),
+    sprite!("fill_tile"),
+    sprite!("fill_cut"),
+    sprite!("fill_lead"),
+    sprite!("fill_light_left"),
+    sprite!("fill_light_tile"),
+    sprite!("fill_light_cut"),
+    sprite!("fill_light_lead"),
 ];
 
 /// The room pack's bases (`assets/hall/`), in `ROOM_*` order.
 const ROOM_FILES: [(&str, &[u8]); 4] = [
     (
         "gem_lit_pause",
-        include_bytes!("../../../../assets/hall/gem_lit_pause.png").as_slice(),
+        include_bytes!("../../../../assets/hall/gem_lit_pause.webp").as_slice(),
     ),
     (
         "gem_dark_play",
-        include_bytes!("../../../../assets/hall/gem_dark_play.png").as_slice(),
+        include_bytes!("../../../../assets/hall/gem_dark_play.webp").as_slice(),
     ),
     (
         "stone_base",
-        include_bytes!("../../../../assets/hall/stone_base.png").as_slice(),
+        include_bytes!("../../../../assets/hall/stone_base.webp").as_slice(),
     ),
     (
         "thumb_base",
-        include_bytes!("../../../../assets/hall/thumb_base.png").as_slice(),
+        include_bytes!("../../../../assets/hall/thumb_base.webp").as_slice(),
     ),
 ];
 const ROOM_GEM_LIT: usize = 0;
@@ -180,7 +180,25 @@ impl State {
             _ => Color32::WHITE,
         }
     }
+
+    /// The tint of a stone (the « » keys, the seek thumb) in this state: in the dark themes smoked to dark glass, so
+    /// the transport is one family with the glass knobs and the gem stays its one jewel (P54.39a, D565; the silver
+    /// stones were the brightest things in the player, round 3 rater B / N16). Daylight keeps them silver.
+    pub fn stone_tint(self) -> Color32 {
+        let k = if qrs_ui::theme::is_dark() {
+            STONE_SMOKE
+        } else {
+            1.0
+        };
+        let base = self.tint();
+        Color32::from_gray((base.r() as f32 * k).round() as u8)
+    }
 }
+
+/// How much of the silver a smoked stone keeps (its reflections are drawn over it whole).
+pub const STONE_SMOKE: f32 = 0.42;
+
+impl State {}
 
 /// `I(d)`: how much of the gem's light reaches d points away.
 fn reach(d: f32) -> f32 {
@@ -330,30 +348,84 @@ fn device_size(w: u32, h: u32, k: f32, ppp: f32) -> [u32; 2] {
     [d(w), d(h)]
 }
 
-/// One image resampled to its device size and uploaded (linear, no mips: it's drawn 1:1).
-fn upload(
-    ctx: &Context,
-    label: String,
-    (im, additive, k): (image::RgbaImage, bool, f32),
-    ppp: f32,
-) -> TextureHandle {
+/// One image resampled to its device size (drawn 1:1).
+fn scaled_image((im, additive, k): (image::RgbaImage, bool, f32), ppp: f32) -> ColorImage {
     let [w, h] = device_size(im.width(), im.height(), k, ppp);
     let r = if (w, h) == (im.width(), im.height()) {
         im
     } else {
         qrs_ui::glass::resample(&im, w, h, additive)
     };
-    let img = ColorImage::from_rgba_premultiplied([w as usize, h as usize], r.as_raw());
-    ctx.load_texture(label, img, TextureOptions::LINEAR)
+    ColorImage::from_rgba_premultiplied([w as usize, h as usize], r.as_raw())
+}
+
+/// Every pack image at one scale, in the order `at_scale` uploads them: the packs, the room's, the grey track.
+/// (The webp decoding and resampling: ~100 ms, the slow part of the player's first frame; D634.)
+fn scaled_images(ppp: f32) -> Vec<ColorImage> {
+    let packs = FILES
+        .iter()
+        .map(|(name, bytes)| scaled_image(prepared(name, bytes, false), ppp));
+    let room = ROOM_FILES
+        .iter()
+        .map(|(name, bytes)| scaled_image(prepared(name, bytes, true), ppp));
+    let grey_track = FILES[TRACK..TRACK + 3].iter().map(|(name, bytes)| {
+        let (mut im, additive, k) = prepared(name, bytes, false);
+        grey(&mut im);
+        scaled_image((im, additive, k), ppp)
+    });
+    packs.chain(room).chain(grey_track).collect()
+}
+
+/// The images and the room made on another thread before the player first needs them (P54.39f, D634).
+type Warmed = (ScaleKey, Vec<ColorImage>, Room);
+static WARM: Mutex<Option<Warmed>> = Mutex::new(None);
+
+thread_local! {
+    /// The art, one for every player of the app (built once, not per song).
+    static SHARED: std::cell::RefCell<Option<std::rc::Rc<Art>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Once the library is up (every frame; does something once): make the transport's images for this scale on another
+/// thread, and when they're made, upload them (the textures on the GPU, the images freed), so the first song's first
+/// frame doesn't decode them.
+pub fn warm(ctx: &Context) {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !STARTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let (ppp, scale, wake) = (ctx.pixels_per_point(), qrs_ui::units::scale(), ctx.clone());
+        let _ = std::thread::Builder::new()
+            .name("qrs-transport-art".into())
+            .spawn(move || {
+                let imgs = qrs_ui::units::with_scale(scale, || scaled_images(ppp));
+                let room = Room::load();
+                *WARM.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(((ppp.to_bits(), scale.to_bits()), imgs, room));
+                wake.request_repaint();
+            });
+        return;
+    }
+    let ready = WARM.try_lock().is_ok_and(|w| w.is_some());
+    if ready && SHARED.with_borrow(|s| s.is_none()) {
+        Art::shared(ctx);
+    }
 }
 
 impl Art {
+    /// The app's transport art (made now if `warm` hasn't finished).
+    pub fn shared(ctx: &Context) -> std::rc::Rc<Art> {
+        SHARED.with_borrow_mut(|s| s.get_or_insert_with(|| std::rc::Rc::new(Art::load(ctx))).clone())
+    }
+
     pub fn load(ctx: &Context) -> Art {
+        let warmed = WARM.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let (pre, room) = match warmed {
+            Some((key, imgs, room)) => (Some((key, imgs)), room),
+            None => (None, Room::load()),
+        };
         let art = Art {
             scaled: Mutex::new(Vec::new()),
-            room: Room::load(),
+            room,
         };
-        art.at_scale(ctx, ctx.pixels_per_point());
+        art.at_scale_from(ctx, ctx.pixels_per_point(), pre);
         art
     }
 
@@ -361,6 +433,16 @@ impl Art {
     /// packs decoded and resampled once per scale, as `qrs_ui::glass` does: drawn 1:1, sharp, and only the pixels
     /// on screen kept on the GPU).
     fn at_scale(&self, ctx: &Context, ppp: f32) -> Arc<Scaled> {
+        self.at_scale_from(ctx, ppp, None)
+    }
+
+    /// `at_scale`, with images made ahead (used when they're for this scale).
+    fn at_scale_from(
+        &self,
+        ctx: &Context,
+        ppp: f32,
+        pre: Option<(ScaleKey, Vec<ColorImage>)>,
+    ) -> Arc<Scaled> {
         let key: ScaleKey = (ppp.to_bits(), qrs_ui::units::scale().to_bits());
         let mut cache = self.scaled.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(i) = cache.iter().position(|(k, _)| *k == key) {
@@ -369,35 +451,29 @@ impl Art {
             cache.push(hit);
             return s;
         }
+        let imgs = match pre {
+            Some((k, imgs)) if k == key => imgs,
+            _ => scaled_images(ppp),
+        };
+        let mut imgs = imgs.into_iter();
+        let mut up = |label: String| {
+            ctx.load_texture(
+                label,
+                imgs.next().expect("one image a texture"),
+                TextureOptions::LINEAR,
+            )
+        };
         let tex: Vec<TextureHandle> = FILES
             .iter()
-            .map(|(name, bytes)| {
-                upload(
-                    ctx,
-                    format!("transport-{name}"),
-                    prepared(name, bytes, false),
-                    ppp,
-                )
-            })
+            .map(|(name, _)| up(format!("transport-{name}")))
             .collect();
         let room_tex = ROOM_FILES
             .iter()
-            .map(|(name, bytes)| {
-                upload(
-                    ctx,
-                    format!("transport-room-{name}"),
-                    prepared(name, bytes, true),
-                    ppp,
-                )
-            })
+            .map(|(name, _)| up(format!("transport-room-{name}")))
             .collect();
         let grey_track = FILES[TRACK..TRACK + 3]
             .iter()
-            .map(|(name, bytes)| {
-                let (mut im, additive, k) = prepared(name, bytes, false);
-                grey(&mut im);
-                upload(ctx, format!("transport-grey-{name}"), (im, additive, k), ppp)
-            })
+            .map(|(name, _)| up(format!("transport-grey-{name}")))
             .collect();
         let tile_step = tex[TRACK + 1].size()[0] as f32 / ppp;
         let s = Arc::new(Scaled {
@@ -437,7 +513,7 @@ impl Art {
         // the state's sprite for its shadow, the room pack's stone over it (lifted as the state is), the room in it
         image(p, s.id(KEY + state.i()), r, false, Color32::WHITE);
         let lifted = r.translate(vec2(0.0, px(state.lift())));
-        image(p, s.room_id(ROOM_STONE), lifted, false, state.tint());
+        image(p, s.room_id(ROOM_STONE), lifted, false, state.stone_tint());
         self.room.stone(p, lifted, flip, KEY_CANVAS);
         add(
             p,
@@ -543,7 +619,7 @@ impl Art {
         // each tick under the lead, the lead's round end on the fill's end
         let lead = piece(fill_x - px(LEAD_AT), LEAD_W);
         let w_at = |x: f32| {
-            let d = (pos2(x, cy) - gem).length() / px(1.0);
+            let d = (pos2(x, cy) - gem).length() / px_line(1.0); // (px(1.0) is 0 at a scale under 1)
             weight(glow.glow(), d, BAR_D).min(1.0)
         };
         for (base, light) in [(FILL, false), (FILL_LIGHT, true)] {
@@ -590,9 +666,9 @@ impl Art {
         let s = self.at(p);
         let r = Rect::from_center_size(foot, vec2(px(THUMB_CANVAS), px(THUMB_CANVAS)));
         image(p, s.id(THUMB + state.i()), r, false, Color32::WHITE);
-        let d = (foot - gem).length() / px(1.0);
+        let d = (foot - gem).length() / px_line(1.0);
         let lifted = r.translate(vec2(0.0, px(state.lift())));
-        image(p, s.room_id(ROOM_THUMB), lifted, false, state.tint());
+        image(p, s.room_id(ROOM_THUMB), lifted, false, state.stone_tint());
         self.room.thumb(p, lifted, THUMB_CANVAS);
         for (k, w) in thumb_weights(glow.glow(), d) {
             if w > 0.003 {

@@ -2,8 +2,8 @@
 //! (its end runs straight into its start, no lead-in, no count-in) and every pass is scored as you go. A plate at
 //! the tab's foot holds the passes: the last one (and against the one before), the pass under way so far, the best
 //! three, every pass as a column. O, or the review strip's key, turns it on for the loop set (a review spot, L,
-//! [ ], a lick); clearing the loop turns it off. The level doesn't go up by itself in it (the passes stay
-//! comparable). Each loop's passes are kept while the song is open, so a spot comes back with its own.
+//! [ ], a lick); clearing the loop turns it off. The difficulty doesn't go up by itself in it (the passes stay
+//! comparable); the speed ladder climbs as it does outside (P54.13, D423). Each loop's passes are kept while the song is open, so a spot comes back with its own.
 
 use eframe::egui;
 use egui::{Align2, Rect, Ui, pos2, vec2};
@@ -13,7 +13,7 @@ use qrs_ui::theme::t;
 use qrs_ui::units::px;
 
 use super::review::CLEAN;
-use super::{LOOP_LEAD_IN, PlayerView, ipos, snap};
+use super::{PlayerView, ipos, snap};
 use crate::library::{caps, txt};
 
 /// The passes drawn as columns (the latest).
@@ -105,7 +105,7 @@ impl PlayerView {
         self.continuous = true;
         self.say_for("Continuous: ", "the loop plays on, every pass scored", 2.5);
         if !self.transport.playing() && self.countdown_until.is_none() {
-            self.seek((a - LOOP_LEAD_IN).max(0.0));
+            self.seek_lead_in(a);
             self.count_in();
         }
     }
@@ -177,7 +177,7 @@ impl PlayerView {
                 let col = if last >= CLEAN {
                     th.hit
                 } else if last >= 0.6 {
-                    th.late
+                    th.warn
                 } else {
                     th.miss
                 };
@@ -285,7 +285,7 @@ impl PlayerView {
             let col = if a >= CLEAN {
                 th.hit
             } else if a >= 0.6 {
-                th.late
+                th.warn
             } else {
                 th.miss
             };

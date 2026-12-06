@@ -1,5 +1,6 @@
 //! The strip along the room's foot, always there (P37.1): the input (meter, kind, trim, Calibrate), the noise gate's
-//! knob, the tuner, the scenes (named by you), the true output.
+//! knob, the tuner, how songs use this sound (P54.24: in a song-opened room, Follow the song / Hold / Always my
+//! sound; the scenes it had moved to the chain band), the true output.
 
 use eframe::egui;
 use egui::{Align2, Color32, CursorIcon, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
@@ -10,10 +11,8 @@ use qrs_ui::theme::t;
 use qrs_ui::units::px;
 use qrs_ui::widgets::interact;
 
+use super::RoomView;
 use super::draw::{self, KeyLook};
-use super::rigs::{SCENE_COLOURS, SCENES};
-use super::{RoomView, Typing};
-use crate::ampbutton::rgb;
 use crate::state::AppState;
 
 const GREEN: Color32 = Color32::from_rgb(0x3e, 0xc4, 0x6d);
@@ -110,7 +109,8 @@ pub struct StripLayout {
     pub input: Rect,
     pub gate: Rect,
     pub tuner: Rect,
-    pub scenes: Rect,
+    /// How songs use this sound (P54.24: where the scenes were; they moved to the chain band).
+    pub songs: Rect,
     pub output: Rect,
 }
 
@@ -157,7 +157,7 @@ fn place(r: Rect, w: &[f32], gap: f32) -> StripLayout {
         input: out[0],
         gate: out[1],
         tuner: out[2],
-        scenes: out[3],
+        songs: out[3],
         output: out[4],
     }
 }
@@ -171,6 +171,12 @@ fn fit_caps(ctx: &egui::Context, options: &[String], w: f32) -> String {
         }
     }
     options.last().cloned().unwrap_or_default()
+}
+
+/// Where the gate's Learn noise link starts in the gate's column at `x0`, with a gate: past its knob (centred at
+/// x0 + 16) and the value printed under it.
+pub(super) fn learn_x(x0: f32) -> f32 {
+    x0 + px(16.0) + px(26.0) + px(4.0)
 }
 
 /// A small knob on the strip, dragged up and down (B12: the gate and trim were wheel-only over tiny text): its
@@ -265,6 +271,7 @@ pub fn strip(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
     };
     // A. the input: what it is, its meter and level, Calibrate; its trim at the section's right
     let ar = lay.input;
+    room.anchor("room-input", ar);
     let trim_w = px(74.0);
     let main_w = ar.width() - trim_w - px(10.0);
     let input = crate::calibrate::current_input(st);
@@ -503,12 +510,33 @@ pub fn strip(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
             }
         }
     }
+    // (with a gate, right of its knob: under it the knob's value printed over it, "-56.0dBoise", P53.6)
+    let lx = if gate_of(&b).is_some() {
+        // (and past the value as wide as the text size makes it: "-56.0 dB" met the link at 125%, P54.15)
+        let vw = text::width(&ctx, "\u{2212}88.8 dB", Style::new(11.5, 800, th.text));
+        learn_x(gr.min.x).max(gr.min.x + px(16.0) + vw / 2.0 + px(8.0))
+    } else {
+        gr.min.x
+    };
+    // (in the gate's column, in words short enough for it: P53.9, "Listening... hands off" ran into the tuner's)
+    let room_w = gr.max.x - lx - px(6.0);
+    let fits = |s: &str, w: f32| link_w(&ctx, s) <= w;
     // (P41.1, D163) the gate's threshold over the input's own noise: a couple of seconds hands off
     let learn = match room.noise.progress() {
-        Some(f) => format!("Listening\u{2026} hands off {:.0}%", f * 100.0),
+        Some(f) => {
+            let pc = (f * 100.0).round();
+            [
+                format!("Listening\u{2026} hands off {pc:.0}%"),
+                format!("Hands off\u{2026} {pc:.0}%"),
+                format!("{pc:.0}%"),
+            ]
+            .into_iter()
+            .find(|o| fits(o, room_w))
+            .unwrap_or_else(|| format!("{pc:.0}%"))
+        }
         None => "Learn noise".to_string(),
     };
-    let lr = rig_link(ui, pos2(gr.min.x, yl), "strip-learn-noise", &learn);
+    let lr = rig_link(ui, pos2(lx, yl), "strip-learn-noise", &learn);
     if lr.hovered() {
         room.rack.tip = Some((
             "Learn your input's noise: keep your hands off the strings for two seconds".into(),
@@ -530,12 +558,18 @@ pub fn strip(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
     {
         let kd = g.def().knobs[ki];
         let v = g.v[ki];
-        let rr = rig_link(
-            ui,
-            pos2(lr.rect.max.x + px(12.0), yl),
-            "strip-gate-range",
-            &format!("Range {}", kd.text(v)),
-        );
+        let full = kd.text(v);
+        // (its steps are whole dB: "-30 dB" says it as well as "-30.0 dB")
+        let short = full.replace(".0 dB", " dB");
+        // (on the caption's row at the column's right: P53.9, after Learn noise it ran into the tuner's column)
+        let from = gr.min.x + text::width(&ctx, "NOISE GATE", Style::caps(10.0, Color32::WHITE)) + px(10.0);
+        let right = gr.max.x - px(6.0);
+        let words = [format!("Range {full}"), format!("Range {short}")]
+            .into_iter()
+            .find(|o| fits(o, right - from))
+            .unwrap_or(short);
+        let x = (right - link_w(&ctx, &words)).max(from);
+        let rr = rig_link(ui, pos2(x, yc), "strip-gate-range", &words);
         if rr.hovered() {
             room.rack.tip = Some((
                 "How far the gate turns the sound down when it closes".into(),
@@ -596,96 +630,106 @@ pub fn strip(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
             );
         }
     }
-    sep(lay.tuner, lay.scenes);
-    // D. the scenes: each its name (yours, or "Scene") and its number as the key that picks it; an empty one is
-    // quieter and says on hover that it plays as scene 1
-    let dr = lay.scenes;
-    // (P41.3: what a scene is, said in its caps; the rest on hover)
-    let words = vec![
-        "SCENES  \u{b7}  4 VERSIONS OF THIS SOUND (VERSE, SOLO\u{2026})  \u{b7}  KEYS 1-4".to_string(),
-        "SCENES  \u{b7}  4 VERSIONS OF THIS SOUND  \u{b7}  KEYS 1-4".to_string(),
-        "SCENES  \u{b7}  VERSIONS OF THIS SOUND".to_string(),
-        "SCENES  \u{b7}  KEYS 1-4".to_string(),
-        "SCENES".to_string(),
-    ];
-    cap(&fit_caps(&ctx, &words, dr.width()), dr.min.x, dr.width());
-    let sh = Rect::from_min_size(pos2(dr.min.x, yc - px(8.0)), vec2(dr.width(), px(16.0)));
-    if ui.rect_contains_pointer(sh) {
-        room.rack.tip = Some((
-            "Scenes: up to 4 versions of this sound (verse, solo...), saved with it. Keys 1-4 pick one; an empty one \
-             starts as scene 1."
-                .into(),
-            "double-click a scene to name it".into(),
-            pos2(sh.center().x, sh.min.y - px(4.0)),
-            Align2::CENTER_BOTTOM,
-        ));
-    }
-    let kg = px(8.0);
-    let kw = (dr.width() - kg * (SCENES - 1) as f32) / SCENES as f32;
-    for i in 0..SCENES {
-        let sr = Rect::from_min_size(
-            pos2(dr.min.x + i as f32 * (kw + kg), ym - px(16.0)),
-            vec2(kw, px(32.0)),
-        );
-        let on = room.state.scene == i;
-        let has = room.state.scenes[i].is_some() || on;
-        let naming = room.typing == Some(Typing::Scene(i));
-        let named = !room.state.names[i].trim().is_empty();
-        let label = if naming {
-            format!("{}\u{2581}", room.state.names[i])
-        } else if named {
-            room.state.names[i].trim().to_string()
-        } else {
-            "Scene".to_string()
-        };
-        let num = format!("{}", i + 1);
-        let resp = draw::key(
-            ui,
-            sr,
-            ("strip-scene", i),
-            if on { KeyLook::Lit } else { KeyLook::Dark },
-            &label,
-            &num,
-            None,
-        );
-        if !has {
-            paint::wash(&p, sr.shrink(px(2.0)), th.base, 0.45);
+    sep(lay.tuner, lay.songs);
+    // D. how songs use this sound (the review's problem 6: it was said only in song tone explained)
+    let dr = lay.songs;
+    room.anchor("room-songs", dr);
+    cap("IN SONGS", dr.min.x, dr.width());
+    let song_tone = room.rack.board.rig.as_ref().map(|r| {
+        let n = r.tones.len();
+        let i = match room.rack.board.pick {
+            Some(crate::player::board::Pick::Tone(i)) => i,
+            _ => room.rack.board.song_tone,
         }
-        let col = SCENE_COLOURS[i];
-        p.rect_filled(
-            Rect::from_min_size(
-                pos2(sr.min.x + px(10.0), sr.min.y + px(4.0)),
-                vec2(px(16.0), px(3.0)),
-            ),
-            px(1.5),
-            rgb(col).gamma_multiply(if on { 1.0 } else { 0.5 }),
-        );
-        if resp.hovered() && !naming {
-            let what = if has {
-                format!(
-                    "{}: click to play it",
-                    super::rigs::scene_label(&room.state.names, i)
-                )
+        .min(n.saturating_sub(1));
+        (
+            i,
+            r.tones.get(i).map(|t| t.label.to_uppercase()).unwrap_or_default(),
+        )
+    });
+    match song_tone {
+        Some((i, label)) => {
+            let follow = crate::pedalboard::follow(&st.config) && room.rack.board.pick.is_none();
+            let sel = if follow {
+                Some(0)
+            } else if room.rack.board.pick == Some(crate::player::board::Pick::Tone(i)) {
+                Some(1)
+            } else if room.rack.board.pick == Some(crate::player::board::Pick::Mine) {
+                Some(2)
             } else {
-                format!(
-                    "Scene {} is empty: it plays as scene 1 until you change something on it",
-                    i + 1
-                )
+                None
             };
-            room.rack.tip = Some((
-                what,
-                format!("{} \u{b7} double-click to name", i + 1),
-                pos2(sr.center().x, sr.min.y - px(4.0)),
-                Align2::CENTER_BOTTOM,
-            ));
+            let hold = format!("Hold {label}");
+            let long = ["Follow the song", hold.as_str(), "Always my sound"];
+            let short = ["Follow", "Hold", "Mine"];
+            let need: f32 = qrs_ui::widgets::segment_widths(&ctx, &long, 11.0, 4.0)
+                .iter()
+                .sum();
+            let labels = if need <= dr.width() { long } else { short };
+            let o = qrs_ui::widgets::Segmented {
+                size: 11.0,
+                r: 13.0,
+                inner_r: 9.0,
+                pad: 4.0,
+                gap: 3.0,
+                ..qrs_ui::widgets::Segmented::new(&labels, sel)
+            };
+            let sr = Rect::from_min_size(pos2(dr.min.x, ym - px(14.0)), vec2(dr.width(), px(28.0)));
+            let (_, hit) = qrs_ui::widgets::segmented(ui, sr, "strip-song-use", &o);
+            match hit {
+                Some(0) => {
+                    crate::pedalboard::set_follow(&mut st.config, true);
+                    crate::pedalboard::set_always_mine(&mut st.config, false);
+                    st.save_config();
+                    room.rack.board.pick = None;
+                }
+                Some(1) => {
+                    crate::pedalboard::set_always_mine(&mut st.config, false);
+                    st.save_config();
+                    room.rack.board.pick = Some(crate::player::board::Pick::Tone(i));
+                }
+                Some(_) => {
+                    crate::pedalboard::set_always_mine(&mut st.config, true);
+                    st.save_config();
+                    room.rack.board.pick = Some(crate::player::board::Pick::Mine);
+                }
+                None => {}
+            }
+            draw::label_w(
+                &p,
+                "how this song plays its tones",
+                pos2(dr.min.x, yl),
+                10.0,
+                600,
+                th.caption,
+                Align2::LEFT_CENTER,
+                dr.width(),
+            );
         }
-        if resp.double_clicked() {
-            room.typing = Some(Typing::Scene(i));
-        } else if resp.clicked() {
-            room.scene(st, i);
+        None => {
+            draw::label_w(
+                &p,
+                "Songs set to \u{201c}Your sound\u{201d} play this rig.",
+                pos2(dr.min.x, ym),
+                12.0,
+                700,
+                th.text_2,
+                Align2::LEFT_CENTER,
+                dr.width(),
+            );
+            draw::label_w(
+                &p,
+                "Change it in a song's Pedalboard tile.",
+                pos2(dr.min.x, yl),
+                10.5,
+                600,
+                th.caption,
+                Align2::LEFT_CENTER,
+                dr.width(),
+            );
         }
     }
-    sep(lay.scenes, lay.output);
+    sep(lay.songs, lay.output);
     // E. the true output: the guitar's level to the speakers (each sound's own level is the quick controls' Level)
     let er = lay.output;
     let g = room
@@ -764,13 +808,19 @@ fn set_output(room: &mut RoomView, st: &mut AppState, g: f32) {
     st.config.set("guitar_volume", serde_json::json!(g));
 }
 
+/// How wide `rig_link` draws `s`.
+fn link_w(ctx: &egui::Context, s: &str) -> f32 {
+    text::width(ctx, s, Style::new(11.5, 700, t().accent_ink))
+}
+
 /// A quiet text link on the strip.
 fn rig_link(ui: &Ui, pos: Pos2, id: &str, s: &str) -> egui::Response {
     let th = t();
-    let stl = Style::new(11.5, 700, th.accent_ink);
-    let w = text::width(ui.ctx(), s, stl);
+    let w = link_w(ui.ctx(), s);
     let r = Rect::from_min_size(pos2(pos.x, pos.y - px(10.0)), vec2(w, px(20.0)));
     let resp = interact(ui, r, id, Sense::click());
+    // (quiet until hovered, D567)
+    let stl = Style::new(11.5, 700, if resp.hovered() { th.accent_ink } else { th.text_2 });
     text::draw(ui.painter(), s, r.left_center(), Align2::LEFT_CENTER, stl, None);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -814,7 +864,7 @@ mod tests {
             let area = Rect::from_min_size(Pos2::ZERO, vec2(w, 900.0));
             let (_, _, r) = super::super::room_rects(area);
             let l = strip_layout(r);
-            let all = [l.input, l.gate, l.tuner, l.scenes, l.output];
+            let all = [l.input, l.gate, l.tuner, l.songs, l.output];
             for (i, a) in all.iter().enumerate() {
                 assert!(r.contains_rect(*a), "{w}: section {i} {a:?} outside {r:?}");
                 for b in &all[i + 1..] {
@@ -828,7 +878,7 @@ mod tests {
                 }
             }
             if w >= 1920.0 {
-                assert!(l.scenes.width() >= px(SIZES[3].1) - 0.5, "{w}: scenes squeezed");
+                assert!(l.songs.width() >= px(SIZES[3].1) - 0.5, "{w}: scenes squeezed");
             }
         }
     }

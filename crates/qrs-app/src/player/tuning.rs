@@ -237,12 +237,23 @@ impl Drift {
     }
 
     /// The warning's words, when the guitar is `DRIFT_WARN` or more out.
+    #[cfg(test)] // (the player asks `warning_for` its song)
     pub fn warning(&self) -> Option<(String, String)> {
+        self.warning_for(0.0)
+    }
+
+    /// `warning`, for a song tuned `song_cents` off A440 (its chart's cent offset): a guitar tuned to the record
+    /// isn't out of tune either, so it warns only when far from both.
+    pub fn warning_for(&self, song_cents: f64) -> Option<(String, String)> {
         let c = self.offset()?;
-        if c.abs() < DRIFT_WARN {
+        if c.abs() < DRIFT_WARN || (c - song_cents).abs() < DRIFT_WARN {
             return None;
         }
-        let (side, then) = if c > 0.0 { ("sharp", "tune down") } else { ("flat", "tune up") };
+        let (side, then) = if c > 0.0 {
+            ("sharp", "tune down")
+        } else {
+            ("flat", "tune up")
+        };
         Some((
             format!("Your guitar sounds {:.0}\u{a2} {side}", c.abs()),
             format!("  \u{b7}  {then} a little (the Tuner tile)"),
@@ -274,7 +285,10 @@ mod tests {
         // a guitar 35 cents sharp whose picked notes read 55-70 sharp: still measured, not taken for wrong notes
         let mut d = Drift::default();
         for i in 0..10 {
-            d.hear(45.0 + i as f64 + 0.55 + 0.015 * i as f64, &[(i, 45 + i as i32, true)]);
+            d.hear(
+                45.0 + i as f64 + 0.55 + 0.015 * i as f64,
+                &[(i, 45 + i as i32, true)],
+            );
         }
         assert!(d.offset().is_some_and(|c| c > 55.0));
         // flat, the whole toast
@@ -287,6 +301,9 @@ mod tests {
             format!("{text}{tail}"),
             "Your guitar sounds 32\u{a2} flat  \u{b7}  tune up a little (the Tuner tile)"
         );
+        // the same guitar on a song recorded 32 cents flat of A440 (a chart's cent offset): tuned to the record
+        assert_eq!(d.warning_for(-32.0), None);
+        assert!(d.warning_for(0.0).is_some());
     }
 
     #[test]
@@ -294,7 +311,11 @@ mod tests {
         // Back in Black on a guitar 35 flat: the open low E reads -35, the fretted riff notes only about -22
         let mut d = Drift::default();
         for i in 0..12 {
-            let (m, open, c) = if i % 3 == 0 { (40, true, -0.35) } else { (44 + i as i32 % 3, false, -0.22) };
+            let (m, open, c) = if i % 3 == 0 {
+                (40, true, -0.35)
+            } else {
+                (44 + i as i32 % 3, false, -0.22)
+            };
             d.hear(m as f64 + c, &[(i, m, open), (i, 47, false)]);
         }
         let c = d.offset().unwrap();
@@ -303,7 +324,11 @@ mod tests {
         // in tune: open strings +8, fretted notes +25 (pressing and the attack): no warning
         let mut d = Drift::default();
         for i in 0..12 {
-            let (m, open, c) = if i % 3 == 0 { (40, true, 0.08) } else { (44 + i as i32 % 3, false, 0.25) };
+            let (m, open, c) = if i % 3 == 0 {
+                (40, true, 0.08)
+            } else {
+                (44 + i as i32 % 3, false, 0.25)
+            };
             d.hear(m as f64 + c, &[(i, m, open)]);
         }
         let c = d.offset().unwrap();

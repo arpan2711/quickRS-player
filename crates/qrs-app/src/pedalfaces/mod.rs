@@ -23,9 +23,7 @@ use tiny_skia::{
 
 // -- colours --------------------------------------------------------------------------------------------------------
 
-pub fn rgb(c: [u8; 3]) -> Color32 {
-    Color32::from_rgb(c[0], c[1], c[2])
-}
+pub use crate::ampbutton::rgb;
 
 fn luminance(c: [u8; 3]) -> f32 {
     (0.2126 * c[0] as f32 + 0.7152 * c[1] as f32 + 0.0722 * c[2] as f32) / 255.0
@@ -145,14 +143,17 @@ fn print_family(ctx: &egui::Context) -> Option<FontFamily> {
     }
     let pass = ctx.cumulative_pass_nr();
     if ASKED.swap(pass, Ordering::Relaxed) != pass {
-        ctx.add_font(FontInsert::new(
-            NAME,
-            FontData::from_owned(bytes.clone()),
-            vec![InsertFontFamily {
-                family,
-                priority: FontPriority::Highest,
-            }],
-        ));
+        qrs_ui::text::add_font(
+            ctx,
+            FontInsert::new(
+                NAME,
+                FontData::from_owned(bytes.clone()),
+                vec![InsertFontFamily {
+                    family,
+                    priority: FontPriority::Highest,
+                }],
+            ),
+        );
     }
     None
 }
@@ -166,8 +167,9 @@ pub fn print(p: &Painter, s: &str, pos: Pos2, anchor: Align2, size: f32, color: 
             let up = s.to_uppercase();
             let mut g =
                 ctx.fonts_mut(|f| f.layout_no_wrap(up.clone(), FontId::new(sz, family.clone()), color));
-            while g.size().x > max_w && sz > 7.0 {
-                sz -= 0.5;
+            // (down to whatever fits, as `lettering`: P54.15)
+            while g.size().x > max_w && sz > 2.5 {
+                sz -= if sz > 7.0 { 0.5 } else { 0.25 };
                 g = ctx.fonts_mut(|f| f.layout_no_wrap(up.clone(), FontId::new(sz, family.clone()), color));
             }
             let r = anchor.anchor_size(pos, g.size());
@@ -256,14 +258,17 @@ fn lettering_family(ctx: &egui::Context, l: Lettering) -> Option<FontFamily> {
     if ctx.fonts(|f| f.families().contains(&family)) {
         return Some(family);
     }
-    ctx.add_font(FontInsert::new(
-        name,
-        FontData::from_static(bytes),
-        vec![InsertFontFamily {
-            family,
-            priority: FontPriority::Highest,
-        }],
-    ));
+    qrs_ui::text::add_font(
+        ctx,
+        FontInsert::new(
+            name,
+            FontData::from_static(bytes),
+            vec![InsertFontFamily {
+                family,
+                priority: FontPriority::Highest,
+            }],
+        ),
+    );
     None
 }
 
@@ -290,8 +295,10 @@ pub(crate) fn lettering(
                 ctx.fonts_mut(|f| f.layout_no_wrap(s.clone(), FontId::new(sz, family.clone()), color))
             };
             let mut g = lay(sz);
-            while g.size().x > max_w && sz > 6.0 {
-                sz -= 0.5;
+            // (smaller until it fits its room: on a face drawn small a floor of 6 ran each label into the next,
+            // "MASTERPRESENCE", P54.15; the print scales with the picture, D281)
+            while g.size().x > max_w && sz > 2.5 {
+                sz -= if sz > 6.0 { 0.5 } else { 0.25 };
                 g = lay(sz);
             }
             let r = anchor.anchor_size(pos, g.size());
@@ -572,8 +579,7 @@ pub fn unit_size(b: &Block) -> egui::Vec2 {
 /// The layout in the drawn block's own terms (a skin's indices for a skin).
 fn family_layout(b: &Block, r: Rect, detail: Detail) -> Layout {
     match family(b.def()) {
-        Family::Amp if amps::designed(b.def().id) => amps::layout(b, r, detail),
-        Family::Amp => legacy_layout(b, r, detail),
+        Family::Amp => amps::layout(b, r, detail),
         Family::Cab => cabs::layout(b, r, detail),
         Family::Pedal => pedals::layout(b, r, detail),
         Family::Rack => racks::layout(b, r, detail),
@@ -586,8 +592,7 @@ pub fn board_size(b: &Block) -> egui::Vec2 {
     let s = skinned(b);
     let b = s.as_ref().unwrap_or(b);
     match family(b.def()) {
-        Family::Amp if amps::designed(b.def().id) => amps::board_size(b),
-        Family::Amp => legacy_board_size(b),
+        Family::Amp => amps::board_size(b),
         Family::Cab => cabs::board_size(b),
         Family::Pedal => pedals::board_size(b),
         Family::Rack => racks::board_size(b),
@@ -1335,8 +1340,15 @@ pub struct Hot {
     pub switch: bool,
 }
 
-/// Draw a block's face in `r` (points) with the layout `l` (from `layout`).
+/// Draw a block's face in `r` (points) with the layout `l` (from `layout`). Its lettering is part of the face: it
+/// keeps its size whatever the text size (`text::fixed`, D241).
 pub fn draw(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Detail, hot: Hot) {
+    // (its print is the unit's, sized with the face: the layout checker doesn't hold it to the text floor)
+    crate::layoutcheck::art(p.ctx(), r);
+    qrs_ui::text::fixed(|| draw_face(p, r, b, l, detail, hot))
+}
+
+fn draw_face(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Detail, hot: Hot) {
     let neural = b.def().file;
     let s = skinned(b);
     // (a skin is drawn with its own layout and indices; the caller's are the block's own)
@@ -1387,8 +1399,7 @@ pub fn draw(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Detail, hot: Ho
         detail == Detail::Board,
     ));
     let (tex, _) = paint::texture(p.ctx(), Store::Face, k, || match family(def) {
-        Family::Amp if amps::designed(def.id) => amps::body(b, r, l, ppp),
-        Family::Amp => legacy_body(b, r, l, ppp),
+        Family::Amp => amps::body(b, r, l, ppp),
         Family::Cab => cabs::body(b, r, l, ppp),
         Family::Pedal => pedals::body(b, r, l, ppp),
         Family::Rack => racks::body(b, r, l, ppp),
@@ -1401,8 +1412,7 @@ pub fn draw(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Detail, hot: Ho
         Color32::WHITE,
     );
     match family(def) {
-        Family::Amp if amps::designed(def.id) => amps::controls(p, r, b, l, detail, hot),
-        Family::Amp => legacy_controls(p, r, b, l, detail, hot),
+        Family::Amp => amps::controls(p, r, b, l, detail, hot),
         Family::Cab => cabs::controls(p, r, b, l, detail, hot),
         Family::Pedal => pedals::controls(p, r, b, l, detail, hot),
         Family::Rack => racks::controls(p, r, b, l, detail, hot),
@@ -1413,7 +1423,7 @@ pub fn draw(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Detail, hot: Ho
     }
     // (the silver unit carries its own stamp)
     if neural && family(def) != Family::Silver {
-        neural_sticker(p, r);
+        capture_mark(p, r, def.id == "cab_ir");
     }
 }
 
@@ -1421,13 +1431,44 @@ pub fn draw(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Detail, hot: Ho
 /// or turned).
 fn extra_strip(p: &Painter, area: Rect, b: &Block, l: &Layout, hot: Hot) {
     let plate = extra_plate(area, l.extra.len());
-    p.rect_filled(plate, 6.0, Color32::from_rgb(0x1c, 0x1e, 0x22));
-    p.rect_stroke(
-        plate,
-        6.0,
-        Stroke::new(1.0, Color32::from_white_alpha(24)),
-        egui::StrokeKind::Inside,
+    // a small brushed-metal side plate (P54.39a, D566: the black slab was a material of its own beside the face and the
+    // heaviest thing on Daylight's page, round 3 M1 / M7): graphite in the dark themes, light aluminium in Daylight
+    let light = !qrs_ui::theme::is_dark();
+    let (top, bot, rim, ink, cap) = if light {
+        (
+            Color32::from_rgb(0xdc, 0xdd, 0xdf),
+            Color32::from_rgb(0xc4, 0xc6, 0xc9),
+            Color32::from_black_alpha(40),
+            Color32::from_rgb(0x2a, 0x2d, 0x32),
+            Color32::from_rgb(0x55, 0x5a, 0x62),
+        )
+    } else {
+        (
+            Color32::from_rgb(0x34, 0x37, 0x3c),
+            Color32::from_rgb(0x24, 0x26, 0x2a),
+            Color32::from_white_alpha(30),
+            Color32::from_rgb(0xd8, 0xdb, 0xe0),
+            Color32::from_rgb(0x9a, 0xa0, 0xa8),
+        )
+    };
+    // (brushed: the lower part a step darker, a light lip along the top)
+    p.rect_filled(plate, 6.0, bot);
+    p.rect_filled(
+        Rect::from_min_max(plate.min, pos2(plate.max.x, plate.center().y)),
+        egui::CornerRadius {
+            nw: 6,
+            ne: 6,
+            sw: 0,
+            se: 0,
+        },
+        top,
     );
+    p.hline(
+        (plate.min.x + 6.0)..=(plate.max.x - 6.0),
+        plate.min.y + 1.0,
+        Stroke::new(1.0, Color32::from_white_alpha(if light { 140 } else { 26 })),
+    );
+    p.rect_stroke(plate, 6.0, Stroke::new(1.0, rim), egui::StrokeKind::Inside);
     let def = b.def();
     // (P37.6c, D140: our additions say so: "ADDED" over the plate when they all are, else on each one)
     let all_added = l
@@ -1441,7 +1482,7 @@ fn extra_strip(p: &Painter, area: Rect, b: &Block, l: &Layout, hot: Hot) {
             "ADDED",
             pos2(plate.center().x, (rows_top - 2.0).max(plate.min.y + 5.0)),
             6.5,
-            Color32::from_rgb(0x9a, 0xa0, 0xa8),
+            cap,
             Align2::CENTER_BOTTOM,
             Some(plate.width() - 6.0),
         );
@@ -1461,7 +1502,6 @@ fn extra_strip(p: &Painter, area: Rect, b: &Block, l: &Layout, hot: Hot) {
         );
         let shown = hot.active == Some(k) || hot.hover == Some(k);
         let y = c.y + d * 0.5 + 8.0;
-        let ink = Color32::from_rgb(0xd8, 0xdb, 0xe0);
         if shown {
             text::draw(
                 p,
@@ -1505,55 +1545,19 @@ fn added_marks(p: &Painter, b: &Block, l: &Layout) {
     }
 }
 
-/// The mark on every NAM capture and IR (owner request, replacing the neuron sticker): a rubber-stamped "NAM" at the
-/// top left, a double border round heavy capitals, tilted a little, on a cream label so it reads on any face.
-pub fn neural_sticker(p: &Painter, r: Rect) {
-    let h = (r.width().min(r.height()) * 0.13).clamp(8.0, 22.0);
-    let ink = Color32::from_rgb(0xb8, 0x2e, 0x26);
-    let galley = p.layout_no_wrap(
-        "NAM".into(),
-        egui::FontId::new(h * 0.72, qrs_ui::text::family(800)),
-        ink,
+/// The mark on a capture drawn as its gear's face (P54.16, D310; it replaced the red rubber stamp, which had replaced
+/// the neuron sticker): the NAM badge on its dark plate at the top right, or a grey IR for an impulse response. On a
+/// small face it holds the glyph alone.
+pub fn capture_mark(p: &Painter, r: Rect, ir: bool) {
+    let h = (r.width().min(r.height()) * 0.14).clamp(8.0, 22.0);
+    let inset = h * 0.45;
+    qrs_ui::capmark::on_face(
+        p,
+        pos2(r.max.x - inset, r.min.y + inset),
+        Align2::RIGHT_TOP,
+        h,
+        ir,
     );
-    let w = galley.size().x + h * 0.9;
-    let angle = -0.1f32;
-    let c = r.min + vec2(w * 0.5 + h * 0.35, h * 0.5 + h * 0.35);
-    let (sa, ca) = angle.sin_cos();
-    let rot = |v: egui::Vec2| c + vec2(v.x * ca - v.y * sa, v.x * sa + v.y * ca);
-    let corners = |hw: f32, hh: f32| {
-        vec![
-            rot(vec2(-hw, -hh)),
-            rot(vec2(hw, -hh)),
-            rot(vec2(hw, hh)),
-            rot(vec2(-hw, hh)),
-        ]
-    };
-    // the label it's stamped on (a soft shadow, cream), then the two borders
-    p.add(egui::Shape::convex_polygon(
-        corners(w / 2.0, h / 2.0)
-            .into_iter()
-            .map(|q| q + vec2(0.0, h * 0.08))
-            .collect(),
-        Color32::from_black_alpha(70),
-        Stroke::NONE,
-    ));
-    p.add(egui::Shape::convex_polygon(
-        corners(w / 2.0, h / 2.0),
-        Color32::from_rgb(0xf1, 0xec, 0xe0),
-        Stroke::NONE,
-    ));
-    p.add(egui::Shape::closed_line(
-        corners(w / 2.0 - h * 0.1, h / 2.0 - h * 0.1),
-        Stroke::new((h * 0.07).max(0.8), ink),
-    ));
-    p.add(egui::Shape::closed_line(
-        corners(w / 2.0 - h * 0.2, h / 2.0 - h * 0.2),
-        Stroke::new((h * 0.035).max(0.5), ink),
-    ));
-    // the letters, turned with the label (a text shape turns about its top left)
-    let gs = galley.size();
-    let tl = rot(vec2(-gs.x / 2.0, -gs.y / 2.0));
-    p.add(egui::epaint::TextShape::new(tl, galley, ink).with_angle(angle));
 }
 
 /// Faces this tall or smaller are always miniatures, whatever the caller asks (P37.12): their knobs would be under
@@ -1609,10 +1613,15 @@ pub fn knob_dot(face: Face, h: f32) -> (f32, Color32) {
 /// small face goes through here (the chain rows, the shelf's cells, the Sounds drawer, the save card), so they all
 /// get the dots.
 pub fn miniature(p: &Painter, r: Rect, b: &Block, full_h: f32) {
+    crate::layoutcheck::art(p.ctx(), r);
+    qrs_ui::text::fixed(|| miniature_face(p, r, b, full_h))
+}
+
+fn miniature_face(p: &Painter, r: Rect, b: &Block, full_h: f32) {
     // (a capture drawn as its skin, with its sticker after)
     if let Some(s) = skinned(b) {
         miniature(p, r, &s, full_h);
-        neural_sticker(p, r);
+        capture_mark(p, r, b.def().id == "cab_ir");
         return;
     }
     let l = layout(b, r, Detail::Board);
@@ -1644,8 +1653,7 @@ pub fn miniature(p: &Painter, r: Rect, b: &Block, full_h: f32) {
         (r.height() * ppp) as i32,
     ));
     let (tex, _) = paint::texture(p.ctx(), Store::Face, k, || match family(def) {
-        Family::Amp if amps::designed(def.id) => amps::body(b, r, &l, ppp),
-        Family::Amp => legacy_body(b, r, &l, ppp),
+        Family::Amp => amps::body(b, r, &l, ppp),
         Family::Cab => cabs::body(b, r, &l, ppp),
         Family::Pedal => pedals::mini_body(b, r, &l, ppp),
         Family::Rack => racks::body(b, r, &l, ppp),
@@ -2277,6 +2285,20 @@ mod fit_tests;
 mod reach_tests {
     use super::*;
     use qrs_audio::board::MODELS;
+
+    /// Every amp draws its own face (the generic `legacy_*` face has no amp arm any more, P54.3).
+    #[test]
+    fn every_amp_has_a_designed_face() {
+        for def in MODELS.iter() {
+            if family(def) == Family::Amp {
+                assert!(
+                    amps::designed(def.id),
+                    "{}: an amp without a designed face",
+                    def.id
+                );
+            }
+        }
+    }
 
     /// Every front knob of every block is a control on its face (a designed face or the silver unit), at the size the
     /// editor and the tile draw it (B3, P37.1).

@@ -2,7 +2,8 @@
 //! kept in `captures/` in the data folder with an index, `captures.json` (not config.json: that keeps the Python
 //! app's shape). Added from a file on disk or picked on TONE3000 (`tone3000`). At start every file is registered with
 //! the audio side (`qrs_audio::board::nam`) by its id, which a block keeps (`Block::asset`), so a board saved with a
-//! capture finds it again. Only in the owner's build for now (the `nam` feature, `ON`).
+//! capture finds it again. In NAM builds (the `nam` feature, `ON`). Files copied into the folder by hand join at
+//! start and on Look for new files (`adopt_loose`, D314).
 //!
 //! captures.json: {"next": id, "items": [{id, kind ("nam" | "ir"), name, file (in captures/), added (s since
 //! 1970), source ("file" | "tone3000"), creator, licence, tone_id, tone_url, gear, cab (true/false/absent),
@@ -313,6 +314,114 @@ pub struct Library {
     pub items: Vec<Item>,
     /// captures.json's time when last read or written (`sync` reads it again when it differs).
     stamp: Option<std::time::SystemTime>,
+    /// captures.json was there but couldn't be read (locked by OneDrive or an antivirus, no permission): nothing is
+    /// saved over it and no loose file adopted this session, or every saved tone's capture ids would be lost
+    /// (P54.13, D410).
+    locked: Option<String>,
+    /// captures.json was broken (kept as `captures.json.bad`): loose files aren't adopted this session (D410).
+    was_bad: bool,
+    /// The SHA-256 of each file in the library, by file name (worked out once, not on every add).
+    sums: std::collections::HashMap<String, [u8; 32]>,
+}
+
+/// The largest .nam taken from disk (TONE3000's own cap) and the largest .wav (an impulse response is a second or
+/// two; a bigger WAV is a recording dropped by mistake, P54.13).
+pub const MAX_NAM_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_IR_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Why a file is too big to add, by its size on disk (None: fine).
+pub fn too_big(path: &Path) -> Option<String> {
+    let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let wav = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+    let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
+    if wav && len > MAX_IR_BYTES {
+        Some(format!(
+            "too long to be an impulse response ({:.0} MB; an IR is a second or two)",
+            mb(len)
+        ))
+    } else if !wav && len > MAX_NAM_BYTES {
+        Some(format!("too big for a NAM capture ({:.0} MB)", mb(len)))
+    } else {
+        None
+    }
+}
+
+/// Captures' metadata by file (`<data>/.quickrs-cache/nam-info.json`: "file|size|mtime" -> name, gear, rate,
+/// loudness...), so a start registers every capture without parsing it (P54.39c, D602). Entries of files not seen
+/// at the last open go.
+struct InfoCache {
+    path: PathBuf,
+    old: Map<String, Value>,
+    new: Map<String, Value>,
+}
+
+impl InfoCache {
+    fn load(captures_dir: &Path) -> InfoCache {
+        let path = captures_dir
+            .parent()
+            .unwrap_or(captures_dir)
+            .join(".quickrs-cache")
+            .join("nam-info.json");
+        let old = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        InfoCache {
+            path,
+            old,
+            new: Map::new(),
+        }
+    }
+
+    fn key(file: &Path) -> String {
+        let m = std::fs::metadata(file).ok();
+        let len = m.as_ref().map_or(0, |m| m.len());
+        let secs = m
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        let name = file
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        format!("{name}|{len}|{secs}")
+    }
+
+    fn get(&self, key: &str) -> Option<nam::CaptureInfo> {
+        let v = self.old.get(key)?;
+        let s = |k: &str| v.get(k).and_then(Value::as_str).map(String::from);
+        let f = |k: &str| v.get(k).and_then(Value::as_f64).map(|x| x as f32);
+        Some(nam::CaptureInfo {
+            rate: v.get("rate")?.as_f64()?,
+            name: s("name"),
+            modeled_by: s("modeled_by"),
+            gear: s("gear"),
+            includes_cab: v.get("includes_cab").and_then(Value::as_bool),
+            loudness: f("loudness"),
+            input_dbu: f("input_dbu"),
+            architecture: s("architecture")?,
+        })
+    }
+
+    fn put(&mut self, key: String, i: &nam::CaptureInfo) {
+        self.new.insert(
+            key,
+            json!({"rate": i.rate, "name": i.name, "modeled_by": i.modeled_by, "gear": i.gear,
+                "includes_cab": i.includes_cab, "loudness": i.loudness, "input_dbu": i.input_dbu,
+                "architecture": i.architecture}),
+        );
+    }
+
+    /// Written when it changed (a capture added, changed or gone).
+    fn save(self) {
+        if self.new != self.old {
+            let _ = qrs_library::paths::write_atomic(&self.path, &Value::Object(self.new).to_string());
+        }
+    }
 }
 
 fn lib() -> &'static Mutex<Library> {
@@ -332,6 +441,7 @@ fn now() -> f64 {
         .unwrap_or(0.0)
 }
 
+#[cfg(feature = "shots")]
 /// A file name from a name (for the checker's WAVs).
 pub fn safe_name(name: &str) -> String {
     safe(name)
@@ -359,10 +469,24 @@ impl Library {
     /// big library parses for a moment).
     pub fn open(data_root: &Path) -> Library {
         let dir = data_root.join("captures");
-        let v = std::fs::read_to_string(dir.join("captures.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .unwrap_or(Value::Null);
+        // (told apart like config.json, D199/D410: a locked file must never be taken for an empty one)
+        let (mut locked, mut was_bad) = (None, false);
+        let v = match qrs_library::paths::read_json_file(&dir.join("captures.json")) {
+            qrs_library::paths::JsonFile::Object(m) => Value::Object(m),
+            qrs_library::paths::JsonFile::Missing => Value::Null,
+            qrs_library::paths::JsonFile::Bad => {
+                crate::applog::write("captures: captures.json was broken: kept as captures.json.bad");
+                was_bad = true;
+                Value::Null
+            }
+            qrs_library::paths::JsonFile::Unreadable(e) => {
+                crate::applog::write(&format!(
+                    "captures: captures.json couldn't be read ({e}): not saved over this session"
+                ));
+                locked = Some(e);
+                Value::Null
+            }
+        };
         let items: Vec<Item> = v
             .get("items")
             .and_then(Value::as_array)
@@ -390,16 +514,23 @@ impl Library {
             next,
             items,
             stamp,
+            locked,
+            was_bad,
+            sums: Default::default(),
         };
+        // (each capture by its metadata, cached by file name, size and time: its model is read when a board first
+        // uses it, P54.39c, D602)
+        let mut infos = InfoCache::load(&lib.dir);
         for it in &lib.items {
-            if let Err(e) = lib.register(it) {
+            if let Err(e) = lib.register(it, &mut infos) {
                 crate::applog::write(&format!("captures: {} not loaded: {e}", it.file));
             }
         }
+        infos.save();
         lib
     }
 
-    fn register(&self, it: &Item) -> Result<(), String> {
+    fn register(&self, it: &Item, infos: &mut InfoCache) -> Result<(), String> {
         let path = self.dir.join(&it.file);
         nam::set_trim(it.id, it.trim.unwrap_or(0.0));
         // the gain ladder (P37.2): the captures of one TONE3000 tone and kind are settings of one unit
@@ -413,8 +544,10 @@ impl Library {
         }
         match it.kind {
             Kind::Nam | Kind::Pedal => {
-                let json = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-                nam::register_nam(it.id, &json).map(|_| ())
+                let key = InfoCache::key(&path);
+                let info = nam::register_nam_file(it.id, &path, infos.get(&key))?;
+                infos.put(key, &info);
+                Ok(())
             }
             Kind::Ir => {
                 let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
@@ -423,12 +556,23 @@ impl Library {
         }
     }
 
+    /// captures.json couldn't be read at start: what to tell someone adding a capture (None: fine).
+    pub fn locked(&self) -> Option<String> {
+        self.locked.as_ref().map(|e| {
+            format!("captures.json couldn't be read ({e}): another program may hold it. Restart quickRS to add captures")
+        })
+    }
+
     fn save(&mut self) -> std::io::Result<()> {
+        if let Some(e) = self.locked() {
+            return Err(std::io::Error::other(e));
+        }
         std::fs::create_dir_all(&self.dir)?;
         let v = json!({"next": self.next, "items": self.items.iter().map(Item::to_json).collect::<Vec<_>>()});
-        let tmp = self.dir.join("captures.json.tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(&v).unwrap_or_default())?;
-        std::fs::rename(&tmp, self.dir.join("captures.json"))?;
+        qrs_library::paths::write_atomic(
+            &self.dir.join("captures.json"),
+            &serde_json::to_string_pretty(&v).unwrap_or_default(),
+        )?;
         self.stamp = std::fs::metadata(self.dir.join("captures.json"))
             .and_then(|m| m.modified())
             .ok();
@@ -445,7 +589,13 @@ impl Library {
             .ok();
         if now.is_some() && now != self.stamp {
             let root = self.dir.parent().map(Path::to_path_buf).unwrap_or_default();
-            *self = Library::open(&root);
+            let l = Library::open(&root);
+            if l.locked.is_some() && self.locked.is_none() {
+                // (held by another program for a moment: keep what's open, try again on the next change)
+                self.stamp = now;
+                return;
+            }
+            *self = l;
         }
     }
 
@@ -494,37 +644,52 @@ impl Library {
     }
 
     /// Add a file's bytes (checked first: a capture must parse and run, an IR decode), registered at once. `meta`
-    /// fills in what the file doesn't say (TONE3000's tone).
-    pub fn add(&mut self, kind: Kind, name: &str, bytes: &[u8], mut meta: Item) -> Result<Item, String> {
+    /// fills in what the file doesn't say (TONE3000's tone). (The global `add_bytes` does the same with the check
+    /// outside the library's lock; this one is the tests'.)
+    #[cfg(test)]
+    pub fn add(&mut self, kind: Kind, name: &str, bytes: &[u8], meta: Item) -> Result<Item, String> {
+        let id = self.reserve()?;
+        let meta = check(kind, id, bytes, meta)?;
+        self.commit(id, kind, name, bytes, meta)
+    }
+
+    /// An id for a capture about to be checked (taken even if the check fails: ids are never reused).
+    fn reserve(&mut self) -> Result<u32, String> {
+        if let Some(e) = self.locked() {
+            return Err(e);
+        }
         let id = self.next;
-        match kind {
-            Kind::Nam | Kind::Pedal => {
-                let json =
-                    std::str::from_utf8(bytes).map_err(|_| "not a NAM capture (not text)".to_string())?;
-                let info = nam::register_nam(id, json)?;
-                if meta.gear.is_none() {
-                    meta.gear = info.gear.clone();
-                }
-                if meta.creator.is_none() {
-                    meta.creator = info.modeled_by.clone();
-                }
-                if meta.cab.is_none() && kind == Kind::Nam {
-                    meta.cab = info.includes_cab;
-                }
-            }
-            Kind::Ir => {
-                nam::register_ir(id, bytes)?;
-            }
-        }
-        let ext = if kind == Kind::Ir { "wav" } else { "nam" };
-        let file = format!("{id} {}.{ext}", safe(name));
-        std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
-        let path = self.dir.join(&file);
-        if let Err(e) = std::fs::write(&path, bytes) {
-            nam::unregister(id);
-            return Err(format!("couldn't save it: {e}"));
-        }
         self.next = id + 1;
+        Ok(id)
+    }
+
+    /// A checked capture (registered under `id`) saved into the folder and the list.
+    fn commit(&mut self, id: u32, kind: Kind, name: &str, bytes: &[u8], meta: Item) -> Result<Item, String> {
+        let ext = if kind == Kind::Ir { "wav" } else { "nam" };
+        let saved = || -> Result<String, String> {
+            std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
+            // (a name no file has yet: a file copied in by hand may already be called "5 Foo.nam", P54.13)
+            let base = format!("{id} {}", safe(name));
+            let mut file = format!("{base}.{ext}");
+            let mut n = 2;
+            while self.dir.join(&file).exists()
+                || self.items.iter().any(|i| i.file.eq_ignore_ascii_case(&file))
+            {
+                file = format!("{base} {n}.{ext}");
+                n += 1;
+            }
+            std::fs::write(self.dir.join(&file), bytes).map_err(|e| format!("couldn't save it: {e}"))?;
+            Ok(file)
+        };
+        let file = match saved() {
+            Ok(f) => f,
+            Err(e) => {
+                nam::unregister(id);
+                return Err(e);
+            }
+        };
+        self.next = self.next.max(id + 1);
+        self.sums.insert(file.to_lowercase(), digest(bytes));
         let it = Item {
             id,
             kind,
@@ -538,44 +703,388 @@ impl Library {
         Ok(it)
     }
 
-    /// Add a .nam or .wav from disk; a .nam as `as_` when given (the dialog's tab), else from its metadata.
+    /// Add a .nam or .wav from disk; a .nam as `as_` when given (the dialog's tab), else from its metadata (tests).
+    #[cfg(test)]
     pub fn add_path_as(&mut self, path: &Path, as_: Option<Kind>) -> Result<Item, String> {
+        if let Some(e) = too_big(path) {
+            return Err(e);
+        }
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-        let info = std::str::from_utf8(&bytes)
-            .ok()
-            .and_then(|j| nam::inspect(j).ok());
-        let kind = if ext == "wav" {
-            Kind::Ir
-        } else if let Some(k) = as_.filter(|k| *k != Kind::Ir) {
-            k
-        } else if gear_type(&bytes).as_deref() == Some("pedal") {
-            Kind::Pedal
-        } else {
-            Kind::Nam
-        };
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("capture");
-        let name = if kind != Kind::Ir {
-            info.and_then(|i| i.name)
-                .filter(|n| !n.trim().is_empty())
-                .unwrap_or_else(|| stem.to_string())
-        } else {
-            stem.to_string()
-        };
+        let (kind, name) = kind_and_name(path, &bytes, as_);
         self.add(kind, &name, &bytes, blank(kind))
+    }
+
+    /// Add many files at once (P54.16, D314): each path a .nam or .wav, or a folder whose .nam and .wav files (and its
+    /// subfolders') go in. A file whose bytes are already in the library is passed over; one that doesn't run is
+    /// named in the report with why. `as_` as in `add_path_as` (a dialog's tab). (The app adds through the global
+    /// `add_files`, which does the same with the reading and checking outside the library's lock; this is the tests'.)
+    #[cfg(test)]
+    pub fn add_many(&mut self, paths: &[PathBuf], as_: Option<Kind>) -> AddReport {
+        add_many_with(paths, as_, &mut |f| f(self))
+    }
+
+    /// The SHA-256 of every file in the library (to pass over a file added twice): each file read once a session.
+    fn digests(&mut self) -> Vec<[u8; 32]> {
+        let mut out = Vec::with_capacity(self.items.len());
+        for i in &self.items {
+            let key = i.file.to_lowercase();
+            if let Some(d) = self.sums.get(&key) {
+                out.push(*d);
+            } else if let Ok(b) = std::fs::read(self.dir.join(&i.file)) {
+                let d = digest(&b);
+                self.sums.insert(key, d);
+                out.push(d);
+            }
+        }
+        out
+    }
+
+    /// Files put in the captures folder by hand (copied in, not through quickRS) join the library where they are
+    /// (P54.16, D314: they used to be ignored, even by Read again): every .nam and .wav at the folder's top that
+    /// captures.json doesn't list, registered in place as `source: "file"`. A copy of a capture already in is left
+    /// alone. A file named the way quickRS names them ("12 Plexi.nam") gets its number back as its id when that's
+    /// free, so saved tones find it again (P54.13). Nothing is adopted while captures.json couldn't be read or was
+    /// broken this session (D410: the list would be saved over with every file renumbered).
+    pub fn adopt_loose(&mut self) -> AddReport {
+        let mut rep = AddReport::default();
+        if self.locked.is_some() || self.was_bad {
+            return rep;
+        }
+        let Ok(rd) = std::fs::read_dir(&self.dir) else {
+            return rep;
+        };
+        let listed: Vec<String> = self.items.iter().map(|i| i.file.to_lowercase()).collect();
+        let mut loose: Vec<PathBuf> = rd
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && is_capture_file(p))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| !listed.contains(&n.to_lowercase()))
+            })
+            .collect();
+        if loose.is_empty() {
+            return rep;
+        }
+        // (numbered ones first, so a plain name never takes a number that a numbered file had)
+        loose.sort_by_key(|p| (own_number(p).is_none(), own_number(p), p.clone()));
+        let mut have = self.digests();
+        for f in loose {
+            let file = f.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+            if let Some(e) = too_big(&f) {
+                rep.failed.push((file, e));
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&f) else { continue };
+            let d = digest(&bytes);
+            if have.contains(&d) {
+                rep.already += 1;
+                continue;
+            }
+            let (kind, name) = kind_and_name(&f, &bytes, None);
+            let id = own_number(&f)
+                .filter(|&n| n > 0 && self.get(n).is_none() && !nam::is_registered(n))
+                .unwrap_or(self.next);
+            match check(kind, id, &bytes, blank(kind)) {
+                Ok(meta) => {
+                    self.next = self.next.max(id + 1);
+                    self.sums.insert(file.to_lowercase(), d);
+                    let it = Item {
+                        id,
+                        kind,
+                        name,
+                        file,
+                        added: now(),
+                        ..meta
+                    };
+                    self.items.push(it.clone());
+                    have.push(d);
+                    rep.added.push(it);
+                }
+                Err(e) => rep.failed.push((file, e)),
+            }
+        }
+        if !rep.added.is_empty()
+            && let Err(e) = self.save()
+        {
+            crate::applog::write(&format!("captures: the list not saved: {e}"));
+        }
+        rep
     }
 
     pub fn remove(&mut self, id: u32) {
         if let Some(i) = self.items.iter().position(|x| x.id == id) {
             let it = self.items.remove(i);
+            self.sums.remove(&it.file.to_lowercase());
             let _ = std::fs::remove_file(self.dir.join(&it.file));
             nam::unregister(id);
             let _ = self.save();
         }
+    }
+}
+
+/// The library behind a lock, for `add_many_with` / `add_bytes_with`: the global one's mutex, or a test's own library.
+type Lock<'a> = &'a mut dyn FnMut(&mut dyn FnMut(&mut Library));
+
+/// `Library::add_many`, with the library taken only for moments (an id, then the save): files are read, hashed and
+/// checked (a capture parsed and built, an IR decoded) outside it, so the pedal faces reading names every frame
+/// never wait on a big add (P54.13).
+fn add_many_with(paths: &[PathBuf], as_: Option<Kind>, lock: Lock) -> AddReport {
+    let mut rep = AddReport::default();
+    let files = capture_files(paths);
+    if files.is_empty() {
+        rep.none_found = true;
+        return rep;
+    }
+    let (mut have, mut locked) = (Vec::new(), None);
+    lock(&mut |l| {
+        have = l.digests();
+        locked = l.locked();
+    });
+    if let Some(e) = locked {
+        rep.failed.push(("captures.json".into(), e));
+        return rep;
+    }
+    for f in files {
+        if let Some(e) = too_big(&f) {
+            rep.failed.push((file_label(&f), e));
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&f) else {
+            rep.failed.push((file_label(&f), "couldn't read it".into()));
+            continue;
+        };
+        let d = digest(&bytes);
+        if have.contains(&d) {
+            rep.already += 1;
+            continue;
+        }
+        let (kind, name) = kind_and_name(&f, &bytes, as_);
+        match add_bytes_with(kind, &name, &bytes, blank(kind), lock) {
+            Ok(it) => {
+                have.push(d);
+                rep.added.push(it);
+            }
+            Err(e) => rep.failed.push((file_label(&f), e)),
+        }
+    }
+    rep
+}
+
+/// `Library::add` with the check outside the lock.
+fn add_bytes_with(kind: Kind, name: &str, bytes: &[u8], meta: Item, lock: Lock) -> Result<Item, String> {
+    let mut id = Err(String::new());
+    lock(&mut |l| id = l.reserve());
+    let id = id?;
+    let meta = check(kind, id, bytes, meta)?;
+    let (mut meta, mut out) = (Some(meta), Err("not saved".to_string()));
+    lock(&mut |l| {
+        if let Some(m) = meta.take() {
+            out = l.commit(id, kind, name, bytes, m);
+        }
+    });
+    out
+}
+
+/// Add a file's bytes to the app's library (a TONE3000 download): `Library::add`, checked outside the lock.
+pub fn add_bytes(kind: Kind, name: &str, bytes: &[u8], meta: Item) -> Result<Item, String> {
+    ready();
+    add_bytes_with(kind, name, bytes, meta, &mut |f| with(|l| f(l)))
+}
+
+/// The number quickRS put before a file's name ("12 Plexi.nam": 12).
+fn own_number(p: &Path) -> Option<u32> {
+    let stem = p.file_stem()?.to_str()?;
+    let (n, rest) = stem.split_once(' ')?;
+    (!rest.is_empty() && !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+        .then(|| n.parse().ok())
+        .flatten()
+}
+
+/// Check a file's bytes before it joins the library (a capture must parse and run, an IR decode): registered under
+/// `id`, with what the file says filled into `meta` where it's empty.
+fn check(kind: Kind, id: u32, bytes: &[u8], mut meta: Item) -> Result<Item, String> {
+    match kind {
+        Kind::Nam | Kind::Pedal => {
+            let json = std::str::from_utf8(bytes).map_err(|_| "not a NAM capture (not text)".to_string())?;
+            let info = nam::register_nam(id, json)?;
+            if meta.gear.is_none() {
+                meta.gear = info.gear.clone();
+            }
+            if meta.creator.is_none() {
+                meta.creator = info.modeled_by.clone();
+            }
+            if meta.cab.is_none() && kind == Kind::Nam {
+                meta.cab = info.includes_cab;
+            }
+        }
+        Kind::Ir => {
+            nam::register_ir(id, bytes)?;
+        }
+    }
+    Ok(meta)
+}
+
+/// What a file is and what to call it: a .wav is an IR; a .nam is `as_` when given (not an IR), else a pedal when its
+/// metadata says so, else an amp; named by its metadata, else its file name (quickRS's own "12 " prefix taken off).
+fn kind_and_name(path: &Path, bytes: &[u8], as_: Option<Kind>) -> (Kind, String) {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let kind = if ext == "wav" {
+        Kind::Ir
+    } else if let Some(k) = as_.filter(|k| *k != Kind::Ir) {
+        k
+    } else if gear_type(bytes).as_deref() == Some("pedal") {
+        Kind::Pedal
+    } else {
+        Kind::Nam
+    };
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("capture");
+    let stem = match stem.split_once(' ') {
+        Some((n, rest)) if !rest.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => rest,
+        _ => stem,
+    };
+    let name = if kind != Kind::Ir {
+        std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|j| nam::inspect(j).ok())
+            .and_then(|i| i.name)
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| stem.to_string())
+    } else {
+        stem.to_string()
+    };
+    (kind, name)
+}
+
+fn digest(b: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(b).into()
+}
+
+/// A .nam (capture) or .wav (IR) by its name.
+pub fn is_capture_file(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("nam") || e.eq_ignore_ascii_case("wav"))
+}
+
+/// The .nam and .wav files among `paths`: a file as it is (if it's one), a folder's own and its subfolders' (8 deep,
+/// at most `MAX_ADD` files), in name order.
+pub fn capture_files(paths: &[PathBuf]) -> Vec<PathBuf> {
+    fn walk(d: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(d) else { return };
+        let mut ents: Vec<PathBuf> = rd.filter_map(Result::ok).map(|e| e.path()).collect();
+        ents.sort();
+        for p in ents {
+            if out.len() >= MAX_ADD {
+                return;
+            }
+            if p.is_dir() {
+                if depth < 8 {
+                    walk(&p, depth + 1, out);
+                }
+            } else if is_capture_file(&p) {
+                out.push(p);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for p in paths {
+        if p.is_dir() {
+            walk(p, 0, &mut out);
+        } else if is_capture_file(p) {
+            out.push(p.clone());
+        }
+        if out.len() >= MAX_ADD {
+            out.truncate(MAX_ADD);
+            break;
+        }
+    }
+    out
+}
+
+/// Whether something dropped on the window is for the captures (D314): a .nam or .wav file, or a folder with captures
+/// in it and no songs at its top (a folder of songs still opens as songs).
+pub fn is_capture_drop(p: &Path) -> bool {
+    if !p.is_dir() {
+        return is_capture_file(p);
+    }
+    let songs = std::fs::read_dir(p).is_ok_and(|rd| {
+        rd.filter_map(Result::ok).any(|e| {
+            let n = e.file_name().to_string_lossy().to_lowercase();
+            n.ends_with(".psarc")
+                || n.ends_with(".feedpak")
+                || n.ends_with(".sloppak")
+                || n == "manifest.json"
+        })
+    });
+    // (stops at the first one: a big folder isn't walked whole on the UI thread)
+    fn any(d: &Path, depth: usize) -> bool {
+        let Ok(rd) = std::fs::read_dir(d) else {
+            return false;
+        };
+        rd.filter_map(Result::ok).map(|e| e.path()).any(|p| {
+            if p.is_dir() {
+                depth < 8 && any(&p, depth + 1)
+            } else {
+                is_capture_file(&p)
+            }
+        })
+    }
+    !songs && any(p, 0)
+}
+
+/// The most files one add takes (a folder of a whole hard disk is refused past this).
+pub const MAX_ADD: usize = 2000;
+
+fn file_label(p: &Path) -> String {
+    p.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("a file")
+        .to_string()
+}
+
+/// What adding many files did (`add_many`, `adopt_loose`).
+#[derive(Debug, Default)]
+pub struct AddReport {
+    pub added: Vec<Item>,
+    /// Files already in the library (the same bytes).
+    pub already: usize,
+    /// Files that didn't go in, with why.
+    pub failed: Vec<(String, String)>,
+    /// Nothing among the paths was a .nam or .wav.
+    pub none_found: bool,
+}
+
+impl AddReport {
+    /// One line for a note: "Added 58 · 2 already in · 1 couldn't run (bad.nam: not a NAM capture)".
+    pub fn words(&self) -> String {
+        if self.none_found {
+            return "No .nam or .wav files there".into();
+        }
+        let mut parts = Vec::new();
+        match self.added.len() {
+            0 => parts.push("Nothing new added".to_string()),
+            1 => parts.push(format!("Added \u{201c}{}\u{201d}", self.added[0].name)),
+            n => parts.push(format!("Added {n} captures")),
+        }
+        if self.already > 0 {
+            parts.push(format!("{} already in", self.already));
+        }
+        match self.failed.len() {
+            0 => {}
+            1 => parts.push(format!(
+                "1 couldn't run ({}: {})",
+                self.failed[0].0, self.failed[0].1
+            )),
+            n => parts.push(format!("{n} couldn't run (first: {})", self.failed[0].0)),
+        }
+        parts.join(" \u{b7} ")
     }
 }
 
@@ -776,6 +1285,7 @@ pub fn nam_of_board(board: qrs_audio::board::Board, part: &str) -> qrs_audio::bo
     }
 }
 
+#[cfg(feature = "shots")]
 /// The library's place and settings, with nothing started (the checker opens it itself).
 pub fn init_quiet(data_root: &Path, config: &qrs_library::Config) {
     set_songs_use_nam(config.get("nam_songs").and_then(Value::as_bool).unwrap_or(true));
@@ -793,6 +1303,11 @@ pub fn init(data_root: &Path, config: &qrs_library::Config) {
     let _ = ROOT.set(data_root.to_path_buf());
     std::thread::spawn(|| {
         ready();
+        // (files copied into the folder by hand since: in the library now, D314)
+        let rep = with(Library::adopt_loose);
+        if !rep.added.is_empty() || !rep.failed.is_empty() {
+            crate::applog::write(&format!("captures: found in the folder: {}", rep.words()));
+        }
         // (captures new to the library get their level trim, measured here: a few tenths of a second each)
         let n = crate::namcheck::calibrate(false);
         if n > 0 {
@@ -809,16 +1324,33 @@ fn set_reference(config: &qrs_library::Config) {
     }
 }
 
-/// Read the library again from its folder (Settings › Neural Amp Modeler's Read again: captures.json changed by
-/// hand, or files put back).
-pub fn reload() {
+/// Look for new files (Settings › Tone › NAM captures, the captures dialog): captures.json read again (changed by
+/// hand, files put back), then files copied into the folder by hand joined to it (D314). Says what it found.
+pub fn reload() -> AddReport {
     if !ON {
-        return;
+        return AddReport::default();
     }
-    let Some(root) = ROOT.get() else { return };
+    let Some(root) = ROOT.get() else {
+        return AddReport::default();
+    };
     let l = Library::open(root);
-    with(|x| *x = l);
+    let rep = with(|x| {
+        *x = l;
+        x.adopt_loose()
+    });
     LOADED.store(true, std::sync::atomic::Ordering::Release);
+    rep
+}
+
+/// Add files and folders to the library (many at once: `Library::add_many`), their levels measured after on a
+/// thread; says what happened.
+pub fn add_files(paths: &[PathBuf], as_: Option<Kind>) -> AddReport {
+    ready();
+    let rep = add_many_with(paths, as_, &mut |f| with(|l| f(l)));
+    if !rep.added.is_empty() {
+        std::thread::spawn(|| crate::namcheck::calibrate(false));
+    }
+    rep
 }
 
 /// Whether the library has been opened (it opens on a thread at start: a few seconds for hundreds of captures).
@@ -1052,10 +1584,231 @@ mod tests {
         );
     }
 
+    /// A data folder of a test's own, its library's ids starting at `base`. The audio side's registry of captures is
+    /// one for the whole process, keyed by id: tests running at once whose libraries all started at id 1 registered
+    /// and unregistered each other's captures (`files_copied_into_the_folder_are_found` saw its ids unregistered by
+    /// another test's clean-up), so each test's ids are its own. The folder is new each time (no leftovers from an
+    /// earlier run with the same process id).
+    fn test_root(name: &str, base: u32) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("qrs-captures-{name}-{}-{nanos}", std::process::id()));
+        let dir = root.join("captures");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("captures.json"),
+            format!(r#"{{"next": {base}, "items": []}}"#),
+        )
+        .unwrap();
+        root
+    }
+
+    #[test]
+    fn many_files_and_a_folder_go_in_at_once() {
+        let root = test_root("many", 1000);
+        let src = root.join("my NAM folder");
+        std::fs::create_dir_all(src.join("pedals/deeper")).unwrap();
+        std::fs::write(src.join("a.nam"), tiny()).unwrap();
+        // (the same capture under another name: passed over, not added twice)
+        std::fs::write(src.join("a copy.nam"), tiny()).unwrap();
+        std::fs::write(src.join("pedals/b.nam"), tiny().replace("Tiny Amp", "Tiny B")).unwrap();
+        std::fs::write(
+            src.join("pedals/deeper/c.nam"),
+            tiny()
+                .replace("Tiny Amp", "Tiny C")
+                .replace("\"amp\"", "\"pedal\""),
+        )
+        .unwrap();
+        std::fs::write(src.join("pedals/broken.nam"), "{}").unwrap();
+        std::fs::write(src.join("notes.txt"), "not a capture").unwrap();
+        let mut l = Library::open(&root);
+        let rep = l.add_many(std::slice::from_ref(&src), None);
+        let names: Vec<&str> = rep.added.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["Tiny Amp", "Tiny B", "Tiny C"]);
+        assert_eq!(rep.already, 1);
+        assert_eq!(rep.failed.len(), 1);
+        assert_eq!(rep.failed[0].0, "broken.nam");
+        assert_eq!(l.items[2].kind, Kind::Pedal, "its metadata says pedal");
+        assert!(
+            rep.words()
+                .starts_with("Added 3 captures \u{b7} 1 already in \u{b7} 1 couldn't run"),
+            "{}",
+            rep.words()
+        );
+        // again: nothing new
+        let rep = l.add_many(&[src.join("a.nam"), src.join("pedals")], None);
+        assert!(rep.added.is_empty());
+        assert_eq!(rep.already, 3);
+        assert_eq!(rep.words().split(" \u{b7} ").next(), Some("Nothing new added"));
+        // a folder with nothing to add
+        let empty = root.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(l.add_many(&[empty], None).none_found);
+        for it in &l.items {
+            nam::unregister(it.id);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn what_a_drop_on_the_window_is_for() {
+        let root = std::env::temp_dir().join(format!("qrs-captures-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let caps = root.join("caps");
+        let songs = root.join("songs");
+        std::fs::create_dir_all(caps.join("deep")).unwrap();
+        std::fs::create_dir_all(&songs).unwrap();
+        std::fs::write(caps.join("deep/a.nam"), "x").unwrap();
+        std::fs::write(songs.join("a.nam"), "x").unwrap();
+        std::fs::write(songs.join("song.psarc"), "x").unwrap();
+        assert!(is_capture_drop(&caps), "a folder of captures");
+        assert!(!is_capture_drop(&songs), "a folder of songs opens as songs");
+        assert!(is_capture_drop(&caps.join("deep/a.nam")));
+        assert!(is_capture_drop(Path::new("cab.WAV")));
+        assert!(!is_capture_drop(Path::new("song.psarc")));
+        assert!(!is_capture_drop(&root.join("nothing-here")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn files_copied_into_the_folder_are_found() {
+        let root = test_root("loose", 2000);
+        let src = root.join("in");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("first.nam"), tiny()).unwrap();
+        let mut l = Library::open(&root);
+        let first = l.add_path_as(&src.join("first.nam"), None).unwrap();
+        // copied in by hand: a new one, a copy of the first, a broken one, one with quickRS's numbered name
+        let dir = root.join("captures");
+        std::fs::write(dir.join("dropped-by-hand.nam"), tiny().replace("Tiny Amp", "")).unwrap();
+        std::fs::write(dir.join("again.nam"), tiny()).unwrap();
+        std::fs::write(dir.join("junk.nam"), "not json").unwrap();
+        std::fs::write(
+            dir.join("31 Old Friend.nam"),
+            // (no name in it either, but other bytes)
+            tiny().replace("Tiny Amp", " "),
+        )
+        .unwrap();
+        std::fs::write(dir.join("readme.txt"), "x").unwrap();
+        let rep = l.adopt_loose();
+        let mut got: Vec<(String, String)> = rep
+            .added
+            .iter()
+            .map(|i| (i.name.clone(), i.file.clone()))
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                ("Old Friend".to_string(), "31 Old Friend.nam".to_string()),
+                ("dropped-by-hand".to_string(), "dropped-by-hand.nam".to_string()),
+            ],
+            "named by the file (quickRS's number taken off), kept where they are"
+        );
+        assert_eq!(rep.already, 1);
+        assert_eq!(rep.failed.len(), 1);
+        assert!(
+            rep.added
+                .iter()
+                .all(|i| i.source == "file" && i.id != first.id && nam::is_registered(i.id))
+        );
+        // (quickRS's own number is its id again, P54.13; the other gets a new one)
+        let id_of = |n: &str| rep.added.iter().find(|i| i.name == n).map(|i| i.id);
+        assert_eq!(id_of("Old Friend"), Some(31));
+        assert!(id_of("dropped-by-hand").unwrap() > first.id);
+        // in captures.json now: opened again, all three, and nothing more to find
+        let mut l2 = Library::open(&root);
+        assert_eq!(l2.items.len(), 3);
+        assert!(l2.adopt_loose().added.is_empty());
+        for it in &l2.items {
+            nam::unregister(it.id);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_or_broken_list_is_never_saved_over_or_renumbered() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = test_root("locked", 4000);
+        let dir = root.join("captures");
+        // a library of two, saved by quickRS: "4000 Tiny Amp.nam", "4001 Tiny B.nam"
+        let src = root.join("in");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.nam"), tiny()).unwrap();
+        std::fs::write(src.join("b.nam"), tiny().replace("Tiny Amp", "Tiny B")).unwrap();
+        let mut l = Library::open(&root);
+        let rep = l.add_many(&[src.join("a.nam"), src.join("b.nam")], None);
+        assert_eq!(rep.added.len(), 2);
+        let ids: Vec<(u32, String)> = l.items.iter().map(|i| (i.id, i.file.clone())).collect();
+        for it in &l.items {
+            nam::unregister(it.id);
+        }
+        let list = dir.join("captures.json");
+        let saved = std::fs::read(&list).unwrap();
+        // locked at start: nothing adopted, nothing saved, adding refused with why
+        let hold = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&list)
+            .unwrap();
+        let mut l = Library::open(&root);
+        assert!(l.items.is_empty());
+        assert!(l.adopt_loose().added.is_empty());
+        assert!(l.add_path_as(&src.join("a.nam"), None).is_err());
+        assert!(l.locked().is_some());
+        drop(hold);
+        assert_eq!(std::fs::read(&list).unwrap(), saved, "captures.json untouched");
+        // broken: kept as .bad, nothing adopted this session
+        std::fs::write(&list, "{ cut short").unwrap();
+        let mut l = Library::open(&root);
+        assert!(l.adopt_loose().added.is_empty());
+        assert!(dir.join("captures.json.bad").exists());
+        // the next start (no list now): the files come back under their own numbers
+        let mut l = Library::open(&root);
+        let rep = l.adopt_loose();
+        let mut got: Vec<(u32, String)> = rep.added.iter().map(|i| (i.id, i.file.clone())).collect();
+        got.sort();
+        assert_eq!(got, ids, "the ids saved tones use");
+        // and a new one never takes a file name that's there
+        std::fs::write(dir.join("4002 Tiny C.nam"), "not mine").unwrap();
+        let it = l
+            .add(
+                Kind::Nam,
+                "Tiny C",
+                tiny().replace("Tiny Amp", "Tiny C").as_bytes(),
+                blank(Kind::Nam),
+            )
+            .unwrap();
+        assert_ne!(it.file, "4002 Tiny C.nam");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("4002 Tiny C.nam")).unwrap(),
+            "not mine"
+        );
+        for it in &l.items {
+            nam::unregister(it.id);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_too_big_wav_is_not_taken_for_an_ir() {
+        let root = test_root("big", 5000);
+        let f = root.join("recording.wav");
+        let file = std::fs::File::create(&f).unwrap();
+        file.set_len(MAX_IR_BYTES + 1).unwrap();
+        drop(file);
+        let mut l = Library::open(&root);
+        let e = l.add_path_as(&f, None).unwrap_err();
+        assert!(e.contains("too long to be an impulse response"), "{e}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn captures_are_kept_and_found_again() {
-        let root = std::env::temp_dir().join(format!("qrs-captures-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = test_root("kept", 3000);
         let src = root.join("in");
         std::fs::create_dir_all(&src).unwrap();
         let f = src.join("my amp.nam");

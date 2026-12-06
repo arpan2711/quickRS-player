@@ -206,7 +206,7 @@ impl PlayerView {
         y: f32,
         w: f32,
         bottom: f32,
-    ) -> (f32, Option<f64>) {
+    ) -> (f32, Option<super::take::TakeClick>) {
         let th = t();
         if matches!(c.take, Take::Done(_))
             && let Some(r) = self.take.as_ref().and_then(|s| s.report.clone())
@@ -274,7 +274,7 @@ impl PlayerView {
                     px(3.0),
                     th.accent,
                 );
-                p.ctx().request_repaint();
+                crate::repaint::request_moving(p.ctx());
                 (
                     "THE TAKE",
                     "Analysing…".into(),
@@ -319,7 +319,7 @@ impl PlayerView {
         if matches!(c.take, Take::Recording(_)) {
             // the red light
             let pulse = 0.6 + 0.4 * (p.ctx().input(|i| i.time) as f32 * 4.0).sin();
-            p.ctx().request_repaint();
+            crate::repaint::request_moving(p.ctx());
             let hw = text::width(p.ctx(), &head, Style::new(22.0, 800, col));
             paint::led(
                 p,
@@ -437,15 +437,14 @@ impl PlayerView {
             );
         }
         if live.is_some() {
-            p.ctx().request_repaint();
+            crate::repaint::request_moving(p.ctx());
         }
         r.max.y + px(10.0)
     }
 
-    /// Over the tab well: a theory page's sheet, or an item's callouts as flags on the tab (not while the notes are
+    /// Over the tab well (over a take's "your tab": `draw_take_overlay`): a theory page's sheet, or an item's callouts as flags on the tab (not while the notes are
     /// hidden by ear).
     pub(super) fn draw_coach_well(&mut self, ui: &Ui, well: Rect) {
-        self.draw_take_overlay(ui);
         let Some(c) = self.coach.as_ref() else { return };
         if matches!(c.step, Step::Page(_)) && !c.tuner {
             self.draw_sheet(ui, well);

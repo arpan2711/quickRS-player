@@ -120,7 +120,7 @@ impl LibView {
         let e = st.song(g);
         if e.needs_keys {
             st.say(format!(
-                "{} needs RS's keys: add them in Settings > Directories",
+                "{} needs RS's keys: add them in Settings > Library",
                 l.title
             ));
             return;
@@ -416,7 +416,7 @@ impl LibView {
             let msg = if !self.query.is_empty() {
                 "No licks match your search."
             } else {
-                "No saved licks yet: in a song, select some bars (Ctrl-drag over the tab) or set a loop with [ and ], then press Ctrl+S."
+                "No saved licks yet: in a song, select some bars (drag across the tab) or set a loop with [ and ], then press Ctrl+S."
             };
             txt(
                 &p,

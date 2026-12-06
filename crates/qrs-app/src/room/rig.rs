@@ -1,8 +1,9 @@
-//! The amp room's one screen (P37.1, D102; the audit's mock 1, "simple first, depth on demand"): the chain on its
-//! stage, six quick controls naming the real knob each turns, the open unit (its face, where every control turns,
-//! and the same controls as a list you can drag), and the Sounds drawer (This song | My sounds | Starters | All
-//! song tones | Gear & captures). The song pedalboard is this screen too: the player's tile opens the room in the
-//! song's context. Song tone explained (mock 2) is an overlay from a song tone's "RS gear" link.
+//! The amp room's one screen (P37.1, D102; laid out again in P54.24 after the round-2 review, D380): the chain band
+//! (the chain on its stage, the scenes at its right end), then the knob panel (`inspector`: the whole sound's six
+//! quick controls, each naming the real knob it turns, or the selected unit's face and pages) beside the one
+//! browser (`browser`: Sounds and Gear). A one-line notice about an amp modeller in front sits under the header. The
+//! song pedalboard is this screen too: the player's tile opens the room in the song's context. Song tone explained
+//! (mock 2) is an overlay from a song tone's "RS gear" link.
 
 use eframe::egui;
 use egui::{Align2, Color32, CursorIcon, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2, pos2, vec2};
@@ -13,23 +14,13 @@ use qrs_ui::theme::t;
 use qrs_ui::units::px;
 use qrs_ui::widgets::{self, interact};
 
+use super::RoomView;
 use super::stage::{self, Entry};
-use super::{RoomView, Tab, Typing};
 use crate::pedalfaces as faces;
 use crate::player::board::Pick;
 use crate::state::AppState;
 
-/// The drawer's pages.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Seg {
-    Song,
-    Mine,
-    Starters,
-    AllSongs,
-    Gear,
-}
-
-/// What the shelf shows of a family: our models, your captures, or both (replacing the hidden `nam_songs` filter
+/// What the Gear tab shows of a family: our models, your captures, or both (replacing the hidden `nam_songs` filter
 /// that took our models off the shelf).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShelfMode {
@@ -39,46 +30,18 @@ pub enum ShelfMode {
 }
 
 /// The one screen's own state.
+#[derive(Default)]
 pub struct RigUi {
-    pub seg: Seg,
-    pub shelf: ShelfMode,
     /// A quick control being dragged: (its slot, where it started, its turn there).
     qdrag: Option<(usize, f32, f32)>,
     /// Where the wheel turns a quick control this frame.
     qspots: Vec<(Rect, usize)>,
     /// Song tone explained: which tone.
     pub explain: Option<usize>,
-    /// "Change model": the unit the shelf replaces (else the shelf adds).
-    pub change: Option<u32>,
-    /// What "Hear" is playing (a row's key), to stop it with a second click.
-    hearing: Option<String>,
-    /// The suggested captures list is open.
-    pub suggest: bool,
     /// The open unit's controls as a list beside its face (P37.6c: closed by default, the face shows them all).
     pub list_open: bool,
     /// What the goal row last moved, said under it (P41.3).
     pub goal_said: Option<String>,
-}
-
-impl Default for RigUi {
-    fn default() -> Self {
-        RigUi {
-            seg: Seg::Mine,
-            shelf: if crate::captures::ON {
-                ShelfMode::Both
-            } else {
-                ShelfMode::Models
-            },
-            qdrag: None,
-            qspots: Vec::new(),
-            explain: None,
-            change: None,
-            hearing: None,
-            suggest: false,
-            list_open: false,
-            goal_said: None,
-        }
-    }
 }
 
 // -- quick controls ---------------------------------------------------------------------------------------------------
@@ -145,7 +108,7 @@ pub fn quick_map(b: &Board) -> Vec<Quick> {
             let key = x.def().knobs[k].key;
             // (a capture's Input as its Gain reads "Drive": the drive into the capture, not a gain knob of its own)
             let (label, knob) = match (x.def().file, key) {
-                (true, "input") if label == "Gain" => ("Drive", "input drive".to_string()),
+                (true, "input") if label == "Drive" => ("Drive", "input drive".to_string()),
                 (true, "gain") => (label, "gain (its captures)".to_string()),
                 _ => (label, x.def().knobs[k].label.to_lowercase()),
             };
@@ -168,7 +131,7 @@ pub fn quick_map(b: &Board) -> Vec<Quick> {
     let fx = effect_knobs(b);
     let effects = if fx.is_empty() {
         Quick {
-            label: "Effects",
+            label: "Effects mix",
             target: Target::None,
             says: "no delay or reverb on".into(),
             unit: String::new(),
@@ -190,7 +153,7 @@ pub fn quick_map(b: &Board) -> Vec<Quick> {
             _ => (String::new(), format!("mix of {} effects", fx.len())),
         };
         Quick {
-            label: "Effects",
+            label: "Effects mix",
             says: fx.iter().map(what).collect::<Vec<_>>().join(" + "),
             target: Target::Knobs(fx),
             unit,
@@ -199,12 +162,12 @@ pub fn quick_map(b: &Board) -> Vec<Quick> {
     };
     vec![
         one(
-            "Gain",
+            "Drive",
             &["gain", "volume", "input", "drive"],
             &[Kind::Drive, Kind::Fuzz],
         ),
         one("Bass", &["bass"], &[Kind::Eq]),
-        one("Mid", &["mid", "middle"], &[Kind::Eq]),
+        one("Middle", &["mid", "middle"], &[Kind::Eq]),
         one("Treble", &["treble"], &[Kind::Eq]),
         effects,
         Quick {
@@ -212,30 +175,23 @@ pub fn quick_map(b: &Board) -> Vec<Quick> {
             target: Target::Level,
             says: "sound level".into(),
             unit: String::new(),
-            knob: "sound level".into(),
+            knob: "the sound's level".into(),
         },
     ]
 }
 
-/// The unit most quick controls turn (named once in the card's header), if any.
-pub fn quick_main_unit(qs: &[Quick]) -> Option<String> {
-    let mut best: Option<(&str, usize)> = None;
-    for q in qs.iter().filter(|q| !q.unit.is_empty()) {
-        let n = qs.iter().filter(|o| o.unit == q.unit).count();
-        if best.is_none_or(|(_, m)| n > m) {
-            best = Some((&q.unit, n));
-        }
+/// A quick control's caption under its knob (P54.24, the round-2 review's H7): the real knob it turns, "on Perspex
+/// 100: Gain" (a knob called Drive turning an amp's Volume says so); Level and nothing-to-turn say what they are.
+pub fn quick_caption(q: &Quick) -> String {
+    if q.unit.is_empty() {
+        return q.knob.clone();
     }
-    best.map(|(u, _)| u.to_string())
-}
-
-/// A quick control's caption under its knob: the knob alone on the main unit, else the unit and its knob.
-pub fn quick_caption(q: &Quick, main: Option<&str>) -> String {
-    if q.unit.is_empty() || Some(q.unit.as_str()) == main {
-        q.knob.clone()
-    } else {
-        format!("{} {}", q.unit, q.knob)
-    }
+    let mut k = q.knob.chars();
+    let knob: String = match k.next() {
+        Some(f) => f.to_uppercase().chain(k).collect(),
+        None => String::new(),
+    };
+    format!("on {}: {knob}", q.unit)
 }
 
 /// A capture's name, short (P41.3, D172): the gear without its year, and the setting in plain words when it has one
@@ -508,6 +464,7 @@ pub fn nudge_words(b: &Board, n: &Nudge) -> String {
 /// A goal on the room's rig: its knobs turned (one undo step), and what moved said. More space with no delay or
 /// reverb adds a Room reverb at the end.
 fn apply_goal(room: &mut RoomView, st: &mut AppState, g: Goal) {
+    room.tut_event(super::tutorial::Event::DriveChanged);
     let b = room.rack.board_now(st);
     let nudges = goal_nudges(&b, g);
     if nudges.is_empty() {
@@ -543,12 +500,69 @@ fn apply_goal(room: &mut RoomView, st: &mut AppState, g: Goal) {
 
 const LEVEL: (f32, f32) = (-24.0, 12.0);
 
+/// The quick knobs' radius for rows `rh` high and columns `cw` wide, captions `lines` long: the name over a knob
+/// and its caption under it fit in the row (P53.6: at 1600x900 the top row's captions ran into the bottom row's
+/// names).
+pub fn quick_radius(rh: f32, cw: f32, lines: usize) -> f32 {
+    // (without captions a knob may go down to 10 to keep the rows apart)
+    let least = if lines == 0 { px(10.0) } else { px(12.0) };
+    (rh * 0.17)
+        .min(cw * 0.2)
+        .min(quick_room(rh, lines))
+        .clamp(least, px(26.0))
+}
+
+/// The radius a row `rh` tall leaves a knob with `lines` of captions under it (0: none, the value last).
+fn quick_room(rh: f32, lines: usize) -> f32 {
+    // (over the centre: the name at r + 22, 6 tall; under it the value to r + 30, then the captions from r + 38, 12
+    // a line, 6 tall; 4 apart)
+    let under = if lines == 0 {
+        px(30.0)
+    } else {
+        px(38.0) + px(12.0) * (lines - 1) as f32 + px(6.0)
+    };
+    (rh - px(28.0) - under - px(4.0)) / 2.0
+}
+
+/// How many caption lines go under the quick knobs: theirs, or none when a row is too short for them at the
+/// smallest knob (P54.15, D282: they ran into the next row's names at the minimum window; the knob's name stays
+/// over it and its tip says what it turns).
+pub fn quick_lines(rh: f32, lines: usize) -> usize {
+    if quick_room(rh, lines) >= px(12.0) {
+        lines
+    } else {
+        0
+    }
+}
+
+/// Where each of the knobs `us` (0-1) goes for the quick knob at `u`: all moved by the same amount from where they
+/// are, their mean going to `u` (P53.6: a drag set every effect to the same place).
+pub fn quick_spread(us: &[f32], u: f32) -> Vec<f32> {
+    if us.is_empty() {
+        return Vec::new();
+    }
+    let mean = us.iter().sum::<f32>() / us.len() as f32;
+    us.iter().map(|x| (x + u - mean).clamp(0.0, 1.0)).collect()
+}
+
+/// The quick knob's knobs as 0-1, those on the board.
+fn quick_us(b: &Board, v: &[(u32, usize)]) -> Vec<f32> {
+    v.iter()
+        .filter_map(|&(uid, k)| {
+            let x = b.blocks[b.index_of(uid)?];
+            Some(x.def().knobs[k].to_u(x.v[k]))
+        })
+        .collect()
+}
+
 fn quick_u(b: &Board, q: &Quick) -> Option<f32> {
     match &q.target {
         Target::Knobs(v) => {
-            let (uid, k) = *v.first()?;
-            let x = b.blocks[b.index_of(uid)?];
-            Some(x.def().knobs[k].to_u(x.v[k]))
+            let us = quick_us(b, v);
+            if us.is_empty() {
+                return None;
+            }
+            Some(us.iter().sum::<f32>() / us.len() as f32)
         }
         Target::Level => Some((b.level_db - LEVEL.0) / (LEVEL.1 - LEVEL.0)),
         Target::None => None,
@@ -557,6 +571,11 @@ fn quick_u(b: &Board, q: &Quick) -> Option<f32> {
 
 fn quick_text(b: &Board, q: &Quick) -> String {
     match &q.target {
+        // (several knobs, the Effects one: where they are on the whole, as a share, P53.6: it showed the first
+        // one's value, an amp's 0-10 reverb as "0.0")
+        Target::Knobs(v) if v.len() > 1 => quick_u(b, q)
+            .map(|u| format!("{:.0}%", u * 100.0))
+            .unwrap_or_default(),
         Target::Knobs(v) => v
             .first()
             .and_then(|&(uid, k)| {
@@ -582,13 +601,22 @@ fn quick_text(b: &Board, q: &Quick) -> String {
 }
 
 fn set_quick(room: &mut RoomView, st: &mut AppState, q: &Quick, u: f32) {
+    if q.label == "Drive" {
+        room.tut_event(super::tutorial::Event::DriveChanged);
+    }
     match &q.target {
         Target::Knobs(v) => {
             let b = room.rack.board_now(st);
-            for &(uid, k) in v {
+            let on: Vec<(u32, usize)> = v
+                .iter()
+                .copied()
+                .filter(|&(uid, _)| b.index_of(uid).is_some())
+                .collect();
+            let to = quick_spread(&quick_us(&b, &on), u);
+            for (&(uid, k), nu) in on.iter().zip(to) {
                 if let Some(i) = b.index_of(uid) {
                     let kd = b.blocks[i].def().knobs[k];
-                    room.rack.set_knob(st, uid, k, kd.from_u(u));
+                    room.rack.set_knob(st, uid, k, kd.from_u(nu));
                 }
             }
         }
@@ -603,13 +631,20 @@ fn set_quick(room: &mut RoomView, st: &mut AppState, q: &Quick, u: f32) {
 // -- small parts ------------------------------------------------------------------------------------------------------
 
 /// A text link (secondary actions: quiet, no button), accent ink, underlined under the mouse.
-fn link(ui: &Ui, pos: Pos2, id: impl egui::AsId, s: &str, anchor: Align2, size: f32) -> Response {
+pub(super) fn link(ui: &Ui, pos: Pos2, id: impl egui::AsId, s: &str, anchor: Align2, size: f32) -> Response {
     let th = t();
-    let st = Style::new(size, 700, th.accent_ink);
+    let st = Style::new(size, 700, th.text_2);
     let w = text::width(ui.ctx(), s, st);
     let r = anchor.anchor_size(pos, vec2(w, px(size + 6.0)));
     let resp = interact(ui, r, id, Sense::click());
     let p = ui.painter();
+    // (the second text colour, amber on hover: amber is the room's primary action and its selection only, P54.39a,
+    // D567; round 3 M7 counted ten amber marks)
+    let st = if resp.hovered() {
+        Style::new(size, 700, th.accent_ink)
+    } else {
+        st
+    };
     text::draw(p, s, r.left_center(), Align2::LEFT_CENTER, st, None);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -622,7 +657,7 @@ fn link(ui: &Ui, pos: Pos2, id: impl egui::AsId, s: &str, anchor: Align2, size: 
 }
 
 /// A quiet text link (the open unit's actions): the second text colour, amber and underlined on hover.
-fn quiet_link(ui: &Ui, pos: Pos2, id: impl egui::AsId, s: &str, size: f32) -> Response {
+pub(super) fn quiet_link(ui: &Ui, pos: Pos2, id: impl egui::AsId, s: &str, size: f32) -> Response {
     let th = t();
     let w = text::width(ui.ctx(), s, Style::new(size, 700, th.text_2));
     let r = Align2::LEFT_CENTER.anchor_size(pos, vec2(w, px(size + 6.0)));
@@ -664,90 +699,101 @@ fn header(p: &egui::Painter, r: Rect, s: &str) -> Rect {
 
 // -- the page ---------------------------------------------------------------------------------------------------------
 
-/// The one screen's panels in `body` (P37.13): the chain, the quick controls and the open unit side by side, the
-/// drawer under them. The open unit gets the height (it is where the work is); the drawer keeps at least a shelf's row.
+/// The one screen's panels in `body` (P54.24): the notice line (when it's there), the chain band (the scenes at its
+/// right end), then the knob panel and the browser side by side. The browser is about a third of the width
+/// (folded: a 52-point rail); the knobs get the rest.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PageRects {
+    pub notice: Option<Rect>,
     pub chain: Rect,
-    pub quick: Rect,
-    pub unit: Rect,
-    pub drawer: Rect,
+    pub scenes: Rect,
+    pub insp: Rect,
+    pub browser: Rect,
 }
 
-pub fn page_rects(body: Rect) -> PageRects {
+pub fn page_rects(body: Rect, notice: bool, folded: bool) -> PageRects {
     let gap = px(12.0);
-    // (a short window keeps the open unit tall enough for a face at its own size: the chain and drawer give way)
-    let short = body.height() < px(600.0);
-    let chain_h = (body.height() * 0.22).clamp(px(if short { 118.0 } else { 140.0 }), px(200.0));
-    let drawer_h = (body.height() * 0.27).clamp(px(if short { 104.0 } else { 150.0 }), px(300.0));
-    let chain = Rect::from_min_size(body.min, vec2(body.width(), chain_h));
-    let mid = Rect::from_min_max(
-        pos2(body.min.x, chain.max.y + gap),
-        pos2(
-            body.max.x,
-            (body.max.y - drawer_h - gap).max(chain.max.y + gap + px(200.0)),
-        ),
-    );
-    let drawer = Rect::from_min_max(pos2(body.min.x, mid.max.y + gap), body.max);
-    // (the quick controls want about 3 knobs across; the unit the rest)
-    let qw = (mid.width() * 0.3).clamp(px(300.0), px(460.0));
-    let split = mid.min.x + qw.round();
+    let mut top = body.min.y;
+    let notice = notice.then(|| {
+        let r = Rect::from_min_size(body.min, vec2(body.width(), px(32.0)));
+        top = r.max.y + px(8.0);
+        r
+    });
+    let short = body.height() < px(560.0);
+    let chain_h = (body.height() * 0.22).clamp(px(if short { 112.0 } else { 136.0 }), px(176.0));
+    let band = Rect::from_min_size(pos2(body.min.x, top), vec2(body.width(), chain_h));
+    // (the scenes: two by two at the band's right end, as wide as their names want up to a quarter of the band)
+    let sw = (band.width() * 0.24).clamp(px(196.0), px(360.0));
+    let scenes = Rect::from_min_max(pos2(band.max.x - sw, band.min.y), band.max);
+    let chain = Rect::from_min_max(band.min, pos2(scenes.min.x - gap, band.max.y));
+    let mid = Rect::from_min_max(pos2(body.min.x, band.max.y + gap), body.max);
+    let bw = if folded {
+        px(52.0)
+    } else {
+        (mid.width() * 0.36).clamp(px(330.0), px(600.0))
+    };
+    let split = (mid.max.x - bw).round();
     PageRects {
+        notice,
         chain,
-        quick: Rect::from_min_max(mid.min, pos2(split - gap / 2.0, mid.max.y)),
-        unit: Rect::from_min_max(pos2(split + gap / 2.0, mid.min.y), mid.max),
-        drawer,
+        scenes,
+        insp: Rect::from_min_max(mid.min, pos2(split - gap, mid.max.y)),
+        browser: Rect::from_min_max(pos2(split, mid.min.y), mid.max),
     }
 }
 
 pub fn page(room: &mut RoomView, ui: &Ui, st: &mut AppState, body: Rect) {
     room.spots.clear();
     room.rig_ui.qspots.clear();
-    let PageRects {
-        chain: chain_r,
-        quick: quick_r,
-        unit: unit_r,
-        drawer: drawer_r,
-    } = page_rects(body);
-    chain_row(room, ui, st, chain_r);
-    // a + in the chain: the drawer's gear, adding there
+    let notice = modeller_wanted(room, st);
+    let pr = page_rects(body, notice, room.browser.folded);
+    if let Some(n) = pr.notice {
+        modeller_warning(room, ui, st, n);
+    }
+    room.anchor("room-chain-band", pr.chain.union(pr.scenes));
+    chain_row(room, ui, st, pr.chain);
+    scenes(room, ui, st, pr.scenes);
+    // a + in the chain: the browser's Gear tab, adding there (its add mode)
     if let Some(
         crate::player::board::Picker::Kinds { at } | crate::player::board::Picker::Models { at, .. },
     ) = room.rack.board.picker.take()
     {
-        room.shelf_at = Some(at);
-        room.rig_ui.seg = Seg::Gear;
-        room.rig_ui.change = None;
+        room.start_slot(st, super::browser::Slot::Add { at });
     }
-    quick(room, ui, st, quick_r);
-    open_unit(room, ui, st, unit_r);
-    if drawer_r.height() > px(60.0) {
-        drawer(room, ui, st, drawer_r);
-    }
+    super::inspector::panel(room, ui, st, pr.insp);
+    super::browser::panel(room, ui, st, pr.browser);
     if let Some(i) = room.rig_ui.explain {
         explain(room, ui, st, body, i);
     }
 }
 
-/// The chain: every unit small and in order, named (click opens it, double-click turns it off, drag reorders,
-/// + adds), what's live, and (B17) a modeller in front said with its fix.
+/// The chain: every unit small and in order (click opens it, double-click turns it off, drag reorders, + adds:
+/// said on hover, not in a caption, P54.24), what's live, and a comparison said where you're looking.
 fn chain_row(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
     let p = ui.painter().clone();
     let th = t();
     card(&p, r);
-    let hr = header(
-        &p,
-        r,
-        "THE CHAIN  \u{b7}  CLICK A UNIT TO OPEN IT  \u{b7}  DRAG TO REORDER  \u{b7}  + ADDS",
-    );
+    let hr = header(&p, r, "CHAIN");
     let has_input = room.rack.engine().is_some_and(|e| e.status().input.is_some());
-    let (dot, word) = if room.ab || room.rack.board.audition.is_some() {
+    let comparing = room.ab || (room.rack.board.audition.is_some() && !room.sounds.previewing());
+    let (dot, word) = if comparing {
         (
             th.accent,
             "HEARING A COMPARISON  \u{b7}  THE KEY LEFT OF 1 FLIPS BACK",
         )
+    } else if room.sounds.previewing() {
+        (
+            th.accent,
+            "HEARING A SOUND FROM THE LIST  \u{b7}  ESC BACK TO YOURS",
+        )
     } else if has_input || room.shot {
         (
-            Color32::from_rgb(0x3e, 0xc4, 0x6d),
+            // (Daylight: the hit ink, 4.9:1 on the header; the bright green was 1.8:1, round 3 M1, D564)
+            if th.dark {
+                Color32::from_rgb(0x3e, 0xc4, 0x6d)
+            } else {
+                th.hit
+            },
             if st.instrument().is_bass() {
                 "LIVE  \u{b7}  YOUR BASS PLAYS THROUGH THIS"
             } else {
@@ -770,30 +816,65 @@ fn chain_row(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
         }
         None => r.max.x - px(20.0),
     };
-    let wr = super::draw::caps(
-        &p,
-        &format!(
-            "{word}  \u{b7}  {} UNITS, {} ON",
-            b.blocks.len(),
-            b.blocks.iter().filter(|x| x.on).count()
-        ),
-        pos2(right, hr.center().y),
-        10.0,
-        dot,
-        Align2::RIGHT_CENTER,
+    let room_w = right - hr.max.x - px(40.0);
+    let full = format!(
+        "{word}  \u{b7}  {} UNITS, {} ON",
+        b.blocks.len(),
+        b.blocks.iter().filter(|x| x.on).count()
     );
-    p.circle_filled(pos2(wr.min.x - px(10.0), wr.center().y), px(3.5), dot);
-    let warn = modeller_warning(room, ui, st, r);
+    let ctx = ui.ctx().clone();
+    let fits = |s: &str| text::width(&ctx, s, Style::caps(10.0, dot)) <= room_w;
+    let short = word.split("  \u{b7}  ").next().unwrap_or(word).to_string();
+    let line = [full, word.to_string(), short].into_iter().find(|s| fits(s));
+    if let Some(line) = line {
+        let wr = text::caps(
+            &p,
+            &line,
+            pos2(right, hr.center().y),
+            10.0,
+            dot,
+            Align2::RIGHT_CENTER,
+            None,
+        );
+        if comparing || room.sounds.previewing() {
+            // (a comparison is a mode: its words on an amber plate, where you're looking, P54.24)
+            let plate = wr.expand2(vec2(px(10.0), px(5.0)));
+            p.rect_filled(plate, px(8.0), th.accent.gamma_multiply(0.16));
+            text::caps(
+                &p,
+                &line,
+                pos2(right, hr.center().y),
+                10.0,
+                th.accent_ink,
+                Align2::RIGHT_CENTER,
+                None,
+            );
+        }
+        p.circle_filled(pos2(wr.min.x - px(10.0), wr.center().y), px(3.5), dot);
+    }
     let well = Rect::from_min_max(
         pos2(r.min.x + px(14.0), r.min.y + px(34.0)),
-        pos2(
-            r.max.x - px(14.0),
-            r.max.y - if warn { px(44.0) } else { px(10.0) },
-        ),
+        pos2(r.max.x - px(14.0), r.max.y - px(10.0)),
     );
     paint::inset(&p, well, Some(px(12.0)), 2.0, paint::Fill::Base);
+    // (a click on the well's empty space: back to the whole sound, P54.24)
+    let empty = interact(ui, well, "room-chain-empty", Sense::click());
+    // (the add mode lights the + amber, so the mode shows where it began)
+    room.rack.board.slot_lit = room.browser.slot.is_some();
     room.rack.chain_ui(ui, st, well, "room-chain", true);
-    // the hovered unit's "i" dot at its top right
+    room.anchor("room-chain-plus", room.rack.board.add_rect.expand(px(4.0)));
+    if empty.clicked()
+        && !room
+            .rack
+            .board
+            .chips
+            .iter()
+            .any(|(_, cr)| ui.rect_contains_pointer(*cr))
+    {
+        room.rack.board.sel = None;
+        room.browser.slot = None;
+    }
+    // the hovered unit's "i" dot at its bottom right
     let b = room.rack.board_now(st);
     if !room.rack.board.inert
         && let Some(&(uid, cr)) = room
@@ -814,6 +895,112 @@ fn chain_row(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
         let c = crate::player::board::chip_keys(cr).1.center();
         if super::catalogue::info_dot(ui, c, ("room-chain-i", uid)).clicked() {
             room.info = Some(e);
+        }
+    }
+}
+
+/// The scenes at the chain band's right end (P54.24: they're versions of this chain; they were in the strip): two
+/// by two, each its name (yours, or "Scene") and its number as the key that picks it; an empty one quieter. Their
+/// caption is SCENES alone, the rest on hover. Narrow, the names shorten to numbers (D282).
+fn scenes(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
+    use super::draw::KeyLook;
+    use super::rigs::{SCENE_COLOURS, SCENES};
+    let p = ui.painter().clone();
+    let th = t();
+    card(&p, r);
+    let hr = header(&p, r, "SCENES");
+    let sh = hr.expand(px(6.0));
+    if ui.rect_contains_pointer(sh) {
+        room.rack.tip = Some((
+            "Four versions of this sound (verse, solo\u{2026}), saved with it. An empty one starts as scene 1.".into(),
+            "1-4 \u{b7} double-click to name".into(),
+            pos2(sh.center().x, sh.min.y - px(4.0)),
+            Align2::CENTER_BOTTOM,
+        ));
+    }
+    let inner = Rect::from_min_max(
+        pos2(r.min.x + px(12.0), r.min.y + px(36.0)),
+        pos2(r.max.x - px(12.0), r.max.y - px(10.0)),
+    );
+    let kg = px(8.0);
+    let kw = (inner.width() - kg) / 2.0;
+    let kh = ((inner.height() - kg) / 2.0).min(px(40.0));
+    let names = kw >= px(96.0);
+    for i in 0..SCENES {
+        let sr = Rect::from_min_size(
+            pos2(
+                inner.min.x + (i % 2) as f32 * (kw + kg),
+                inner.min.y + (i / 2) as f32 * (kh + kg),
+            ),
+            vec2(kw, kh),
+        );
+        let on = room.state.scene == i;
+        let has = room.state.scenes[i].is_some() || on;
+        let naming = room.typing == Some(super::Typing::Scene(i));
+        let named = !room.state.names[i].trim().is_empty();
+        let label = if naming {
+            format!("{}\u{2581}", room.state.names[i])
+        } else if !names {
+            String::new()
+        } else if named {
+            room.state.names[i].trim().to_string()
+        } else if has {
+            "Scene".to_string()
+        } else {
+            "Empty".to_string()
+        };
+        let num = format!("{}", i + 1);
+        // (a name cut short: the scene's tooltip says it whole, P54.35)
+        let label = if named && !naming {
+            let room_w = sr.width() - px(20.0) - qrs_ui::keys::keycap_width(ui.ctx(), &num, 10.0) - px(7.0);
+            text::fit_tipped(ui.ctx(), &label, Style::new(13.0, 800, th.text), room_w)
+        } else {
+            label
+        };
+        let resp = super::draw::key(ui, sr, ("strip-scene", i), KeyLook::Dark, &label, &num, None);
+        if on {
+            // (the scene on: ringed in the text colour, its colour tab lit; not amber, D567)
+            p.rect_stroke(
+                sr.shrink(px(1.0)),
+                px(10.0),
+                Stroke::new(1.5, th.text_2),
+                egui::StrokeKind::Inside,
+            );
+        }
+        if !has {
+            paint::wash(&p, sr.shrink(px(2.0)), th.base, 0.45);
+        }
+        p.rect_filled(
+            Rect::from_min_size(
+                pos2(sr.min.x + px(10.0), sr.min.y + px(4.0)),
+                vec2(px(16.0), px(3.0)),
+            ),
+            px(1.5),
+            crate::ampbutton::rgb(SCENE_COLOURS[i]).gamma_multiply(if on { 1.0 } else { 0.5 }),
+        );
+        if resp.hovered() && !naming {
+            let what = if has {
+                format!(
+                    "{}: click to play it",
+                    super::rigs::scene_label(&room.state.names, i)
+                )
+            } else {
+                format!(
+                    "Scene {} is empty: it plays as scene 1 until you change something on it",
+                    i + 1
+                )
+            };
+            room.rack.tip = Some((
+                what,
+                format!("{} \u{b7} double-click to name", i + 1),
+                pos2(sr.center().x, sr.min.y - px(4.0)),
+                Align2::CENTER_BOTTOM,
+            ));
+        }
+        if resp.double_clicked() {
+            room.typing = Some(super::Typing::Scene(i));
+        } else if resp.clicked() {
+            room.scene(st, i);
         }
     }
 }
@@ -870,13 +1057,17 @@ pub fn answer_banner(cfg: &mut qrs_library::Config, id: &str, a: Answer) {
 
 /// B17: an amp modeller in front of the room's amps (the owner's NUX MG-300 is one): asked once, two answers and a ×
 /// (P41.3, D170: it was a question with one answer that never went away).
-fn modeller_warning(room: &mut RoomView, ui: &Ui, st: &mut AppState, chain: Rect) -> bool {
+/// Whether the modeller notice shows (an amp modeller in front, not answered yet, something on the rig).
+fn modeller_wanted(room: &mut RoomView, st: &AppState) -> bool {
+    crate::calibrate::current_input(st).is_some_and(|(id, name)| banner_wanted(&st.config, &id, &name))
+        && !room.rack.board_now(st).blocks.is_empty()
+}
+
+/// The notice in its own line under the header (P54.24: it was inside the chain band).
+fn modeller_warning(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) -> bool {
     let Some((id, name)) = crate::calibrate::current_input(st) else {
         return false;
     };
-    if !banner_wanted(&st.config, &id, &name) || room.rack.board_now(st).blocks.is_empty() {
-        return false;
-    }
     let th = t();
     let p = ui.painter().clone();
     let short: String = name
@@ -887,10 +1078,6 @@ fn modeller_warning(room: &mut RoomView, ui: &Ui, st: &mut AppState, chain: Rect
         .chars()
         .take(24)
         .collect();
-    let r = Rect::from_min_size(
-        pos2(chain.min.x + px(14.0), chain.max.y - px(38.0)),
-        vec2(chain.width() - px(28.0), px(30.0)),
-    );
     // (dark themes: a dark amber plate, light words; Daylight: a pale amber plate, dark words)
     let (plate, ink) = if th.dark {
         (
@@ -1011,54 +1198,12 @@ fn modeller_warning(room: &mut RoomView, ui: &Ui, st: &mut AppState, chain: Rect
 }
 
 /// The six quick controls, each naming the knob it turns.
-fn quick(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
+pub(super) fn quick(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
     let p = ui.painter().clone();
     let th = t();
     let ctx = ui.ctx().clone();
-    card(&p, r);
     let b = room.rack.board_now(st);
     let qs = quick_map(&b);
-    let main = quick_main_unit(&qs);
-    // (the unit most of them turn, named once: each caption then names only its knob, P37.6c; never cut, P41.3: the
-    // longest of these words that fits)
-    let hw = r.width() - px(40.0);
-    let fits = |s: &str| text::width(&ctx, s, Style::caps(10.5, th.caption)) <= hw;
-    let head = match &main {
-        Some(u) => {
-            let gear = u.split(" \u{b7} ").next().unwrap_or(u);
-            [
-                format!("QUICK CONTROLS  \u{b7}  {}", u.to_uppercase()),
-                format!("QUICK  \u{b7}  {}", u.to_uppercase()),
-                u.to_uppercase(),
-                format!("QUICK  \u{b7}  {}", gear.to_uppercase()),
-                gear.to_uppercase(),
-            ]
-            .into_iter()
-            .find(|s| fits(s))
-            .unwrap_or_else(|| gear.to_uppercase())
-        }
-        None => "QUICK CONTROLS".to_string(),
-    };
-    if fits(&head) {
-        header(&p, r, &head);
-    } else {
-        // (a name longer than the card: on two lines in smaller caps)
-        for (n, l) in text::wrap(&ctx, &head, Style::caps(9.0, th.caption), hw)
-            .iter()
-            .take(2)
-            .enumerate()
-        {
-            text::caps(
-                &p,
-                l,
-                pos2(r.min.x + px(20.0), r.min.y + px(14.0) + px(12.0) * n as f32),
-                9.0,
-                th.caption,
-                Align2::LEFT_CENTER,
-                None,
-            );
-        }
-    }
     let cols = 3;
     // the goal row along the foot: what you want, in words; each turns the right knobs and says which
     let gs = 10.5;
@@ -1126,12 +1271,28 @@ fn quick(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
     }
     let b = room.rack.board_now(st);
     let inner = Rect::from_min_max(
-        pos2(r.min.x + px(12.0), r.min.y + px(36.0)),
+        pos2(r.min.x + px(12.0), r.min.y + px(8.0)),
         pos2(r.max.x - px(12.0), gy0 - px(4.0)),
     );
     let cw = inner.width() / cols as f32;
     let rh = inner.height() / 2.0;
-    let kr = (rh * 0.17).min(cw * 0.2).clamp(px(12.0), px(26.0));
+    // (never cut, P41.3: two lines, smaller words when it needs them)
+    let caps: Vec<(Vec<String>, Style)> = qs
+        .iter()
+        .map(|q| {
+            let cap = quick_caption(q);
+            let cs = Style::new(10.0, 600, th.caption);
+            let lines = text::wrap(&ctx, &cap, cs, cw - px(8.0));
+            if lines.len() > 2 {
+                let cs = Style::new(9.0, 600, th.caption);
+                (text::wrap(&ctx, &cap, cs, cw - px(4.0)), cs)
+            } else {
+                (lines, cs)
+            }
+        })
+        .collect();
+    let lines = quick_lines(rh, caps.iter().map(|c| c.0.len().min(3)).max().unwrap_or(1));
+    let kr = quick_radius(rh, cw, lines);
     let shift = ctx.input(|i| i.modifiers.shift);
     let any_down = ctx.input(|i| i.pointer.any_down());
     for (n, q) in qs.iter().enumerate() {
@@ -1154,7 +1315,19 @@ fn quick(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
                     Align2::CENTER_BOTTOM,
                 ));
             }
-            if resp.double_clicked() {
+            if resp.double_clicked()
+                && let Target::Knobs(v) = &q.target
+                && v.len() > 1
+            {
+                // (several knobs: each to its own default)
+                let b = room.rack.board_now(st);
+                for &(uid, k) in v {
+                    if let Some(i) = b.index_of(uid) {
+                        room.rack.set_knob(st, uid, k, b.blocks[i].def().knobs[k].def);
+                    }
+                }
+                room.rack.board_commit(st);
+            } else if resp.double_clicked() {
                 let d = match &q.target {
                     Target::Knobs(v) => v.first().and_then(|&(uid, k)| {
                         b.index_of(uid).map(|i| {
@@ -1201,6 +1374,7 @@ fn quick(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
             shown_u,
             &q.label.to_uppercase(),
             &quick_text(&b2, q),
+            cw - px(8.0),
             live && (resp.hovered() || resp.dragged()),
             room.rig_ui.qdrag.is_some_and(|d| d.0 == n),
         );
@@ -1208,21 +1382,15 @@ fn quick(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
             // (a knob with nothing to turn: dimmed in a disc, not a box)
             p.circle_filled(c, kr + px(9.0), th.base.gamma_multiply(0.6));
         }
-        // (never cut, P41.3: two lines, smaller words when it needs them)
-        let cap = quick_caption(q, main.as_deref());
-        let mut cs = Style::new(10.0, 600, th.caption);
-        let mut lines = text::wrap(&ctx, &cap, cs, cw - px(8.0));
-        if lines.len() > 2 {
-            cs = Style::new(9.0, 600, th.caption);
-            lines = text::wrap(&ctx, &cap, cs, cw - px(4.0));
-        }
-        for (j, l) in lines.iter().take(3).enumerate() {
+        let (lines_n, cs) = &caps[n];
+        let shown = if lines == 0 { 0 } else { 3 };
+        for (j, l) in lines_n.iter().take(shown).enumerate() {
             text::draw(
                 &p,
                 l,
                 pos2(c.x, c.y + kr + px(38.0) + px(12.0) * j as f32),
                 Align2::CENTER_CENTER,
-                cs,
+                *cs,
                 None,
             );
         }
@@ -1234,9 +1402,15 @@ fn quick(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
 /// the list beside it only when it's asked for (`list`, P37.6c: every control is on the face, so the list is a
 /// second way to turn them, closed by default), the face has its room and the list at least 230 points.
 pub fn unit_rects(r: Rect, blk: &Block, list: bool) -> (Rect, Option<Rect>) {
+    // (a capture with no file: its line over the foot row takes 20 more, P53.6: the face ran under it)
+    let foot = if faces::silver::missing(blk) {
+        px(60.0)
+    } else {
+        px(40.0)
+    };
     let inner = Rect::from_min_max(
         pos2(r.min.x + px(20.0), r.min.y + px(42.0)),
-        pos2(r.max.x - px(20.0), r.max.y - px(40.0)),
+        pos2(r.max.x - px(20.0), r.max.y - foot),
     );
     let fs = faces::unit_size(blk);
     let list_w = (inner.width() * 0.38).clamp(px(230.0), px(420.0));
@@ -1261,214 +1435,12 @@ pub fn unit_rects(r: Rect, blk: &Block, list: bool) -> (Rect, Option<Rect>) {
 #[cfg(test)]
 pub fn unit_face_rect(b: &Block, w: f32, h: f32) -> Rect {
     let (_, body, _) = super::room_rects(Rect::from_min_size(Pos2::ZERO, vec2(w, h)));
-    unit_rects(page_rects(body).unit, b, false).0
-}
-
-/// The open unit: its face (every control turns), its controls as a list, the ways deeper, its actions.
-fn open_unit(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
-    let p = ui.painter().clone();
-    let th = t();
-    card(&p, r);
-    let b = room.rack.board_now(st);
-    let Some(i) = room.rack.board.sel.and_then(|u| b.index_of(u)) else {
-        header(&p, r, "OPEN UNIT");
-        super::draw::label_w(
-            &p,
-            "Click a unit in the chain to open it, or + to add one.",
-            r.center(),
-            13.0,
-            600,
-            th.caption,
-            Align2::CENTER_CENTER,
-            r.width() - px(40.0),
-        );
-        return;
-    };
-    let blk = b.blocks[i];
-    let def = blk.def();
-    let what = match def.id {
-        "amp_nam" => "AMP (NAM CAPTURE)".to_string(),
-        "pedal_nam" => "PEDAL (NAM CAPTURE)".to_string(),
-        "cab_ir" => "CAB (IMPULSE RESPONSE)".to_string(),
-        _ => format!("{} (MODELLED)", def.family().label().to_uppercase()),
-    };
-    let name = match crate::player::board::Rack::file_name(&blk) {
-        Some(n) if def.file => short_capture_name(&n),
-        _ => def.name.to_string(),
-    };
-    let hr = header(
-        &p,
-        r,
-        &format!(
-            "OPEN UNIT  \u{b7}  {} OF {}  \u{b7}  {}",
-            i + 1,
-            b.blocks.len(),
-            what
-        ),
+    let insp = page_rects(body, false, false).insp;
+    let base = Rect::from_min_max(
+        pos2(insp.min.x, insp.min.y + px(super::inspector::UNIT_TOP - 42.0)),
+        insp.max,
     );
-    // (P41.3: the kind in its caps is a word you can hover)
-    let hw = match def.id {
-        "amp_nam" | "pedal_nam" => "capture",
-        "cab_ir" => "ir",
-        _ => def.family().label(),
-    };
-    super::plain::hover(&mut room.rack.tip, ui, hr, hw);
-    // its "i" dot: what it's inspired by, its story, its controls
-    let entry = match crate::player::board::Rack::file_name(&blk) {
-        Some(_) if def.file && blk.asset != 0 => Entry::Capture(blk.asset),
-        _ => Entry::Model(blk.model),
-    };
-    if super::catalogue::info_dot(ui, pos2(hr.max.x + px(16.0), hr.center().y), "room-unit-i").clicked() {
-        room.info = Some(entry);
-    }
-    // MODELLED / NAM: an explicit switch that says what it turns on and off (amps, when captures are on)
-    let sw = Rect::from_min_size(
-        pos2(r.max.x - px(20.0) - px(220.0), r.min.y + px(10.0)),
-        vec2(px(220.0), px(26.0)),
-    );
-    if room.rack.amp_switch(ui, st, sw, blk) {
-        let b = room.rack.board_now(st);
-        let ours = b
-            .blocks
-            .iter()
-            .find(|x| x.def().kind == Kind::Amp && !x.def().file)
-            .map(|x| x.def().name);
-        let nam = b
-            .blocks
-            .iter()
-            .find(|x| x.def().id == "amp_nam")
-            .and_then(crate::player::board::Rack::file_name)
-            .map(|n| short_capture_name(&n));
-        let says = if def.file {
-            format!(
-                "MODELLED plays {} and turns this capture off",
-                ours.unwrap_or("our first amp")
-            )
-        } else {
-            format!(
-                "NAM plays {} and turns {} off",
-                nam.as_deref().unwrap_or("a capture (you choose one)"),
-                def.name
-            )
-        };
-        // (what the switch does, said on hover: under it, it ran into the list)
-        if ui.rect_contains_pointer(sw) {
-            room.rack.tip = Some((
-                says,
-                String::new(),
-                pos2(sw.center().x, sw.max.y + px(6.0)),
-                Align2::CENTER_TOP,
-            ));
-        }
-    }
-    // the face, left (sized from its controls); the list, right when there's room for it
-    let (fr, list) = unit_rects(r, &blk, room.rig_ui.list_open);
-    let hot = room.rack.unit_face(ui, st, blk, fr, "room-unit");
-    if !blk.on {
-        paint::wash(&p, fr, Color32::BLACK, 0.35);
-    }
-    if let Some(list) = list {
-        knob_list(room, ui, st, list, blk, hot);
-    }
-    // what turns it, the ways deeper
-    // one row along the foot (P37.13): its actions at the left, quiet; the ways deeper at the right, dropped from
-    // the end when the row is short; a capture with no file says so above it
-    let ay = r.max.y - px(20.0);
-    let x0 = r.min.x + px(20.0);
-    if faces::silver::missing(&blk) {
-        text::draw(
-            &p,
-            "No capture loaded: you hear yourself dry. Choose one below.",
-            pos2(x0, ay - px(24.0)),
-            Align2::LEFT_CENTER,
-            Style::new(11.0, 700, th.accent_ink),
-            Some(r.width() - px(40.0)),
-        );
-    }
-    let mut acts: Vec<(&str, &str)> = vec![(if blk.on { "On \u{25cf}" } else { "Off \u{25cb}" }, "on")];
-    if def.file {
-        acts.push((
-            if def.kind == Kind::Cab {
-                "Choose IR\u{2026}"
-            } else {
-                "Choose capture\u{2026}"
-            },
-            "choose",
-        ));
-    } else {
-        acts.push(("Defaults", "defaults"));
-    }
-    acts.push(("Remove", "remove"));
-    acts.push(("Change model \u{25be}", "change"));
-    let mut ax = x0;
-    let mut hit = None;
-    for (s, id) in &acts {
-        let resp = quiet_link(ui, pos2(ax, ay), ("room-unit-act", *id), s, 12.0);
-        ax = resp.rect.max.x + px(18.0);
-        if resp.clicked() {
-            hit = Some(*id);
-        }
-    }
-    match hit {
-        Some("on") => room.rack.toggle_block(st, blk.uid),
-        Some("choose") => room.rack.choose_file(blk),
-        Some("defaults") => room.rack.block_defaults(st, blk),
-        Some("remove") => room.rack.remove_block(st, blk.uid),
-        Some("change") => {
-            room.rig_ui.seg = Seg::Gear;
-            room.rig_ui.change = Some(blk.uid);
-            room.shelf_kind = def.family();
-            room.shelf_query.clear();
-            room.shelf_page = 0;
-        }
-        _ => {}
-    }
-    let mut goes: Vec<(&str, &str, bool)> = vec![(
-        if room.rig_ui.list_open {
-            "Hide the list"
-        } else {
-            "Controls as a list \u{203a}"
-        },
-        "list",
-        false,
-    )];
-    if def.has_back() {
-        goes.push(("Behind the panel \u{203a}", "back", true));
-    }
-    goes.push(("Info and sweet spots \u{203a}", "info", false));
-    if !def.file {
-        goes.push(("Starting points \u{203a}", "starts", false));
-    }
-    let stl = Style::new(11.5, 700, th.accent_ink);
-    let room_for = r.max.x - px(20.0) - (ax + px(12.0));
-    while !goes.is_empty()
-        && goes
-            .iter()
-            .map(|g| text::width(ui.ctx(), g.0, stl) + px(16.0))
-            .sum::<f32>()
-            > room_for
-    {
-        goes.pop();
-    }
-    let mut lx = r.max.x - px(20.0);
-    for (s, id, back) in goes.iter().rev() {
-        let resp = link(
-            ui,
-            pos2(lx, ay),
-            ("room-unit-go", *id),
-            s,
-            Align2::RIGHT_CENTER,
-            11.5,
-        );
-        lx = resp.rect.min.x - px(16.0);
-        if resp.clicked() && *id == "list" {
-            room.rig_ui.list_open = !room.rig_ui.list_open;
-        } else if resp.clicked() {
-            room.rack.board.back = *back;
-            room.rack.board.editing = true;
-        }
-    }
-    let _ = name;
+    unit_rects(base, b, false).0
 }
 
 /// Whether a choice's options all fit a row of segments `w` wide (else the list shows it as a stepper).
@@ -1479,7 +1451,14 @@ fn choice_fits(ctx: &egui::Context, opts: &[&str], w: f32) -> bool {
 }
 
 /// The open unit's controls as rows you drag (the same knobs as its face, plus a capture's facts).
-fn knob_list(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect, blk: Block, hot: Option<usize>) {
+pub(super) fn knob_list(
+    room: &mut RoomView,
+    ui: &Ui,
+    st: &mut AppState,
+    r: Rect,
+    blk: Block,
+    hot: Option<usize>,
+) {
     let p = ui.painter().clone();
     let th = t();
     let def = blk.def();
@@ -1637,228 +1616,6 @@ fn knob_list(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect, blk: Bloc
     }
 }
 
-// -- the Sounds drawer ------------------------------------------------------------------------------------------------
-
-fn drawer(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
-    let p = ui.painter().clone();
-    let th = t();
-    let ctx = ui.ctx().clone();
-    card(&p, r);
-    let hr = header(&p, r, "SOUNDS");
-    let n_song = room.rack.board.rig.as_ref().map(|x| x.tones.len()).unwrap_or(0);
-    let segs: Vec<(Seg, String)> = [
-        (n_song > 0).then(|| (Seg::Song, format!("This song ({n_song})"))),
-        Some((Seg::Mine, format!("My sounds ({})", room.saved.len()))),
-        Some((Seg::Starters, format!("Starters ({})", board::presets().len()))),
-        Some((Seg::AllSongs, "All song tones".to_string())),
-        Some((
-            Seg::Gear,
-            if crate::captures::ON {
-                format!("Gear & captures ({})", super::catalogue::gear_total())
-            } else {
-                format!("Gear ({})", catalog::ours())
-            },
-        )),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    if room.rig_ui.seg == Seg::Song && n_song == 0 {
-        room.rig_ui.seg = Seg::Mine;
-    }
-    let mut x = hr.max.x + px(20.0);
-    let cy = r.min.y + px(20.0);
-    for (seg, label) in &segs {
-        let w = super::draw::chip_w(&ctx, label, false, 11.5) + px(8.0);
-        let cr = Rect::from_min_size(pos2(x, cy - px(13.0)), vec2(w, px(26.0)));
-        x = cr.max.x + px(6.0);
-        if super::draw::chip(
-            ui,
-            cr,
-            ("room-seg", label.as_str()),
-            label,
-            None,
-            room.rig_ui.seg == *seg,
-            11.5,
-        )
-        .clicked()
-        {
-            room.rig_ui.seg = *seg;
-            if *seg != Seg::Gear {
-                room.rig_ui.change = None;
-                room.shelf_at = None;
-            }
-        }
-    }
-    let inner = Rect::from_min_max(
-        pos2(r.min.x + px(16.0), r.min.y + px(42.0)),
-        r.max - vec2(px(16.0), px(10.0)),
-    );
-    match room.rig_ui.seg {
-        Seg::Song => song_rows(room, ui, st, inner),
-        Seg::Mine => {
-            let rows: Vec<(String, Board, Option<super::rigs::Rig>)> = room
-                .saved
-                .iter()
-                .map(|r| (r.name.clone(), r.board.clone(), Some(r.clone())))
-                .collect();
-            if rows.is_empty() {
-                text::draw(
-                    &p,
-                    "No sounds saved yet: Save (Ctrl S) keeps the rig as one.",
-                    inner.left_center() + vec2(px(4.0), 0.0),
-                    Align2::LEFT_CENTER,
-                    Style::new(12.0, 600, th.caption),
-                    None,
-                );
-            }
-            board_rows(room, ui, st, inner, rows, "mine");
-        }
-        Seg::Starters => {
-            if link(
-                ui,
-                pos2(r.max.x - px(20.0), cy),
-                "room-shuffle",
-                "Shuffle a rig",
-                Align2::RIGHT_CENTER,
-                11.0,
-            )
-            .clicked()
-            {
-                room.shuffle(st);
-            }
-            // (bass boards first on a bass input, P37.2)
-            let bass = st.instrument().is_bass();
-            let mut presets = board::presets();
-            presets.sort_by_key(|(n, _)| board::preset_is_bass(n) != bass);
-            let rows = presets
-                .into_iter()
-                .map(|(n, b)| (n.to_string(), b, None))
-                .collect();
-            board_rows(room, ui, st, inner, rows, "start");
-        }
-        Seg::AllSongs => {
-            let (tones, total) = crate::gearindex::find_tones(&room.shelf_query, 40);
-            let rows = tones
-                .into_iter()
-                .map(|t| {
-                    (
-                        format!("{} \u{b7} {} \u{b7} {}", t.title, t.part, t.label),
-                        t.board,
-                        None,
-                    )
-                })
-                .collect();
-            board_rows(room, ui, st, inner, rows, "songs");
-            if link(
-                ui,
-                pos2(r.max.x - px(20.0), cy),
-                "room-all-sounds",
-                &format!("All {total} in the Sounds page (L) \u{203a}"),
-                Align2::RIGHT_CENTER,
-                11.0,
-            )
-            .clicked()
-            {
-                room.go(st, Tab::Sounds);
-            }
-        }
-        Seg::Gear => shelf(room, ui, st, inner),
-    }
-}
-
-/// Rows of boards (your sounds, starters, song tones from the library): name, chain, Hear and Load.
-fn board_rows(
-    room: &mut RoomView,
-    ui: &Ui,
-    st: &mut AppState,
-    r: Rect,
-    rows: Vec<(String, Board, Option<super::rigs::Rig>)>,
-    tag: &'static str,
-) {
-    let p = ui.painter().clone();
-    let th = t();
-    let rh = px(34.0);
-    let fits = ((r.height() + px(4.0)) / (rh + px(4.0))).floor().max(1.0) as usize;
-    let cols = if r.width() > px(1100.0) && rows.len() > fits {
-        2
-    } else {
-        1
-    };
-    let cw = (r.width() - px(10.0) * (cols as f32 - 1.0)) / cols as f32;
-    for (n, (name, b, saved)) in rows.into_iter().take(fits * cols).enumerate() {
-        let (c, row) = (n / fits, n % fits);
-        let rr = Rect::from_min_size(
-            pos2(
-                r.min.x + c as f32 * (cw + px(10.0)),
-                r.min.y + row as f32 * (rh + px(4.0)),
-            ),
-            vec2(cw, rh),
-        );
-        let key = format!("{tag}:{name}");
-        let hearing =
-            room.rig_ui.hearing.as_deref() == Some(key.as_str()) && room.rack.board.audition.is_some();
-        paint::inset(&p, rr, Some(px(9.0)), 1.0, paint::Fill::Base);
-        if hearing {
-            p.rect_stroke(rr, px(9.0), Stroke::new(1.5, th.accent), egui::StrokeKind::Inside);
-        }
-        let nr = text::draw(
-            &p,
-            &name,
-            pos2(rr.min.x + px(14.0), rr.center().y),
-            Align2::LEFT_CENTER,
-            Style::new(12.5, 800, th.text),
-            Some(cw * 0.34),
-        );
-        // (P41.3: the rig in plain words, not its units' short marks)
-        let chain = match (tag, super::sounds::starter_line(&name)) {
-            ("start", Some(l)) => format!("{l} \u{b7} {}", super::plain::chain_words(&b)),
-            _ => super::plain::chain_words(&b),
-        };
-        text::draw(
-            &p,
-            &chain,
-            pos2(nr.max.x + px(14.0), rr.center().y),
-            Align2::LEFT_CENTER,
-            Style::new(10.5, 600, th.caption),
-            Some((rr.max.x - px(130.0) - nr.max.x - px(14.0)).max(0.0)),
-        );
-        let lr = link(
-            ui,
-            pos2(rr.max.x - px(14.0), rr.center().y),
-            ("row-load", tag, n),
-            "Load",
-            Align2::RIGHT_CENTER,
-            11.5,
-        );
-        let hr = link(
-            ui,
-            pos2(lr.rect.min.x - px(14.0), rr.center().y),
-            ("row-hear", tag, n),
-            if hearing { "Stop" } else { "Hear" },
-            Align2::RIGHT_CENTER,
-            11.5,
-        );
-        if hr.clicked() {
-            if hearing {
-                room.rack.board.audition = None;
-                room.rig_ui.hearing = None;
-            } else {
-                room.rack.board.audition = Some(b.renewed());
-                room.rig_ui.hearing = Some(key.clone());
-            }
-            room.rack.board_send(st);
-        }
-        if lr.clicked() {
-            room.rig_ui.hearing = None;
-            match saved {
-                Some(rig) => room.load_saved(st, &rig),
-                None => room.load(st, b, Default::default(), None, name.clone()),
-            }
-        }
-    }
-}
-
 /// What a song tone plays on, for its row (P38.2, NAM builds): " · NAM" (a capture on), " · MODELLED", and a
 /// capture whose file is missing (it plays the model of ours instead).
 pub(crate) fn tone_source(b: &Board) -> String {
@@ -1871,135 +1628,6 @@ pub(crate) fn tone_source(b: &Board) -> String {
         (_, m) if m > 1 => format!(" \u{b7} {m} captures missing \u{b7} modelled"),
         (0, _) => " \u{b7} MODELLED".into(),
         _ => " \u{b7} NAM".into(),
-    }
-}
-
-/// This song's tones: where each plays, Hear, Load (play it), RS gear (song tone explained).
-fn song_rows(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
-    let p = ui.painter().clone();
-    let th = t();
-    let Some(rig) = room.rack.board.rig.clone() else {
-        return;
-    };
-    let rh = px(34.0);
-    let playing = match room.rack.board.pick {
-        Some(Pick::Tone(i)) => Some(i),
-        Some(Pick::Mine) => None,
-        None => Some(room.rack.board.song_tone),
-    };
-    for (i, tone) in rig.tones.iter().enumerate() {
-        let rr = Rect::from_min_size(
-            pos2(r.min.x, r.min.y + i as f32 * (rh + px(4.0))),
-            vec2(r.width(), rh),
-        );
-        if rr.max.y > r.max.y + px(2.0) {
-            break;
-        }
-        paint::inset(&p, rr, Some(px(9.0)), 1.0, paint::Fill::Base);
-        if playing == Some(i) {
-            p.rect_stroke(rr, px(9.0), Stroke::new(1.5, th.accent), egui::StrokeKind::Inside);
-        }
-        // (P38.2: what plays it: our models, or NAM captures where the library has a match)
-        let label = format!(
-            "{}{}{}{}",
-            tone.label.to_uppercase(),
-            if tone.edited { " \u{b7} yours" } else { "" },
-            tone_source(&tone.board),
-            if playing == Some(i) {
-                "  \u{b7}  playing"
-            } else {
-                ""
-            }
-        );
-        let nr = text::draw(
-            &p,
-            &label,
-            pos2(rr.min.x + px(14.0), rr.center().y),
-            Align2::LEFT_CENTER,
-            Style::new(12.5, 800, th.text),
-            Some(r.width() * 0.25),
-        );
-        let chain = super::plain::chain_words(&tone.board);
-        text::draw(
-            &p,
-            &chain,
-            pos2(nr.max.x + px(14.0), rr.center().y),
-            Align2::LEFT_CENTER,
-            Style::new(10.5, 600, th.caption),
-            Some((r.width() * 0.5).max(0.0)),
-        );
-        let end = room.rack.song.btimes.last().copied().unwrap_or(0.0);
-        let from = tone_spans(&rig, end)
-            .iter()
-            .find(|c| c.2 == i)
-            .map(|c| c.0)
-            .unwrap_or(0.0);
-        text::draw(
-            &p,
-            &format!("from {}:{:02}", (from / 60.0) as u32, (from % 60.0) as u32),
-            pos2(rr.max.x - px(300.0), rr.center().y),
-            Align2::RIGHT_CENTER,
-            Style::new(10.5, 600, th.caption),
-            None,
-        );
-        let gr = link(
-            ui,
-            pos2(rr.max.x - px(14.0), rr.center().y),
-            ("song-gear", i),
-            "RS gear \u{203a}",
-            Align2::RIGHT_CENTER,
-            11.5,
-        );
-        let lr = link(
-            ui,
-            pos2(gr.rect.min.x - px(14.0), rr.center().y),
-            ("song-load", i),
-            "Load",
-            Align2::RIGHT_CENTER,
-            11.5,
-        );
-        let hr = link(
-            ui,
-            pos2(lr.rect.min.x - px(14.0), rr.center().y),
-            ("song-hear", i),
-            "Hear",
-            Align2::RIGHT_CENTER,
-            11.5,
-        );
-        if gr.clicked() {
-            room.rig_ui.explain = Some(i);
-        }
-        if lr.clicked() {
-            room.rack.board.pick = Some(Pick::Tone(i));
-            room.rack.board.sel = None;
-        }
-        if hr.clicked() {
-            room.rack.board.audition = Some(tone.board.renewed());
-            room.rig_ui.hearing = Some(format!("song:{i}"));
-            room.rack.board_send(st);
-        }
-    }
-}
-
-// -- the shelf --------------------------------------------------------------------------------------------------------
-
-/// The families in the order a player looks for them (bass: the bass rig's order first, BASS-GEAR.md section 4).
-pub fn family_order(bass: bool) -> Vec<Kind> {
-    if bass {
-        vec![
-            Kind::Dynamics,
-            Kind::Drive,
-            Kind::Amp,
-            Kind::Cab,
-            Kind::Eq,
-            Kind::Filter,
-            Kind::Modulation,
-            Kind::Fuzz,
-            Kind::Delay,
-            Kind::Reverb,
-        ]
-    } else {
-        Kind::ALL.to_vec()
     }
 }
 
@@ -2019,383 +1647,6 @@ pub fn is_bass_model(id: &str) -> bool {
         )
 }
 
-/// The shelf's cells for a family (or a search): our models first (bass ones first on a bass), then your captures
-/// of the family (`mode`), each family's captures sorted bass-first on a bass, then by name. Every model of ours is
-/// in its family (`every_amp_is_two_clicks_away`).
-pub fn shelf_cells(kind: Kind, q: &str, mode: ShelfMode, bass: bool) -> Vec<Entry> {
-    let mut models: Vec<usize> = if q.is_empty() {
-        super::rigs::shelf(kind)
-            .into_iter()
-            .filter(|&m| !MODELS[m].file)
-            .collect()
-    } else {
-        (0..MODELS.len())
-            .filter(|&i| {
-                let m = &MODELS[i];
-                !m.file
-                    && (m.name.to_lowercase().contains(q)
-                        || catalog::brand(m.id).to_lowercase().contains(q)
-                        || m.after.to_lowercase().contains(q)
-                        || m.family().label().to_lowercase().contains(q))
-            })
-            .collect()
-    };
-    // (the instrument's own gear first: on a bass the bass gear; on a guitar the guitar gear, so P41.2's ten guitar
-    // amps fill the shelf's first page and the bass heads follow)
-    models.sort_by_key(|&m| is_bass_model(MODELS[m].id) != bass);
-    let mut out: Vec<Entry> = Vec::new();
-    if mode != ShelfMode::Captures {
-        out.extend(models.into_iter().map(Entry::Model));
-    }
-    if mode != ShelfMode::Models && crate::captures::ON {
-        let caps: Vec<Entry> = crate::captures::with(|l| {
-            let mut v: Vec<&crate::captures::Item> = l
-                .items
-                .iter()
-                .filter(|i| {
-                    if q.is_empty() {
-                        stage::capture_family(i) == kind
-                    } else {
-                        i.name.to_lowercase().contains(q)
-                            || i.gear.as_deref().is_some_and(|g| g.to_lowercase().contains(q))
-                    }
-                })
-                .collect();
-            v.sort_by(|a, b| {
-                (bass != a.bass)
-                    .cmp(&(bass != b.bass))
-                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            });
-            v.into_iter().map(|i| Entry::Capture(i.id)).collect()
-        });
-        out.extend(caps);
-        // (an empty file block to load your own .nam / .wav into)
-        if q.is_empty() {
-            out.extend(
-                catalog::files()
-                    .filter(|(_, m)| m.kind == kind)
-                    .map(|(i, _)| Entry::Model(i)),
-            );
-        }
-    }
-    out
-}
-
-fn shelf(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
-    let p = ui.painter().clone();
-    let th = t();
-    let ctx = ui.ctx().clone();
-    let bass = st.instrument().is_bass();
-    // the families, the mode, the search (one line)
-    let fy = r.min.y + px(12.0);
-    let mut x = r.min.x;
-    let q = room.shelf_query.trim().to_lowercase();
-    for kind in family_order(bass) {
-        let w = super::draw::chip_w(&ctx, kind.label(), true, 11.0);
-        let cr = Rect::from_min_size(pos2(x, fy - px(12.0)), vec2(w, px(24.0)));
-        x = cr.max.x + px(4.0);
-        if super::draw::chip(
-            ui,
-            cr,
-            ("room-fam", kind.label()),
-            kind.label(),
-            Some(faces::kind_colour(kind)),
-            q.is_empty() && room.shelf_kind == kind,
-            11.0,
-        )
-        .clicked()
-        {
-            room.shelf_kind = kind;
-            room.shelf_query.clear();
-            room.typing = None;
-            room.shelf_page = 0;
-        }
-    }
-    let sr = Rect::from_min_size(
-        pos2(r.max.x - px(170.0), fy - px(12.0)),
-        vec2(px(170.0), px(24.0)),
-    );
-    let typing = room.typing == Some(Typing::Shelf);
-    let resp = interact(ui, sr, "room-shelf-find", Sense::click());
-    paint::inset(&p, sr, Some(px(9.0)), 1.5, paint::Fill::Base);
-    if typing {
-        p.rect_stroke(sr, px(9.0), Stroke::new(1.5, th.accent), egui::StrokeKind::Inside);
-    }
-    super::draw::icon_search(&p, pos2(sr.min.x + px(14.0), sr.center().y), px(12.0), th.caption);
-    let (qt, qc) = if room.shelf_query.is_empty() && !typing {
-        ("Find any unit".to_string(), th.caption)
-    } else {
-        (room.shelf_query.clone(), th.text)
-    };
-    let qr = super::draw::label_w(
-        &p,
-        &qt,
-        pos2(sr.min.x + px(27.0), sr.center().y),
-        11.5,
-        700,
-        qc,
-        Align2::LEFT_CENTER,
-        sr.width() - px(34.0),
-    );
-    if typing {
-        let cx = if room.shelf_query.is_empty() {
-            sr.min.x + px(27.0)
-        } else {
-            qr.max.x
-        };
-        super::draw::caret(&p, cx, sr.center().y, px(13.0), th.accent);
-    }
-    if resp.hovered() {
-        ctx.set_cursor_icon(CursorIcon::Text);
-    }
-    if resp.clicked() {
-        room.typing = Some(Typing::Shelf);
-    }
-    let mut mx = sr.min.x - px(12.0);
-    if crate::captures::ON {
-        let modes = [
-            (ShelfMode::Models, "Models"),
-            (ShelfMode::Captures, "Captures"),
-            (ShelfMode::Both, "Both"),
-        ];
-        let mw: f32 = modes
-            .iter()
-            .map(|m| super::draw::chip_w(&ctx, m.1, false, 10.5) + px(4.0))
-            .sum();
-        let mut sx = mx - mw;
-        for (m, l) in modes {
-            let w = super::draw::chip_w(&ctx, l, false, 10.5);
-            let cr = Rect::from_min_size(pos2(sx, fy - px(12.0)), vec2(w, px(24.0)));
-            sx = cr.max.x + px(4.0);
-            if super::draw::chip(
-                ui,
-                cr,
-                ("room-shelf-mode", l),
-                l,
-                None,
-                room.rig_ui.shelf == m,
-                10.5,
-            )
-            .clicked()
-            {
-                room.rig_ui.shelf = m;
-                room.shelf_page = 0;
-            }
-        }
-        mx -= mw + px(12.0);
-        let sg = link(
-            ui,
-            pos2(mx, fy),
-            "room-suggest",
-            "Suggested captures \u{203a}",
-            Align2::RIGHT_CENTER,
-            11.0,
-        );
-        if sg.clicked() {
-            room.rig_ui.suggest = !room.rig_ui.suggest;
-        }
-    }
-    let what = match (room.rig_ui.change, room.shelf_at) {
-        (Some(_), _) => "click one: it replaces the open unit".to_string(),
-        (None, Some(at)) => format!("click one: it goes in at {} \u{b7} Esc cancels", at + 1),
-        _ => "click one: it goes in after the open unit".into(),
-    };
-    text::draw(
-        &p,
-        &what,
-        pos2(r.min.x, r.max.y - px(6.0)),
-        Align2::LEFT_CENTER,
-        Style::new(
-            10.5,
-            600,
-            if room.rig_ui.change.is_some() || room.shelf_at.is_some() {
-                th.accent_ink
-            } else {
-                th.caption
-            },
-        ),
-        Some(r.width() * 0.6),
-    );
-    let grid = Rect::from_min_max(pos2(r.min.x, fy + px(20.0)), pos2(r.max.x, r.max.y - px(16.0)));
-    if room.rig_ui.suggest {
-        suggestions(room, ui, grid, st.instrument());
-        return;
-    }
-    let cells = shelf_cells(room.shelf_kind, &q, room.rig_ui.shelf, bass);
-    if cells.is_empty() {
-        text::draw(
-            &p,
-            if crate::captures::ON && !crate::captures::is_ready() {
-                "Loading your captures\u{2026}"
-            } else {
-                "Nothing by that name"
-            },
-            grid.left_center(),
-            Align2::LEFT_CENTER,
-            Style::new(12.0, 600, th.caption),
-            None,
-        );
-    }
-    let cell = vec2(px(84.0), (grid.height()).clamp(px(60.0), px(120.0)));
-    let gap = px(6.0);
-    let fits = ((grid.width() - px(40.0) + gap) / (cell.x + gap))
-        .floor()
-        .max(1.0) as usize;
-    let pages = cells.len().div_ceil(fits).max(1);
-    room.shelf_page = room.shelf_page.min(pages - 1);
-    let b = room.rack.board_now(st);
-    let mut pick: Option<Entry> = None;
-    // (on a bass the bass gear comes first: a line and "GUITAR GEAR" where the rest starts, P37.6c)
-    let is_bass_entry = |e: &Entry| match *e {
-        Entry::Model(i) => is_bass_model(MODELS[i].id),
-        Entry::Capture(id) => crate::captures::with(|l| l.get(id).is_some_and(|i| i.bass)),
-    };
-    let first_guitar = if bass && q.is_empty() {
-        cells
-            .iter()
-            .position(|e| !is_bass_entry(e))
-            .filter(|&n| n > 0 && cells[..n].iter().all(is_bass_entry))
-    } else {
-        None
-    };
-    for (j, &m) in cells.iter().skip(room.shelf_page * fits).take(fits).enumerate() {
-        let cr = Rect::from_min_size(pos2(grid.min.x + j as f32 * (cell.x + gap), grid.min.y), cell);
-        if first_guitar == Some(room.shelf_page * fits + j) {
-            let x = cr.min.x - gap * 0.5;
-            p.line_segment(
-                [pos2(x, grid.min.y + px(4.0)), pos2(x, grid.max.y - px(4.0))],
-                Stroke::new(px(1.0), th.caption.gamma_multiply(0.6)),
-            );
-            text::caps(
-                &p,
-                "GUITAR GEAR",
-                pos2(x + px(6.0), grid.min.y + px(2.0)),
-                8.5,
-                th.caption,
-                Align2::LEFT_TOP,
-                None,
-            );
-        }
-        let resp = interact(ui, cr, ("room-cell", m.key()), Sense::click());
-        let blk = m.block();
-        let in_rig = b
-            .blocks
-            .iter()
-            .any(|x| x.model == blk.model && x.asset == blk.asset);
-        if resp.hovered() {
-            ctx.set_cursor_icon(CursorIcon::PointingHand);
-            p.rect_filled(cr, px(10.0), th.base_hi.gamma_multiply(0.6));
-            room.rack.tip = Some((
-                m.about(),
-                if room.rig_ui.change.is_some() {
-                    "click: put it in place of the open unit"
-                } else {
-                    "click: add it"
-                }
-                .into(),
-                pos2(cr.center().x, cr.min.y - px(6.0)),
-                Align2::CENTER_BOTTOM,
-            ));
-        }
-        let face_h = cell.y - px(34.0);
-        let fs = faces::board_size(&blk);
-        let k = ((cell.x - px(8.0)) / fs.x).min(face_h / fs.y);
-        let fr = Rect::from_min_size(
-            pos2(
-                cr.center().x - fs.x * k / 2.0,
-                cr.min.y + px(2.0) + face_h - fs.y * k,
-            ),
-            fs * k,
-        );
-        faces::miniature(&p, fr, &blk, 0.0);
-        let (name, chip) = match m {
-            Entry::Model(i) => (MODELS[i].name.to_string(), None),
-            Entry::Capture(id) => {
-                let it = crate::captures::with(|l| l.get(id).cloned());
-                let skin = it
-                    .as_ref()
-                    .and_then(|i| i.skin.as_deref())
-                    .and_then(catalog::find)
-                    .map(|s| format!("sounds like {}", MODELS[s].name));
-                (short_capture_name(&it.map(|i| i.name).unwrap_or_default()), skin)
-            }
-        };
-        text::draw(
-            &p,
-            &name,
-            pos2(cr.center().x, cr.max.y - px(22.0)),
-            Align2::CENTER_CENTER,
-            Style::new(
-                10.0,
-                700,
-                if in_rig || resp.hovered() {
-                    th.text
-                } else {
-                    th.text_2
-                },
-            ),
-            Some(cell.x),
-        );
-        if let Some(c) = chip {
-            text::draw(
-                &p,
-                &c,
-                pos2(cr.center().x, cr.max.y - px(9.0)),
-                Align2::CENTER_CENTER,
-                Style::new(8.5, 600, th.caption),
-                Some(cell.x),
-            );
-        }
-        if in_rig {
-            p.circle_filled(pos2(cr.max.x - px(8.0), cr.min.y + px(8.0)), px(3.5), th.accent);
-        }
-        if resp.clicked() {
-            pick = Some(m);
-        }
-    }
-    if pages > 1 {
-        let kx = grid.max.x - px(30.0);
-        for (k, (l, d)) in [("\u{2039}", -1i32), ("\u{203a}", 1)].iter().enumerate() {
-            let kr = Rect::from_min_size(pos2(kx, grid.min.y + k as f32 * px(34.0)), Vec2::splat(px(28.0)));
-            let can = if *d < 0 {
-                room.shelf_page > 0
-            } else {
-                room.shelf_page + 1 < pages
-            };
-            if widgets::round_button(
-                ui,
-                kr,
-                ("room-page", k),
-                if *d < 0 {
-                    qrs_ui::icons::Icon::Left
-                } else {
-                    qrs_ui::icons::Icon::Right
-                },
-                10.0,
-                widgets::RoundKind::Ivory,
-                false,
-            )
-            .clicked()
-                && can
-            {
-                room.shelf_page = (room.shelf_page as i32 + d) as usize;
-            }
-            let _ = l;
-        }
-        text::draw(
-            &p,
-            &format!("{} of {} \u{b7} {} here", room.shelf_page + 1, pages, cells.len()),
-            pos2(r.max.x, r.max.y - px(6.0)),
-            Align2::RIGHT_CENTER,
-            Style::new(10.5, 600, th.caption),
-            None,
-        );
-    }
-    if let Some(m) = pick {
-        place(room, st, m, &b);
-    }
-}
-
 /// Put a shelf cell in: in place of the unit "Change model" opened it for, else where the + said, else after the
 /// open unit. One edit, one undo step (B14).
 /// The catalogue's way in to `place`.
@@ -2404,7 +1655,8 @@ pub(super) fn place_entry(room: &mut RoomView, st: &mut AppState, m: Entry, b: &
 }
 
 fn place(room: &mut RoomView, st: &mut AppState, m: Entry, b: &Board) {
-    if let Some(uid) = room.rig_ui.change.take() {
+    let slot = room.browser.slot.take();
+    if let Some(super::browser::Slot::Swap { uid }) = slot {
         match m {
             Entry::Model(model) => {
                 let moved = room.rack.change_model(st, uid, model);
@@ -2436,14 +1688,9 @@ fn place(room: &mut RoomView, st: &mut AppState, m: Entry, b: &Board) {
         room.typing = None;
         return;
     }
-    let at = room.shelf_at.take().unwrap_or_else(|| {
-        room.rack
-            .board
-            .sel
-            .and_then(|u| b.index_of(u))
-            .map(|i| i + 1)
-            .unwrap_or(b.blocks.len())
-    });
+    room.browser.slot = slot;
+    let at = room.browser.add_at(b, room.rack.board.sel);
+    room.browser.slot = None;
     match m {
         Entry::Capture(id) => room.rack.add_capture(st, at, id),
         Entry::Model(model) => room.rack.add_block(st, at, model),
@@ -2452,7 +1699,13 @@ fn place(room: &mut RoomView, st: &mut AppState, m: Entry, b: &Board) {
 }
 
 /// Suggested captures: the gear your songs use most, each a link to TONE3000 (your account, your download).
-fn suggestions(room: &mut RoomView, ui: &Ui, r: Rect, inst: qrs_analysis::instrument::Instrument) {
+pub(super) fn suggestions(
+    room: &mut RoomView,
+    ui: &Ui,
+    r: Rect,
+    inst: qrs_analysis::instrument::Instrument,
+    key: Option<String>,
+) {
     let p = ui.painter().clone();
     let th = t();
     let (list, covered, _) = crate::captures::suggested_captures(12, inst);
@@ -2475,15 +1728,19 @@ fn suggestions(room: &mut RoomView, ui: &Ui, r: Rect, inst: qrs_analysis::instru
         &p,
         &format!(
             "The gear your songs use most (these cover {covered} of your songs). A click copies its search words and \
-             opens TONE3000, where you get it with your own account; quickRS never downloads it for you. Add the file \
-             here afterwards (Choose capture\u{2026})."
+             opens TONE3000's picker (your free account): pick a capture there and quickRS downloads it here.{}",
+            if key.is_some() {
+                ""
+            } else {
+                " First a key: a click opens Settings › Tone › NAM captures, which says how."
+            }
         ),
         pos2(r.min.x, r.min.y + px(8.0)),
         Align2::LEFT_CENTER,
         Style::new(10.5, 600, th.caption),
         Some(r.width()),
     );
-    let cols = 3;
+    let cols = ((r.width() / px(300.0)).floor() as usize).clamp(1, 3);
     let cw = r.width() / cols as f32;
     let rh = px(22.0);
     let fits = ((r.height() - px(22.0)) / rh).floor().max(1.0) as usize;
@@ -2501,21 +1758,50 @@ fn suggestions(room: &mut RoomView, ui: &Ui, r: Rect, inst: qrs_analysis::instru
             if s.songs == 1 { "" } else { "s" },
             if s.have { "  \u{b7}  in your library" } else { "" }
         );
+        // (the same pick as Settings' (P54.16, D315): TONE3000's own picker, the file back by itself; no key yet:
+        // Settings › Tone › NAM captures, where the steps are)
         if link(ui, pos2(x, y), ("suggest", n), &label, Align2::LEFT_CENTER, 11.0).clicked() {
-            ui.ctx().copy_text(s.unit.query.to_string());
-            let url = crate::captures::suggest::search_url(s.unit.query);
-            if !crate::drive::intercept_url(&url) {
-                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            match &key {
+                Some(k) => {
+                    ui.ctx().copy_text(s.unit.query.to_string());
+                    crate::downloads::start(k.clone(), s.unit.kind, Some(s.unit));
+                    room.say(
+                        format!("TONE3000 is open: search \"{}\" (copied)", s.unit.query),
+                        "  \u{b7}  pick one and it downloads here",
+                    );
+                }
+                None => room.want_settings = Some("nam"),
             }
-            room.say(
-                format!("Opened TONE3000 for {}", s.unit.name),
-                "  \u{b7}  its search words are copied",
-            );
         }
     }
 }
 
 // -- song tone explained (mock 2) ----------------------------------------------------------------------------------------
+
+/// One of RS's knobs as the explained card lists it: "Gain 50"; an EQ's band, named by its frequency, in Hz or kHz
+/// and dB, "2.2 kHz +8 dB" (P53.6: "2200 8").
+pub fn rs_knob_words(k: &str, v: f32) -> String {
+    match k.trim().parse::<f32>() {
+        Ok(f) if f > 0.0 => {
+            let band = if f >= 1000.0 {
+                let k = f / 1000.0;
+                if (k - k.round()).abs() < 0.05 {
+                    format!("{:.0} kHz", k)
+                } else {
+                    format!("{k:.1} kHz")
+                }
+            } else {
+                format!("{f:.0} Hz")
+            };
+            if v.round() == 0.0 {
+                format!("{band} 0 dB")
+            } else {
+                format!("{band} {v:+.0} dB")
+            }
+        }
+        _ => format!("{k} {v:.0}"),
+    }
+}
 
 fn explain(room: &mut RoomView, ui: &Ui, st: &mut AppState, area: Rect, i: usize) {
     let p = ui.painter().clone();
@@ -2649,7 +1935,7 @@ fn explain(room: &mut RoomView, ui: &Ui, st: &mut AppState, area: Rect, i: usize
                 .knobs
                 .iter()
                 .take(4)
-                .map(|(k, v)| format!("{k} {v:.0}"))
+                .map(|(k, v)| rs_knob_words(k, *v))
                 .collect::<Vec<_>>()
                 .join(" \u{b7} ");
             // (a friendly name, never RS's raw id: the real unit with brands on (D42/D58), else the model of
@@ -2941,7 +2227,10 @@ mod tests {
         let b = board(&["green", "amp_crunch", "cab_4x12", "analog_delay", "spring"]);
         let q = quick_map(&b);
         let labels: Vec<&str> = q.iter().map(|x| x.label).collect();
-        assert_eq!(labels, ["Gain", "Bass", "Mid", "Treble", "Effects", "Level"]);
+        assert_eq!(
+            labels,
+            ["Drive", "Bass", "Middle", "Treble", "Effects mix", "Level"]
+        );
         let amp = b.blocks[1];
         assert_eq!(
             q[0].target,
@@ -2953,11 +2242,15 @@ mod tests {
             t => panic!("{t:?}"),
         }
         assert_eq!(q[5].target, Target::Level);
-        // the card names the amp once, each caption its knob alone; the effects name theirs
-        let main = quick_main_unit(&q);
-        assert_eq!(main.as_deref(), Some(amp.def().name));
-        assert_eq!(quick_caption(&q[0], main.as_deref()), "gain");
-        assert_eq!(quick_caption(&q[4], main.as_deref()), "mix of 2 effects");
+        // each caption names the real knob it turns (P54.24: "GAIN" over "volume" read as a mistake)
+        assert_eq!(quick_caption(&q[0]), format!("on {}: Gain", amp.def().name));
+        assert_eq!(quick_caption(&q[4]), "mix of 2 effects");
+        assert_eq!(quick_caption(&q[5]), "the sound's level");
+        // an amp with no gain knob: Drive turns its Volume, and says so
+        let clean = board(&["amp_clean", "cab_2x12"]);
+        let qc = quick_map(&clean);
+        let cap = quick_caption(&qc[0]);
+        assert!(cap.starts_with("on ") && cap.contains(':'), "{cap}");
         // a capture's gain is its Input; nothing for a tone knob it doesn't have
         let n = board(&["amp_nam", "cab_ir"]);
         let qn = quick_map(&n);
@@ -2970,38 +2263,15 @@ mod tests {
     }
 
     #[test]
-    fn every_amp_is_two_clicks_away() {
-        // the drawer's Gear page (one click) opens on a family; every model of ours is a cell of its family on
-        // its first page, models before captures (two clicks: the family, the cell)
-        for kind in Kind::ALL {
-            let cells = shelf_cells(kind, "", ShelfMode::Both, false);
-            // (on a guitar its own gear first, P41.2)
-            let mut ours: Vec<usize> = catalog::of_family(kind).map(|(i, _)| i).collect();
-            ours.sort_by_key(|&m| is_bass_model(MODELS[m].id));
-            for (n, m) in ours.iter().enumerate() {
-                assert_eq!(
-                    cells.get(n),
-                    Some(&Entry::Model(*m)),
-                    "{:?}: {}",
-                    kind,
-                    MODELS[*m].id
-                );
+    fn every_model_is_in_the_gear_tab() {
+        // (P54.24: the shelf is gone; every model of ours is a card of the browser's Gear tab, in its group)
+        let all = super::super::catalogue::entries(&super::super::catalogue::Cat::new(false));
+        let cards: Vec<Entry> = all.iter().flat_map(|g| g.1.iter().copied()).collect();
+        for (m, d) in MODELS.iter().enumerate() {
+            if !d.file {
+                assert!(cards.contains(&Entry::Model(m)), "{}", d.id);
             }
         }
-        // (each instrument's amps on the first shelf page at 1280 wide; the other's follow, P41.2)
-        for b in [false, true] {
-            let amps = catalog::of_kind(Kind::Amp)
-                .filter(|(_, m)| is_bass_model(m.id) == b)
-                .count();
-            assert!(amps <= 12, "{amps} amps: more than a shelf page at 1280 wide");
-        }
-        // with Models only, no captures; bass amps first on a bass
-        let bass = shelf_cells(Kind::Amp, "", ShelfMode::Models, true);
-        assert!(matches!(bass[0], Entry::Model(m) if is_bass_model(MODELS[m].id)));
-        assert!(
-            bass.iter()
-                .all(|e| matches!(e, Entry::Model(m) if !MODELS[*m].file))
-        );
     }
 
     #[test]
@@ -3174,5 +2444,62 @@ mod tests {
                 .count()
                 <= 40
         );
+    }
+
+    #[test]
+    fn the_effects_knob_moves_each_effect_from_where_it_is() {
+        // (P53.6: a drag set a 35% delay and a 20% reverb to the same place)
+        let to = quick_spread(&[0.35, 0.20], 0.375);
+        assert!(
+            (to[0] - 0.45).abs() < 1e-5 && (to[1] - 0.30).abs() < 1e-5,
+            "{to:?}"
+        );
+        assert_eq!(quick_spread(&[0.9, 0.5], 1.0), vec![1.0, 0.8]);
+        assert!(quick_spread(&[], 0.5).is_empty());
+    }
+
+    #[test]
+    fn quick_knobs_leave_room_for_their_names_and_captions() {
+        // (the name over a knob, r + 28; its captions under it, r + 44 + 12 a line more; 4 apart)
+        for rh in [100.0f32, 115.0, 140.0, 200.0] {
+            for lines in 1..=2 {
+                let r = quick_radius(rh, 200.0, lines);
+                let need = 2.0 * r + px(28.0) + px(44.0) + px(12.0) * (lines - 1) as f32 + px(4.0);
+                assert!(
+                    need <= rh + 0.01 || r == px(12.0),
+                    "rh {rh}, {lines} lines: r {r}"
+                );
+            }
+        }
+        assert_eq!(quick_radius(400.0, 400.0, 1), px(26.0));
+        // a row too short for its captions at the smallest knob drops them, and then the value fits (P54.15)
+        for rh in [82.0f32, 90.0, 100.0] {
+            let lines = quick_lines(rh, 1);
+            let r = quick_radius(rh, 200.0, lines);
+            let under = if lines == 0 { 30.0 } else { 44.0 };
+            assert!(
+                2.0 * r + px(28.0) + px(under) + px(4.0) <= rh + 0.01,
+                "rh {rh}: {lines} lines, r {r}"
+            );
+        }
+    }
+
+    #[test]
+    fn rs_eq_bands_read_in_hz_and_db() {
+        assert_eq!(rs_knob_words("2200", 0.0), "2.2 kHz 0 dB");
+        assert_eq!(rs_knob_words("5700", 8.0), "5.7 kHz +8 dB");
+        assert_eq!(rs_knob_words("63", 4.0), "63 Hz +4 dB");
+        assert_eq!(rs_knob_words("1000", -3.0), "1 kHz -3 dB");
+        assert_eq!(rs_knob_words("Gain", 50.0), "Gain 50");
+    }
+
+    #[test]
+    fn a_capture_with_no_file_keeps_its_face_above_its_line() {
+        // (P53.6: "No capture loaded..." sits at the card's foot - 44; the face ran under it)
+        let blk = Block::of("amp_nam").unwrap();
+        assert!(faces::silver::missing(&blk));
+        let r = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 420.0));
+        let (fr, _) = unit_rects(r, &blk, false);
+        assert!(fr.max.y <= r.max.y - px(52.0), "{fr:?}");
     }
 }

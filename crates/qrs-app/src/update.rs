@@ -18,6 +18,16 @@
 //!
 //! `QUICKRS_UPDATE_URL` points the check at another release JSON (another repo's API URL, or a local file: tests);
 //! `QUICKRS_UPDATE_AS` pretends this is another version.
+//!
+//! Trust (P54.13, D411): everything comes over https, and from GitHub's own hosts unless `QUICKRS_UPDATE_URL` says
+//! otherwise; the release page opened is GitHub's. A build made with `QUICKRS_UPDATE_PUBKEY` (an Ed25519 public key,
+//! hex) also needs `SHA256SUMS.txt.sig`, that file's signature by the owner's key (`quickrs-cli sums --sign`), so a
+//! release someone else put up can't pass. Only the shared builds (`--profile dist`) check by themselves: a build
+//! from source never offers to replace itself with the release zip.
+//!
+//! P54.45 (before 0.6.0): the data backup (D594) is made only once the download has passed its checksum and been
+//! unpacked, right before the swap, and kept only if the swap went through (D686); a failure shows plain words, the
+//! technical detail goes to quickrs.log (`Failure`, D687); Linux (the AppImage / tar.gz) opens the release page (D689).
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -32,6 +42,12 @@ pub const LATEST_API: &str = "https://api.github.com/repos/arpan2711/quickRS-pla
 /// Its page, for when the app can't update itself.
 pub const RELEASES_PAGE: &str = "https://github.com/arpan2711/quickRS-player/releases/latest";
 pub const SUMS_NAME: &str = "SHA256SUMS.txt";
+/// The signature of `SHA256SUMS.txt` (hex Ed25519), beside it in the release.
+pub const SIG_NAME: &str = "SHA256SUMS.txt.sig";
+/// The owner's release-signing public key (hex), when the build was given one: then a release must be signed.
+pub const PUBKEY: Option<&str> = option_env!("QUICKRS_UPDATE_PUBKEY");
+/// A shared build (`--profile dist`: the release zips), which checks for updates by itself (build.rs says).
+pub const SHARED: bool = matches!(env!("QUICKRS_PROFILE").as_bytes(), b"dist");
 /// Automatic checks at most this often.
 const CHECK_EVERY_S: u64 = 24 * 3600;
 /// No asset is bigger than this (a guard against a runaway download).
@@ -40,6 +56,69 @@ const MAX_DOWNLOAD: u64 = 512 * 1024 * 1024;
 const STAGING: &str = ".update";
 /// Lists the `.old` files a swap left behind (deleted on the next start).
 const LEFTOVERS: &str = "leftovers.txt";
+
+// -- failures ---------------------------------------------------------------------------------------------------------
+
+/// Why a check or an update didn't work: plain words for the user (Settings, the notice) and the technical detail for
+/// quickrs.log (P54.45, D687).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Failure {
+    pub words: String,
+    pub detail: String,
+}
+
+impl Failure {
+    pub fn new(words: impl Into<String>, detail: impl Into<String>) -> Failure {
+        Failure {
+            words: words.into(),
+            detail: detail.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} [{}]", self.words, self.detail)
+    }
+}
+
+/// The words (each a whole sentence or two; "the website" is the release page, the Release page key beside them).
+pub mod words {
+    pub const NETWORK: &str = "Couldn't reach GitHub. Check your internet connection and try again.";
+    pub const BUSY: &str = "GitHub is busy (too many checks from this network). Try again in an hour.";
+    pub const NO_RELEASE: &str = "No release was found on GitHub. Try again later.";
+    pub const NOT_RELEASE: &str = "GitHub's answer wasn't a release quickRS can read. Try again later.";
+    pub const UNFINISHED: &str = "The latest release isn't finished yet. Try again later.";
+    pub const INCOMPLETE: &str = "The download was incomplete. Try again, or download it from the website.";
+    pub const DAMAGED: &str = "The update's zip isn't one quickRS can install, so nothing was changed. Download it from the website.";
+    pub const CHECKSUM: &str = "The update didn't match its checksum, so it wasn't installed. Nothing was changed: try \
+        again, or download it from the website.";
+    pub const UNCHECKED: &str = "The release has no checksum for this download, so it wasn't installed. Download it \
+        from the website.";
+    pub const UNSIGNED: &str =
+        "The release isn't signed by quickRS, so it wasn't installed. Download it from the website.";
+    pub const NOT_GITHUB: &str = "The update's files aren't on GitHub, so it wasn't installed.";
+    pub const NO_SPACE: &str =
+        "Couldn't unpack the update in quickRS's folder (is the disk full?). Nothing was changed.";
+    pub const BACKUP: &str = "Couldn't back up your settings and scores first, so the update wasn't installed. \
+        Nothing was changed.";
+    pub const SWAP: &str = "Couldn't put the new version in place (a file may be open in another program), so \
+        nothing was changed. Try again, or download it from the website.";
+    pub const SOURCE: &str = "This is a build from source: git pull and a rebuild update it.";
+    pub const READ: &str = "Couldn't read the update's file.";
+
+    /// No download for this system in the release (yet: the Mac build is attached after the Windows one).
+    pub fn no_build(os: super::Os) -> String {
+        let name = match os {
+            super::Os::Windows => "Windows",
+            super::Os::Mac => "Mac",
+            super::Os::Other => "this system",
+        };
+        format!(
+            "This release has no download for {name} yet. Try again later, or download it from the website."
+        )
+    }
+}
 
 // -- config.json keys (new keys; the Python app ignores them) --------------------------------------------------------
 /// Check on start (bool, default true).
@@ -167,9 +246,11 @@ pub fn parse_release(json: &str) -> Result<Release, String> {
         .and_then(|t| t.as_str())
         .ok_or("the release has no tag")?;
     let version = Version::parse(tag).ok_or_else(|| format!("the release's tag {tag:?} isn't a version"))?;
+    // (only GitHub's page is ever opened from the answer)
     let page = v
         .get("html_url")
         .and_then(|t| t.as_str())
+        .filter(|p| p.starts_with("https://github.com/"))
         .unwrap_or(RELEASES_PAGE)
         .to_string();
     let assets = v
@@ -212,18 +293,34 @@ impl Os {
     }
 }
 
-/// The zip a release has for this OS: `quickRS-<ver>-windows-x64.zip`, `quickRS-<ver>-macos-universal.zip`.
-pub fn asset_name(version: &Version, os: Os) -> Option<String> {
+/// What follows the version in this OS's zip: Windows `-windows-x64.zip` (tools/package.ps1), Mac
+/// `-macos-universal.zip` (tools/mac/bundle.sh; the `.dmg` beside it is for people, the updater takes the zip). Linux
+/// (`-linux-x86_64.AppImage` / `.tar.gz`, tools/linux/bundle.sh) has none: Update now opens the release page (D689).
+fn asset_suffix(os: Os) -> Option<&'static str> {
     match os {
-        Os::Windows => Some(format!("quickRS-{version}-windows-x64.zip")),
-        Os::Mac => Some(format!("quickRS-{version}-macos-universal.zip")),
+        Os::Windows => Some("-windows-x64.zip"),
+        Os::Mac => Some("-macos-universal.zip"),
         Os::Other => None,
     }
 }
 
+/// The zip a release has for this OS: `quickRS-<ver>-windows-x64.zip`, `quickRS-<ver>-macos-universal.zip`.
+pub fn asset_name(version: &Version, os: Os) -> Option<String> {
+    Some(format!("quickRS-{version}{}", asset_suffix(os)?))
+}
+
+/// This OS's zip in the release, named for its version (`0.6.0`, or `0.6` for a `v0.6` tag); never another
+/// version's (D689).
 pub fn pick_asset(rel: &Release, os: Os) -> Option<&Asset> {
-    let want = asset_name(&rel.version, os)?;
-    rel.assets.iter().find(|a| a.name.eq_ignore_ascii_case(&want))
+    let suffix = asset_suffix(os)?;
+    let v = &rel.version;
+    let mut names = vec![format!("quickRS-{v}{suffix}")];
+    if v.patch == 0 && v.pre.is_empty() {
+        names.push(format!("quickRS-{}.{}{suffix}", v.major, v.minor));
+    }
+    names
+        .iter()
+        .find_map(|want| rel.assets.iter().find(|a| a.name.eq_ignore_ascii_case(want)))
 }
 
 /// `SHA256SUMS.txt` (sha256sum's output: `<64 hex>  <name>`, `*<name>` in binary mode; `#` comments and blank lines
@@ -274,29 +371,49 @@ pub fn verify(name: &str, bytes: &[u8], sums: &HashMap<String, String>) -> Resul
 
 // -- unpacking and swapping -----------------------------------------------------------------------------------------
 
-/// Unpack a zip into `dir` (emptied first). Entries that would land outside it are refused.
-pub fn extract_zip(bytes: &[u8], dir: &Path) -> Result<(), String> {
+/// A zip entry that is only macOS's metadata (`ditto -k --sequesterRsrc` keeps extended attributes as AppleDouble
+/// files under `__MACOSX/`, and some zips carry `._name` files): never unpacked, or the swap would leave a
+/// `__MACOSX` folder beside quickRS.app (the 0.6.0 Mac zip had one: D694).
+fn mac_metadata(rel: &Path) -> bool {
+    rel.components().any(|c| {
+        let s = c.as_os_str().to_string_lossy();
+        s == "__MACOSX" || s.starts_with("._")
+    })
+}
+
+/// Unpack a zip into `dir` (emptied first). Entries that would land outside it are refused; macOS's metadata
+/// entries are left out (`mac_metadata`).
+pub fn extract_zip(bytes: &[u8], dir: &Path) -> Result<(), Failure> {
+    let disk =
+        |e: std::io::Error, what: &Path| Failure::new(words::NO_SPACE, format!("{}: {e}", what.display()));
+    let cut = |e: String| Failure::new(words::INCOMPLETE, format!("not a whole zip: {e}"));
     if dir.exists() {
-        std::fs::remove_dir_all(dir).map_err(|e| format!("couldn't clear {}: {e}", dir.display()))?;
+        std::fs::remove_dir_all(dir).map_err(|e| disk(e, dir))?;
     }
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| format!("not a zip: {e}"))?;
+    std::fs::create_dir_all(dir).map_err(|e| disk(e, dir))?;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| cut(e.to_string()))?;
     for i in 0..zip.len() {
-        let mut f = zip.by_index(i).map_err(|e| e.to_string())?;
-        let rel = f
-            .enclosed_name()
-            .ok_or_else(|| format!("the zip has an unsafe path: {}", f.name_raw().escape_ascii()))?;
+        let mut f = zip.by_index(i).map_err(|e| cut(e.to_string()))?;
+        let rel = f.enclosed_name().ok_or_else(|| {
+            Failure::new(
+                words::DAMAGED,
+                format!("the zip has an unsafe path: {}", f.name_raw().escape_ascii()),
+            )
+        })?;
+        if mac_metadata(&rel) {
+            continue;
+        }
         let out = dir.join(rel);
         if f.is_dir() {
-            std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(&out).map_err(|e| disk(e, &out))?;
             continue;
         }
         if let Some(parent) = out.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(parent).map_err(|e| disk(e, parent))?;
         }
-        let mut buf = Vec::with_capacity(f.size() as usize);
-        f.read_to_end(&mut buf).map_err(|e| e.to_string())?;
-        std::fs::write(&out, &buf).map_err(|e| e.to_string())?;
+        let mut buf = Vec::with_capacity((f.size() as usize).min(MAX_DOWNLOAD as usize));
+        f.read_to_end(&mut buf).map_err(|e| cut(e.to_string()))?;
+        std::fs::write(&out, &buf).map_err(|e| disk(e, &out))?;
         #[cfg(unix)]
         if let Some(mode) = f.unix_mode() {
             use std::os::unix::fs::PermissionsExt;
@@ -342,15 +459,30 @@ fn is_app(p: &Path) -> bool {
     p.extension().is_some_and(|e| e.eq_ignore_ascii_case("app"))
 }
 
-/// The user's own files and folders: never replaced, whatever a zip holds (keys, settings, scores, licks; the data
-/// folders, which all start with a dot: `.quickrs-cache`, `.update`).
+/// The user's own files and folders: never replaced, whatever a zip holds (keys, settings, scores, licks, bests,
+/// reviews, the practice log, captures, recordings, backups, a portable install's `quickRS Data` folder (P54.39c,
+/// D603); the data folders, which all start with a dot: `.quickrs-cache`, `.update`).
 pub fn protected(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     n.starts_with('.')
         || matches!(
             n.as_str(),
-            "keys.json" | "keys.json.txt" | "config.json" | "userdata.json" | "lessons" | "takes"
+            "keys.json"
+                | "keys.json.txt"
+                | "config.json"
+                | "userdata.json"
+                | "progress.json"
+                | "reviews.json"
+                | "practice.jsonl"
+                | "lessons"
+                | "takes"
+                | "captures"
+                | "recordings"
+                | "backups"
+                | "quickrs data"
         )
+        || (n.starts_with("practice.") && n.ends_with(".jsonl"))
+        || n.contains(".json.bad")
         || n.ends_with(".old")
 }
 
@@ -550,15 +682,37 @@ pub fn source_url() -> String {
         .unwrap_or_else(|| LATEST_API.to_string())
 }
 
-/// An http(s) URL, or a local file (a `file://` URL or a path: tests).
-fn fetch(url: &str, progress: &dyn Fn(u64, Option<u64>)) -> Result<Vec<u8>, String> {
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
+/// Whether a download address is GitHub's (the release's assets and its JSON): https, on github.com, its API or its
+/// download hosts.
+pub fn github_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    !host.contains('@')
+        && (host == "github.com" || host == "api.github.com" || host.ends_with(".githubusercontent.com"))
+}
+
+/// An https URL, or a local file (a `file://` URL or a path: tests). Plain http is refused (P54.13).
+fn fetch(url: &str, progress: &dyn Fn(u64, Option<u64>)) -> Result<Vec<u8>, Failure> {
+    if url.starts_with("http://") {
+        return Err(Failure::new(
+            words::NOT_GITHUB,
+            format!("refused plain http: {url}"),
+        ));
+    }
+    if !url.starts_with("https://") {
         let path = url.strip_prefix("file://").unwrap_or(url);
         let path = path
             .strip_prefix('/')
             .filter(|p| p.get(1..2) == Some(":"))
             .unwrap_or(path);
-        return std::fs::read(path).map_err(|e| format!("couldn't read {path}: {e}"));
+        return std::fs::read(path)
+            .map_err(|e| Failure::new(words::READ, format!("couldn't read {path}: {e}")));
     }
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(10)))
@@ -574,11 +728,9 @@ fn fetch(url: &str, progress: &dyn Fn(u64, Option<u64>)) -> Result<Vec<u8>, Stri
         )
         .call()
         .map_err(|e| match e {
-            ureq::Error::StatusCode(404) => "no release found".to_string(),
-            ureq::Error::StatusCode(403) => {
-                "GitHub said not now (too many checks); try again later".to_string()
-            }
-            e => format!("couldn't reach GitHub: {e}"),
+            ureq::Error::StatusCode(404) => Failure::new(words::NO_RELEASE, format!("404 for {url}")),
+            ureq::Error::StatusCode(403 | 429) => Failure::new(words::BUSY, format!("{e} for {url}")),
+            e => Failure::new(words::NETWORK, format!("{e} ({url})")),
         })?;
     let total = resp.body().content_length();
     let mut reader = resp.into_body().into_with_config().limit(MAX_DOWNLOAD).reader();
@@ -587,7 +739,7 @@ fn fetch(url: &str, progress: &dyn Fn(u64, Option<u64>)) -> Result<Vec<u8>, Stri
     loop {
         let n = reader
             .read(&mut buf)
-            .map_err(|e| format!("the download broke off: {e}"))?;
+            .map_err(|e| Failure::new(words::INCOMPLETE, format!("the download broke off: {e}")))?;
         if n == 0 {
             break;
         }
@@ -598,20 +750,44 @@ fn fetch(url: &str, progress: &dyn Fn(u64, Option<u64>)) -> Result<Vec<u8>, Stri
 }
 
 /// Ask for the latest release.
-pub fn check_now(url: &str) -> Result<Release, String> {
+pub fn check_now(url: &str) -> Result<Release, Failure> {
     let bytes = fetch(url, &|_, _| {})?;
-    parse_release(&String::from_utf8_lossy(&bytes))
+    parse_release(&String::from_utf8_lossy(&bytes)).map_err(|e| {
+        let w = if e.contains("draft") {
+            words::UNFINISHED
+        } else {
+            words::NOT_RELEASE
+        };
+        Failure::new(w, e)
+    })
 }
 
 /// Download, verify, unpack and swap in `rel` for this OS. Ok(Installed) means it's in place and the app should
 /// start again; Ok(Browser) that this install can't update itself and the release page was opened instead.
-pub fn install(rel: &Release, progress: &dyn Fn(u64, Option<u64>)) -> Result<Installed, String> {
+pub fn install(rel: &Release, progress: &dyn Fn(u64, Option<u64>)) -> Result<Installed, Failure> {
     let os = Os::this();
+    // (the release's files only from GitHub, unless QUICKRS_UPDATE_URL points elsewhere on purpose)
+    if std::env::var_os("QUICKRS_UPDATE_URL").is_none()
+        && let Some(a) = rel.assets.iter().find(|a| !github_url(&a.url))
+    {
+        return Err(Failure::new(
+            words::NOT_GITHUB,
+            format!("the release's file {} is at {}", a.name, a.url),
+        ));
+    }
     let Some(inst) = Install::this().filter(|i| i.writable()) else {
         open_url(&rel.page);
         return Ok(Installed::Browser);
     };
-    install_into(rel, os, &inst, progress)
+    let data = qrs_library::DataDir::locate();
+    install_into_with(
+        rel,
+        os,
+        &inst,
+        progress,
+        PUBKEY,
+        Some((&data.backups(), &data.root)),
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -621,31 +797,123 @@ pub enum Installed {
 }
 
 /// `install`'s work, on a given install folder (tests run it on a temporary one).
+#[cfg(test)]
 pub fn install_into(
     rel: &Release,
     os: Os,
     inst: &Install,
     progress: &dyn Fn(u64, Option<u64>),
-) -> Result<Installed, String> {
+) -> Result<Installed, Failure> {
+    install_into_with(rel, os, inst, progress, PUBKEY, None)
+}
+
+/// Check `SHA256SUMS.txt`'s signature (hex Ed25519 in `sig`) by the key `pubkey` (hex).
+pub fn verify_sig(sums: &[u8], sig: &str, pubkey: &str) -> Result<(), String> {
+    let key = hex_bytes(pubkey).ok_or("the build's release key isn't hex")?;
+    let sig = hex_bytes(sig.trim()).ok_or("the release's signature isn't hex")?;
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
+        .verify(sums, &sig)
+        .map_err(|_| "the release isn't signed by quickRS's key, so it wasn't installed".to_string())
+}
+
+fn hex_bytes(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim();
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+/// `install_into` with the release key to require (None: the sums are checked, no signature) and the data to back
+/// up (`(backups folder, data folder)`; None: no backup, tests). The backup is made only once the download has passed
+/// its checksum and been unpacked, right before the swap, and it's kept only if the swap went through: a failed try
+/// never pushes out the backup made before the last update that worked (P54.45, D686).
+pub fn install_into_with(
+    rel: &Release,
+    os: Os,
+    inst: &Install,
+    progress: &dyn Fn(u64, Option<u64>),
+    pubkey: Option<&str>,
+    data: Option<(&Path, &Path)>,
+) -> Result<Installed, Failure> {
     let asset = pick_asset(rel, os).ok_or_else(|| {
-        format!(
-            "the release has no {}",
-            asset_name(&rel.version, os).unwrap_or_else(|| "build for this system".into())
+        let names: Vec<&str> = rel.assets.iter().map(|a| a.name.as_str()).collect();
+        Failure::new(
+            words::no_build(os),
+            format!(
+                "the release has no {} (it has: {})",
+                asset_name(&rel.version, os).unwrap_or_else(|| "build for this system".into()),
+                names.join(", ")
+            ),
         )
     })?;
     let sums_asset = rel
         .assets
         .iter()
         .find(|a| a.name.eq_ignore_ascii_case(SUMS_NAME))
-        .ok_or_else(|| format!("the release has no {SUMS_NAME}, so its download can't be checked"))?;
-    let sums = parse_sums(&String::from_utf8_lossy(&fetch(&sums_asset.url, &|_, _| {})?));
+        .ok_or_else(|| Failure::new(words::UNCHECKED, format!("the release has no {SUMS_NAME}")))?;
+    let sums_bytes = fetch(&sums_asset.url, &|_, _| {})?;
+    if let Some(key) = pubkey.filter(|k| !k.trim().is_empty()) {
+        let sig = rel
+            .assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case(SIG_NAME))
+            .ok_or_else(|| Failure::new(words::UNSIGNED, format!("the release has no {SIG_NAME}")))?;
+        let sig = fetch(&sig.url, &|_, _| {})?;
+        verify_sig(&sums_bytes, &String::from_utf8_lossy(&sig), key)
+            .map_err(|e| Failure::new(words::UNSIGNED, e))?;
+    }
+    let sums = parse_sums(&String::from_utf8_lossy(&sums_bytes));
+    if !sums.contains_key(&asset.name) {
+        return Err(Failure::new(
+            words::UNCHECKED,
+            format!("{SUMS_NAME} doesn't list {}", asset.name),
+        ));
+    }
     let zip = fetch(&asset.url, progress)?;
-    verify(&asset.name, &zip, &sums)?;
+    verify(&asset.name, &zip, &sums).map_err(|e| Failure::new(words::CHECKSUM, e))?;
     let staging = inst.staging();
     let unpacked = staging.join(rel.version.to_string());
-    extract_zip(&zip, &unpacked)?;
-    let root = staged_root(&unpacked, os).ok_or("the update's zip is empty")?;
-    let left = swap_in(&root, &inst.dir, inst.whole_dirs)?;
+    let tidy = |f: Failure| {
+        let _ = std::fs::remove_dir_all(&unpacked);
+        f
+    };
+    extract_zip(&zip, &unpacked).map_err(tidy)?;
+    let root = staged_root(&unpacked, os)
+        .ok_or_else(|| tidy(Failure::new(words::INCOMPLETE, "the update's zip is empty")))?;
+    // the user's files as this version leaves them, before the new one can touch them (P54.39c, D594), now that
+    // nothing can fail but the swap itself (D686)
+    let backup = match data {
+        Some((backups, root_dir)) => {
+            let p = qrs_library::backup::pending(
+                backups,
+                root_dir,
+                qrs_library::backup::Why::Update(rel.version.to_string()),
+                &Version::current().to_string(),
+            )
+            .map_err(|e| tidy(Failure::new(words::BACKUP, format!("the backup failed: {e}"))))?;
+            crate::applog::write(&format!("update: data backed up first ({:?})", p.dir()));
+            Some(p)
+        }
+        None => None,
+    };
+    let left = match swap_in(&root, &inst.dir, inst.whole_dirs) {
+        Ok(left) => {
+            if let Some(b) = backup {
+                b.keep();
+            }
+            left
+        }
+        Err(e) => {
+            if let Some(b) = backup {
+                b.discard();
+            }
+            return Err(tidy(Failure::new(words::SWAP, e)));
+        }
+    };
     let list: Vec<String> = left.iter().map(|p| p.display().to_string()).collect();
     let _ = std::fs::write(staging.join(LEFTOVERS), list.join("\n"));
     let _ = std::fs::remove_dir_all(&unpacked);
@@ -750,15 +1018,52 @@ fn url_encode(s: &str) -> String {
     out
 }
 
-/// Open a web page in the default browser.
+/// Open a web page in the default browser: https addresses only (P54.13: never a file or another protocol, even
+/// if an answer from the network named one). Windows asks the shell for the browser (`ShellExecuteW`, on a thread
+/// of its own), not rundll32.
 pub fn open_url(url: &str) {
     if crate::drive::intercept_url(url) {
         return;
     }
+    if !url.starts_with("https://") || url.chars().any(|c| c.is_control() || c == '"') {
+        crate::applog::write(&format!("update: not opened (not an https address): {url}"));
+        return;
+    }
     #[cfg(windows)]
-    let r = std::process::Command::new("rundll32")
-        .args(["url.dll,FileProtocolHandler", url])
-        .spawn();
+    let r: std::io::Result<()> = {
+        let url = url.to_string();
+        std::thread::Builder::new()
+            .name("open-url".into())
+            .spawn(move || {
+                use windows::Win32::System::Com::{
+                    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
+                };
+                use windows::Win32::UI::Shell::ShellExecuteW;
+                use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+                use windows::core::{HSTRING, w};
+                // SAFETY: plain Win32 calls with strings that live across them; COM is set up for the shell on this
+                // thread first, as ShellExecute asks.
+                let h = unsafe {
+                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+                    ShellExecuteW(
+                        None,
+                        w!("open"),
+                        &HSTRING::from(url.as_str()),
+                        None,
+                        None,
+                        SW_SHOWNORMAL,
+                    )
+                };
+                // (32 or below is an error code)
+                if h.0 as isize <= 32 {
+                    crate::applog::write(&format!(
+                        "update: couldn't open {url} (shell error {})",
+                        h.0 as isize
+                    ));
+                }
+            })
+            .map(|_| ())
+    };
     #[cfg(target_os = "macos")]
     let r = std::process::Command::new("open").arg(url).spawn();
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -829,7 +1134,8 @@ impl Updater {
 
     /// The check on start: when it's on and the last one was a day ago or more.
     pub fn auto_check(&mut self, config: &mut Config) {
-        if !config.bool(KEY_CHECK, true) {
+        // (a build from source never checks by itself: QUICKRS_UPDATE_URL turns it on for tests, P54.13)
+        if !config.bool(KEY_CHECK, true) || !(SHARED || std::env::var_os("QUICKRS_UPDATE_URL").is_some()) {
             return;
         }
         let now = now_s();
@@ -853,6 +1159,10 @@ impl Updater {
             self.later = false;
         }
         let (phase, ctx) = (self.phase.clone(), self.ctx.clone());
+        if !SHARED && std::env::var_os("QUICKRS_UPDATE_URL").is_none() {
+            Self::set(&phase, &ctx, Phase::Failed(words::SOURCE.into()));
+            return;
+        }
         Self::set(&phase, &ctx, Phase::Checking);
         let url = source_url();
         let _ = std::thread::Builder::new()
@@ -861,11 +1171,12 @@ impl Updater {
                 let p = match check_now(&url) {
                     Ok(rel) if rel.version > Version::current() => Phase::Available(rel),
                     Ok(rel) => Phase::UpToDate(rel.version),
-                    Err(e) => Phase::Failed(e),
+                    Err(e) => {
+                        // (the detail for the log, the words for the user: D687)
+                        crate::applog::write(&format!("update check: {e}"));
+                        Phase::Failed(e.words)
+                    }
                 };
-                if let Phase::Failed(e) = &p {
-                    crate::applog::write(&format!("update check: {e}"));
-                }
                 Self::set(&phase, &ctx, p);
             });
     }
@@ -894,11 +1205,19 @@ impl Updater {
                 let p = match install(&rel, &progress) {
                     Ok(Installed::Done) => Phase::Restart,
                     Ok(Installed::Browser) => Phase::Browser,
-                    Err(e) => Phase::Failed(e),
+                    Err(e) => {
+                        crate::applog::write(&format!("update to {} failed: {e}", rel.version));
+                        Phase::Failed(e.words)
+                    }
                 };
                 crate::applog::write(&format!("update to {}: {p:?}", rel.version));
                 Self::set(&phase, &ctx, p);
             });
+    }
+
+    /// Start quickRS again now (a backup restored: P54.39c).
+    pub fn restart_now(&mut self) {
+        Self::set(&self.phase, &self.ctx, Phase::Restart);
     }
 
     /// The app is to start again (taken once).
@@ -999,11 +1318,30 @@ pub fn describe(phase: &Phase) -> String {
             _ => format!("Downloading\u{2026} {:.1} MB", mb(*n)),
         },
         Phase::Restart => "Installed: quickRS is starting again\u{2026}".into(),
-        Phase::Browser => {
-            "This folder can't be written to, so the release page is open in your browser: download it from there"
-                .into()
+        Phase::Browser => browser_words(Os::this()).into(),
+        // (whole sentences already: D687)
+        Phase::Failed(e) => e.clone(),
+    }
+}
+
+/// The update card's title while an update goes: "Updating to quickRS X", or, when only the release page opened
+/// (Linux's AppImage, a folder that can't be written; D689), "quickRS X: download it" (nothing is updating; 0.6.0 QA).
+pub fn installing_title(phase: &Phase, version: &str) -> String {
+    match phase {
+        Phase::Browser => format!("quickRS {version}: download it"),
+        _ => format!("Updating to quickRS {version}"),
+    }
+}
+
+/// Why the release page opened instead of an update (Linux's AppImage is replaced by hand: D689).
+pub fn browser_words(os: Os) -> &'static str {
+    match os {
+        Os::Other => {
+            "The release page is open in your browser: download the new AppImage (or .tar.gz) there and replace the old one"
         }
-        Phase::Failed(e) => format!("Couldn't update: {e}"),
+        _ => {
+            "This folder can't be written to, so the release page is open in your browser: download it from there"
+        }
     }
 }
 
@@ -1029,14 +1367,23 @@ pub fn notice(ui: &eframe::egui::Ui, st: &mut crate::state::AppState, area: efra
     let offer = st.updater.offer(&st.config);
     let title = match (&offer, &installing) {
         (Some(rel), _) => format!("quickRS {} is out", rel.version),
-        (None, Some(rel)) => format!("Updating to quickRS {}", rel.version),
+        (None, Some(rel)) => installing_title(&phase, &rel.version.to_string()),
         _ => return,
     };
     let th = t();
     let p = ui.painter().clone();
     let ctx = ui.ctx().clone();
     let (pad, w) = (22.0, (420.0f32).min(area.width() - 40.0));
-    let h = pad + 16.0 + 26.0 + 20.0 + 16.0 + 44.0 + pad;
+    // the status, wrapped (a failure's words run to two or three lines: D687)
+    let failed = matches!(phase, Phase::Failed(_));
+    let status_st = Style::new(12.0, 500, if failed { th.text } else { th.caption });
+    let status: Vec<String> = if offer.is_some() {
+        Vec::new()
+    } else {
+        text::wrap_max(&ctx, &describe(&phase), status_st, w - 2.0 * pad, 4)
+    };
+    let line_h = 17.0;
+    let h = pad + 16.0 + 26.0 + 20.0 + (status.len().max(1) - 1) as f32 * line_h + 16.0 + 44.0 + pad;
     let card = Rect::from_min_size(pos2(area.min.x + 28.0, area.max.y - 110.0 - h), vec2(w, h));
     // (clicks on the card don't reach the page under it)
     let _ = interact(ui, card, "update-card", Sense::click());
@@ -1095,15 +1442,16 @@ pub fn notice(ui: &eframe::egui::Ui, st: &mut crate::state::AppState, area: efra
             acts.push("notes");
         }
     } else {
-        let failed = matches!(phase, Phase::Failed(_));
-        text::draw(
-            &p,
-            &describe(&phase),
-            pos2(x, line_y),
-            Align2::LEFT_TOP,
-            Style::new(12.0, 500, if failed { th.text } else { th.caption }),
-            Some(card.width() - 2.0 * pad),
-        );
+        for (i, l) in status.iter().enumerate() {
+            text::draw(
+                &p,
+                l,
+                pos2(x, line_y + i as f32 * line_h),
+                Align2::LEFT_TOP,
+                status_st,
+                Some(card.width() - 2.0 * pad),
+            );
+        }
         if phase.busy() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
@@ -1400,6 +1748,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A Mac zip made with `ditto -k --sequesterRsrc` from files with extended attributes holds `__MACOSX/...`
+    /// AppleDouble entries (the 0.6.0 zip did, D694): they're not unpacked, so no `__MACOSX` lands beside the app.
+    #[test]
+    fn macos_metadata_in_a_zip_is_left_out() {
+        let d = tmp("macosx");
+        let apps = d.join("Applications");
+        std::fs::create_dir_all(apps.join("quickRS.app/Contents/MacOS")).unwrap();
+        std::fs::write(apps.join("quickRS.app/Contents/MacOS/quickrs"), "old").unwrap();
+        let zip = zip_of(&[
+            ("quickRS.app/Contents/MacOS/quickrs", b"new"),
+            ("quickRS.app/Contents/Resources/licences/quickRS.txt", b"MIT"),
+            (
+                "__MACOSX/quickRS.app/Contents/Resources/licences/._quickRS.txt",
+                b"\x00\x05\x16\x07",
+            ),
+            ("quickRS.app/Contents/Resources/._stray", b"\x00\x05\x16\x07"),
+        ]);
+        let unpacked = d.join("staged");
+        extract_zip(&zip, &unpacked).unwrap();
+        assert!(!unpacked.join("__MACOSX").exists());
+        assert!(!unpacked.join("quickRS.app/Contents/Resources/._stray").exists());
+        assert!(
+            unpacked
+                .join("quickRS.app/Contents/Resources/licences/quickRS.txt")
+                .is_file()
+        );
+        let root = staged_root(&unpacked, Os::Mac).unwrap();
+        swap_in(&root, &apps, true).unwrap();
+        let mut names: Vec<String> = std::fs::read_dir(&apps)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["quickRS.app"]);
+        assert_eq!(
+            std::fs::read_to_string(apps.join("quickRS.app/Contents/MacOS/quickrs")).unwrap(),
+            "new"
+        );
+        assert!(mac_metadata(Path::new("__MACOSX/x")) && mac_metadata(Path::new("a/._b")));
+        assert!(!mac_metadata(Path::new("quickRS.app/Contents/Info.plist")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// The real GitHub API (network: `cargo test -p qrs-app live_check -- --ignored`).
     #[test]
     #[ignore]
@@ -1426,6 +1817,29 @@ mod tests {
     }
 
     /// The whole install from local files (QUICKRS_UPDATE_URL can point at such a release JSON too).
+    #[test]
+    fn the_users_files_are_protected_from_a_zip() {
+        for n in [
+            "config.json",
+            "progress.json",
+            "reviews.json",
+            "practice.jsonl",
+            "practice.2.jsonl",
+            "captures",
+            "Recordings",
+            "backups",
+            "quickRS Data",
+            "userdata.json.bad",
+            "config.json.bad-1765000000",
+            ".quickrs-cache",
+        ] {
+            assert!(protected(n), "{n}");
+        }
+        for n in ["quickrs.exe", "quickrs-cli.exe", "README.txt", "assets"] {
+            assert!(!protected(n), "{n}");
+        }
+    }
+
     #[test]
     fn install_from_a_local_release_checks_the_sum() {
         let d = tmp("local");
@@ -1478,5 +1892,263 @@ mod tests {
         );
         assert!(!install.join(".update/0.3.0").exists());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Every platform's 0.6.0 download (P54.45, D689): Windows and Mac zips by their exact names (the Mac `.dmg`
+    /// beside it is never taken), Linux none (the release page opens), a `v0.6` tag's short names, never another
+    /// version's zip.
+    #[test]
+    fn the_0_6_0_assets_are_picked_on_every_platform() {
+        let asset = |n: &str| Asset {
+            name: n.into(),
+            url: format!("https://github.com/x/{n}"),
+        };
+        let rel = Release {
+            version: v("0.6.0"),
+            page: RELEASES_PAGE.into(),
+            assets: [
+                "quickRS-0.6.0-macos-universal.dmg",
+                "quickRS-0.6.0-linux-x86_64.AppImage",
+                "quickRS-0.6.0-linux-x86_64.tar.gz",
+                "quickRS-0.6.0-windows-x64.zip",
+                "quickRS-0.6.0-macos-universal.zip",
+                "SHA256SUMS.txt",
+            ]
+            .map(asset)
+            .to_vec(),
+        };
+        assert_eq!(
+            pick_asset(&rel, Os::Windows).unwrap().name,
+            "quickRS-0.6.0-windows-x64.zip"
+        );
+        assert_eq!(
+            pick_asset(&rel, Os::Mac).unwrap().name,
+            "quickRS-0.6.0-macos-universal.zip"
+        );
+        assert!(pick_asset(&rel, Os::Other).is_none());
+        assert!(browser_words(Os::Other).contains("AppImage"));
+        // a Mac build not attached yet: nothing for the Mac, the words say so
+        let win_only = Release {
+            assets: rel
+                .assets
+                .iter()
+                .filter(|a| !a.name.contains("macos"))
+                .cloned()
+                .collect(),
+            ..rel.clone()
+        };
+        assert!(pick_asset(&win_only, Os::Mac).is_none());
+        assert!(words::no_build(Os::Mac).contains("no download for Mac"));
+        // a `v0.6` tag: 0.6.0, its files may say 0.6
+        let short = Release {
+            assets: vec![asset("quickRS-0.6-windows-x64.zip")],
+            ..rel.clone()
+        };
+        assert!(pick_asset(&short, Os::Windows).is_some());
+        // 0.5.6's zip is never 0.6.0's
+        let stale = Release {
+            assets: vec![asset("quickRS-0.5.6-windows-x64.zip")],
+            ..rel.clone()
+        };
+        assert!(pick_asset(&stale, Os::Windows).is_none());
+    }
+
+    /// A fake 0.6.0 release on disk, an install of "0.5.6" and a data folder: (dir, release, install, backups,
+    /// data root, zip path, sums path).
+    struct Fake {
+        d: PathBuf,
+        rel: Release,
+        inst: Install,
+        backups: PathBuf,
+        data: PathBuf,
+        zip: PathBuf,
+        sums: PathBuf,
+    }
+
+    fn fake(name: &str, files: &[(&str, &[u8])]) -> Fake {
+        let d = tmp(name);
+        let dir = d.join("quickRS");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("quickrs.exe"), "old").unwrap();
+        let data = d.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("config.json"), r#"{"theme": "midnight"}"#).unwrap();
+        std::fs::write(data.join("userdata.json"), r#"{"scores": {}}"#).unwrap();
+        let zip_bytes = zip_of(files);
+        let zip = d.join("quickRS-0.6.0-windows-x64.zip");
+        std::fs::write(&zip, &zip_bytes).unwrap();
+        let sums = d.join("SHA256SUMS.txt");
+        std::fs::write(&sums, sums_line("quickRS-0.6.0-windows-x64.zip", &zip_bytes)).unwrap();
+        let rel = Release {
+            version: v("0.6.0"),
+            page: RELEASES_PAGE.into(),
+            assets: vec![
+                Asset {
+                    name: "quickRS-0.6.0-windows-x64.zip".into(),
+                    url: zip.display().to_string(),
+                },
+                Asset {
+                    name: SUMS_NAME.into(),
+                    url: format!("file://{}", sums.display()),
+                },
+            ],
+        };
+        Fake {
+            backups: data.join("backups"),
+            data,
+            inst: Install {
+                dir,
+                whole_dirs: false,
+                bundle: None,
+            },
+            rel,
+            zip,
+            sums,
+            d,
+        }
+    }
+
+    impl Fake {
+        fn run(&self) -> Result<Installed, Failure> {
+            install_into_with(
+                &self.rel,
+                Os::Windows,
+                &self.inst,
+                &|_, _| {},
+                None,
+                Some((&self.backups, &self.data)),
+            )
+        }
+        fn update_backups(&self) -> Vec<String> {
+            qrs_library::backup::list(&self.backups)
+                .into_iter()
+                .filter_map(|b| match b.why {
+                    qrs_library::backup::Why::Update(v) => Some(v),
+                    _ => None,
+                })
+                .collect()
+        }
+        fn exe(&self) -> String {
+            std::fs::read_to_string(self.inst.dir.join("quickrs.exe")).unwrap()
+        }
+    }
+
+    /// The pre-update backup is made only once the download is verified and unpacked, kept only when the swap went
+    /// through; failed tries leave the earlier backups alone (stress.md open issue 4; P54.45, D686).
+    #[test]
+    fn failed_tries_make_no_backup_and_keep_the_good_ones() {
+        let f = fake("bk", &[("quickRS-0.6.0/quickrs.exe", b"new")]);
+        // three backups from earlier updates that worked
+        for old in ["0.5.4", "0.5.5", "0.5.6"] {
+            qrs_library::backup::pending(
+                &f.backups,
+                &f.data,
+                qrs_library::backup::Why::Update(old.into()),
+                "x",
+            )
+            .unwrap()
+            .keep();
+        }
+        let before = f.update_backups();
+        assert_eq!(before.len(), 3);
+        let good_zip = std::fs::read(&f.zip).unwrap();
+        // a wrong sum, four times
+        std::fs::write(
+            &f.sums,
+            format!("{}  quickRS-0.6.0-windows-x64.zip\n", "0".repeat(64)),
+        )
+        .unwrap();
+        for _ in 0..4 {
+            assert_eq!(f.run().unwrap_err().words, words::CHECKSUM);
+        }
+        // the zip cut short (its sum matching: the release itself is broken)
+        let cut = &good_zip[..good_zip.len() / 2];
+        std::fs::write(&f.zip, cut).unwrap();
+        std::fs::write(&f.sums, sums_line("quickRS-0.6.0-windows-x64.zip", cut)).unwrap();
+        for _ in 0..4 {
+            assert_eq!(f.run().unwrap_err().words, words::INCOMPLETE);
+        }
+        assert_eq!(f.update_backups(), before, "failed tries touched the backups");
+        assert_eq!(f.exe(), "old");
+        assert!(
+            !f.inst.staging().join("0.6.0").exists(),
+            "the unpacked copy is tidied"
+        );
+        // a swap that fails after the backup was made: the backup goes again, the others stay
+        std::fs::write(f.inst.dir.join("b"), "a file").unwrap();
+        let swap_fail = zip_of(&[
+            ("quickRS-0.6.0/quickrs.exe", b"new"),
+            ("quickRS-0.6.0/b/inner.txt", b"x"),
+        ]);
+        std::fs::write(&f.zip, &swap_fail).unwrap();
+        std::fs::write(&f.sums, sums_line("quickRS-0.6.0-windows-x64.zip", &swap_fail)).unwrap();
+        assert_eq!(f.run().unwrap_err().words, words::SWAP);
+        assert_eq!(f.update_backups(), before);
+        assert_eq!(f.exe(), "old");
+        // the good one: installed, its backup kept (the oldest pruned)
+        std::fs::remove_file(f.inst.dir.join("b")).unwrap();
+        std::fs::write(&f.zip, &good_zip).unwrap();
+        std::fs::write(&f.sums, sums_line("quickRS-0.6.0-windows-x64.zip", &good_zip)).unwrap();
+        assert_eq!(f.run(), Ok(Installed::Done));
+        assert_eq!(f.exe(), "new");
+        assert_eq!(f.update_backups(), vec!["0.6.0", "0.5.6", "0.5.5"]);
+        let _ = std::fs::remove_dir_all(&f.d);
+    }
+
+    /// Failures say plain words; the technical detail is kept for the log (stress.md open issue 5; P54.45, D687).
+    #[test]
+    fn failures_say_plain_words_with_the_detail_for_the_log() {
+        let f = fake("words", &[("quickRS-0.6.0/quickrs.exe", b"new")]);
+        let good_zip = std::fs::read(&f.zip).unwrap();
+        // the cut zip of the stress run: "Could not find EOCD" only in the detail
+        let cut = &good_zip[..good_zip.len() - 10];
+        std::fs::write(&f.zip, cut).unwrap();
+        std::fs::write(&f.sums, sums_line("quickRS-0.6.0-windows-x64.zip", cut)).unwrap();
+        let e = f.run().unwrap_err();
+        assert_eq!(
+            e.words,
+            "The download was incomplete. Try again, or download it from the website."
+        );
+        assert!(e.detail.contains("zip"), "{e}");
+        assert!(!e.words.contains("EOCD") && e.to_string().contains(&e.detail));
+        // no sums file listing it, no Windows zip, no sums at all
+        std::fs::write(&f.sums, format!("{}  other.zip\n", "0".repeat(64))).unwrap();
+        assert_eq!(f.run().unwrap_err().words, words::UNCHECKED);
+        let mut no_zip = f.rel.clone();
+        no_zip.assets.retain(|a| a.name == SUMS_NAME);
+        let e = install_into_with(&no_zip, Os::Windows, &f.inst, &|_, _| {}, None, None).unwrap_err();
+        assert_eq!(e.words, words::no_build(Os::Windows));
+        assert!(e.detail.contains("quickRS-0.6.0-windows-x64.zip"));
+        let mut no_sums = f.rel.clone();
+        no_sums.assets.retain(|a| a.name != SUMS_NAME);
+        let e = install_into_with(&no_sums, Os::Windows, &f.inst, &|_, _| {}, None, None).unwrap_err();
+        assert_eq!(e.words, words::UNCHECKED);
+        // a signed build and an unsigned release
+        let e = install_into_with(&f.rel, Os::Windows, &f.inst, &|_, _| {}, Some("00"), None).unwrap_err();
+        assert_eq!(e.words, words::UNSIGNED);
+        // GitHub out of reach (nothing listens on port 9 here), and an answer that isn't a release
+        let e = check_now("https://127.0.0.1:9/repos/x/releases/latest").unwrap_err();
+        assert_eq!(e.words, words::NETWORK);
+        std::fs::write(f.d.join("garbage.json"), [0x9fu8, 0x00, 0x13, 0x37]).unwrap();
+        let e = check_now(&f.d.join("garbage.json").display().to_string()).unwrap_err();
+        assert_eq!(e.words, words::NOT_RELEASE);
+        assert!(e.detail.contains("not a release"));
+        // what Settings and the notice show is the words alone
+        assert_eq!(describe(&Phase::Failed(words::CHECKSUM.into())), words::CHECKSUM);
+        assert_eq!(f.exe(), "old");
+        let _ = std::fs::remove_dir_all(&f.d);
+    }
+
+    /// 0.6.0's Linux QA: the card said "Updating to quickRS 0.5.6" when it had only opened the release page.
+    #[test]
+    fn the_card_says_download_when_only_the_page_opened() {
+        assert_eq!(
+            installing_title(&Phase::Browser, "0.6.1"),
+            "quickRS 0.6.1: download it"
+        );
+        assert_eq!(
+            installing_title(&Phase::Downloading(1, Some(2)), "0.6.1"),
+            "Updating to quickRS 0.6.1"
+        );
     }
 }

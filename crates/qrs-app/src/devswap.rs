@@ -9,7 +9,9 @@
 //! or a recording running holds the swap until it stops (pause: Space), with a notice. The next start deletes the
 //! `.old` files (`update::cleanup`, from the list the script adds them to).
 //!
-//! On for an exe in a cargo `target` folder; `QUICKRS_DEV_SWAP=0` turns it off, `=1` on anywhere.
+//! On for an exe in a cargo `target` folder; `QUICKRS_DEV_SWAP=0` turns it off, `=1` on anywhere. Compiled only with
+//! the `shots` feature (dev builds, tools/dev-build.ps1): the shared builds have none of it, so a user's exe in a
+//! folder named "target" never restarts itself (round-3 E7, D622).
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};

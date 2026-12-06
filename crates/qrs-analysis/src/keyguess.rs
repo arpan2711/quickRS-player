@@ -86,7 +86,7 @@ pub fn parts_key<'a>(arrs: impl IntoIterator<Item = &'a qrs_formats::model::Arra
             .iter()
             .chain(arr.chords.iter().flat_map(|c| c.notes.iter()))
         {
-            h[crate::detect::note_midi(&opens, n).rem_euclid(12) as usize] += n.sustain.max(0.15);
+            h[sounding(arr, &opens, n).rem_euclid(12) as usize] += n.sustain.max(0.15);
         }
         let sum: f64 = h.iter().sum();
         if sum < MIN_WEIGHT {
@@ -122,7 +122,13 @@ pub fn song_key(arr: &qrs_formats::model::Arrangement) -> Option<Key> {
         .notes
         .iter()
         .chain(arr.chords.iter().flat_map(|c| c.notes.iter()));
-    key_of(notes.map(|n| (crate::detect::note_midi(&opens, n), n.sustain.max(0.15))))
+    key_of(notes.map(|n| (sounding(arr, &opens, n), n.sustain.max(0.15))))
+}
+
+/// A note's pitch as it sounds: an open string under a capo sounds the capo's fret (P53.1; charts number fretted notes
+/// from the nut, so only the open strings move).
+fn sounding(arr: &qrs_formats::model::Arrangement, opens: &[i32], n: &qrs_formats::model::Note) -> i32 {
+    crate::detect::note_midi(opens, arr.capo, n)
 }
 
 #[derive(Clone, Debug)]
@@ -208,6 +214,21 @@ mod tests {
         // a plain minor song (no major third) stays minor
         h[8] = 0.5;
         assert_eq!(blues_major((4, Mode::Minor), &h), (4, Mode::Minor));
+    }
+
+    #[test]
+    fn an_open_string_under_a_capo_sounds_the_capo() {
+        let mut a = qrs_formats::model::Arrangement::new("Lead");
+        a.capo = 2;
+        let opens = a.open_string_midi();
+        let open = qrs_formats::model::Note::new(0.0, 0, 0);
+        let fretted = qrs_formats::model::Note::new(0.0, 0, 3);
+        assert_eq!(sounding(&a, &opens, &open), opens[0] + 2);
+        assert_eq!(
+            sounding(&a, &opens, &fretted),
+            opens[0] + 3,
+            "fretted: from the nut"
+        );
     }
     use super::*;
 

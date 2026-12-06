@@ -142,6 +142,7 @@ pub fn devices(args: DeviceArgs) -> anyhow::Result<()> {
     }
     if let Some(secs) = args.test {
         let audio = Audio::start(AudioPrefs::default(), dirs);
+        audio.wait_ready(Duration::from_secs(60));
         audio.engine.set_monitor(false);
         audio.engine.set_song_gain(0.0);
         audio.engine.settle(Duration::from_secs(3));
@@ -235,6 +236,7 @@ pub fn play(keys: &Keys, a: PlayArgs) -> anyhow::Result<()> {
         ..Default::default()
     };
     let audio = Audio::start(prefs, library_dirs(a.config.as_deref()));
+    audio.wait_ready(Duration::from_secs(60));
     let e = &audio.engine;
     e.settle(Duration::from_secs(3));
     e.set_song_gain(a.volume);
@@ -406,6 +408,7 @@ pub fn synth(arr: &qrs_formats::Arrangement, a: SynthArgs) -> anyhow::Result<()>
         ..Default::default()
     };
     let audio = Audio::start(prefs, library_dirs(a.config.as_deref()));
+    audio.wait_ready(Duration::from_secs(60));
     let e = &audio.engine;
     e.settle(Duration::from_secs(3));
     let mut p = SynthPlayer::default();

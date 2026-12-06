@@ -56,18 +56,6 @@ impl Group {
     pub fn has_feedpak(&self, songs: &[SongEntry]) -> bool {
         self.members.iter().any(|&i| songs[i].is_feedpak())
     }
-
-    /// "PSARC · FEEDPAK"
-    pub fn sources_label(&self, songs: &[SongEntry]) -> String {
-        let mut parts = Vec::new();
-        if self.has_psarc(songs) {
-            parts.push("PSARC");
-        }
-        if self.has_feedpak(songs) {
-            parts.push("FEEDPAK");
-        }
-        parts.join(" · ")
-    }
 }
 
 /// Lower case, letters and digits only, single spaces ("The Beatles " and "the beatles" match; "AC/DC" is "ac dc").
@@ -175,6 +163,8 @@ mod tests {
                 tuning: "E Standard".into(),
                 bonus: false,
                 level: None,
+                capo: 0,
+                tags: Vec::new(),
             }],
             ..Default::default()
         }
@@ -203,7 +193,7 @@ mod tests {
         assert_eq!(g[0].canonical, "ac dc|back in black");
         assert_eq!(g[1].members, vec![2, 3]); // by provenance, whatever its name
         assert_eq!(g[2].members, vec![4]); // a different recording
-        assert_eq!(g[0].sources_label(&songs), "PSARC · FEEDPAK");
+        assert!(g[0].has_psarc(&songs) && g[0].has_feedpak(&songs));
         let g = group(&songs, Prefer::Feedpak);
         assert_eq!(g[0].preferred, 1);
         // a psarc that needs keys never plays when its feedpak can

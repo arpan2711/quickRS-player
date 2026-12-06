@@ -3,19 +3,13 @@
 //! falling in from the top lip, a faint light on the bottom one), its label in the text colours; hover lifts the
 //! ink, a press sinks the well deeper. A switch is a dark well with a graphite thumb; on, its floor takes a little of
 //! the accent and the thumb carries a lit accent light (position and light, not colour alone). The page's main
-//! action keeps the glass key (`ButtonStyle::primary` or `main`). Daylight and the classic look never come here
-//! (`on()` is `glass::on()`), so they draw exactly as before.
+//! action keeps the glass key (`ButtonStyle::primary` or `main`). Every theme since P54.17 (D291).
 
 use egui::{Color32, Painter};
 
 use crate::paint::{self, PxRect};
 use crate::raster::mix;
 use crate::theme::t;
-
-/// The quiet look is the glass look's partner: the dark themes only.
-pub fn on() -> bool {
-    crate::glass::on()
-}
 
 /// How deep a quiet key's well is pressed (0-1 of the rubber recipe): at rest, and while pressed.
 pub const DEPTH: f32 = 0.45;
@@ -43,15 +37,16 @@ impl State {
     }
 }
 
-/// A well's floor: the panel's screen colour taken a fifth of the way to black; a breath lighter while hovered,
-/// darker while pressed.
+/// A well's floor: the panel's screen colour taken a fifth of the way to black (on a light theme a few percent: a
+/// pale well, not a grey one, P54.17); a breath lighter while hovered, darker while pressed.
 pub fn floor(st: State) -> Color32 {
     let th = t();
-    let f = mix(th.screen, Color32::BLACK, 0.22);
+    let (rest, down) = if th.dark { (0.22, 0.5) } else { (0.035, 0.09) };
+    let f = mix(th.screen, Color32::BLACK, rest);
     match st {
         State::Normal => f,
-        State::Hover => mix(f, th.hilite, 0.035),
-        State::Pressed => mix(th.screen, Color32::BLACK, 0.5),
+        State::Hover => mix(f, th.hilite, if th.dark { 0.035 } else { 0.5 }),
+        State::Pressed => mix(th.screen, Color32::BLACK, down),
     }
 }
 
@@ -110,20 +105,6 @@ mod tests {
     }
 
     #[test]
-    fn only_the_dark_themes_are_quiet() {
-        let _lock = crate::raster::THEME_LOCK.lock();
-        for (name, quiet) in [
-            (ThemeName::Midnight, true),
-            (ThemeName::Graphite, true),
-            (ThemeName::Daylight, false),
-        ] {
-            theme::set_theme(name);
-            assert_eq!(on(), quiet, "{name:?}");
-        }
-        theme::set_theme(ThemeName::Midnight);
-    }
-
-    #[test]
     fn the_floor_is_darker_than_the_panel_and_presses_deeper() {
         let _lock = crate::raster::THEME_LOCK.lock();
         for name in [ThemeName::Midnight, ThemeName::Graphite] {
@@ -134,14 +115,13 @@ mod tests {
             assert!(lum(h) > lum(n) && lum(d) < lum(n));
             // on is lit but stays a dark floor (no bright fill)
             assert!(lum(floor_on()) > lum(n) && lum(floor_on()) < lum(th.base) + 60.0);
-            // the thumb is graphite: nowhere near the ivory one
+            // the thumb is graphite
             let (top, bot, sheen) = thumb_colours();
-            let msg = format!("{name:?} {top:?} {bot:?} {sheen:?} {:?}", th.thumb_top);
+            let msg = format!("{name:?} {top:?} {bot:?} {sheen:?}");
             assert!(
                 lum(top) < 100.0 && lum(bot) < lum(top) && lum(sheen) < 150.0,
                 "{msg}"
             );
-            assert!(lum(th.thumb_top) > 200.0, "{msg}");
         }
         theme::set_theme(ThemeName::Midnight);
     }

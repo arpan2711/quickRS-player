@@ -10,6 +10,7 @@
 //! replaced leave through a "trash" queue so they're freed elsewhere. State for other threads is published in
 //! `Shared` (atomics, a seqlock for the clock, the capture ring).
 
+pub mod click;
 pub mod input;
 pub mod jam;
 pub mod onset;
@@ -45,6 +46,7 @@ impl Duplex {
         capture_ns: u64,
         play_ns: u64,
     ) {
+        let t0 = crate::clock::now_ns();
         let (in_ch, out_ch) = (in_ch.max(1), out_ch.max(1));
         let frames = (inp.len() / in_ch).min(out.len() / out_ch);
         let max = self.input.max_block().min(self.output.max_block());
@@ -69,6 +71,9 @@ impl Duplex {
             f += n;
         }
         out[frames * out_ch..].fill(0.0);
+        // (the whole callback, the board included: duplex never went through `OutputSide::process`, so its late
+        // callbacks weren't counted, P54.41, D651)
+        self.output.note_if_late(t0, frames);
     }
 }
 
@@ -104,6 +109,9 @@ pub struct Shared {
     pub preview_started: AtomicU64,
     /// Blocks the device reported as dropped / glitched.
     pub dropouts: AtomicU32,
+    /// Output callbacks whose work took longer than the audio they made (the device can't have been fed in time:
+    /// a glitch on any backend, P54.39f, D638).
+    pub late: AtomicU32,
     /// Times the monitor cushion ran dry (two-device mode).
     pub mon_gaps: AtomicU32,
     /// Callback counts and the last callback times: a stream that stops calling back has died.
@@ -149,6 +157,7 @@ impl Shared {
             last_in_ns: AtomicU64::new(0),
             last_out_ns: AtomicU64::new(0),
             max_work_ns: AtomicU64::new(0),
+            late: AtomicU32::new(0),
             seek_mark: AtomicU64::new(0),
             in_newest_ns: AtomicU64::new(0),
             jam: jam::JamShared::default(),
@@ -296,6 +305,8 @@ pub enum OutCmd {
     Jam(jam::JamCmd),
     /// Copy what's played into this record tap (None: stop).
     Record(Option<Arc<record::RecordTap>>),
+    /// The click on the song's beats (None: off).
+    SongClick(Option<Arc<click::SongClick>>),
 }
 
 /// Commands for the input side.
@@ -331,6 +342,7 @@ pub enum Trash {
     LoopStore(Box<jam::LoopStore>),
     Rewind(Arc<rewind::RewindRing>),
     Record(Arc<record::RecordTap>),
+    SongClick(Arc<click::SongClick>),
 }
 
 /// Hand something to the trash queue without ever freeing it here (if the queue is full, leak it).
@@ -440,6 +452,84 @@ mod tests {
             total += n;
         }
         assert!((total as i64 - 48000).abs() <= 2, "{total}");
+    }
+
+    /// A tone that takes `ms` per block (a board heavier than the machine: a dozen NAM captures).
+    struct Slow(u64);
+
+    impl ToneProcessor for Slow {
+        fn process(&mut self, _x: &mut [f32]) {
+            std::thread::sleep(std::time::Duration::from_millis(self.0));
+        }
+        fn reset(&mut self) {}
+    }
+
+    fn sides(shared: &Arc<Shared>, ms: u64) -> (input::InputSide, output::OutputSide) {
+        let (_ctx, crx) = rtrb::RingBuffer::new(16);
+        let (ttx, _trx) = rtrb::RingBuffer::new(16);
+        let (otx, _orx) = rtrb::RingBuffer::new(64);
+        let inp = input::InputSide::new(
+            input::InputConfig {
+                rate: 48000,
+                channel: 0,
+                monitor: true,
+                feed: false,
+                input_gain: 1.0,
+                onset_floor: 0.0,
+                onset_bass: false,
+                max_block: 4096,
+            },
+            shared.clone(),
+            crx,
+            ttx,
+            otx,
+            input::MonitorSink::Duplex,
+            Some(Box::new(Slow(ms))),
+        );
+        let (_otx, orx) = rtrb::RingBuffer::<OutCmd>::new(16);
+        let (trash, _t) = rtrb::RingBuffer::<Trash>::new(16);
+        let out = output::OutputSide::new(
+            48000,
+            output::OutputState::default(),
+            shared.clone(),
+            orx,
+            trash,
+            output::MonitorSource::Duplex,
+            4096,
+        );
+        (inp, out)
+    }
+
+    /// P54.41 (D651): a board too heavy for its callback is a glitch whichever side it runs on: in a duplex
+    /// callback (ASIO) and on its own input device; it wasn't counted on either (only the output's own callbacks were).
+    #[test]
+    fn a_board_too_slow_for_its_callback_counts_as_late() {
+        let shared = Arc::new(Shared::new(12));
+        // 128 frames at 48 kHz last 2.7 ms: a 6 ms board is late, a no-time one isn't
+        let (inp, out) = sides(&shared, 6);
+        let mut d = Duplex {
+            input: inp,
+            output: out,
+        };
+        let (i, mut o) = (vec![0.1f32; 256], vec![0.0f32; 256]);
+        d.process(&i, 2, &mut o, 2, 0, 0);
+        assert_eq!(shared.late.load(Ordering::Relaxed), 1, "duplex");
+        let (mut inp, _) = sides(&shared, 6);
+        inp.process(&i, 2, 0);
+        assert_eq!(
+            shared.late.load(Ordering::Relaxed),
+            2,
+            "an input device of its own"
+        );
+        let (inp, out) = sides(&shared, 0);
+        let mut d = Duplex {
+            input: inp,
+            output: out,
+        };
+        let big = vec![0.1f32; 2 * 4096];
+        let mut ob = vec![0.0f32; 2 * 4096];
+        d.process(&big, 2, &mut ob, 2, 0, 0); // 85 ms of audio: done in far less
+        assert_eq!(shared.late.load(Ordering::Relaxed), 2, "a quick board isn't late");
     }
 
     #[test]

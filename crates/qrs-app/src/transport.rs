@@ -51,6 +51,7 @@ impl Transport {
         Transport { source, held: None }
     }
 
+    #[cfg(any(test, feature = "shots"))]
     /// Hold the song at `at` seconds (`None`: let it run again), keeping whether it's playing.
     pub fn hold(&mut self, at: Option<f64>) {
         self.held = None;

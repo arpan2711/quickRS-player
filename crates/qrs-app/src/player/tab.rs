@@ -1,7 +1,7 @@
 //! Page tab view (like Songsterr; port of rsplay/tabview.py): the whole chart as rows of tab measures on one dark
 //! screen, the current bar a lighter band on it, a glowing accent cursor moving through that bar (the notes under it
-//! lit), rhythm notation under the staff, a page that scrolls to keep the cursor in view, and Ctrl-drag selections
-//! with their toolbar.
+//! lit), rhythm notation under the staff, a page that scrolls to keep the cursor in view, and selections (a drag
+//! across the page, P54.18; Ctrl-drag before) with their toolbar, a hint and a right-click menu (`super::pick`).
 //!
 //! Laid out in the Python app's whole screen pixels: the layout is kept in pixels (f64, so the arithmetic is the
 //! Python app's own, `int(n * s)` and all) and turned into points only to draw; what the Python app draws with
@@ -26,12 +26,15 @@ use qrs_ui::theme::{judge_color, string_color, t};
 use qrs_ui::units;
 use qrs_ui::widgets::{self, ButtonStyle, RoundKind, interact};
 
+use super::pick::{self, Press};
 use super::{Chart, Glyph};
 
+pub(super) mod lyrics;
+pub mod print;
 mod staff;
 pub use staff::Score;
 
-/// How far the loop's bars are tinted towards the accent, and the Ctrl-drag selection.
+/// How far the loop's bars are tinted towards the accent, and the selection.
 pub const LOOP_WASH: f32 = 0.08;
 pub const SEL_WASH: f32 = 0.08;
 /// Seconds of playback after you scroll away before the page follows the cursor again.
@@ -188,7 +191,26 @@ pub(super) struct Pix(Vec<[i32; 4]>);
 
 /// pygame's filled circle of radius `r` (`draw_circle_filled`, a midpoint algorithm), as rows relative to its
 /// centre: (dy, from dx, to dx), both ends drawn.
-fn circle_rows(r: i32) -> BTreeMap<i32, (i32, i32)> {
+fn circle_rows(r: i32) -> std::rc::Rc<BTreeMap<i32, (i32, i32)>> {
+    thread_local! {
+        static ROWS: std::cell::RefCell<HashMap<i32, std::rc::Rc<BTreeMap<i32, (i32, i32)>>>> =
+            std::cell::RefCell::new(HashMap::new());
+    }
+    // (each radius worked out once: every chip and dot of every frame asked again, D640)
+    if let Some(rows) = ROWS.with_borrow(|m| m.get(&r).cloned()) {
+        return rows;
+    }
+    let rows = std::rc::Rc::new(circle_rows_of(r));
+    ROWS.with_borrow_mut(|m| {
+        if m.len() > 256 {
+            m.clear();
+        }
+        m.insert(r, rows.clone());
+    });
+    rows
+}
+
+fn circle_rows_of(r: i32) -> BTreeMap<i32, (i32, i32)> {
     let mut rows: BTreeMap<i32, (i32, i32)> = BTreeMap::new();
     let mut span = |a: i32, y: i32, b: i32| {
         if b >= a {
@@ -218,6 +240,15 @@ impl Pix {
     /// Pixels x0..=x1 of row y.
     fn span(&mut self, x0: i32, x1: i32, y: i32) {
         if x1 >= x0 {
+            // (a row right under the last one, as wide: the same box made taller, one quad not two; P54.39f, D640)
+            if let Some(last) = self.0.last_mut()
+                && last[0] == x0
+                && last[2] == x1 + 1
+                && last[3] == y
+            {
+                last[3] = y + 1;
+                return;
+            }
             self.0.push([x0, y, x1 + 1, y + 1]);
         }
     }
@@ -340,7 +371,7 @@ impl Pix {
         if r < 1 {
             return;
         }
-        for (dy, (a, b)) in circle_rows(r) {
+        for (&dy, &(a, b)) in circle_rows(r).iter() {
             self.span(cx + a, cx + b, cy + dy);
         }
     }
@@ -393,6 +424,8 @@ impl Pix {
         }
         let s = p.pixels_per_point();
         let mut mesh = Mesh::default();
+        mesh.reserve_triangles(2 * self.0.len());
+        mesh.reserve_vertices(4 * self.0.len());
         for &[x0, y0, x1, y1] in &self.0 {
             mesh.add_colored_rect(
                 Rect::from_min_max(
@@ -471,9 +504,19 @@ pub enum TabAct {
     Seek(f64),
     Selected,
     Act(&'static str),
+    /// A click back to the bar clicked just before (P54.18: time to say how to loop it).
+    SeekAgain,
+    /// A right-click on a bar (chart seconds, its number), on the selection or not, at `at` (points).
+    Menu {
+        at: Pos2,
+        bar: (f64, f64),
+        bar_no: i32,
+        on_sel: bool,
+    },
 }
 
 /// What the tab needs from the player to draw.
+#[derive(Clone)]
 pub struct TabCtx<'a> {
     pub chart: &'a Chart,
     pub states: &'a [Option<qrs_analysis::Judgement>],
@@ -489,7 +532,6 @@ pub struct TabCtx<'a> {
     pub sel_slow: f64,
     pub sel_track: bool,
     pub track_ok: bool,
-    pub selection_speed: f64,
     /// Ear mode (P13.1): which of the chart's glyphs show (the rest, their chord names and the rhythm are hidden;
     /// the rows keep their layout, so nothing moves when it's switched).
     pub ear: Option<&'a [bool]>,
@@ -499,9 +541,23 @@ pub struct TabCtx<'a> {
     pub numerals: Option<qrs_analysis::keyguess::Key>,
     /// Tab, standard notation, or both (P44.1).
     pub score: Score,
+    /// On paper (P54.22, the PDF export, `print.rs`): just these rows (first, last), from the well's top, with
+    /// nothing of playing (no cursor, current bar, loop, selection, rings, judgements, toolbar or scrollbar).
+    pub print: Option<(usize, usize)>,
+    /// The song's lyrics for the line of words under the notes (P54.21; empty: none, or the line is switched off).
+    pub lyrics: &'a [qrs_formats::lyrics::Line],
+    /// Dynamic difficulty below full (P54.39b, D579): the chart with every note, drawn faded where `chart` leaves a
+    /// note out, and laid out by (so the bars keep their width as levels change). None: not shown.
+    pub ghost: Option<&'a Chart>,
+    /// The phrases below their top level: (start, level / top), a quiet "lvl 60%" by the bar number of the bar each
+    /// starts in (P54.39b, D579). Empty: every phrase at its top, or a chart with one level.
+    pub levels: &'a [(f64, f32)],
 }
 
 pub struct TabView {
+    /// The line for a technique mark under the pointer (P54.9, `marks`): (text, key, where, anchor), drawn by the
+    /// player with its other tips.
+    pub tip: Option<(String, String, Pos2, Align2)>,
     pub zoom: f32,
     /// On top of the zoom (owner request): how wide the bars are, and how far apart the strings (1 = as the zoom has
     /// them), so the page needn't keep one shape.
@@ -509,6 +565,9 @@ pub struct TabView {
     pub height_k: f32,
     /// Compact rows (owner request): less room above and below each staff and closer strings, so more rows fit.
     pub compact: bool,
+    /// Bars the same width (P54.27, D457; Controls › View, `tab_even`): every bar of a row as wide, whatever it holds,
+    /// instead of each as wide as its notes need (`pack_even`).
+    pub even: bool,
     /// How far the page is scrolled (points; kept from `scroll_px`, and taken up again if changed).
     pub scroll: f32,
     /// The page tracks the cursor until you scroll away; the lock key brings it back.
@@ -528,11 +587,25 @@ pub struct TabView {
     synth_last: Option<f64>,
     /// (pointer y, scroll) when the scrollbar's thumb was grabbed (pixels).
     drag: Option<(f64, f64)>,
-    /// Ctrl-drag selection (chart seconds), played by the synth.
+    /// The selection (chart seconds; a drag across the page), played by the synth or the song's track.
     pub sel: Option<(f64, f64)>,
     sel_anchor: Option<f64>,
     sel_press: Pos2,
     sel_bar: Option<usize>,
+    /// The press being held has moved far enough to select (or took the selection's edge).
+    sel_live: bool,
+    /// The "drag across bars" hint (P54.18; the player loads and saves it).
+    pub hint: pick::Hint,
+    again: pick::Again,
+    /// The right-click menu is up (no hint or hover outline under it).
+    pub menu_up: bool,
+    /// The cursor's row and the row after it on screen this frame (points; clipped to the rows' area, NOTHING when
+    /// out of view): the full screen's dock keeps clear of them (P54.33).
+    pub cur_rows: (Rect, Rect),
+    /// The tab's toolbar plate floating over the well's top right (P54.37, D547; points), or None (on
+    /// paper): following, the page keeps the cursor's row under it and only the row before's foot (its played
+    /// rhythm and words) above.
+    pub plate: Option<Rect>,
     // the layout, in the Python app's pixels
     /// The well's inside, where rows are drawn (clipped), and the screen y of the first row at scroll 0.
     region: PRect,
@@ -550,6 +623,8 @@ pub struct TabView {
     /// How far above the top string the current bar's band starts (its bar number inside it).
     band_m: f64,
     row_h: f64,
+    /// The row's foot under its last string line: its margin, the rhythm lane and the lyric line (pixels).
+    foot: f64,
     pad: f64,
     note_k: f64,
     fret_size: f32,
@@ -558,6 +633,8 @@ pub struct TabView {
     /// The staff (P44.1): its band's height above the tab (0: tab only), the room above its top line, its staff
     /// space, and the clef and key signature's width (pixels).
     stave_h: f64,
+    /// The lyric line's height (P54.21; 0: none): in the staff's band, under it, when there is one, else under the tab.
+    lyric_h: f64,
     stave_above: f64,
     sp: f64,
     clef_w: f64,
@@ -566,10 +643,12 @@ pub struct TabView {
 impl Default for TabView {
     fn default() -> Self {
         TabView {
+            tip: None,
             zoom: 1.0,
             width_k: 1.0,
             height_k: 1.0,
             compact: false,
+            even: false,
             scroll: 0.0,
             follow: true,
             jump: false,
@@ -585,6 +664,12 @@ impl Default for TabView {
             sel_anchor: None,
             sel_press: Pos2::ZERO,
             sel_bar: None,
+            sel_live: false,
+            hint: pick::Hint::default(),
+            again: pick::Again::default(),
+            menu_up: false,
+            cur_rows: (Rect::NOTHING, Rect::NOTHING),
+            plate: None,
             region: PRect::default(),
             top: 0.0,
             key: None,
@@ -599,17 +684,76 @@ impl Default for TabView {
             top_m: 72.0,
             band_m: 30.0,
             row_h: 200.0,
+            foot: 26.0,
             pad: 12.0,
             note_k: 1.0,
             fret_size: 15.0,
             chip_h: 22.0,
             chip_pad: 10.0,
             stave_h: 0.0,
+            lyric_h: 0.0,
             stave_above: 0.0,
             sp: 9.0,
             clef_w: 0.0,
         }
     }
+}
+
+/// The quiet mark by a bar number for a phrase below its top level: "lvl 60%" (whole percents; under 1% shows 0).
+pub fn level_tick(f: f32) -> String {
+    format!("lvl {}%", (f.clamp(0.0, 0.99) * 100.0).floor() as i32)
+}
+
+/// A bar number's left edge: `x` (its place by the bar line), or just right of the now-line's marker when the
+/// marker (half width `mk`, at `cursor`) would sit on it (P53.3: at a bar's start the marker hid the number).
+/// The lyric line's height (P54.21): 0 without one; else a line of its text (`text_px`, the text size's) with room
+/// round it, never less than the tab's own measure for it.
+fn lyric_line_h(shown: bool, compact: bool, text_px: f64) -> f64 {
+    if !shown {
+        return 0.0;
+    }
+    ipx(if compact { 20.0 } else { 24.0 }).max(text_px + ipx(8.0))
+}
+
+fn bar_number_x(x: f64, w: f64, cursor: Option<f64>, mk: f64) -> f64 {
+    match cursor {
+        Some(cx) if cx + mk + 2.0 > x && cx - mk - 2.0 < x + w => cx + mk + 3.0,
+        _ => x,
+    }
+}
+
+/// Bars the same width (P54.27, D457): the bars' needed widths (`need`, each at most `row_w`: room for every chip
+/// apart, the staff's notes, the meter's beats) packed into rows of equal bars, as (the row's bars, their width).
+/// The page's bar count: as many as fit at the width nine bars in ten need (so one busy bar doesn't thin the whole
+/// song). A row holding a busier bar takes fewer bars, so its chips never collide; a row cut short by that bar
+/// stretches its bars to the row (the row is all one width still); the last row keeps the page's width and ends
+/// short.
+fn pack_even(need: &[f64], row_w: f64) -> Vec<(Vec<usize>, f64)> {
+    if need.is_empty() {
+        return vec![(Vec::new(), row_w)];
+    }
+    let fit = |w: f64| ((row_w / w.max(1e-6)) + 1e-9).floor().max(1.0) as usize;
+    let mut sorted: Vec<f64> = need.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let p90 = sorted[((sorted.len() as f64 * 0.9).ceil() as usize).clamp(1, sorted.len()) - 1];
+    let n_page = fit(p90);
+    let mut rows: Vec<(Vec<usize>, f64)> = Vec::new();
+    let (mut row, mut widest) = (Vec::new(), 0.0f64);
+    for (i, &w) in need.iter().enumerate() {
+        let with = widest.max(w);
+        if !row.is_empty() && row.len() + 1 > n_page.min(fit(with)) {
+            // (full, or cut short by a busier bar: its bars fill the row)
+            let n = row.len() as f64;
+            rows.push((std::mem::take(&mut row), row_w / n));
+            widest = 0.0;
+        }
+        widest = widest.max(w);
+        row.push(i);
+    }
+    // (the last row: the width its bars would have in a full row)
+    let n = n_page.min(fit(widest)).max(row.len());
+    rows.push((row, row_w / n as f64));
+    rows
 }
 
 fn lower_bound(v: &[f64], x: f64) -> usize {
@@ -625,12 +769,12 @@ fn upper_bound(v: &[f64], x: f64) -> usize {
     v.partition_point(|&a| a <= x)
 }
 
-/// `neu.keycap_width` (size 11), in pixels.
+/// [`qrs_ui::keys::keycaps_width`] (size 11), in whole pixels; one cap for a chord ("Ctrl S", P54.19).
 fn keycap_w(ctx: &egui::Context, key: &str) -> f64 {
     if key.is_empty() {
         0.0
     } else {
-        tw(ctx, key, Style::new(11.0, 700, Color32::WHITE)) + rpx(12.0)
+        (qrs_ui::keys::keycaps_width(ctx, key, 11.0) as f64 * ctx.pixels_per_point() as f64).round()
     }
 }
 
@@ -657,10 +801,21 @@ impl TabView {
         }
     }
 
+    /// The same tab with bars the same width or not (P54.27, `tab_even`).
+    pub fn with_even(self, even: bool) -> TabView {
+        TabView { even, ..self }
+    }
+
+    /// The same tab with the selection hint's state (P54.18) as config has it.
+    pub fn with_hint(self, hint: pick::Hint) -> TabView {
+        TabView { hint, ..self }
+    }
+
     /// Let go of a drag or a selection being made (a panel opens over the tab).
     pub fn cancel_drags(&mut self) {
         self.drag = None;
         self.sel_anchor = None;
+        self.sel_live = false;
     }
 
     /// Where a chart time sits on the page: its snapped time when snapping is on. The rhythm's onsets are the
@@ -745,14 +900,22 @@ impl TabView {
     /// Measures packed into rows across `content` (the well's inside, less its padding).
     fn layout(&mut self, ctx: &egui::Context, c: &TabCtx, content: PRect) {
         let chart = c.chart;
+        // (with the full notes faded in, the bars are as wide as the full chart needs: nothing moves as levels change)
+        let lay = c.ghost.unwrap_or(chart);
         let s = sc();
         let key = (
-            chart.id,
+            chart.id ^ c.ghost.map_or(0, |g| g.id.rotate_left(29) | 1),
             content.x.to_bits(),
             content.w.to_bits(),
             s.to_bits(),
             self.zoom.to_bits(),
-            (c.notation as u32) | (c.snap as u32) << 1 | (self.compact as u32) << 2 | (c.score as u32) << 3,
+            (c.notation as u32)
+                | (c.snap as u32) << 1
+                | (self.compact as u32) << 2
+                | (c.score as u32) << 3
+                | (!c.lyrics.is_empty() as u32) << 8
+                | (self.even as u32) << 9
+                | text::text_size() << 16,
             chart.rhythm_id,
             (self.width_k.to_bits(), self.height_k.to_bits()),
         );
@@ -771,6 +934,18 @@ impl TabView {
         if !c.score.tab() {
             self.staff_h = 0.0;
         }
+        // the lyric line (P54.21): one line of words under the staff (between it and the tab), or under the tab alone
+        self.lyric_h = lyric_line_h(
+            !c.lyrics.is_empty(),
+            self.compact,
+            th_px(
+                ctx,
+                Style::new(lyrics::lyric_size(self.compact), 600, Color32::WHITE),
+            ),
+        );
+        if c.score.staff() {
+            self.stave_h += self.lyric_h;
+        }
         self.left = content.x + ipx(40.0) + self.clef_w;
         self.names_x = self.left - ipx(28.0); // string names, centred in the margin
         self.row_w = content.right() - self.left - ipx(6.0);
@@ -784,8 +959,11 @@ impl TabView {
         } else {
             0.0
         };
-        let bot_m = ipx(if self.compact { 18.0 } else { 26.0 }) + lane_h;
+        let bot_m = ipx(if self.compact { 18.0 } else { 26.0 })
+            + lane_h
+            + if c.score.staff() { 0.0 } else { self.lyric_h };
         self.row_h = self.top_m + self.stave_h + self.staff_h + bot_m;
+        self.foot = bot_m;
         self.pad = ipx(12.0);
         // the fret numbers (on chips) shrink a little when zoomed out, with the strings (never below 80%)
         self.note_k = zoom.clamp(0.8, 1.0);
@@ -808,14 +986,14 @@ impl TabView {
         };
         let beat_px = 34.0 * s * wzoom;
         let min_px = 26.0 * s * wzoom;
-        let mut times: Vec<f64> = chart.gtimes.iter().map(|&t| r3(t)).collect();
+        let mut times: Vec<f64> = lay.gtimes.iter().map(|&t| r3(t)).collect();
         times.sort_by(f64::total_cmp);
         times.dedup();
         let mut ms = Self::measures_of(chart);
         // each bar's notes on each string, where they're drawn, with their chips' widths
         let starts: Vec<f64> = ms.iter().map(|m| m.start).collect();
         let mut strings: Vec<BTreeMap<i32, Vec<(f64, f64, f64)>>> = vec![Default::default(); ms.len()];
-        for g in &chart.glyphs {
+        for g in &lay.glyphs {
             let tt = Self::tt(chart, c.snap, g.t);
             let i = upper_bound(&starts, tt) as i64 - 1;
             if i >= 0 && (i as usize) < ms.len() {
@@ -902,6 +1080,24 @@ impl TabView {
                 .row_w
                 .min((m.beats as f64 * beat_px).max(need + 2.0 * self.pad));
         }
+        if self.even {
+            // every bar of a row as wide (P54.27, D457): a bar's notes keep their places in time within it
+            let needs: Vec<f64> = ms.iter().map(|m| m.w).collect();
+            let packed = pack_even(&needs, self.row_w);
+            for (r, (row, w)) in packed.iter().enumerate() {
+                let mut x = self.left;
+                for &i in row {
+                    ms[i].row = r;
+                    ms[i].x = x;
+                    ms[i].w = *w;
+                    x += *w;
+                }
+            }
+            self.rows = packed.into_iter().map(|(row, _)| row).collect();
+            self.mstarts = ms.iter().map(|m| m.start).collect();
+            self.measures = ms;
+            return;
+        }
         // pack into rows, then stretch each full row to the page width
         let mut rows: Vec<Vec<usize>> = vec![Vec::new()];
         let mut used = 0.0f64;
@@ -947,6 +1143,7 @@ impl TabView {
 
     /// Where a chart time is on the screen (P17.3, a lesson's callout flags): its x, and the top and bottom of its
     /// bar's band (points), when its row is in view.
+    #[cfg(feature = "lessons")]
     pub fn screen_at(&self, time: f64) -> Option<(f32, f32, f32)> {
         let m = self.measure_at(time)?;
         let x = self.x_of(time, Some(m));
@@ -972,7 +1169,13 @@ impl TabView {
         Some(pos2(pt(x), pt(y)))
     }
 
+    /// The gap between two strings (points; P53.9, "your tab"'s badges sit in it).
+    pub fn string_gap(&self) -> f32 {
+        pt(self.line_gap)
+    }
+
     /// The bands of the bars that start in [t0, t1) that are in view (points; P17.13, "new here" bars).
+    #[cfg(feature = "lessons")]
     pub fn bar_bands(&self, t0: f64, t1: f64) -> Vec<Rect> {
         let mut out = Vec::new();
         for m in self
@@ -999,12 +1202,53 @@ impl TabView {
     }
 
     /// Where a chart time sits across the page (pixels).
+    /// The lyric line's middle, from its row's top (pixels; P54.21): under the staff, the tab's gap below it (the
+    /// staff's band ends with the line), or with the tab alone at the row's foot, under the rhythm.
+    fn lyric_y(&self, c: &TabCtx) -> f64 {
+        if c.score.staff() {
+            let gap = if c.score.tab() { ipx(14.0) } else { 0.0 };
+            self.top_m + self.stave_h - gap - self.lyric_h / 2.0
+        } else {
+            self.row_h - self.lyric_h / 2.0 - ipx(4.0)
+        }
+    }
+
     fn x_of(&self, time: f64, m: Option<&Measure>) -> f64 {
         let Some(m) = m.or_else(|| self.measure_at(time)) else {
             return self.left;
         };
         let frac = (time - m.start) / (m.end - m.start);
         m.x + self.pad + frac.clamp(0.0, 1.0) * (m.w - 2.0 * self.pad)
+    }
+
+    /// How much of the row before shows above the cursor's row while following (pixels): the end of it, since
+    /// what's coming matters more than what's been played. Under the toolbar's plate (P54.37, D547) it's capped so
+    /// the plate lies over that row's foot (its played rhythm and words) and the cursor's row starts under the
+    /// plate; where the foot is too short for both (no rhythm or lyrics, the staff modes), the cursor's row wins.
+    pub(super) fn follow_lead(&self, region_h: f64) -> f64 {
+        let lead = (self.row_h * 0.3).min(region_h * 0.12);
+        let Some(plate) = self.plate.filter(|r| r.is_positive()) else {
+            return lead;
+        };
+        let s = sc();
+        let (p_top, p_bottom) = (plate.min.y as f64 * s, plate.max.y as f64 * s);
+        // the cursor's row's top (its section label, chords and bar number) under the plate
+        let least = p_bottom + 6.0 * s - self.top;
+        // the row before's last string line and its notes above the plate
+        let most = self.foot - self.chip_h / 2.0 - 2.0 * s + (p_top - self.top);
+        lead.min(most).max(least).max(0.0)
+    }
+
+    /// Where a row's last string line sits under its top (pixels; tests).
+    #[cfg(test)]
+    pub(super) fn last_line_from_top(&self) -> f64 {
+        self.row_h - self.foot
+    }
+
+    /// The row's height and its first string line under its top (pixels; tests).
+    #[cfg(test)]
+    pub(super) fn row_metrics(&self) -> (f64, f64, f64) {
+        (self.row_h, self.top_m + self.stave_h, self.chip_h)
     }
 
     fn row_top(&self, r: usize) -> f64 {
@@ -1258,11 +1502,18 @@ impl TabView {
     pub fn ui(&mut self, ui: &Ui, c: &TabCtx, well: Rect, groove: Rect) -> Vec<TabAct> {
         let ctx = ui.ctx().clone();
         let p = ui.painter().clone();
-        let th = t();
         let chart = c.chart;
         let s = sc();
         let mut acts = Vec::new();
-        paint::display(&p, well, Some(24.0), 6.0);
+        self.tip = None;
+        self.cur_rows = (Rect::NOTHING, Rect::NOTHING);
+        // (where the pointer is, for a technique mark's line: not while a drag or a selection is being made)
+        let hover = ctx
+            .input(|i| i.pointer.hover_pos())
+            .filter(|_| self.drag.is_none() && self.sel_anchor.is_none() && c.print.is_none());
+        if c.print.is_none() {
+            paint::display(&p, well, Some(24.0), 6.0);
+        }
         let well = PRect::of(well);
         let groove = PRect::of(groove);
         let (pad_x, pad_y) = (ipx(28.0), ipx(22.0));
@@ -1271,7 +1522,27 @@ impl TabView {
         let region = well.inflate(-d, -d); // rows are clipped just inside the well's edge
         self.region = region;
         self.top = well.y + pad_y;
+        // (the first row starts under the toolbar's plate, so at the song's start its chords aren't under it: P54.37)
+        if let Some(plate) = self.plate.filter(|r| r.is_positive() && c.print.is_none()) {
+            self.top = self.top.max((plate.max.y as f64 * s).round() + 6.0 * s);
+        }
         if self.measures.is_empty() {
+            return acts;
+        }
+        if let Some((first, last)) = c.print {
+            // on paper (P54.22): the rows asked for from the well's top, nothing else
+            self.scroll_px = self.row_top(first);
+            self.draw_rows(
+                &ctx,
+                &p,
+                c,
+                region,
+                first,
+                last.min(self.rows.len() - 1),
+                None,
+                None,
+                None,
+            );
             return acts;
         }
         let now = c.now;
@@ -1288,7 +1559,7 @@ impl TabView {
         let cur = self.measures[cur_i].clone();
         // follow the cursor: its row near the top of the view, with just the end of the row before above it, since
         // what's coming matters more than what's been played (owner request; the Python app kept it a third down)
-        let target = (self.row_top(cur.row) - (self.row_h * 0.3).min(region.h * 0.12)).max(0.0);
+        let target = (self.row_top(cur.row) - self.follow_lead(region.h)).max(0.0);
         let dt = self.last.elapsed().as_secs_f32();
         self.last = Instant::now();
         if !self.follow && self.drag.is_none() && (c.playing || c.synth_t.is_some()) {
@@ -1314,63 +1585,168 @@ impl TabView {
             }
             self.scroll_px += (target - self.scroll_px) * (dt as f64 * 6.0).min(1.0);
             if (self.scroll_px - before).abs() > 0.05 {
-                ctx.request_repaint();
+                crate::repaint::request_moving(&ctx);
             }
         }
         self.max_scroll_px = (self.rows.len() as f64 * self.row_h - region.h * 0.5).max(0.0);
         self.max_scroll = (self.max_scroll_px / s) as f32;
         self.set_scroll(self.scroll_px.min(self.max_scroll_px).max(0.0));
+        let row_on_screen = |r: usize| {
+            let y = self.top + self.row_top(r) - self.scroll_px;
+            let row = Rect::from_min_max(
+                pos2((region.x / s) as f32, (y / s) as f32),
+                pos2((region.right() / s) as f32, ((y + self.row_h) / s) as f32),
+            )
+            .intersect(region.rect());
+            if r < self.rows.len() && row.is_positive() {
+                row
+            } else {
+                Rect::NOTHING
+            }
+        };
+        self.cur_rows = (row_on_screen(cur.row), row_on_screen(cur.row + 1));
+        // (the rows being read: nothing floating may cover them, D573)
+        if c.print.is_none() {
+            for (r, what) in [(self.cur_rows.0, "cursor row"), (self.cur_rows.1, "next row")] {
+                crate::layoutcheck::keep_clear(&ctx, r, what);
+            }
+        }
 
-        // the page: a click seeks to the beat under it; Ctrl+drag (or Ctrl+click) selects
+        // the page (P54.18): a click seeks to the beat under it; a drag across it selects, with or without Ctrl (a
+        // press on the selection's edge moves that edge); Ctrl+click selects the whole bar; a right-click opens the
+        // menu of what can be done there (pick.rs)
         let resp = interact(ui, region.rect(), "tab-page", Sense::click_and_drag());
         let ctrl = ui.input(|i| i.modifiers.command);
-        if let Some(pos) = resp.interact_pointer_pos() {
-            if resp.drag_started()
-                && ctrl
-                && let Some((bar, tm)) = self.hit(pos)
-            {
-                self.sel_bar = Some(bar);
-                self.sel_anchor = Some(tm);
-                self.sel_press = pos;
-                self.set_sel(chart, tm, tm);
-            } else if resp.dragged()
-                && let Some(anchor) = self.sel_anchor
-                && let Some((_, tm)) = self.hit(pos)
-            {
-                self.set_sel(chart, anchor, tm);
+        if resp.drag_started()
+            && let Some(origin) = ui
+                .input(|i| i.pointer.press_origin())
+                .or(resp.interact_pointer_pos())
+            && let Some((bar, tm)) = self.hit(origin)
+        {
+            let edge = self.sel_edge_at(origin);
+            self.sel_bar = Some(bar);
+            self.sel_anchor = Some(edge.unwrap_or(tm));
+            self.sel_press = origin;
+            self.sel_live = edge.is_some();
+        }
+        if resp.dragged()
+            && let Some(anchor) = self.sel_anchor
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            let moved = (pos - self.sel_press).length();
+            if self.sel_live || pick::press_outcome(ctrl, moved) == Press::Stretch {
+                self.sel_live = true;
+                if let Some((_, tm)) = self.hit(pos) {
+                    self.set_sel(chart, anchor, tm);
+                }
+                ctx.set_cursor_icon(CursorIcon::ResizeHorizontal);
             }
         }
         if resp.drag_stopped() && self.sel_anchor.take().is_some() {
             let end = resp.interact_pointer_pos().unwrap_or(self.sel_press);
-            // a Ctrl-click (no drag): the whole bar clicked on
-            if (end.x - self.sel_press.x).abs() + (end.y - self.sel_press.y).abs() <= 4.0
-                && let Some(b) = self.sel_bar
-            {
-                let m = &self.measures[b];
-                self.sel = Some((m.start, m.end));
+            let moved = (end - self.sel_press).length();
+            let live = std::mem::take(&mut self.sel_live);
+            match if live {
+                Press::Stretch
+            } else {
+                pick::press_outcome(ctrl, moved)
+            } {
+                Press::Stretch => acts.push(TabAct::Selected),
+                // held still: a click after all
+                Press::Bar => acts.extend(self.press_bar(self.sel_press)),
+                Press::Seek => acts.extend(self.press_seek(chart, self.sel_press)),
             }
-            acts.push(TabAct::Selected);
         }
         if resp.clicked()
             && let Some(pos) = resp.interact_pointer_pos()
         {
-            if ctrl {
-                if let Some((bar, _)) = self.hit(pos) {
-                    let m = &self.measures[bar];
-                    self.sel = Some((m.start, m.end));
-                    acts.push(TabAct::Selected);
-                }
-            } else if let Some(tm) = self.time_at(chart, pos) {
-                acts.push(TabAct::Seek(tm));
+            match pick::press_outcome(ctrl, 0.0) {
+                Press::Bar => acts.extend(self.press_bar(pos)),
+                _ => acts.extend(self.press_seek(chart, pos)),
             }
         }
+        if resp.secondary_clicked()
+            && let Some(pos) = resp.interact_pointer_pos()
+            && let Some((bar, tm)) = self.hit(pos)
+        {
+            let m = &self.measures[bar];
+            let on_sel = self.sel.is_some_and(|(a, b)| a - 1e-6 <= tm && tm <= b + 1e-6);
+            acts.push(TabAct::Menu {
+                at: pos,
+                bar: (m.start, m.end),
+                bar_no: m.number,
+                on_sel,
+            });
+        }
+        // the selection's edges can be taken: the cursor says so
+        if self.sel_anchor.is_none()
+            && let Some(h) = hover
+            && self.sel_edge_at(h).is_some()
+        {
+            ctx.set_cursor_icon(CursorIcon::ResizeHorizontal);
+        }
+        // the bar under the pointer, outlined while the song is still (or Ctrl is held, or the hint is up): what a
+        // click, a drag or a right-click there will take
+        let hover_bar = hover
+            .filter(|_| !self.menu_up)
+            .and_then(|h| self.hit(h))
+            .map(|(b, _)| b);
+        let hint_up = self.hint.active() && self.sel.is_none() && hover_bar.is_some();
+        let ghost = hover_bar.filter(|_| hint_up || ctrl || !(c.playing || c.synth_t.is_some()));
 
+        let first = ((self.scroll_px - (self.top - region.y)) / self.row_h)
+            .floor()
+            .max(0.0) as usize;
+        let last = (((self.scroll_px + region.bottom() - self.top) / self.row_h)
+            .floor()
+            .max(0.0) as usize)
+            .min(self.rows.len() - 1);
+        self.draw_rows(&ctx, &p, c, region, first, last, Some(cur_i), ghost, hover);
+        // the hint, the first few songs (pick::Hint), over the bar under the pointer; a mark's own line first
+        if hint_up
+            && self.tip.is_none()
+            && let (Some(b), Some(h)) = (hover_bar, hover)
+            && let Some(band) = self.bar_band(b)
+        {
+            pick::draw_hint(&p, band, h.x, region.rect());
+            self.hint.shown();
+        }
+        acts.extend(self.draw_sel_buttons(ui, c, well));
+        self.draw_scrollbar(ui, groove, region, target);
+        acts
+    }
+
+    /// Rows `first..=last` of the page (scrolled by `scroll_px`, clipped to `region`): the current bar `cur_i` lit and
+    /// its cursor drawn (None on paper), the bar under the pointer outlined (`ghost`), a mark under `hover` explained.
+    fn draw_rows(
+        &mut self,
+        ctx: &egui::Context,
+        p: &Painter,
+        c: &TabCtx,
+        region: PRect,
+        first: usize,
+        last: usize,
+        cur_i: Option<usize>,
+        ghost: Option<usize>,
+        hover: Option<Pos2>,
+    ) {
+        let ctx = ctx.clone();
+        let th = t();
+        let chart = c.chart;
+        let s = sc();
+        let now = c.now;
+        let cur = cur_i.map(|i| self.measures[i].clone());
         let pc = p.with_clip_rect(region.rect());
         let n_strings = chart.n_strings.max(1) as i32;
         let scroll = self.scroll_px;
-        // the next two note times after the cursor get a ring
+        // the next two note times after the cursor get a ring (not on paper)
         let mut nxt: Vec<f64> = Vec::new();
-        for &tm in &chart.gtimes[upper_bound(&chart.gtimes, now + 0.06)..] {
+        let ahead = if cur.is_some() {
+            upper_bound(&chart.gtimes, now + 0.06)
+        } else {
+            chart.gtimes.len()
+        };
+        for &tm in &chart.gtimes[ahead..] {
             if !nxt.contains(&tm) {
                 nxt.push(tm);
             }
@@ -1378,11 +1754,6 @@ impl TabView {
                 break;
             }
         }
-        let first = ((scroll - (self.top - region.y)) / self.row_h).floor().max(0.0) as usize;
-        let last = (((scroll + region.bottom() - self.top) / self.row_h)
-            .floor()
-            .max(0.0) as usize)
-            .min(self.rows.len() - 1);
         let gap = self.line_gap;
         let lw = s.trunc().max(1.0);
         for r in first..=last {
@@ -1397,10 +1768,22 @@ impl TabView {
             let ys = |st: i32| y0 + (n_strings - 1 - st) as f64 * gap;
             for &mi in row {
                 // the current bar: a lighter band on the screen
-                if mi == cur_i {
+                if Some(mi) == cur_i {
                     let m = &self.measures[mi];
                     let band = PRect::new(m.x, band_top, m.w, band_h);
                     pg(&pc, th.screen_hi, |px| px.rect(band, ipx(10.0)));
+                }
+                if ghost == Some(mi) {
+                    let m = &self.measures[mi];
+                    let band = PRect::new(m.x, band_top, m.w, band_h);
+                    paint::ring(
+                        &pc,
+                        band.rect(),
+                        Some(10.0),
+                        1.0,
+                        th.caption.gamma_multiply(0.75),
+                        false,
+                    );
                 }
             }
             if let Some((la_t, lb_t)) = c.loop_ab {
@@ -1478,6 +1861,23 @@ impl TabView {
             if c.score.staff() {
                 self.draw_staff(&pc, c, y0 - self.stave_h, row, r == 0);
             }
+            if self.lyric_h > 0.0 {
+                let y = top + self.lyric_y(c);
+                let (t0, t1) = (
+                    self.measures[row[0]].start,
+                    self.measures[*row.last().unwrap()].end,
+                );
+                lyrics::draw_lyric_line(
+                    &pc,
+                    c.lyrics,
+                    (t0, t1),
+                    |t| self.x_of(t, None),
+                    y,
+                    x1,
+                    Some(c.now),
+                    self.compact,
+                );
+            }
             // strings and their names
             for st in 0..n_strings * c.score.tab() as i32 {
                 let y = ys(st);
@@ -1493,23 +1893,61 @@ impl TabView {
                     None,
                 );
             }
+            // the cursors' span: the staff's lines (P44.1) and the tab's strings
+            let cur_top = if c.score.staff() {
+                y0 - self.stave_h + self.stave_above - 1.5 * self.sp
+            } else {
+                y0 - gap * 0.64
+            };
+            let cur_bot = if c.score.tab() {
+                y0 + self.staff_h + gap * 0.46
+            } else {
+                y0 - self.stave_h + self.stave_above + 5.5 * self.sp
+            };
             // bar lines, and the bar numbers on their line, clear above the top string's notes
             let mut bars = Pix::default();
+            let num_y = y0 - self.stave_h - ipx(if self.compact { 11.0 } else { 14.0 });
+            // (the number steps aside only when the marker, 8 px over the cursor's top, reaches its line: P53.9, a
+            // staff view's marker sits above the stave, clear of it)
+            let cur_x = cur
+                .as_ref()
+                .filter(|m| m.row == r && cur_top - 8.0 * s < num_y && cur_bot > num_y - ipx(14.0))
+                .map(|m| int_(self.x_of(now, Some(m))));
             for &mi in row {
                 let m = &self.measures[mi];
                 if c.score.tab() {
                     bars.line((int_(m.x), y0), (int_(m.x), y0 + self.staff_h), lw);
                 }
                 if m.number > 0 {
-                    put(
+                    let num = m.number.to_string();
+                    let num_st = Style::new(12.0, 700, th.caption);
+                    let nr = put(
                         &pc,
-                        &m.number.to_string(),
-                        m.x + ipx(6.0),
-                        y0 - self.stave_h - ipx(if self.compact { 11.0 } else { 14.0 }),
+                        &num,
+                        int_(bar_number_x(
+                            m.x + ipx(6.0),
+                            tw(&ctx, &num, num_st),
+                            cur_x,
+                            6.0 * s,
+                        )),
+                        num_y,
                         Align2::LEFT_BOTTOM,
                         Style::new(12.0, 700, th.caption),
                         None,
                     );
+                    // a phrase starting in this bar below its top level: how much of it shows (P54.39b, D579)
+                    let k = c.levels.partition_point(|l| l.0 < m.start - 1e-3);
+                    if let Some(&(_, f)) = c.levels.get(k).filter(|l| l.0 < m.end - 1e-3) {
+                        put(
+                            &pc,
+                            &level_tick(f),
+                            nr.right() + ipx(5.0),
+                            num_y,
+                            Align2::LEFT_BOTTOM,
+                            Style::new(10.0, 600, th.caption.gamma_multiply(0.8)),
+                            None,
+                        );
+                    }
                 }
             }
             if c.score.tab() {
@@ -1523,23 +1961,52 @@ impl TabView {
                 if r_start <= sec.start && sec.start < r_end {
                     let label = section_label(sec).to_uppercase();
                     let st = Style::caps(10.0, th.text_2).tracked(0.1);
+                    // what it is by RS's DNA, quieter after the name: "VERSE · CHORDS" (P54.10)
+                    let kind = super::hints::section_tag(&chart.arr, sec)
+                        .map(|k| format!("  \u{b7}  {}", k.to_uppercase()));
+                    let kind_st = Style::caps(10.0, th.caption).tracked(0.1);
+                    let (name_w, kind_w) = (
+                        tw(&ctx, &label, st),
+                        kind.as_deref().map_or(0.0, |k| tw(&ctx, k, kind_st)),
+                    );
                     let pill = PRect {
                         x: int_(self.x_of(sec.start, None)) - ipx(4.0),
                         y: int_(top + 2.0 * s),
-                        w: tw(&ctx, &label, st) + ipx(16.0),
+                        w: name_w + kind_w + ipx(16.0),
                         h: ipx(20.0),
                     };
-                    paint::inset(&pc, pill.rect(), Some(7.0), 2.0, Fill::Base);
+                    if c.print.is_some() {
+                        // (paper: a thin outline, not a label pressed into the screen)
+                        pc.rect_stroke(
+                            pill.rect(),
+                            pt(ipx(7.0)),
+                            Stroke::new(pt(lw), th.divider),
+                            StrokeKind::Inside,
+                        );
+                    } else {
+                        paint::inset(&pc, pill.rect(), Some(7.0), 2.0, Fill::Base);
+                    }
                     pills.push(pill);
-                    put(
+                    let lr = put(
                         &pc,
                         &label,
-                        pill.centerx(),
+                        pill.centerx() - ((name_w + kind_w) / 2.0).floor(),
                         pill.centery(),
-                        Align2::CENTER_CENTER,
+                        Align2::LEFT_CENTER,
                         st,
                         None,
                     );
+                    if let Some(k) = &kind {
+                        put(
+                            &pc,
+                            k,
+                            lr.right(),
+                            pill.centery(),
+                            Align2::LEFT_CENTER,
+                            kind_st,
+                            None,
+                        );
+                    }
                 }
             }
             // chord names, above the current bar's panel
@@ -1558,19 +2025,25 @@ impl TabView {
                 &chart.chords[c0..c1.max(c0)]
             };
             let chord_st = Style::new(13.0, 800, th.accent_ink);
-            for ch in chords {
+            let first = if c.ear.is_some() { 0 } else { c0 };
+            for (ci, ch) in chords.iter().enumerate() {
                 let at = self.x_of(Self::tt(chart, c.snap, ch.time), None);
+                // (the chart's name, or the one its notes make when it has none or a wrong one: P54.9)
+                let shown = chart
+                    .chord_names
+                    .get(first + ci)
+                    .map_or(ch.name.as_str(), |s| s.as_str());
                 let name: std::borrow::Cow<str> = match c.numerals {
-                    Some(key) if !ch.name.trim().is_empty() => {
-                        qrs_analysis::chordname::name_in_key(ch.name.trim(), key).into()
+                    Some(key) if !shown.trim().is_empty() => {
+                        qrs_analysis::chordname::name_in_key(shown.trim(), key).into()
                     }
                     // (with the staff written as fingered, P49: the fingered name, the sounding one after it)
-                    _ if c.score.staff() && chart.written_shift != 0 && !ch.name.trim().is_empty() => {
-                        staff::fingered_name(chart, ch.name.trim()).into()
+                    _ if c.score.staff() && chart.written_shift != 0 && !shown.trim().is_empty() => {
+                        staff::fingered_name(chart, shown.trim()).into()
                     }
-                    _ => ch.name.as_str().into(),
+                    _ => shown.into(),
                 };
-                if !name.is_empty() && (last_name != Some(ch.name.as_str()) || at - last_x > 160.0 * s) {
+                if !name.is_empty() && (last_name != Some(shown) || at - last_x > 160.0 * s) {
                     let half = tw(&ctx, &name, chord_st) / 2.0;
                     let mut cx = at.max(last_right + ipx(8.0) + half);
                     if self.compact {
@@ -1590,26 +2063,15 @@ impl TabView {
                         chord_st,
                         None,
                     );
-                    last_name = Some(ch.name.as_str());
+                    last_name = Some(shown);
                     last_x = at;
                     last_right = cx + half;
                 }
             }
-            // the cursors' span: the staff's lines (P44.1) and the tab's strings
-            let cur_top = if c.score.staff() {
-                y0 - self.stave_h + self.stave_above - 1.5 * self.sp
-            } else {
-                y0 - gap * 0.64
-            };
-            let cur_bot = if c.score.tab() {
-                y0 + self.staff_h + gap * 0.46
-            } else {
-                y0 - self.stave_h + self.stave_above + 5.5 * self.sp
-            };
             // the cursor, under the notes so their knock-outs mask it instead of it slicing through digits
-            if cur.row == r {
+            if let Some(cur) = cur.as_ref().filter(|m| m.row == r) {
                 // a glowing line with a small marker on top
-                let cx = int_(self.x_of(now, Some(&cur)));
+                let cx = int_(self.x_of(now, Some(cur)));
                 let cw = ipx(3.0).max(2.0);
                 let bar = PRect {
                     x: cx - (cw / 2.0).floor(),
@@ -1651,6 +2113,43 @@ impl TabView {
                     0 // standard notation alone: no fret numbers
                 },
             );
+            // the notes the level leaves out, faded (P54.39b, D579): the whole riff in view, the part in play lit
+            if let Some(full) = c.ghost.filter(|_| c.score.tab() && c.ear.is_none()) {
+                let (f0, f1) = (
+                    lower_bound(&full.gtimes, r_start),
+                    lower_bound(&full.gtimes, r_end),
+                );
+                let ink = th.text.gamma_multiply(0.28);
+                for g in &full.glyphs[f0..f1.max(f0)] {
+                    let k = lower_bound(&chart.gtimes, g.t - 1e-3);
+                    let shown = chart.glyphs[k.min(chart.glyphs.len())..]
+                        .iter()
+                        .take_while(|h| h.t <= g.t + 1e-3)
+                        .any(|h| h.string == g.string);
+                    if shown {
+                        continue;
+                    }
+                    let x = self.x_of(Self::tt(chart, c.snap, g.t), None);
+                    let text_w = self.label_w(&ctx, &g.token, "");
+                    let (bw, bh) = (self.chip_h.max(text_w + self.chip_pad), self.chip_h);
+                    let bx = PRect {
+                        x: int_(x) - (bw / 2.0).floor(),
+                        y: int_(ys(g.string)) - (bh / 2.0).floor(),
+                        w: bw,
+                        h: bh,
+                    };
+                    pg(&pc, th.screen, |px| px.rect(bx, (bx.h / 2.0).floor()));
+                    put(
+                        &pc,
+                        &g.token,
+                        bx.centerx() - (text_w / 2.0).floor(),
+                        bx.centery(),
+                        Align2::LEFT_CENTER,
+                        Style::new(self.fret_size, 700, ink),
+                        None,
+                    );
+                }
+            }
             let mut pm_runs: Vec<f64> = Vec::new();
             // each string's note before: (time, its chip's right edge)
             let mut before: HashMap<i32, (f64, f64)> = HashMap::new();
@@ -1664,15 +2163,11 @@ impl TabView {
                 let y = ys(g.string);
                 let state = g.group.and_then(|i| c.states.get(i).copied().flatten());
                 let now_note = (g.t - now).abs() <= 0.06;
+                let judged = state.filter(|_| !now_note).map(judge_kind);
                 let col = if now_note {
                     th.on_accent
-                } else if let Some(s) = state {
-                    judge_color(match s {
-                        qrs_analysis::Judgement::Hit => "hit",
-                        qrs_analysis::Judgement::Late => "late",
-                        qrs_analysis::Judgement::Early => "early",
-                        qrs_analysis::Judgement::Miss => "miss",
-                    })
+                } else if let Some(k) = judged {
+                    judge_color(k)
                 } else if g.t < now - 0.06 {
                     th.caption
                 } else {
@@ -1707,7 +2202,7 @@ impl TabView {
                     );
                     th.accent
                 } else {
-                    let base = if cur.start <= g.t && g.t < cur.end {
+                    let base = if cur.as_ref().is_some_and(|m| m.start <= g.t && g.t < m.end) {
                         th.screen_hi
                     } else {
                         th.screen
@@ -1727,6 +2222,10 @@ impl TabView {
                     tok,
                     None,
                 );
+                if let Some(k) = judged {
+                    // the judgement's shape too, not only its colour (D240)
+                    paint::judge_mark(&pc, bx.rect(), k, col);
+                }
                 if !bend.is_empty() {
                     // how far it bends, raised after the fret number, inside the chip
                     put(
@@ -1778,6 +2277,20 @@ impl TabView {
                 if g.tech.has(Techs::PALM_MUTE) {
                     pm_runs.push(x);
                 }
+                finger_mark(&pc, &bx, g.finger, th.caption);
+                // a note with a mark says what it means and how to play it (P54.9)
+                if self.tip.is_none()
+                    && let Some(h) = hover
+                    && bx.rect().expand(units::px(2.0)).contains(h)
+                    && let Some(line) = super::marks::tip(&super::marks::of_note(&g.token, g.tech))
+                {
+                    self.tip = Some((
+                        line,
+                        String::new(),
+                        Pos2::new(bx.rect().center().x, bx.rect().min.y - units::px(8.0)),
+                        Align2::CENTER_BOTTOM,
+                    ));
+                }
             }
             // palm mute marks under the staff
             if !pm_runs.is_empty() {
@@ -1788,7 +2301,7 @@ impl TabView {
                 let it = pm_runs[1..].iter().map(|&x| Some(x)).chain(std::iter::once(None));
                 for x in it {
                     if x.is_none_or(|x| x - prev > 60.0 * s) {
-                        put(
+                        let pm = put(
                             &pc,
                             "PM",
                             start,
@@ -1797,6 +2310,19 @@ impl TabView {
                             Style::new(10.0, 800, th.caption),
                             None,
                         );
+                        if self.tip.is_none()
+                            && let Some(h) = hover
+                            && pm.rect().expand(units::px(4.0)).contains(h)
+                        {
+                            self.tip = super::marks::tip(&[super::marks::PALM_MUTE]).map(|line| {
+                                (
+                                    line,
+                                    String::new(),
+                                    Pos2::new(pm.rect().center().x, pm.rect().min.y - units::px(6.0)),
+                                    Align2::CENTER_BOTTOM,
+                                )
+                            });
+                        }
                         if prev - start > 30.0 * s {
                             pg(&pc, th.caption, |px| {
                                 px.line((start + 20.0 * s, yb), (prev + 6.0 * s, yb), lw)
@@ -1815,9 +2341,82 @@ impl TabView {
                 self.draw_rhythm(&pc, c, y0 + self.staff_h + ipx(10.0), r_start, r_end);
             }
         }
-        acts.extend(self.draw_sel_buttons(ui, c, well));
-        self.draw_scrollbar(ui, groove, region, target);
+    }
+
+    /// A click on the page (no drag): to the beat under it; a second click into the bar clicked just before also
+    /// says how to loop it (until a selection has been made once).
+    fn press_seek(&mut self, chart: &Chart, pos: Pos2) -> Vec<TabAct> {
+        let mut acts = Vec::new();
+        if let Some(tm) = self.time_at(chart, pos) {
+            acts.push(TabAct::Seek(tm));
+            if let Some((bar, _)) = self.hit(pos)
+                && !self.hint.learned()
+                && self.again.seek(bar, Instant::now())
+            {
+                acts.push(TabAct::SeekAgain);
+            }
+        }
         acts
+    }
+
+    /// A Ctrl+click: the whole bar under it selected.
+    fn press_bar(&mut self, pos: Pos2) -> Vec<TabAct> {
+        let Some((bar, _)) = self.hit(pos) else {
+            return Vec::new();
+        };
+        let m = &self.measures[bar];
+        self.sel = Some((m.start, m.end));
+        vec![TabAct::Selected]
+    }
+
+    /// On an edge of the selection (within a few points of it, on its row): the time of its other end, which stays
+    /// put while this one is dragged.
+    fn sel_edge_at(&self, pos: Pos2) -> Option<f64> {
+        let (a, b) = self.sel?;
+        let (bar, _) = self.hit(pos)?;
+        let row = self.measures[bar].row;
+        let (mx, _) = Self::mouse_px(pos);
+        let tol = 6.0 * sc();
+        let ma = self.measure_at(a + 1e-6)?;
+        let xa = if a <= ma.start + 1e-6 {
+            ma.x
+        } else {
+            self.x_of(a, Some(ma))
+        };
+        if ma.row == row && (xa - mx).abs() <= tol {
+            return Some(b);
+        }
+        let mb = self.measure_at(b - 1e-6)?;
+        let xb = if b >= mb.end - 1e-6 {
+            mb.x + mb.w
+        } else {
+            self.x_of(b, Some(mb))
+        };
+        (mb.row == row && (xb - mx).abs() <= tol).then_some(a)
+    }
+
+    /// A bar's band on the screen (points), when its row is in view: what the hover outline rings.
+    pub fn bar_band(&self, bar: usize) -> Option<Rect> {
+        let m = self.measures.get(bar)?;
+        let y0 = self.top + self.row_top(m.row) - self.scroll_px + self.top_m + self.stave_h;
+        let top = y0 - self.stave_h - self.band_m;
+        let bottom = y0 + self.staff_h;
+        if bottom < self.region.y || top > self.region.bottom() {
+            return None;
+        }
+        Some(Rect::from_min_max(
+            pos2(pt(m.x), pt(top)),
+            pos2(pt(m.x + m.w), pt(bottom)),
+        ))
+    }
+
+    #[cfg(feature = "shots")]
+    /// The bar `k` rows down from the top of the view (screenshots: where the pointer rests for the hint).
+    pub fn bar_in_view(&self, k: usize) -> Option<usize> {
+        let first = (0..self.measures.len())
+            .find(|&i| self.bar_band(i).is_some_and(|r| r.min.y >= pt(self.region.y)))?;
+        let row = self.measures[first].row + k;
+        self.measures.iter().position(|m| m.row == row)
     }
 
     /// A floating toolbar under the selection: what it plays from (an abalone key: a sine wave for the synth
@@ -1826,7 +2425,8 @@ impl TabView {
     fn draw_sel_buttons(&mut self, ui: &Ui, c: &TabCtx, well: PRect) -> Vec<TabAct> {
         let mut acts = Vec::new();
         let Some((sa, sb)) = self.sel else { return acts };
-        if self.sel_anchor.is_some() {
+        // (not while the right-click menu is up: three layers over the selected bars, P54.13)
+        if (self.sel_anchor.is_some() && self.sel_live) || self.menu_up {
             return acts;
         }
         let ctx = ui.ctx().clone();
@@ -1855,12 +2455,13 @@ impl TabView {
                 "sel_play",
                 button_w(&ctx, play, "P", 14.0, icon.is_some()),
             ),
-            // (its light)
+            // (whether hearing it repeats: lit while on; it was "Loop", offered while the selection already was the
+            // loop, P54.13)
             (
-                "Loop",
+                "Repeat",
                 "",
                 "sel_loop",
-                button_w(&ctx, "Loop", "", 14.0, false) + ipx(15.0),
+                button_w(&ctx, "Repeat", "", 14.0, false) + ipx(15.0),
             ),
             // (as wide in all three states)
             (
@@ -1872,9 +2473,9 @@ impl TabView {
             // save the selection as a lick (the Saved licks page)
             (
                 "Save lick",
-                "Ctrl+S",
+                "Ctrl S",
                 "lick_sel",
-                button_w(&ctx, "Save lick", "Ctrl+S", 14.0, false),
+                button_w(&ctx, "Save lick", "Ctrl S", 14.0, false),
             ),
             ("", "", "sel_clear", bh),
         ];
@@ -1902,19 +2503,19 @@ impl TabView {
                 + 12.0 * s,
         );
         let x = (well.x + ipx(12.0)).max(x.min(well.right() - ipx(12.0) - total));
-        // under the selection's staff; when that's past the well's foot, over the staff instead (clamped up, it sat
-        // on the selected bar's low strings: at scale 2.2, P37.4b)
-        let limit = well.bottom() - bh - 2.0 * pad - ipx(40.0);
-        let bar_above = y > limit;
-        let y = if bar_above {
-            let above = int_(self.top + self.row_top(m.row) - self.scroll_px + self.top_m - 12.0 * s)
-                - bh
-                - 2.0 * pad;
-            if above >= well.y + ipx(12.0) { above } else { limit }
+        // over the selection's row, above its chord names and bar numbers, never on the selected bars (P54.13: under
+        // or over the staff it covered bar numbers, strings and chord names); under the row when there's no room
+        // above it
+        let h = bh + 2.0 * pad;
+        let band_top = int_(self.top + self.row_top(m.row) - self.scroll_px + self.top_m - self.band_m);
+        let above = band_top - ipx(8.0) - h;
+        let limit = well.bottom() - h - ipx(12.0);
+        let y = if above >= well.y + ipx(8.0) {
+            above
         } else {
-            y
+            y.min(limit)
         };
-        let y = (well.y + ipx(12.0)).max(y.min(limit));
+        let y = (well.y + ipx(8.0)).max(y);
         let bx = PRect {
             x,
             y,
@@ -1979,11 +2580,8 @@ impl TabView {
                     "sel-play",
                     label,
                     key,
-                    ButtonStyle {
-                        accent: true,
-                        icon,
-                        ..st
-                    },
+                    // (quiet: the transport's Play is the page's main key, P54.13)
+                    ButtonStyle { icon, ..st },
                 ),
                 "sel_loop" => widgets::button(
                     ui,
@@ -2046,55 +2644,6 @@ impl TabView {
                 None,
             );
         }
-        // what's selected, at the bottom of the well
-        let a = self.measure_at(sa).map(|m| m.number).unwrap_or(0);
-        let bars = if a == m.number {
-            format!("Bar {a}")
-        } else {
-            format!("Bars {a}–{}", m.number)
-        };
-        let speed = (c.selection_speed * 100.0).round_ties_even() as i64;
-        let caption = format!(
-            "{bars} selected: the loop  ·  P hears it alone {}{}  ·  Esc clears it",
-            if track {
-                "in the song"
-            } else {
-                "on the synth guitar"
-            },
-            if speed != 100 {
-                format!(" at {speed}% speed")
-            } else {
-                String::new()
-            }
-        );
-        // on its own plate, just under the toolbar (or over it when there's no room): at the well's foot with no
-        // plate it lay on the next row's strings and notes (P37.4b)
-        let st = Style::new(13.0, 500, th.caption);
-        let h = th_px(&ctx, st);
-        let w = tw(&ctx, &caption, st);
-        let (padx, pady) = (ipx(14.0), ipx(6.0));
-        let below = bx.bottom() + ipx(8.0);
-        // (over the toolbar when the toolbar is over the staff: under it, it lay on the selected bar)
-        let cy = if !bar_above && below + h + 2.0 * pady <= well.bottom() - ipx(6.0) {
-            below + pady
-        } else {
-            bx.y - ipx(8.0) - pady - h
-        };
-        let tr = PRect {
-            x: (bx.x + ipx(4.0)).min(well.right() - ipx(8.0) - w - 2.0 * padx) + padx,
-            y: cy,
-            w,
-            h,
-        };
-        paint::raised(
-            &p,
-            tr.inflate(2.0 * padx, 2.0 * pady).rect(),
-            Some(10.0),
-            3.0,
-            Fill::Base,
-            0.0,
-        );
-        put(&p, &caption, tr.x, tr.y, Align2::LEFT_TOP, st, None);
         acts
     }
 
@@ -2156,7 +2705,9 @@ impl TabView {
             thumb.rect(),
             Some(pt(int_(cy))),
             hot,
-            Some(Mat::Tortoise),
+            // (a glass thumb like the sliders': the tortoiseshell was a fifth material beside the transport, a brown
+            // blob in Daylight, round 3 L6, D565)
+            None,
         );
         if hot {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -2177,7 +2728,7 @@ impl TabView {
             "tab-lock",
             Icon::Lock,
             16.0,
-            RoundKind::Mat(Mat::Tortoise, 3, None),
+            RoundKind::Stone,
             false,
         );
         if lr.clicked() {
@@ -2241,9 +2792,51 @@ fn rest(pix: &mut Pix, x: f64, ym: f64, flags: i32) {
     }
 }
 
+/// The fretting finger the chart gives a single note (P54.10, D251), small and grey at the chip's lower right ("T" the
+/// thumb), half below it so it keeps clear of the chip after; off with Settings › Display › Fretting fingers.
+fn finger_mark(pc: &Painter, chip: &PRect, finger: i32, col: Color32) {
+    let Some(txt) = super::hints::finger_text(finger) else {
+        return;
+    };
+    if !super::hints::fingers_on() {
+        return;
+    }
+    put(
+        pc,
+        txt,
+        chip.right() - ipx(1.0),
+        chip.bottom() + ipx(3.0),
+        Align2::LEFT_BOTTOM,
+        Style::new(9.5, 700, col),
+        None,
+    );
+}
+
+/// A judgement's name, as `judge_color` and `paint::judge_mark` take it.
+pub(crate) fn judge_kind(j: qrs_analysis::Judgement) -> &'static str {
+    match j {
+        qrs_analysis::Judgement::Hit => "hit",
+        qrs_analysis::Judgement::Late => "late",
+        qrs_analysis::Judgement::Early => "early",
+        qrs_analysis::Judgement::Miss => "miss",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bar_number_steps_out_from_under_the_now_marker() {
+        // the number at 106..120, the marker 6 either side of the cursor
+        assert_eq!(bar_number_x(106.0, 14.0, None, 6.0), 106.0);
+        assert_eq!(bar_number_x(106.0, 14.0, Some(300.0), 6.0), 106.0);
+        assert_eq!(bar_number_x(106.0, 14.0, Some(101.0), 6.0), 110.0);
+        assert_eq!(bar_number_x(106.0, 14.0, Some(112.0), 6.0), 121.0);
+        // (just clear of it on either side: left where it is)
+        assert_eq!(bar_number_x(106.0, 14.0, Some(97.0), 6.0), 106.0);
+        assert_eq!(bar_number_x(106.0, 14.0, Some(129.0), 6.0), 106.0);
+    }
 
     fn lit(pix: &Pix) -> std::collections::BTreeSet<(i32, i32)> {
         let mut out = std::collections::BTreeSet::new();
@@ -2321,7 +2914,7 @@ mod tests {
         assert_eq!(r.centerx(), 508.0);
     }
 
-    /// A Ctrl-selected stretch playing (the synth or the song's track, the song paused at its start): the page
+    /// A selected stretch playing (the synth or the song's track, the song paused at its start): the page
     /// follows it down, as it follows the song, and comes back up when its loop goes round.
     #[test]
     fn the_page_follows_a_playing_selection() {
@@ -2359,11 +2952,14 @@ mod tests {
                     sel_slow: 1.0,
                     sel_track: false,
                     track_ok: false,
-                    selection_speed: 1.0,
                     ear: None,
                     held: None,
                     numerals: None,
                     score: Score::Tab,
+                    print: None,
+                    lyrics: &[],
+                    ghost: None,
+                    levels: &[],
                 };
                 let well = Rect::from_min_size(egui::pos2(28.0, 143.0), egui::vec2(960.0, 400.0));
                 let groove = Rect::from_min_size(egui::pos2(1002.0, 143.0), egui::vec2(10.0, 400.0));
@@ -2424,11 +3020,14 @@ mod tests {
                     sel_slow: 1.0,
                     sel_track: false,
                     track_ok: false,
-                    selection_speed: 1.0,
                     ear: None,
                     held: None,
                     numerals: None,
                     score: Score::Tab,
+                    print: None,
+                    lyrics: &[],
+                    ghost: None,
+                    levels: &[],
                 };
                 tv.layout(ctx, &c, content);
                 (tv.row_h, tv.line_gap, tv.rows.len(), tv.chip_h)
@@ -2453,5 +3052,256 @@ mod tests {
         assert!(tall.1 > plain.1 && tall.2 == plain.2 && close.1 < plain.1);
         // strings closer than the chips are tall: the chips shrink to fit between them
         assert!(close.3 <= close.1 && plain.3 == 22.0);
+    }
+
+    /// P54.27 (D457): bars the same width. Each row's bars share one width, never narrower than any of them needs;
+    /// the page's count is what the busiest nine bars in ten allow; a busier bar's row takes fewer bars.
+    #[test]
+    fn bars_the_same_width_pack_by_the_busiest() {
+        let check = |need: &[f64], row_w: f64| {
+            let rows = pack_even(need, row_w);
+            let mut seen = Vec::new();
+            for (row, w) in &rows {
+                for &i in row {
+                    assert!(*w + 1e-9 >= need[i], "bar {i}: {w} < {}", need[i]);
+                    seen.push(i);
+                }
+                assert!(row.len() as f64 * w <= row_w + 1e-6);
+            }
+            assert_eq!(
+                seen,
+                (0..need.len()).collect::<Vec<_>>(),
+                "every bar once, in order"
+            );
+            rows
+        };
+        // all alike: ten to a row, a tenth of the row each, the last row as wide a bar and short
+        let rows = check(&[100.0; 25], 1000.0);
+        assert_eq!(rows.iter().map(|r| r.0.len()).collect::<Vec<_>>(), [10, 10, 5]);
+        assert!(rows.iter().all(|r| (r.1 - 100.0).abs() < 1e-9));
+        // a sparse bar (fewer notes) is as wide as the others
+        let mut need = vec![100.0; 20];
+        need[3] = 40.0;
+        let rows = check(&need, 1000.0);
+        assert_eq!(rows[0].0.len(), 10);
+        assert!((rows[0].1 - 100.0).abs() < 1e-9);
+        // one busy bar: its row takes two bars (each 500 wide); the rows before it fill the page; the rest keep ten
+        let mut need = vec![100.0; 40];
+        need[13] = 400.0;
+        let rows = check(&need, 1000.0);
+        let r13 = rows.iter().find(|r| r.0.contains(&13)).unwrap();
+        assert_eq!(r13.0.len(), 2);
+        assert!((r13.1 - 500.0).abs() < 1e-9);
+        assert!(rows.iter().filter(|r| r.0.len() == 10).count() >= 2);
+        for (row, w) in &rows[..rows.len() - 1] {
+            assert!(
+                (row.len() as f64 * w - 1000.0).abs() < 1e-6,
+                "full rows fill the page"
+            );
+        }
+        // a song of busy bars: fewer to a row everywhere; nothing at all: one empty row
+        let rows = check(&[400.0; 6], 1000.0);
+        assert!(rows.iter().all(|r| r.0.len() == 2));
+        assert_eq!(pack_even(&[], 1000.0).len(), 1);
+        // a bar as wide as the row: alone
+        let rows = check(&[100.0, 1000.0, 100.0], 1000.0);
+        assert_eq!(rows.iter().map(|r| r.0.len()).collect::<Vec<_>>(), [1, 1, 1]);
+    }
+
+    /// P54.27: with bars the same width the tab's layout gives every bar of a row one width in each mode, compact
+    /// or not, with lyrics; notes keep their places in time within a bar.
+    #[test]
+    fn the_tab_lays_out_bars_the_same_width() {
+        use qrs_formats::model::Beat;
+        use qrs_formats::{Arrangement, Note};
+        let mut arr = Arrangement::new("Lead");
+        arr.song_length = 66.0;
+        arr.beats = (0..128)
+            .map(|i| Beat {
+                time: 1.0 + i as f64 * 0.5,
+                measure: if i % 4 == 0 { i / 4 + 1 } else { -1 },
+            })
+            .collect();
+        // bars of 1, 4 and 16 notes
+        let mut notes = Vec::new();
+        for bar in 0..32 {
+            let n = [1, 4, 16][bar % 3];
+            for k in 0..n {
+                notes.push(Note::new(
+                    1.0 + bar as f64 * 2.0 + k as f64 * 2.0 / n as f64,
+                    k % 6,
+                    5,
+                ));
+            }
+        }
+        arr.notes = notes;
+        let nota = crate::player::Nota {
+            show: true,
+            snap: false,
+            rests: true,
+            beams: true,
+            triplets: true,
+        };
+        let chart = Chart::new(arr, 66.0, &nota);
+        let ctx = egui::Context::default();
+        ctx.begin_pass(Default::default());
+        {
+            let ctx = &ctx;
+            let content = PRect::new(40.0, 40.0, 900.0, 600.0);
+            for score in [Score::Tab, Score::Both, Score::Staff] {
+                for compact in [false, true] {
+                    let lay = |even: bool| {
+                        let mut tv = TabView {
+                            even,
+                            ..TabView::shaped(1.0, 1.0, compact)
+                        };
+                        let c = TabCtx {
+                            chart: &chart,
+                            states: &[],
+                            now: 0.0,
+                            loop_ab: None,
+                            synth_t: None,
+                            synth_state: qrs_audio::synth::SynthState::Idle,
+                            playing: false,
+                            notation: true,
+                            snap: false,
+                            beams: true,
+                            sel_loop: false,
+                            sel_slow: 1.0,
+                            sel_track: false,
+                            track_ok: false,
+                            ear: None,
+                            held: None,
+                            numerals: None,
+                            score,
+                            lyrics: &[],
+                            ghost: None,
+                            levels: &[],
+                            print: None,
+                        };
+                        tv.layout(ctx, &c, content);
+                        tv
+                    };
+                    let (off, on) = (lay(false), lay(true));
+                    assert_eq!(on.measures.len(), off.measures.len());
+                    // bars of 1 and 16 notes differ when spaced by what they hold
+                    let w = |tv: &TabView, i: usize| tv.measures[i].w;
+                    assert!(w(&off, 2) > w(&off, 0) * 1.3, "{score:?} {compact}");
+                    for (r, row) in on.rows.iter().enumerate() {
+                        let w0 = w(&on, row[0]);
+                        for &i in row {
+                            assert!((w(&on, i) - w0).abs() < 1e-6, "{score:?} {compact}: row {r}");
+                            assert_eq!(on.measures[i].row, r);
+                        }
+                    }
+                    // a note half way through a bar is drawn half way across it
+                    let m = &on.measures[2];
+                    let mid = on.x_of((m.start + m.end) / 2.0, Some(m));
+                    assert!((mid - (m.x + m.w / 2.0)).abs() < 1e-6);
+                }
+            }
+        }
+        ctx.end_pass().textures_delta.clear();
+    }
+
+    /// P54.21: the lyric line takes a line of its own only when there are words to show; under the staff (in its
+    /// band, above the tab's gap) with a staff, at the row's foot with the tab alone, and the rows reflow for it.
+    #[test]
+    fn the_lyric_line_has_its_own_room() {
+        use qrs_formats::lyrics::{RawSyllable, build_lines};
+        use qrs_formats::{Arrangement, Note};
+        let mut arr = Arrangement::new("Lead");
+        arr.song_length = 60.0;
+        arr.notes = (0..80)
+            .map(|i| Note::new(1.0 + i as f64 * 0.5, i % 6, 3))
+            .collect();
+        let nota = crate::player::Nota {
+            show: true,
+            snap: false,
+            rests: true,
+            beams: true,
+            triplets: true,
+        };
+        let chart = Chart::new(arr, 60.0, &nota);
+        let words: Vec<RawSyllable> = (0..20)
+            .map(|i| RawSyllable {
+                time: 2.0 + i as f64,
+                length: 0.4,
+                text: "la".into(),
+                pitch: None,
+            })
+            .collect();
+        let lines = build_lines(&words);
+        let ctx = egui::Context::default();
+        ctx.begin_pass(Default::default());
+        let out = {
+            let ctx = &ctx;
+            let content = PRect::new(40.0, 40.0, 900.0, 600.0);
+            let layout = |score: Score, lyrics: &[qrs_formats::lyrics::Line], compact: bool| {
+                let mut tv = TabView::shaped(1.0, 1.0, compact);
+                let c = TabCtx {
+                    chart: &chart,
+                    states: &[],
+                    now: 0.0,
+                    loop_ab: None,
+                    synth_t: None,
+                    synth_state: qrs_audio::synth::SynthState::Idle,
+                    playing: false,
+                    notation: true,
+                    snap: false,
+                    beams: true,
+                    sel_loop: false,
+                    sel_slow: 1.0,
+                    sel_track: false,
+                    track_ok: false,
+                    ear: None,
+                    held: None,
+                    numerals: None,
+                    score,
+                    lyrics,
+                    ghost: None,
+                    levels: &[],
+                    print: None,
+                };
+                tv.layout(ctx, &c, content);
+                (
+                    tv.row_h,
+                    tv.lyric_h,
+                    tv.lyric_y(&c),
+                    tv.top_m + tv.stave_h,
+                    tv.rows.len(),
+                )
+            };
+            let mut v = Vec::new();
+            for score in [Score::Tab, Score::Both, Score::Staff] {
+                for compact in [false, true] {
+                    v.push((
+                        score,
+                        compact,
+                        layout(score, &[], compact),
+                        layout(score, &lines, compact),
+                    ));
+                }
+            }
+            v
+        };
+        ctx.end_pass().textures_delta.clear();
+        for (score, compact, off, on) in out {
+            assert_eq!(off.1, 0.0, "{score:?}: no words, no line");
+            assert!(on.1 >= ipx(if compact { 20.0 } else { 24.0 }), "{score:?}");
+            // the row grows by the line exactly; the bars to a row stay
+            assert!((on.0 - off.0 - on.1).abs() < 1e-9, "{score:?} {compact}");
+            assert_eq!(on.4, off.4);
+            let (y, top_string) = (on.2, on.3);
+            if score.staff() {
+                // in the staff's band: above the tab's top string (with its chips' half height and a gap)
+                assert!(y + on.1 / 2.0 <= top_string, "{score:?}");
+                // and below where the staff without the line ended its band (the line is added under it)
+                assert!(y - on.1 / 2.0 >= off.3 - ipx(14.0) - 1e-9, "{score:?}");
+            } else {
+                // under the tab, at the row's foot
+                assert!(y > top_string && y + on.1 / 2.0 <= on.0, "{score:?}");
+            }
+        }
     }
 }

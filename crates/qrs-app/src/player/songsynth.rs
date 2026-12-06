@@ -12,8 +12,12 @@
 //!   a little under the song's own loudness, since the guitar can't be taken out of a mixdown.
 //!
 //! A part, difficulty or sync offset change renders again; until it's ready the version playing plays on and the
-//! key says "preparing". Switching it off puts the song back as it was. config.json `song_synth` remembers it.
+//! key says "preparing". The render is keyed on the notes themselves (a hash, kept per chart), so any level change
+//! is caught; while the song plays, a change waits until the notes have stayed put for `SETTLE_S`, so dynamic
+//! difficulty stepping phrase after phrase renders once, not at every step (round-3 E3, D617). Switching it off puts
+//! the song back as it was. config.json `song_synth` remembers it.
 
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -30,14 +34,16 @@ pub const DUCK: f32 = 0.5;
 const OVER: f32 = 0.7;
 /// The synth's loudness (RMS of its loud parts) when there's nothing to match it to (a song with no audio).
 const ALONE: f32 = 0.12;
+/// While the song plays with a render in it, how long the notes must stay the same before they're rendered again.
+const SETTLE_S: f32 = 4.0;
 
 /// What a render is of: a new one is needed when any of it changes.
 #[derive(Clone, Debug, PartialEq)]
 struct Key {
     part: String,
-    mastery: i64,
+    /// `Chart::synth_hash`: the notes played.
+    notes: u64,
     offset_ms: i64,
-    notes: usize,
     frames: usize,
     rate: u32,
 }
@@ -95,6 +101,10 @@ pub struct SongSynth {
     pub mix_gen: u64,
     /// Screenshots: shown as this far prepared (no engine, no render).
     pub shot: Option<f32>,
+    /// (chart id, its `synth_hash`): hashed once per chart, not every frame.
+    hashed: Cell<(u64, u64)>,
+    /// A changed key waiting to settle while the song plays (`SETTLE_S`), and since when.
+    settling: Option<(Key, std::time::Instant)>,
 }
 
 /// config.json's key for it.
@@ -294,11 +304,15 @@ impl PlayerView {
             (None, Some(song)) => (song.frames(), song.rate),
             (None, None) => return None,
         };
+        let (id, mut hash) = self.song_synth.hashed.get();
+        if id != self.chart.id || id == 0 {
+            hash = self.chart.synth_hash();
+            self.song_synth.hashed.set((self.chart.id, hash));
+        }
         Some(Key {
             part: self.part_key.clone(),
-            mastery: (self.mastery * 1000.0).round() as i64,
+            notes: hash,
             offset_ms: (self.offset * 1000.0).round() as i64,
-            notes: self.chart.glyphs.len(),
             frames,
             rate,
         })
@@ -405,7 +419,8 @@ impl PlayerView {
         }
         let Some(key) = self.synth_key() else { return };
         let have = self.song_synth.track.as_ref().is_some_and(|(k, _)| *k == key);
-        if !have && self.song_synth.render.as_ref().map(|r| &r.key) != Some(&key) {
+        if !have && self.song_synth.render.as_ref().map(|r| &r.key) != Some(&key) && self.synth_settled(&key)
+        {
             self.start_part_render(key.clone());
         }
         if !have || self.song_synth.mixing.is_some() {
@@ -443,6 +458,27 @@ impl PlayerView {
             });
         if spawned.is_ok() {
             self.song_synth.mixing = Some((want, rx));
+        }
+    }
+
+    /// Whether a changed key may render now: at once when nothing of this part is in the song yet, the part,
+    /// offset or song changed, or the song isn't playing; while it plays, only once the notes have stayed put for
+    /// `SETTLE_S` (dynamic difficulty's steps, round-3 E3).
+    fn synth_settled(&mut self, key: &Key) -> bool {
+        let only_notes = self.song_synth.made.as_ref().is_some_and(|m| {
+            let k = &m.key;
+            (&k.part, k.offset_ms, k.frames, k.rate) == (&key.part, key.offset_ms, key.frames, key.rate)
+        });
+        if !only_notes || !self.transport.playing() {
+            self.song_synth.settling = None;
+            return true;
+        }
+        match &self.song_synth.settling {
+            Some((k, since)) if k == key => since.elapsed().as_secs_f32() >= SETTLE_S,
+            _ => {
+                self.song_synth.settling = Some((key.clone(), std::time::Instant::now()));
+                false
+            }
         }
     }
 
@@ -491,6 +527,30 @@ impl PlayerView {
 mod tests {
     use super::*;
     use qrs_formats::feedpak::StemInfo;
+
+    /// Round-3 E3: the render key follows the notes themselves: a level change with the same number of notes (one
+    /// phrase up, another down) is a new render; the same notes in a new chart (a new chart id) are not.
+    #[test]
+    fn the_render_key_follows_the_notes_not_their_count() {
+        let chart = |frets: &[i32]| {
+            let mut arr = qrs_formats::Arrangement::new("Lead");
+            for (i, &f) in frets.iter().enumerate() {
+                arr.notes.push(qrs_formats::Note::new(i as f64, 0, f));
+            }
+            let nota = crate::player::Nota {
+                show: true,
+                snap: false,
+                rests: true,
+                beams: true,
+                triplets: true,
+            };
+            crate::player::Chart::new(arr, 30.0, &nota)
+        };
+        let (a, b, c) = (chart(&[3, 5, 7]), chart(&[3, 7, 5]), chart(&[3, 5, 7]));
+        assert_ne!(a.id, c.id);
+        assert_eq!(a.synth_hash(), c.synth_hash());
+        assert_ne!(a.synth_hash(), b.synth_hash());
+    }
 
     #[test]
     fn the_part_s_stem_is_found() {

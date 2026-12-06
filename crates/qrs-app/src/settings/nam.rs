@@ -1,13 +1,14 @@
-//! Settings › Neural Amp Modeler (P37.15, D146-D147; new in quickRS, owner request): the one home of everything NAM,
-//! the last page (NAM builds only). Until it's set up, the page is a short guided setup of its own (what NAM is, NAM
-//! for songs or not, the TONE3000 key, the captures suggested for your songs, where captures live, done); after it,
-//! the management page: NAM for songs, the TONE3000 key, your captures (the folder, add, read again, details,
-//! remove), the suggestions, the interface reference level the captures are driven at, level matching, and the
-//! NAM setup again.
+//! Settings › Tone › NAM captures (P37.15, D146-D147; new in quickRS, owner request): the one home of everything NAM,
+//! a fold at the end of Tone (NAM builds only; its own page until P54.5, D208). Until it's set up, the fold is a short
+//! guided setup of its own (P54.16, D312: what a capture is with its picture, get captures from TONE3000 or your own
+//! files side by side, use them for songs or not, done); after it, the management page: captures for songs, the
+//! TONE3000 key, your captures (the folder, add files or a folder, look for new files, details, remove), the
+//! suggestions, the interface reference level the captures are driven at, level matching, and the setup again.
 //!
-//! TONE3000 (D80, D96): quickRS never downloads or ships a capture by itself; every one comes through your own
-//! account, picked by you on TONE3000's own page (`captures::tone3000`, PKCE: no secret in the app). The key it asks
-//! for is the publishable one (`t3k_pub_...`, a public id); no sign-in or token is kept.
+//! TONE3000 (D80, D96): quickRS doesn't come with captures; every one comes through your own account, picked by you on
+//! TONE3000's own page (`captures::tone3000`, PKCE: no secret in the app), and quickRS downloads the ones you pick.
+//! The key it asks for is the publishable one (`t3k_pub_...`, a public id), unless the build has one (D313); no
+//! sign-in or token is kept.
 //!
 //! config.json: `nam_setup` / `nam_songs` (the first-time setup's, `crate::setup::set_nam`), `nam_page` ("done" once
 //! this page's setup was finished), `nam_input_dbu` (the reference level, +12 dBu unless set), `tone3000_client_id`.
@@ -24,7 +25,7 @@ use qrs_ui::units::px;
 use qrs_ui::widgets::{self, ButtonStyle};
 use serde_json::Value;
 
-use super::library::text_box;
+use super::namintro::{self, KeyAct};
 use super::{Confirm, SettingsView, caption_lines, centre_y};
 use crate::captures::{self, Kind, tone3000};
 use crate::state::AppState;
@@ -43,40 +44,33 @@ pub const LEVELS: [(&str, &str, f32); 3] = [
     ("\u{2212}10 dBV", "consumer line level", -7.78),
 ];
 
-/// The guided setup's steps.
+/// The guided setup's steps (P54.16: six to four; your files sit beside TONE3000, and no answer skips them).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     About,
+    Get,
     Songs,
-    Account,
-    Suggest,
-    Files,
     Done,
 }
 
 impl Step {
-    pub const ALL: [Step; 6] = [
-        Step::About,
-        Step::Songs,
-        Step::Account,
-        Step::Suggest,
-        Step::Files,
-        Step::Done,
-    ];
+    pub const ALL: [Step; 4] = [Step::About, Step::Get, Step::Songs, Step::Done];
 
     pub fn key(self) -> &'static str {
         match self {
             Step::About => "about",
+            Step::Get => "get",
             Step::Songs => "songs",
-            Step::Account => "account",
-            Step::Suggest => "suggest",
-            Step::Files => "files",
             Step::Done => "done",
         }
     }
 
+    /// A step by its key (the old steps' keys open the step that has them now).
     pub fn parse(s: &str) -> Option<Step> {
-        Step::ALL.into_iter().find(|p| p.key() == s)
+        match s {
+            "account" | "suggest" | "files" => Some(Step::Get),
+            _ => Step::ALL.into_iter().find(|p| p.key() == s),
+        }
     }
 
     pub fn index(self) -> usize {
@@ -87,38 +81,27 @@ impl Step {
     pub fn short(self) -> &'static str {
         match self {
             Step::About => "What it is",
-            Step::Songs => "Songs",
-            Step::Account => "TONE3000",
-            Step::Suggest => "Suggested",
-            Step::Files => "Your files",
+            Step::Get => "Get captures",
+            Step::Songs => "For songs",
             Step::Done => "Done",
         }
     }
 
     pub fn title(self) -> &'static str {
         match self {
-            Step::About => "Neural Amp Modeler: real gear, captured",
-            Step::Songs => "Use NAM for songs?",
-            Step::Account => "Your TONE3000 account",
-            Step::Suggest => "Captures for your songs",
-            Step::Files => "Where your captures live",
-            Step::Done => "NAM is set up",
+            Step::About => namintro::TITLE,
+            Step::Get => "Get captures",
+            Step::Songs => "Use them for songs?",
+            Step::Done => "NAM captures are set up",
         }
     }
 
-    /// The step after this one: with NAM off for songs, the account and the captures are skipped (nothing to fetch).
-    pub fn next(self, use_nam: Option<bool>) -> Step {
-        match self {
-            Step::Songs if use_nam == Some(false) => Step::Done,
-            s => Step::ALL[(s.index() + 1).min(Step::ALL.len() - 1)],
-        }
+    pub fn next(self) -> Step {
+        Step::ALL[(self.index() + 1).min(Step::ALL.len() - 1)]
     }
 
-    pub fn back(self, use_nam: Option<bool>) -> Step {
-        match self {
-            Step::Done if use_nam == Some(false) => Step::Songs,
-            s => Step::ALL[s.index().saturating_sub(1)],
-        }
+    pub fn back(self) -> Step {
+        Step::ALL[self.index().saturating_sub(1)]
     }
 }
 
@@ -181,17 +164,21 @@ pub struct NamPage {
     pub rerun: bool,
     /// Screenshots: the guided setup (true) or the management page (false), whatever the config says.
     pub staged: Option<bool>,
-    /// The answer to Use NAM for songs? while staged (nothing is saved in screenshots).
+    /// The answer to Use them for songs? while staged (nothing is saved in screenshots).
     pub staged_songs: Option<bool>,
     /// The download this page started last (its end opens the capture's details).
     pick: Option<u64>,
     note: Option<String>,
     key_in: String,
+    /// A built-in key is there, but you asked to use your own: the box shows.
+    own_key: bool,
     /// The capture whose details are open.
     open: Option<u32>,
     measuring: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The guided setup card's height last frame.
     card_h: f32,
+    /// The management page's first row of cards: their height last frame (the key block decides it).
+    top_h: f32,
 }
 
 impl SettingsView {
@@ -209,11 +196,34 @@ impl SettingsView {
         crate::setup::nam_choice(&st.config)
     }
 
+    /// The key in use and where it's from (staged: none in the guided setup, the way most people first see it; one
+    /// of yours on the management page).
+    fn nam_key(&self, st: &AppState) -> Option<(String, tone3000::KeySource)> {
+        match self.nam.staged {
+            Some(true) => None,
+            Some(false) => Some(("t3k_pub_0000000000a1b2".into(), tone3000::KeySource::Yours)),
+            None => tone3000::key(&st.config),
+        }
+    }
+
+    #[cfg(feature = "shots")]
+    /// The first run's NAM page runs on this page's pieces: staged there (nothing saved, no key shown).
+    pub(super) fn nam_staged(&mut self, on: bool) {
+        self.nam.staged = on.then_some(true);
+    }
+
+    /// What the page last said (an add, a pick).
+    pub(super) fn nam_note(&self) -> Option<String> {
+        self.nam.note.clone()
+    }
+
     /// Screenshots: "nam" (as the config says), "nam_<step>" (the guided setup on that step), "nam_songs_yes"
     /// (the answer picked), "nam_manage" (the management page), "nam_manage_open" (a capture's details open).
     pub(super) fn show_nam(&mut self, what: &str) {
-        self.section = "nam";
+        self.section = "tone";
         self.scroll = 0.0;
+        self.folds.open("nam");
+        self.scroll_to = Some("nam");
         self.nam = NamPage::default();
         match what {
             "" => {}
@@ -230,12 +240,13 @@ impl SettingsView {
             "manage_low" => {
                 // (scrolled to its end: clamped as it's drawn)
                 self.nam.staged = Some(false);
+                self.scroll_to = None;
                 self.scroll = 4000.0;
             }
             k => {
                 self.nam.staged = Some(true);
                 self.nam.step = Step::parse(k);
-                // (Use NAM for songs? shown before it's answered; the later steps after a yes)
+                // (Use them for songs? shown before it's answered; the later steps after a yes)
                 self.nam.staged_songs = (self.nam.step != Some(Step::Songs)).then_some(true);
             }
         }
@@ -247,8 +258,19 @@ impl SettingsView {
         let staged = self.nam.staged.is_some();
         let step = self.nam.step.unwrap_or(Step::About);
         match verb {
-            "next" => self.nam.step = Some(step.next(self.nam_use(st))),
-            "back" => self.nam.step = Some(step.back(self.nam_use(st))),
+            "next" => {
+                // (Use them for songs? left as it starts: Yes)
+                if step == Step::Songs && self.nam_use(st).is_none() {
+                    if staged {
+                        self.nam.staged_songs = Some(true);
+                    } else {
+                        crate::setup::set_nam(&mut st.config, true);
+                        st.save_config();
+                    }
+                }
+                self.nam.step = Some(step.next());
+            }
+            "back" => self.nam.step = Some(step.back()),
             "songs" => {
                 let on = arg == "yes";
                 if staged {
@@ -287,58 +309,81 @@ impl SettingsView {
                 self.nam.step = Some(Step::About);
                 self.scroll = 0.0;
             }
-            "site" => crate::update::open_url(&format!("{}/settings", tone3000::SITE)),
+            "site" => crate::update::open_url(tone3000::KEYS_PAGE),
             "savekey" => {
-                let k = self.nam.key_in.trim().to_string();
-                if !k.starts_with("t3k_pub_") {
-                    self.say("That isn't a publishable key: it starts with t3k_pub_");
+                if staged {
                     return;
                 }
-                st.config.set(KEY_T3K, k);
-                st.save_config();
+                let pasted = if arg.is_empty() {
+                    self.nam.key_in.clone()
+                } else {
+                    arg.to_string()
+                };
+                let Some(k) = tone3000::clean_key(&pasted) else {
+                    self.say("That isn't a publishable key: it starts with t3k_pub_");
+                    return;
+                };
+                if let Some(msg) = namintro::do_key_act(st, KeyAct::Save(k)) {
+                    self.say(msg);
+                }
                 self.nam.key_in.clear();
-                self.say("Key saved: Find on TONE3000 is ready");
+                self.nam.own_key = false;
+                self.nam.note = None;
             }
             "forgetkey" => {
                 st.config.remove(KEY_T3K);
                 st.save_config();
                 self.say("Key forgotten here (sign out of tone3000.com itself in your browser)");
             }
+            "ownkey" => self.nam.own_key = !self.nam.own_key,
             "find" => self.nam_find(st, arg.parse().unwrap_or(0)),
+            "pick" => {
+                let kind = match arg {
+                    "pedal" => Kind::Pedal,
+                    "ir" => Kind::Ir,
+                    _ => Kind::Nam,
+                };
+                self.nam_pick_any(st, kind);
+            }
             "dlcancel" => crate::downloads::cancel(arg.parse().unwrap_or(0)),
             "dlretry" => crate::downloads::retry(arg.parse().unwrap_or(0)),
             "folder" => {
                 if let Some(d) = captures_dir(st) {
+                    let _ = std::fs::create_dir_all(&d);
                     crate::recording::open_dir(&d);
                 }
             }
-            "add" => {
+            "add" | "addfiles" | "addfolder" => {
                 if staged {
                     return;
                 }
-                if let Some(path) = crate::dialogs::pick_capture_file() {
-                    match captures::with(|l| l.add_path_as(&path, None)) {
-                        Ok(it) => {
-                            self.nam.note = Some(format!("Added {}", it.name));
-                            self.nam.open = Some(it.id);
-                            // (its level trim, measured as at start)
-                            std::thread::spawn(|| crate::namcheck::calibrate(false));
-                        }
-                        Err(e) => self.nam.note = Some(format!("Not added: {e}")),
+                let paths = if verb == "addfolder" {
+                    crate::dialogs::pick_folder_titled("Add a folder of NAM captures and IRs", None)
+                        .into_iter()
+                        .collect()
+                } else {
+                    crate::dialogs::pick_capture_files()
+                };
+                if paths.is_empty() {
+                    if crate::dialogs::unavailable() {
+                        self.say(crate::dialogs::NO_PICKER);
                     }
-                } else if crate::dialogs::unavailable() {
-                    self.say(crate::dialogs::NO_PICKER);
+                    return;
                 }
+                let rep = captures::add_files(&paths, None);
+                self.nam_report(&rep);
             }
             "rescan" => {
                 if staged {
                     return;
                 }
-                captures::reload();
-                self.say(format!(
-                    "Your captures read again: {}",
-                    captures::with(|l| l.items.len())
-                ));
+                let rep = captures::reload();
+                let n = captures::with(|l| l.items.len());
+                if rep.added.is_empty() && rep.failed.is_empty() {
+                    self.say(format!("Nothing new in the folder: {n} captures"));
+                } else {
+                    self.nam_report(&rep);
+                }
             }
             "open" => {
                 let id: u32 = arg.parse().unwrap_or(0);
@@ -353,6 +398,7 @@ impl SettingsView {
                            own model in its place; you can add it again from TONE3000 or the file."
                         .into(),
                     action: format!("nam:remove:{id}"),
+                    ok: "Remove",
                 });
             }
             "remove" => {
@@ -393,6 +439,16 @@ impl SettingsView {
         }
     }
 
+    /// What adding files did: a note on the page and a message; the first one added opened.
+    fn nam_report(&mut self, rep: &captures::AddReport) {
+        let w = rep.words();
+        self.nam.note = Some(w.clone());
+        if let Some(it) = rep.added.first() {
+            self.nam.open = Some(it.id);
+        }
+        self.say(w);
+    }
+
     fn nam_set_level(&mut self, st: &mut AppState, v: f32) {
         let v = qrs_audio::board::nam::clamp_dbu(v);
         if self.nam.staged.is_none() {
@@ -414,7 +470,7 @@ impl SettingsView {
         let (list, _, _) = super::setup::nam_suggestions(false, 8, st.instrument());
         let Some(sg) = list.get(i) else { return };
         let Some(key) = tone3000::client_id(&st.config) else {
-            self.nam.note = Some("TONE3000 needs your key first: see TONE3000 on this page.".into());
+            self.nam.note = Some("Paste your TONE3000 key first (the steps above), then Find again.".into());
             return;
         };
         st.ctx.copy_text(sg.unit.query.to_string());
@@ -425,9 +481,24 @@ impl SettingsView {
         ));
     }
 
+    /// Pick any capture of a kind on TONE3000 (the shared build's way in, D179: no suggestions by name there).
+    fn nam_pick_any(&mut self, st: &AppState, kind: Kind) {
+        if self.nam.staged.is_some() {
+            return;
+        }
+        let Some(key) = tone3000::client_id(&st.config) else {
+            self.nam.note = Some("Paste your TONE3000 key first (the steps above), then pick again.".into());
+            return;
+        };
+        self.nam.pick = Some(crate::downloads::start(key, kind, None));
+        self.nam.note = Some(
+            "TONE3000 is open in your browser: pick a capture there and it downloads here by itself.".into(),
+        );
+    }
+
     /// The download started here, and a measuring run: what they say now (the card over the page shows the
     /// download itself, `crate::downloads`).
-    fn nam_poll(&mut self, ctx: &egui::Context) {
+    pub(super) fn nam_poll(&mut self, ctx: &egui::Context) {
         use tone3000::Phase;
         if let Some(id) = self.nam.pick {
             match crate::downloads::view(id).map(|v| v.phase) {
@@ -473,14 +544,13 @@ impl SettingsView {
         let ctx = ui.ctx().clone();
         let step = self.nam.step.unwrap_or(Step::About);
         let use_nam = self.nam_use(st);
-        // the steps (the ones skipped with NAM off greyed)
+        // the steps
         let mut x = body.min.x + px(4.0);
         let sy = body.min.y + px(12.0);
         for s in Step::ALL {
-            let skipped = use_nam == Some(false) && matches!(s, Step::Account | Step::Suggest | Step::Files);
             let (w, c) = if s == step {
                 (800, th.accent_ink)
-            } else if s.index() < step.index() && !skipped {
+            } else if s.index() < step.index() {
                 (700, th.text_2)
             } else {
                 (600, th.caption)
@@ -519,36 +589,42 @@ impl SettingsView {
         )
         .max
         .y + px(10.0);
-        y = text::draw(
-            &p,
-            step.title(),
-            pos2(x, y),
-            Align2::LEFT_TOP,
-            Style::new(22.0, 800, th.text),
-            Some(w),
-        )
-        .max
-        .y + px(12.0);
+        y = if step == Step::About {
+            namintro::title(&p, pos2(x, y), 22.0, w)
+        } else {
+            text::draw(
+                &p,
+                step.title(),
+                pos2(x, y),
+                Align2::LEFT_TOP,
+                Style::new(22.0, 800, th.text),
+                Some(w),
+            )
+            .max
+            .y
+        } + px(12.0);
         for para in step_words(step, use_nam) {
             let n = text::wrap(&ctx, para, Style::new(14.0, 500, th.caption), w.min(px(860.0))).len();
             y = caption_lines(&p, para, x, y, w.min(px(860.0)), 14.0, n) + px(8.0);
         }
-        y += px(8.0);
         y = match step {
-            Step::Songs => self.nam_songs_choice(ui, st, x, y, w),
-            Step::Account => self.nam_account(ui, st, x, y, w, false),
-            Step::Suggest => self.nam_suggest_rows(ui, st, x, y, w, 8),
-            Step::Files => self.nam_files_row(ui, st, x, y, w),
-            Step::Done => self.nam_done_rows(st, &p, x, y, w),
-            Step::About => y,
+            Step::About => self.nam_about(&p, x, y, w),
+            Step::Get => self.nam_get(ui, st, x, y + px(12.0), w),
+            Step::Songs => self.nam_songs_choice(ui, st, x, y + px(8.0), w),
+            Step::Done => self.nam_done_rows(ui, st, x, y + px(8.0), w),
         };
-        // Back / Skip / Next (Finish on the last)
+        // Back / Next (Finish on the last)
         let bh = px(46.0);
         let by = y + px(14.0);
         let last = step == Step::Done;
-        let next = if last { "Finish" } else { "Next" };
+        let next = match step {
+            Step::About => "Next: get captures",
+            Step::Done => "Finish",
+            _ => "Next",
+        };
         let nw = widgets::button_width(&ctx, next, "", 15.0, false).max(px(130.0));
-        let enabled = step != Step::Songs || use_nam.is_some();
+        // (Use them for songs? starts on Yes, which its caption calls safe: Next takes it, P54.13)
+        let enabled = true;
         self.button(
             ui,
             Rect::from_min_size(pos2(x + w - nw, by), vec2(nw, bh)),
@@ -579,18 +655,6 @@ impl SettingsView {
                 },
             );
         }
-        if let Some(n) = &self.nam.note
-            && matches!(step, Step::Suggest | Step::Files | Step::Account)
-        {
-            text::draw(
-                &p,
-                n,
-                pos2(x, by + bh / 2.0),
-                Align2::LEFT_CENTER,
-                Style::new(13.0, 600, th.text_2),
-                Some(w * 0.6),
-            );
-        }
         let bottom = by + bh + pad;
         if (bottom - top - self.nam.card_h).abs() > 0.5 {
             self.nam.card_h = bottom - top;
@@ -599,11 +663,213 @@ impl SettingsView {
         bottom.max(top + card_h)
     }
 
-    /// Use NAM for songs?: No / Yes, the two keys.
+    /// What it is: the intro's words, and its picture beside them (under them when the card is narrow).
+    fn nam_about(&self, p: &egui::Painter, x: f32, y: f32, w: f32) -> f32 {
+        let wide = w >= px(820.0);
+        let ww = if wide {
+            (w * 0.5).min(px(560.0))
+        } else {
+            w.min(px(860.0))
+        };
+        let bottom = namintro::words(p, x, y, ww, 14.0);
+        if wide {
+            let ax = x + ww + px(36.0);
+            let ah = (bottom - y).max(px(270.0));
+            namintro::art(p, Rect::from_min_size(pos2(ax, y), vec2(x + w - ax, ah)));
+            y + ah
+        } else {
+            let ah = px(270.0);
+            namintro::art(
+                p,
+                Rect::from_min_size(pos2(x, bottom + px(18.0)), vec2(w.min(px(640.0)), ah)),
+            );
+            bottom + px(18.0) + ah
+        }
+    }
+
+    /// Get captures: TONE3000 (the key if it's needed, then the suggestions or a pick of any kind) beside your own
+    /// files (add files, a folder, the folder, look for new files): side by side, or one under the other when narrow.
+    fn nam_get(&mut self, ui: &mut Ui, st: &AppState, x: f32, y: f32, w: f32) -> f32 {
+        let wide = w >= px(760.0);
+        let gap = px(36.0);
+        let lw = if wide { ((w - gap) * 0.62).floor() } else { w };
+        let left = self.nam_tone3000(ui, st, x, y, lw, 5);
+        let (fx, fy, fw) = if wide {
+            (x + lw + gap, y, w - lw - gap)
+        } else {
+            (x, left + px(22.0), w)
+        };
+        if wide {
+            ui.painter().vline(
+                x + lw + gap / 2.0,
+                y..=left.max(y + px(200.0)),
+                (1.0, t().divider),
+            );
+        }
+        let right = self.nam_files_col(ui, fx, fy, fw);
+        let mut bottom = left.max(right);
+        if let Some(n) = &self.nam.note {
+            bottom = caption_lines(ui.painter(), n, x, bottom + px(10.0), w, 13.0, 2);
+        }
+        bottom
+    }
+
+    /// The TONE3000 half: its heading, the key block when there's no key, then what to pick.
+    pub(super) fn nam_tone3000(
+        &mut self,
+        ui: &mut Ui,
+        st: &AppState,
+        x: f32,
+        y: f32,
+        w: f32,
+        limit: usize,
+    ) -> f32 {
+        let th = t();
+        let p = ui.painter().clone();
+        let mut y = text::caps(
+            &p,
+            "FROM TONE3000",
+            pos2(x, y),
+            12.0,
+            th.caption,
+            Align2::LEFT_TOP,
+            None,
+        )
+        .max
+        .y + px(12.0);
+        if self.nam_key(st).is_none() {
+            let (b, act) = namintro::key_block(ui, "nam", x, y, w, &mut self.nam.key_in);
+            self.nam_key_act(act);
+            y = b + px(16.0);
+        } else {
+            y = caption_lines(
+                &p,
+                "Each opens TONE3000's own page in your browser (you sign in there): pick a capture and it downloads \
+                 here by itself.",
+                x,
+                y,
+                w,
+                13.0,
+                2,
+            ) + px(10.0);
+        }
+        self.nam_suggest_rows(ui, st, x, y, w, limit, true)
+    }
+
+    /// The key block's act, queued (the page's acts run after drawing).
+    fn nam_key_act(&mut self, act: Option<KeyAct>) {
+        match act {
+            Some(KeyAct::Site) => self.acts.push("nam:site".into()),
+            Some(KeyAct::Save(k)) => self.acts.push(format!("nam:savekey:{k}")),
+            None => {}
+        }
+    }
+
+    /// Your own files: how many, and the keys to add them.
+    pub(super) fn nam_files_col(&mut self, ui: &Ui, x: f32, y: f32, w: f32) -> f32 {
+        let th = t();
+        let p = ui.painter().clone();
+        let ctx = ui.ctx().clone();
+        let mut y = text::caps(
+            &p,
+            "YOUR OWN FILES",
+            pos2(x, y),
+            12.0,
+            th.caption,
+            Align2::LEFT_TOP,
+            None,
+        )
+        .max
+        .y + px(12.0);
+        let n = if self.nam.staged.is_some() {
+            0
+        } else {
+            captures::with(|l| l.items.len())
+        };
+        y = text::draw(
+            &p,
+            &format!("{n} capture{} in your library", if n == 1 { "" } else { "s" }),
+            pos2(x, y),
+            Align2::LEFT_TOP,
+            Style::new(14.0, 700, th.text),
+            Some(w),
+        )
+        .max
+        .y + px(6.0);
+        y = caption_lines(
+            &p,
+            ".nam files are amps and pedals, .wav files cab IRs. A folder brings in everything in it.",
+            x,
+            y,
+            w,
+            13.0,
+            3,
+        ) + px(12.0);
+        let bh = px(40.0);
+        let style = ButtonStyle {
+            size: 13.0,
+            r: Some(12.0),
+            ..Default::default()
+        };
+        let mut bx = x;
+        for (label, action, primary) in [
+            ("Add files\u{2026}", "nam:addfiles", false),
+            ("Add a folder\u{2026}", "nam:addfolder", false),
+        ] {
+            let bw = widgets::button_width(&ctx, label, "", 13.0, false);
+            if bx > x && bx + bw > x + w {
+                bx = x;
+                y += bh + px(10.0);
+            }
+            self.button(
+                ui,
+                Rect::from_min_size(pos2(bx, y), vec2(bw, bh)),
+                label,
+                "",
+                action,
+                ButtonStyle { primary, ..style },
+            );
+            bx += bw + px(10.0);
+        }
+        y += bh + px(14.0);
+        y = caption_lines(
+            &p,
+            "Or copy them into your captures folder, then Look for new files.",
+            x,
+            y,
+            w,
+            13.0,
+            2,
+        ) + px(8.0);
+        let mut bx = x;
+        for (label, action) in [
+            ("Open the folder", "nam:folder"),
+            ("Look for new files", "nam:rescan"),
+        ] {
+            let bw = widgets::button_width(&ctx, label, "", 13.0, false);
+            if bx > x && bx + bw > x + w {
+                bx = x;
+                y += bh + px(10.0);
+            }
+            self.button(
+                ui,
+                Rect::from_min_size(pos2(bx, y), vec2(bw, bh)),
+                label,
+                "",
+                action,
+                ButtonStyle { plain: true, ..style },
+            );
+            bx += bw + px(10.0);
+        }
+        y + bh
+    }
+
+    /// Use them for songs?: No / Yes, the two keys.
     fn nam_songs_choice(&mut self, ui: &Ui, st: &AppState, x: f32, y: f32, w: f32) -> f32 {
         let labels = ["No: quickRS's own amps", "Yes: captures where I have them"];
         let seg = Rect::from_min_size(pos2(x, y), vec2(px(620.0).min(w), px(46.0)));
-        let mut so = widgets::Segmented::new(&labels, self.nam_use(st).map(|on| on as usize));
+        // (Yes shown chosen until answered: Next takes it, P54.13)
+        let mut so = widgets::Segmented::new(&labels, Some(self.nam_use(st).unwrap_or(true) as usize));
         so.size = 14.0;
         so.pad = 4.0;
         so.r = 14.0;
@@ -615,20 +881,120 @@ impl SettingsView {
         }
         let words = match self.nam_use(st) {
             Some(true) => {
-                "Songs play on your captures where you have one for their gear, and on quickRS's models for \
-                           the rest. Next: your TONE3000 account."
+                "Songs play on your captures where you have one for their gear, and on quickRS's models for the rest."
             }
             Some(false) => {
-                "Every song plays on quickRS's own amps, cabs and pedals. You can turn NAM on here any time; \
-                            the amp room has MODELLED or NAM on each unit either way."
+                "Every song plays on quickRS's own amps, cabs and pedals. Your captures stay in the amp room, where \
+                 each amp has MODELLED or NAM; turn this on here any time."
             }
-            None => "Not sure? No is fine: quickRS's models play every song, and nothing is lost.",
+            None => {
+                "Not sure? Yes is safe: a song with no capture for its gear plays on quickRS's own models."
+            }
         };
         caption_lines(ui.painter(), words, x + px(4.0), seg.max.y + px(14.0), w, 13.0, 2) + px(4.0)
     }
 
-    /// The TONE3000 key: saved (Forget key) or a box to paste it in (Save key), and Open tone3000.com.
-    fn nam_account(&mut self, ui: &mut Ui, st: &AppState, x: f32, y: f32, w: f32, compact: bool) -> f32 {
+    /// Done: what's set, and how to hear it.
+    fn nam_done_rows(&mut self, ui: &Ui, st: &AppState, x: f32, y: f32, w: f32) -> f32 {
+        let th = t();
+        let p = ui.painter().clone();
+        let ctx = ui.ctx().clone();
+        let use_nam = self.nam_use(st);
+        let key = self.nam_key(st).map(|k| k.1).or(if self.nam.staged.is_some() {
+            Some(tone3000::KeySource::Yours)
+        } else {
+            None
+        });
+        let n = captures::with(|l| l.items.len());
+        let rows: Vec<(&str, String)> = vec![
+            (
+                "Songs",
+                match use_nam {
+                    Some(true) => "your captures where you have them, quickRS's models for the rest".into(),
+                    _ => "quickRS's own models".into(),
+                },
+            ),
+            (
+                "TONE3000",
+                match key {
+                    Some(tone3000::KeySource::BuiltIn) => {
+                        "ready (quickRS's key; you sign in when you pick)".into()
+                    }
+                    Some(_) => "your key is saved".into(),
+                    None => "no key yet (Get captures has the steps)".into(),
+                },
+            ),
+            ("Captures", format!("{n} in your library")),
+            (
+                "Input level",
+                level_label(if self.nam.staged.is_some() {
+                    qrs_audio::board::nam::INPUT_DBU
+                } else {
+                    input_dbu(&st.config)
+                }),
+            ),
+        ];
+        let mut y = y;
+        for (k, v) in rows {
+            text::draw(
+                &p,
+                k,
+                pos2(x, y),
+                Align2::LEFT_TOP,
+                Style::new(14.0, 700, th.text_2),
+                None,
+            );
+            y = text::draw(
+                &p,
+                &v,
+                pos2(x + px(150.0), y),
+                Align2::LEFT_TOP,
+                Style::new(14.0, 600, th.text),
+                Some(w - px(150.0)),
+            )
+            .max
+            .y + px(8.0);
+        }
+        y += px(6.0);
+        y = text::draw(
+            &p,
+            "To hear one",
+            pos2(x, y),
+            Align2::LEFT_TOP,
+            Style::new(14.0, 700, th.text),
+            None,
+        )
+        .max
+        .y + px(4.0);
+        y = caption_lines(
+            &p,
+            "Open a song whose gear you have a capture of: it plays through it by itself. Or the amp room: any amp's \
+             MODELLED / NAM switch compares quickRS's model with your capture.",
+            x,
+            y,
+            w.min(px(860.0)),
+            13.0,
+            2,
+        ) + px(10.0);
+        let bw = widgets::button_width(&ctx, "Open the amp room", "", 13.0, false);
+        self.button(
+            ui,
+            Rect::from_min_size(pos2(x, y), vec2(bw, px(40.0))),
+            "Open the amp room",
+            "",
+            "amproom",
+            ButtonStyle {
+                size: 13.0,
+                r: Some(12.0),
+                ..Default::default()
+            },
+        );
+        y + px(40.0)
+    }
+
+    /// The TONE3000 key on the management page: yours saved (Forget key), the built-in one (Use my own key…), or the
+    /// steps and the box.
+    fn nam_account(&mut self, ui: &mut Ui, st: &AppState, x: f32, y: f32, w: f32) -> f32 {
         let th = t();
         let ctx = ui.ctx().clone();
         let bh = px(42.0);
@@ -637,36 +1003,44 @@ impl SettingsView {
             r: Some(12.0),
             ..Default::default()
         };
-        let key = if self.nam.staged.is_some() {
-            compact.then(|| "t3k_pub_0000000000a1b2".to_string())
-        } else {
-            tone3000::client_id(&st.config)
-        };
         let mut y = y;
-        match key {
-            Some(k) => {
+        match self.nam_key(st) {
+            Some((k, src)) if src != tone3000::KeySource::BuiltIn || !self.nam.own_key => {
+                let (label, button, act) = if src == tone3000::KeySource::BuiltIn {
+                    (
+                        "Ready: quickRS's own key".to_string(),
+                        "Use my own key\u{2026}",
+                        "nam:ownkey",
+                    )
+                } else {
+                    (
+                        format!("Key saved: {}", key_hint(&k)),
+                        "Forget key",
+                        "nam:forgetkey",
+                    )
+                };
                 let r = text::draw(
                     ui.painter(),
-                    &format!("Key saved: {}", key_hint(&k)),
+                    &label,
                     pos2(x, y + bh / 2.0),
                     Align2::LEFT_CENTER,
                     Style::new(15.0, 700, th.text),
-                    Some(w * 0.5),
+                    Some(w * 0.55),
                 );
-                let fw = widgets::button_width(&ctx, "Forget key", "", 13.0, false);
+                let fw = widgets::button_width(&ctx, button, "", 13.0, false);
                 self.button(
                     ui,
                     Rect::from_min_size(pos2(r.max.x + px(18.0), y), vec2(fw, bh)),
-                    "Forget key",
+                    button,
                     "",
-                    "nam:forgetkey",
-                    style,
+                    act,
+                    ButtonStyle { plain: true, ..style },
                 );
                 y += bh + px(8.0);
                 y = caption_lines(
                     ui.painter(),
                     "You sign in on TONE3000's own page when you pick a capture; the site remembers you. quickRS \
-                     keeps no password or sign-in, only this public key. To sign out, sign out on tone3000.com.",
+                     keeps no password or sign-in. To sign out, sign out on tone3000.com.",
                     x,
                     y,
                     w,
@@ -674,37 +1048,17 @@ impl SettingsView {
                     3,
                 );
             }
-            None => {
-                let ow = widgets::button_width(&ctx, "Open tone3000.com", "", 13.0, false);
-                let sw = widgets::button_width(&ctx, "Save key", "", 13.0, false);
-                let fw = (w - ow - sw - px(24.0)).clamp(px(200.0), px(420.0));
-                let fr = Rect::from_min_size(pos2(x, y), vec2(fw, bh));
-                text_box(ui, fr, "t3k", &mut self.nam.key_in, "t3k_pub_\u{2026}");
-                let ok = self.nam.key_in.trim().starts_with("t3k_pub_");
-                self.button(
-                    ui,
-                    Rect::from_min_size(pos2(fr.max.x + px(12.0), y), vec2(sw, bh)),
-                    "Save key",
-                    "",
-                    "nam:savekey",
-                    ButtonStyle { enabled: ok, ..style },
-                );
-                self.button(
-                    ui,
-                    Rect::from_min_size(pos2(fr.max.x + sw + px(24.0), y), vec2(ow, bh)),
-                    "Open tone3000.com",
-                    "",
-                    "nam:site",
-                    ButtonStyle { plain: true, ..style },
-                );
-                y += bh + px(10.0);
+            _ => {
+                let (b, act) = namintro::key_block(ui, "manage", x, y, w, &mut self.nam.key_in);
+                self.nam_key_act(act);
+                y = b + px(4.0);
             }
         }
         // the free tier's credit
         text::draw(
             ui.painter(),
             "Powered by TONE3000",
-            pos2(x, y + px(4.0)),
+            pos2(x, y + px(6.0)),
             Align2::LEFT_TOP,
             Style::new(12.0, 700, th.caption),
             None,
@@ -713,17 +1067,71 @@ impl SettingsView {
         .y + px(6.0)
     }
 
-    /// The suggested captures (the gear your songs use most), each with Find on TONE3000.
-    fn nam_suggest_rows(&mut self, ui: &Ui, st: &AppState, x: f32, y: f32, w: f32, limit: usize) -> f32 {
+    /// The suggested captures (the gear your songs use most), each with Find on TONE3000; in the shared build (no
+    /// gear by name, D58) a pick of any amp, pedal or cab IR.
+    /// `head`: the list says what it is (it has no heading of its own there).
+    #[allow(clippy::too_many_arguments)]
+    fn nam_suggest_rows(
+        &mut self,
+        ui: &Ui,
+        st: &AppState,
+        x: f32,
+        y: f32,
+        w: f32,
+        limit: usize,
+        head: bool,
+    ) -> f32 {
         let th = t();
         let p = ui.painter().clone();
+        let ctx = ui.ctx().clone();
         let staged = self.nam.staged.is_some();
+        // the songs' gear is read here too (it was only started by the amp room and the board editor, so the first
+        // run's "Get captures for my songs" said there were no songs, P54.13): once the scan is done
+        if crate::captures::suggest::SHOWN
+            && !staged
+            && st.audio_mode != crate::state::AudioMode::Shots
+            && !st.scanning()
+            && !st.songs.is_empty()
+        {
+            crate::gearindex::start(
+                st.songs.clone(),
+                st.keys.clone(),
+                st.data.cache().join("gear.json"),
+            );
+        }
         let (list, covered, total) = super::setup::nam_suggestions(staged, limit, st.instrument());
         let mut y = y;
+        if !crate::captures::suggest::SHOWN {
+            let mut bx = x;
+            for (label, act) in [
+                ("Pick an amp\u{2026}", "nam:pick:nam"),
+                ("Pick a pedal\u{2026}", "nam:pick:pedal"),
+                ("Pick a cab IR\u{2026}", "nam:pick:ir"),
+            ] {
+                let bw = widgets::button_width(&ctx, label, "", 13.0, false);
+                if bx > x && bx + bw > x + w {
+                    bx = x;
+                    y += px(50.0);
+                }
+                self.button(
+                    ui,
+                    Rect::from_min_size(pos2(bx, y), vec2(bw, px(40.0))),
+                    label,
+                    "",
+                    act,
+                    ButtonStyle {
+                        size: 13.0,
+                        r: Some(12.0),
+                        primary: label.starts_with("Pick an amp"),
+                        ..Default::default()
+                    },
+                );
+                bx += bw + px(10.0);
+            }
+            return y + px(48.0);
+        }
         if list.is_empty() {
-            let words = if !crate::captures::suggest::SHOWN {
-                "Pick any capture on TONE3000: open an amp's Captures (in the amp room or on a song's pedalboard) and press Pick on TONE3000\u{2026}"
-            } else if crate::gearindex::reading().is_some() {
+            let words = if crate::gearindex::reading().is_some() || st.scanning() {
                 "Reading your songs' gear\u{2026}"
             } else {
                 "No songs with RS tones yet: add your songs in Settings › Library, then look here again."
@@ -742,13 +1150,14 @@ impl SettingsView {
         text::draw(
             &p,
             &format!(
-                "These cover {covered} of your {total} song{}",
+                "{}hese cover {covered} of your {total} song{}",
+                if head { "Suggested for your songs: t" } else { "T" },
                 if total == 1 { "" } else { "s" }
             ),
             pos2(x, y),
             Align2::LEFT_TOP,
             Style::new(13.0, 700, th.text_2),
-            None,
+            Some(w),
         );
         y += px(26.0);
         let row_h = px(42.0);
@@ -763,23 +1172,27 @@ impl SettingsView {
                 Kind::Pedal => "pedal",
                 Kind::Ir => "cab (IR)",
             };
+            let bw = px(150.0);
+            // (narrow: the name gets the room, the kind goes)
+            let roomy = r.width() > px(640.0);
             let nr = text::draw(
                 &p,
                 sg.unit.name,
                 pos2(r.min.x + px(4.0), cy),
                 Align2::LEFT_CENTER,
                 Style::new(15.0, 700, th.text),
-                Some(r.width() * 0.45),
+                Some(r.width() - bw - px(if roomy { 190.0 } else { 104.0 })),
             );
-            text::draw(
-                &p,
-                &format!("{kind}{}", if sg.unit.bass { ", bass" } else { "" }),
-                pos2(nr.max.x + px(12.0), cy),
-                Align2::LEFT_CENTER,
-                Style::new(12.0, 600, th.caption),
-                None,
-            );
-            let bw = px(150.0);
+            if roomy {
+                text::draw(
+                    &p,
+                    &format!("{kind}{}", if sg.unit.bass { ", bass" } else { "" }),
+                    pos2(nr.max.x + px(12.0), cy),
+                    Align2::LEFT_CENTER,
+                    Style::new(12.0, 600, th.caption),
+                    None,
+                );
+            }
             let br = Rect::from_min_size(pos2(r.max.x - bw, cy - px(15.0)), vec2(bw, px(30.0)));
             match crate::downloads::suggestion_tail(ui, ("nam-sg", i), br, sg.unit, sg.have, sg.songs) {
                 Some(crate::downloads::RowAct::Find) => self.acts.push(format!("nam:find:{i}")),
@@ -790,103 +1203,6 @@ impl SettingsView {
             y += row_h;
         }
         y + px(4.0)
-    }
-
-    /// The captures folder, Open it and Add a .nam or IR file….
-    fn nam_files_row(&mut self, ui: &Ui, st: &AppState, x: f32, y: f32, w: f32) -> f32 {
-        let th = t();
-        let ctx = ui.ctx().clone();
-        let n = captures::with(|l| l.items.len());
-        let dir = captures_dir(st)
-            .map(|d| d.display().to_string())
-            .unwrap_or_else(|| "(not open yet)".into());
-        let r = text::draw(
-            ui.painter(),
-            &format!("{n} capture{} in {dir}", if n == 1 { "" } else { "s" }),
-            pos2(x, y),
-            Align2::LEFT_TOP,
-            Style::new(14.0, 700, th.text),
-            Some(w),
-        );
-        let y = r.max.y + px(14.0);
-        let bh = px(42.0);
-        let mut bx = x;
-        for (label, action) in [
-            ("Add a .nam or IR file\u{2026}", "nam:add"),
-            ("Open the folder", "nam:folder"),
-        ] {
-            let bw = widgets::button_width(&ctx, label, "", 13.0, false);
-            self.button(
-                ui,
-                Rect::from_min_size(pos2(bx, y), vec2(bw, bh)),
-                label,
-                "",
-                action,
-                ButtonStyle {
-                    size: 13.0,
-                    r: Some(12.0),
-                    ..Default::default()
-                },
-            );
-            bx += bw + px(12.0);
-        }
-        y + bh + px(4.0)
-    }
-
-    /// Done: what's set.
-    fn nam_done_rows(&self, st: &AppState, p: &egui::Painter, x: f32, y: f32, w: f32) -> f32 {
-        let th = t();
-        let use_nam = self.nam_use(st);
-        let key = self.nam.staged.is_some() || tone3000::client_id(&st.config).is_some();
-        let n = captures::with(|l| l.items.len());
-        let rows: Vec<(&str, String)> = vec![
-            (
-                "Songs",
-                match use_nam {
-                    Some(true) => "your captures where you have them, quickRS's models for the rest".into(),
-                    _ => "quickRS's own models".into(),
-                },
-            ),
-            (
-                "TONE3000",
-                if key {
-                    "your key is saved".into()
-                } else {
-                    "no key yet (this page, TONE3000)".into()
-                },
-            ),
-            ("Captures", format!("{n} in your library")),
-            (
-                "Input level",
-                level_label(if self.nam.staged.is_some() {
-                    qrs_audio::board::nam::INPUT_DBU
-                } else {
-                    input_dbu(&st.config)
-                }),
-            ),
-        ];
-        let mut y = y;
-        for (k, v) in rows {
-            text::draw(
-                p,
-                k,
-                pos2(x, y),
-                Align2::LEFT_TOP,
-                Style::new(14.0, 700, th.text_2),
-                None,
-            );
-            y = text::draw(
-                p,
-                &v,
-                pos2(x + px(150.0), y),
-                Align2::LEFT_TOP,
-                Style::new(14.0, 600, th.text),
-                Some(w - px(150.0)),
-            )
-            .max
-            .y + px(8.0);
-        }
-        y
     }
 
     /// The management page: songs, TONE3000, your captures, the suggestions, the input level, the setup again.
@@ -900,23 +1216,23 @@ impl SettingsView {
         let full = body.width() - 2.0 * pad;
         let hh = Self::h_heading(&ctx);
         let staged = self.nam.staged.is_some();
-        // songs on NAM, and the TONE3000 key: side by side
+        // captures for songs, and the TONE3000 key: side by side, as tall as the taller was last frame (the key's
+        // steps decide it)
         let h1 = 2.0 * pad + hh + Self::h_switch("md", true) + px(14.0) + px(19.0) * 2.0;
-        let h2 = 2.0 * pad + hh + px(42.0) + px(8.0) + px(19.0) * 3.0 + px(30.0);
-        let h = h1.max(h2);
+        let h = h1.max(self.nam.top_h);
         let c1 = Rect::from_min_size(body.min, vec2(colw, h));
         let c2 = Rect::from_min_size(pos2(body.min.x + colw + gap, body.min.y), vec2(colw, h));
         paint::card(&p, c1, 24.0, false);
         paint::card(&p, c2, 24.0, false);
         let x = c1.min.x + pad;
-        let mut y = self.heading(&p, "NEURAL AMP MODELER", x, c1.min.y + pad, None, "", "");
+        let mut y = namintro::heading(&p, "NAM CAPTURES", x, c1.min.y + pad);
         let on = if staged { true } else { captures::songs_use_nam() };
         y += self.switch_row(
             ui,
             x,
             y,
             wd,
-            "Use NAM for songs",
+            "Use them for songs",
             "songs play on your captures where you have them",
             on,
             "nam:toggle",
@@ -926,7 +1242,7 @@ impl SettingsView {
         ) + px(14.0);
         caption_lines(
             &p,
-            "Off: every song plays on quickRS's own models. The amp room has MODELLED or NAM on each unit either way.",
+            "Off: every song plays on quickRS's own models. The amp room has MODELLED or NAM on each amp either way.",
             x,
             y,
             wd,
@@ -935,15 +1251,22 @@ impl SettingsView {
         );
         let x2 = c2.min.x + pad;
         let y2 = self.heading(&p, "TONE3000", x2, c2.min.y + pad, None, "your own account", "");
-        self.nam_account(ui, st, x2, y2, wd, true);
+        let b2 = self.nam_account(ui, st, x2, y2, wd) + pad;
+        let want = (b2 - c2.min.y).max(h1);
+        if (want - self.nam.top_h).abs() > 0.5 {
+            self.nam.top_h = want;
+            ctx.request_repaint();
+        }
         // your captures
         let top = c1.max.y.max(c2.max.y) + gap;
         let y = self.nam_library_card(ui, st, body, top, pad, full);
-        // the suggestions
+        // the suggestions (the shared build: a pick of any kind)
         let top = y + gap;
-        let list_h = {
+        let list_h = if crate::captures::suggest::SHOWN {
             let (list, _, _) = super::setup::nam_suggestions(staged, 6, st.instrument());
             px(26.0) + list.len().max(1) as f32 * px(42.0) + px(8.0)
+        } else {
+            px(56.0)
         };
         let card = Rect::from_min_size(
             pos2(body.min.x, top),
@@ -951,18 +1274,32 @@ impl SettingsView {
         );
         paint::card(&p, card, 24.0, false);
         let x = card.min.x + pad;
-        let yy = self.heading(
-            &p,
-            "SUGGESTED FOR YOUR SONGS",
-            x,
-            card.min.y + pad,
-            Some(card.max.x - pad),
-            "the gear your songs use most",
-            "",
-        );
-        let yy = self.nam_suggest_rows(ui, st, x, yy, full, 6);
+        let yy = if crate::captures::suggest::SHOWN {
+            self.heading(
+                &p,
+                "SUGGESTED FOR YOUR SONGS",
+                x,
+                card.min.y + pad,
+                Some(card.max.x - pad),
+                "the gear your songs use most",
+                "",
+            )
+        } else {
+            self.heading(
+                &p,
+                "FROM TONE3000",
+                x,
+                card.min.y + pad,
+                Some(card.max.x - pad),
+                "thousands of captures, free",
+                "",
+            )
+        };
+        let yy = self.nam_suggest_rows(ui, st, x, yy, full, 6, false);
         let note = self.nam.note.clone().unwrap_or_else(|| {
-            "Each opens TONE3000 in your browser: pick a capture there and it downloads into your captures.".into()
+            "Each opens TONE3000's page in your browser: pick a capture there and quickRS downloads it into your \
+             captures."
+                .into()
         });
         caption_lines(&p, &note, x, yy + px(2.0), full, 13.0, 1);
         // the input level, and level matching / the setup again
@@ -972,10 +1309,9 @@ impl SettingsView {
         } else {
             input_dbu(&st.config)
         };
-        let lvl_words = "A capture is trained at the level its gear was fed. quickRS takes 0 dBFS on your input as this \
-                         level to drive it as hard as the real amp would be. Most interfaces: +12 dBu. Set it with \
-                         your interface's gain knob at minimum: that's where the figure is true. Captures too \
-                         clean: raise it; too dirty: lower it.";
+        let lvl_words = "Calibrate (Settings › Sound) sets how loud your guitar arrives; this tells captures what that \
+                         level means in volts, so each is driven as hard as its real amp was. Most interfaces: +12 \
+                         dBu, so leave it unless captures sound too clean (raise it) or too dirty (lower it).";
         let lw = text::wrap(&ctx, lvl_words, Style::new(13.0, 500, th.caption), wd).len();
         let h = 2.0 * pad + hh + lw as f32 * px(19.0) + px(14.0) + px(46.0) + px(12.0) + px(46.0) + px(24.0);
         let c1 = Rect::from_min_size(pos2(body.min.x, top), vec2(colw, h));
@@ -989,7 +1325,7 @@ impl SettingsView {
             x,
             c1.min.y + pad,
             Some(c1.max.x - pad),
-            "set with the interface gain at minimum",
+            "what full scale means",
             "",
         );
         let y = caption_lines(&p, lvl_words, x, y, wd, 13.0, lw) + px(14.0);
@@ -1008,27 +1344,32 @@ impl SettingsView {
             self.acts.push(format!("nam:level:{v}"));
         }
         let y = seg.max.y + px(12.0);
-        self.stepper(
-            ui,
-            x,
-            y,
-            wd,
-            ("\u{2212} 1 dB", "", "nam:levelstep:-1"),
-            &level_label(dbu),
-            ("+ 1 dB", "", "nam:levelstep:1"),
-        );
-        caption_lines(
-            &p,
-            match level_preset(dbu) {
-                Some(i) => LEVELS[i].1,
-                None => "custom: what your interface's manual gives as its maximum input level",
-            },
-            x,
-            y + px(46.0) + px(6.0),
-            wd,
-            12.0,
-            1,
-        );
+        // (the 1 dB steps only for a custom level: the presets are the switch above)
+        match level_preset(dbu) {
+            Some(i) => {
+                caption_lines(&p, LEVELS[i].1, x, y + px(4.0), wd, 13.0, 1);
+            }
+            None => {
+                self.stepper(
+                    ui,
+                    x,
+                    y,
+                    wd,
+                    ("\u{2212} 1 dB", "", "nam:levelstep:-1"),
+                    &level_label(dbu),
+                    ("+ 1 dB", "", "nam:levelstep:1"),
+                );
+                caption_lines(
+                    &p,
+                    "custom: what your interface's manual gives as its maximum input level",
+                    x,
+                    y + px(46.0) + px(6.0),
+                    wd,
+                    12.0,
+                    1,
+                );
+            }
+        }
         // level matching and the setup again
         let x2 = c2.min.x + pad;
         let (n, trimmed) =
@@ -1141,10 +1482,11 @@ impl SettingsView {
         );
         let y = y + px(26.0);
         let mut bx = x;
-        for (label, action) in [
-            ("Add a .nam or IR file\u{2026}", "nam:add"),
-            ("Open the folder", "nam:folder"),
-            ("Read again", "nam:rescan"),
+        for (label, action, plain) in [
+            ("Add files\u{2026}", "nam:addfiles", false),
+            ("Add a folder\u{2026}", "nam:addfolder", false),
+            ("Open the folder", "nam:folder", true),
+            ("Look for new files", "nam:rescan", true),
         ] {
             let bw = widgets::button_width(&ctx, label, "", 13.0, false);
             self.button(
@@ -1156,6 +1498,7 @@ impl SettingsView {
                 ButtonStyle {
                     size: 13.0,
                     r: Some(12.0),
+                    plain,
                     ..Default::default()
                 },
             );
@@ -1165,12 +1508,13 @@ impl SettingsView {
         if n == 0 {
             caption_lines(
                 &p,
-                "None yet: Find on TONE3000 below, or add a .nam (an amp or pedal) or a .wav (a cab IR) you have.",
+                "None yet: pick some on TONE3000 below, add your own .nam (amps, pedals) and .wav (cab IRs) files or \
+                 a folder of them, or copy them into the folder and press Look for new files.",
                 x,
-                y + px(8.0),
+                y + px(2.0),
                 full,
                 13.0,
-                1,
+                2,
             );
         }
         for it in items.iter().take(shown) {
@@ -1190,10 +1534,16 @@ impl SettingsView {
                 Style::new(14.0, 700, th.text),
                 Some(full * 0.5),
             );
+            // (the mark: NAM for a capture, a grey IR for a cab's impulse response)
+            let mark = if it.kind == Kind::Ir {
+                qrs_ui::capmark::ir_badge(&p, pos2(nr.max.x + px(12.0), cy), Align2::LEFT_CENTER, 16.0)
+            } else {
+                qrs_ui::capmark::badge(&p, pos2(nr.max.x + px(12.0), cy), Align2::LEFT_CENTER, 16.0)
+            };
             text::draw(
                 &p,
                 &format!("{kind}{}", if it.bass { ", bass" } else { "" }),
-                pos2(nr.max.x + px(12.0), cy),
+                pos2(mark.max.x + px(8.0), cy),
                 Align2::LEFT_CENTER,
                 Style::new(12.0, 600, th.caption),
                 None,
@@ -1272,53 +1622,25 @@ impl SettingsView {
     }
 }
 
-/// The guided setup's words for a step, a paragraph each.
+/// The guided setup's words for a step, a paragraph each (What it is has the intro's own words and picture).
 fn step_words(step: Step, use_nam: Option<bool>) -> &'static [&'static str] {
     match step {
-        Step::About => &[
-            "Neural Amp Modeler (NAM) is a free, open way to capture real gear. Someone plays test sounds through an \
-             amp or a pedal, records what comes out, and trains a small neural network on it. The file it makes (a \
-             .nam) plays like that amp did, knobs where they were set.",
-            "quickRS can play those files in place of its own models: for songs (the gear their RS tones use) and in \
-             the amp room. People share captures on TONE3000, a free site; you pick them through your own free \
-             account there. quickRS never downloads or ships any for you.",
-            "Each capture takes about a fifth of a CPU core. quickRS's own amps, cabs and pedals play every song \
-             without any.",
+        Step::About => &[],
+        Step::Get => &[
+            "quickRS doesn't come with captures. Choose them on TONE3000 and quickRS downloads the ones you pick, or \
+             bring your own files. Either way they join your captures, and you can add more any time.",
         ],
         Step::Songs => &[
-            "When a song starts, its tone is built from the gear it names. Captures can stand in for that \
-                          gear where you have one.",
-        ],
-        Step::Account => &[
-            "quickRS asks TONE3000 for captures with a key from your own account. On tone3000.com: sign in (free), \
-             open Settings › API Keys, create one, and copy its publishable key (it starts t3k_pub_). It's a public \
-             id, not a password.",
-            "When you pick a capture, TONE3000's own page opens in your browser and you sign in there. quickRS never \
-             sees your password and keeps no sign-in.",
-        ],
-        // (the shared build lists no suggestions, real units by name: D58, D179)
-        Step::Suggest if !crate::captures::suggest::SHOWN => &[
-            "Pick captures from an amp: open its Captures (in the amp room or on a song's pedalboard) and press Pick \
-             on TONE3000\u{2026}. TONE3000's page opens: pick a capture you like and it downloads into your captures. \
-             Songs use the ones you have; the rest stay on quickRS's models.",
-        ],
-        Step::Suggest => &[
-            "The gear your songs use most, ranked by how many songs it covers. Find on TONE3000 opens \
-                            the search for it (the words are copied): pick a capture you like and it downloads into \
-                            your captures. Songs use the ones you have; the rest stay on quickRS's models.",
-        ],
-        Step::Files => &[
-            "Captures live in a folder of quickRS's own, with captures.json listing them. You can also \
-                          add a .nam you have (an amp or pedal), or a .wav impulse response for a cab. They show in \
-                          the amp room's Catalogue and stand in for songs' gear.",
+            "When a song starts, its tone is built from the gear it names. Your captures can stand in for that gear \
+             where you have one.",
         ],
         Step::Done if use_nam == Some(false) => &[
-            "Songs play on quickRS's own models. This page keeps everything NAM: \
-                                                   turn it on, add captures or change the input level any time.",
+            "Songs play on quickRS's own models. Settings › Tone › NAM captures keeps everything NAM: turn it on, add \
+             captures or change the input level any time.",
         ],
         Step::Done => &[
-            "Everything here stays on this page to change later: NAM for songs, your TONE3000 key, your \
-                         captures and their details, and the input level they're driven at.",
+            "Everything here stays in Settings › Tone › NAM captures to change later: captures for songs, TONE3000, \
+             your captures and their details, and the input level they're driven at.",
         ],
     }
 }
@@ -1422,20 +1744,20 @@ mod tests {
 
     #[test]
     fn the_setups_steps() {
-        assert_eq!(Step::About.next(None), Step::Songs);
-        assert_eq!(Step::Songs.next(Some(true)), Step::Account);
-        assert_eq!(
-            Step::Songs.next(Some(false)),
-            Step::Done,
-            "no NAM: nothing to fetch"
-        );
-        assert_eq!(Step::Done.back(Some(false)), Step::Songs);
-        assert_eq!(Step::Done.back(Some(true)), Step::Files);
-        assert_eq!(Step::Done.next(Some(true)), Step::Done);
-        assert_eq!(Step::About.back(None), Step::About);
+        // four steps, the same whatever the answer: no answer skips your own files any more (P54.16)
+        assert_eq!(Step::About.next(), Step::Get);
+        assert_eq!(Step::Get.next(), Step::Songs);
+        assert_eq!(Step::Songs.next(), Step::Done);
+        assert_eq!(Step::Done.next(), Step::Done);
+        assert_eq!(Step::Done.back(), Step::Songs);
+        assert_eq!(Step::About.back(), Step::About);
         for s in Step::ALL {
             assert_eq!(Step::parse(s.key()), Some(s));
-            assert!(!step_words(s, Some(true)).is_empty());
+            assert_eq!(step_words(s, Some(true)).is_empty(), s == Step::About);
+        }
+        // the old steps' names (screenshots, links) open the step that has them now
+        for old in ["account", "suggest", "files"] {
+            assert_eq!(Step::parse(old), Some(Step::Get));
         }
     }
 
@@ -1471,7 +1793,12 @@ mod tests {
         for s in Step::ALL {
             for w in step_words(s, Some(true)).iter().chain(step_words(s, Some(false))) {
                 assert!(!w.contains("Rocksmith"), "{w}");
+                // one name (D311): never the old ones
+                assert!(!w.contains("Amp captures") && !w.contains("Real-gear"), "{w}");
             }
+        }
+        for w in [namintro::LEAD, namintro::QUIET] {
+            assert!(!w.contains("never downloads"), "true copy (D312): {w}");
         }
     }
 }

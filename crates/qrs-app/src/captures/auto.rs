@@ -202,6 +202,7 @@ fn says(i: &Item, words: &'static [&'static str]) -> Option<&'static str> {
     words.iter().copied().find(|w| hay.contains(w))
 }
 
+#[cfg(feature = "shots")]
 /// The capture for block `b` (from gear `key`, if known) on a bass tone or not.
 pub fn pick<'a>(lib: &'a Library, b: &Block, key: Option<&str>, bass: bool) -> Option<&'a Item> {
     pick_why(lib, b, key, bass, &SongHint::default(), &|_| true).map(|p| p.0)
@@ -314,6 +315,7 @@ fn loaded(i: &Item) -> bool {
     qrs_audio::board::nam::is_registered(i.id)
 }
 
+#[cfg(any(test, feature = "shots"))]
 /// A song tone as a NAM board (our board where the library has nothing for a block).
 pub fn nam_board(tone: &RigTone, lib: &Library) -> Board {
     nam_board_with(tone, lib, &loaded)
@@ -324,6 +326,7 @@ pub fn nam_board_for(tone: &RigTone, song: &SongHint, lib: &Library) -> Board {
     nam_board_song(tone, song, lib, &loaded)
 }
 
+#[cfg(any(test, feature = "shots"))]
 /// `nam_board` with the captures `usable` lets through (tests: files never registered).
 pub fn nam_board_with(tone: &RigTone, lib: &Library, usable: &dyn Fn(&Item) -> bool) -> Board {
     nam_board_song(tone, &SongHint::default(), lib, usable)

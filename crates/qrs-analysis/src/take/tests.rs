@@ -272,6 +272,10 @@ fn a_clean_take_is_all_right_and_on_time() {
     assert_eq!(r.timing.tendency, Tendency::OnTime);
     assert!(r.passed(0.9));
     assert_eq!(r.problems, ["Clean take: every note right and in time."]);
+    assert_eq!(
+        next_step(&r),
+        "Clean: two more clean takes in a row, then move on."
+    );
     assert_eq!(r.bars.len(), 3);
     assert_eq!(r.bars[0].hits, 6);
 }
@@ -309,7 +313,34 @@ fn a_wrong_fret_is_reported_with_what_was_played() {
         text.contains("you played Ab (high E string, fret 4) where the chart has A (high E string, fret 5)"),
         "{text}"
     );
-    assert!(text.starts_with("Bar 1 (1.5 s)"), "{text}");
+    assert!(text.starts_with("Bar 1, beat "), "{text}");
+    // what to do about it (P54.9): loop the bars that lost notes, a little slower
+    let next = next_step(&r);
+    assert!(
+        next.starts_with("Loop bar") && next.contains("at 90% and watch the frets"),
+        "{next}"
+    );
+    let slow = TakeReport {
+        speed: 0.7,
+        ..r.clone()
+    };
+    assert!(next_step(&slow).contains("at 60%"), "{}", next_step(&slow));
+    // "Do it" (P54.13): the bars that lost notes, at that speed
+    let plan = next_plan(&slow);
+    assert_eq!(plan.speed, Some(0.6));
+    let (a, b) = plan.stretch.expect("a stretch");
+    assert!(a < b && a >= r.from - 1e-9 && b <= r.to + 1e-9, "{a} {b}");
+    assert!(plan.doable() && !plan.click);
+}
+
+#[test]
+fn no_next_step_text_has_two_spaces_in_a_row() {
+    // (rustfmt once broke a long string literal into 17 spaces, P54.13)
+    let src = include_str!("../take.rs");
+    let body = &src[src.find("pub fn next_plan").unwrap()..src.find("// -- tabs as text").unwrap()];
+    for lit in body.split('"').skip(1).step_by(2) {
+        assert!(!lit.contains("  "), "{lit:?}");
+    }
 }
 
 #[test]
@@ -445,10 +476,10 @@ fn double_stops_and_chords() {
     }
     let text = r.problems.join("\n");
     assert!(
-        text.contains("the double stop had F# (B string, fret 7) instead of G (B string, fret 8)"),
+        text.contains("the double stop: you played F# (B string, fret 7) instead of G (B string, fret 8)"),
         "{text}"
     );
-    assert!(text.contains("was missing E (A string, fret 7)"), "{text}");
+    assert!(text.contains("you left out E (A string, fret 7)"), "{text}");
     assert!(
         text.contains("ms late on the double stops"),
         "{text} {:?}",
@@ -645,6 +676,47 @@ fn takes_are_saved_with_their_timing_and_only_the_last_ten_kept() {
 }
 
 #[test]
+fn takes_over_the_overall_cap_go_oldest_first() {
+    let root = std::env::temp_dir().join(format!("qrs-take-cap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let take = |song: &str, stem: &str| {
+        let dir = root.join(song);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{stem}.json")), [b'{'; 100]).unwrap();
+        std::fs::write(dir.join(format!("{stem}.wav")), [0u8; 900]).unwrap();
+        dir.join(format!("{stem}.json"))
+    };
+    // five takes of 1,000 bytes each over two songs, stamps out of folder order
+    let a1 = take("A - One", "Lead-0.0-5.0-20261001-100000");
+    let b1 = take("B - Two", "Rhythm-1.0-9.0-20261002-100000");
+    let a2 = take("A - One", "Lead-0.0-5.0-20261003-100000");
+    let b2 = take("B - Two", "Rhythm-1.0-9.0-20261004-100000");
+    let a3 = take("A - One", "Lead-0.0-5.0-20261005-100000");
+    // not takes: left alone and not counted
+    std::fs::write(root.join("A - One/notes.json"), [b'x'; 5000]).unwrap();
+    std::fs::write(root.join("A - One/other.wav"), [0u8; 5000]).unwrap();
+    std::fs::write(root.join("loose-20260101-000000.json"), b"{}").unwrap();
+    assert_eq!(prune_takes(&root, 5000, &a3), 0, "under the cap: nothing goes");
+    // a cap of 2,500 bytes keeps the newest two; the oldest is the one just saved, so it stays and the next go
+    assert_eq!(prune_takes(&root, 2500, &a1), 3);
+    for (p, there) in [(&a1, true), (&b1, false), (&a2, false), (&b2, false), (&a3, true)] {
+        assert_eq!(p.is_file(), there, "{p:?}");
+        assert_eq!(p.with_extension("wav").is_file(), there, "{p:?}");
+    }
+    assert!(root.join("A - One/notes.json").is_file() && root.join("A - One/other.wav").is_file());
+    assert!(root.join("loose-20260101-000000.json").is_file());
+    // the second song's folder, emptied, is gone
+    assert!(!root.join("B - Two").exists());
+    assert_eq!(
+        take_stamp("Lead-0.0-5.0-20261005-100000"),
+        Some("20261005-100000")
+    );
+    assert_eq!(take_stamp("20261005-100000"), None);
+    assert_eq!(take_stamp("Lead-2026100x-100000"), None);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn anchors_from_a_recording_are_cleaned() {
     let pts: Vec<(u64, f64)> = (0..200).map(|k| (k * 480, 10.0 + k as f64 * 0.01)).collect();
     let mut noisy = pts.clone();
@@ -711,7 +783,7 @@ fn problems_name_bars_by_the_charts_measures() {
     played[4].fret = 4;
     let r = run(&a, render(&played, 4.0, 5.0, 1.0, 0.0), 4.0, 9.0, 1.0);
     assert_eq!(r.bars[0].number, 3);
-    assert!(r.problems[0].starts_with("Bar 3 (5.5 s)"), "{:?}", r.problems);
+    assert!(r.problems[0].starts_with("Bar 3, beat "), "{:?}", r.problems);
     let j = r.to_json();
     assert_eq!(j["events"][4]["measure"], 3);
     assert_eq!(j["events"][4]["bar"], 1);
@@ -719,7 +791,7 @@ fn problems_name_bars_by_the_charts_measures() {
 
 /// The same power chord struck again a sixteenth later, its low string barely sounding (a quick strum's weakest
 /// string): still the chord, as the scorer takes it (`detect::need`: two of three), with the string noted. Its fifth
-/// missing is another sound (root and octave), and stays wrong.
+/// missing is another sound (root and octave), and is wrong.
 #[test]
 fn a_chord_struck_again_with_a_quiet_root_is_still_the_chord() {
     let shape = [(1, 0), (2, 2), (3, 2)];
@@ -744,33 +816,94 @@ fn a_chord_struck_again_with_a_quiet_root_is_still_the_chord() {
     let quiet: Vec<Played> = notes
         .iter()
         .map(|n| Played {
-            amp: if (n.t - 0.66).abs() < 0.001 && n.string == 1 { n.amp * 0.05 } else { n.amp },
+            amp: if (n.t - 0.66).abs() < 0.001 && n.string == 1 {
+                n.amp * 0.05
+            } else {
+                n.amp
+            },
             ..n.clone()
         })
         .collect();
     let r = run(&a, render(&quiet, 0.0, 2.0, 1.0, 0.0), 0.0, 2.0, 1.0);
     assert_eq!(statuses(&r), vec![Status::Hit; 3], "{}", r.text(100));
 
-    // the fifth never played (root and octave): the first strike is another sound and stays wrong; the same chord
-    // struck again counts by its root and octave, as the scorer takes it (`detect::enough`: a repeat's fifth is often
-    // too weak to show in real playing)
+    // the fifth never played (root and octave): another sound, on the first strike and on the quick repeat alike
+    // (`detect::enough`: two pitch classes)
     let no_fifth: Vec<Played> = notes.iter().filter(|n| n.string != 2).cloned().collect();
     let r = run(&a, render(&no_fifth, 0.0, 2.0, 1.0, 0.0), 0.0, 2.0, 1.0);
     let st = statuses(&r);
     assert_eq!(st[0], Status::Wrong, "{}", r.text(100));
-    assert_eq!(st[1], Status::Hit, "{}", r.text(100));
+    assert_eq!(st[1], Status::Wrong, "{}", r.text(100));
 }
 
 /// The same low note struck again a sixteenth later (the song's B2 B2): the note before still rings as loud as the
 /// new one, so what "got louder" is only the attack's leftovers. Each is read as the note it is.
 #[test]
 fn a_low_note_struck_again_fast_is_read_as_that_note() {
-    let notes: Vec<Played> = [0.5, 0.66, 0.82, 1.5, 1.66]
-        .iter()
-        .map(|&t| p(t, 0, 7))
-        .collect();
+    let notes: Vec<Played> = [0.5, 0.66, 0.82, 1.5, 1.66].iter().map(|&t| p(t, 0, 7)).collect();
     let a = chart(&notes, 2.5);
     let r = run(&a, render(&notes, 0.0, 2.0, 1.0, 0.0), 0.0, 2.0, 1.0);
     assert_eq!(statuses(&r), vec![Status::Hit; 5], "{}", r.text(100));
-    assert!(r.events.iter().all(|e| e.played.iter().all(|p| p.midi == 47)), "{:?}", r.events);
+    assert!(
+        r.events.iter().all(|e| e.played.iter().all(|p| p.midi == 47)),
+        "{:?}",
+        r.events
+    );
+}
+
+/// P54.14: a capo on fret 2. The chart's open strings sound at fret 2 from the nut and its fretted notes as charted;
+/// a take played that way is right, and an open string without the capo is reported as what it is.
+#[test]
+fn a_capo_take_is_judged_at_the_capos_pitch() {
+    let neck = Neck::new(&Arrangement {
+        capo: 2,
+        ..Arrangement::new("Rhythm")
+    });
+    // the open B string under the capo is C#4 (61): fret 0 on the chart
+    assert_eq!(
+        neck.place(61, Some(4), 3.0).unwrap(),
+        Pos {
+            string: 4,
+            fret: 0,
+            midi: 61
+        }
+    );
+    assert_eq!(neck.pos(4, 0).midi, 61);
+    assert_eq!(neck.pos(4, 4).midi, 63);
+    // behind the capo (C4 on the B string, fret 1) is played elsewhere: the G string's fret 5
+    assert_eq!(
+        neck.place(60, Some(4), 5.0).unwrap(),
+        Pos {
+            string: 3,
+            fret: 5,
+            midi: 60
+        }
+    );
+    // the open string with no capo on is under no fret of the capo's neck
+    assert!(neck.fret_on(4, 59).is_none());
+    // charted: open G, B, high E and fret 4 on the D string, twice; played: those at the capo's pitch, then the open
+    // G string without the capo
+    let charted = [
+        p(0.5, 3, 0),
+        p(1.0, 4, 0),
+        p(1.5, 5, 0),
+        p(2.0, 2, 4),
+        p(2.5, 3, 0),
+    ];
+    let mut a = chart(&charted, 4.0);
+    a.capo = 2;
+    let played = [
+        p(0.5, 3, 2),
+        p(1.0, 4, 2),
+        p(1.5, 5, 2),
+        p(2.0, 2, 4),
+        p(2.5, 3, 0),
+    ];
+    let r = run(&a, render(&played, 0.0, 3.5, 1.0, 0.0), 0.0, 3.5, 1.0);
+    assert_eq!(
+        statuses(&r),
+        vec![Status::Hit, Status::Hit, Status::Hit, Status::Hit, Status::Wrong],
+        "{}",
+        r.text(100)
+    );
 }

@@ -8,35 +8,78 @@ use serde_json::{Map, Value};
 
 use crate::paths::write_atomic;
 
-/// Where the Python app looked for songs when none were configured (the real folder names on disk, D149: kept in
-/// full, as in `qrs_formats::game_names`).
-pub const DEFAULT_LIBRARY_DIRS: &[&str] = &[
-    r"Y:\Rocksmith 2014 Edition - Remastered\dlc",
-    r"C:\Program Files (x86)\Steam\steamapps\common\Rocksmith2014\dlc",
-];
+/// Where songs are looked for when none are configured, besides every Steam library's RS (`steam_rs_dlc`). The real
+/// folder names on disk (D149: kept in full, as in `qrs_formats::game_names`). The Python app's first entry, the
+/// owner's own `Y:` install, is gone (P54.1, D199): it was private, and the owner's config.json lists it.
+pub const DEFAULT_LIBRARY_DIRS: &[&str] =
+    &[r"C:\Program Files (x86)\Steam\steamapps\common\Rocksmith2014\dlc"];
+
+/// config.json's schema version key (new in P54.39c; the Python app ignores it).
+pub const CONFIG_VERSION_KEY: &str = "config_version";
 
 #[derive(Clone, Debug, Default)]
 pub struct Config {
     pub path: PathBuf,
     pub doc: Map<String, Value>,
+    /// Why config.json couldn't be read at start (locked by a sync or antivirus tool): while set, `save` refuses,
+    /// so the defaults never replace the owner's settings on disk (P54.1).
+    pub unreadable: Option<String>,
 }
 
 impl Config {
-    /// Read config.json (a missing or broken file reads as empty).
+    /// Read config.json (a missing or broken file reads as empty; a broken one is kept as config.json.bad; one
+    /// that's there but can't be read reads as empty and is never saved over, see `unreadable`).
     pub fn load(path: impl Into<PathBuf>) -> Config {
+        use crate::paths::JsonFile;
         let path = path.into();
-        let doc = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default();
-        Config { path, doc }
+        let (doc, unreadable) = match crate::paths::read_json_file(&path) {
+            JsonFile::Object(m) => (m, None),
+            JsonFile::Unreadable(why) => (Map::new(), Some(why)),
+            JsonFile::Missing | JsonFile::Bad => (Map::new(), None),
+        };
+        Config {
+            path,
+            doc,
+            unreadable,
+        }
     }
 
-    /// Write it back, two-space indented like the Python app.
+    /// Write it back, two-space indented like the Python app (an error, writing nothing, when it couldn't be read
+    /// at start).
     pub fn save(&self) -> std::io::Result<()> {
+        if let Some(why) = &self.unreadable {
+            return Err(std::io::Error::other(format!(
+                "config.json couldn't be read at start ({why}), so it isn't saved over"
+            )));
+        }
         let text = serde_json::to_string_pretty(&Value::Object(self.doc.clone())).unwrap_or_default();
         write_atomic(&self.path, &text)
+    }
+
+    /// The schema version this config.json was last brought up to (`config_version`; 0 for one written before
+    /// P54.39c or by the Python app, which ignores the key).
+    pub fn schema_version(&self) -> i64 {
+        self.i64(CONFIG_VERSION_KEY, 0)
+    }
+
+    /// Bring config.json up to date (P54.39c, D604): each step whose version is above the stored one runs, in
+    /// order, then the version is stored. Steps change defaults for configs from before (keep what an older version
+    /// had), so a migration is one entry here and testable in one place. True when anything ran (save it).
+    pub fn migrate(&mut self, steps: &[(i64, fn(&mut Config))]) -> bool {
+        let from = self.schema_version();
+        let mut ran = false;
+        for (v, step) in steps {
+            if *v > from {
+                step(self);
+                ran = true;
+            }
+        }
+        let to = steps.iter().map(|s| s.0).max().unwrap_or(0).max(from);
+        if to != from {
+            self.set(CONFIG_VERSION_KEY, to);
+            ran = true;
+        }
+        ran
     }
 
     pub fn get(&self, key: &str) -> Option<&Value> {
@@ -268,14 +311,29 @@ fn looks_like_rs_dlc(d: &Path) -> bool {
             .is_some_and(|p| p.join(GAME_EXE).is_file() || p.join(GAME_INI).is_file())
 }
 
-/// RS2014's dlc folders on this machine: the Python app's defaults that exist, then Steam's.
+/// RS installs found outside Steam's folders this run (`note_rs_dlc`): their dlc folders.
+static FOUND_RS_DLC: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// An RS install found outside Steam's folders (its dlc folder beside the file the keys came from, P54.13): from now
+/// on it counts as RS's everywhere, Settings › Library's switch and the RS2014 setup as well as the first-time setup
+/// that found it (0.6.0 QA, D699: the setup said "Found RS" while Settings said it wasn't found).
+pub fn note_rs_dlc(dlc: &Path) {
+    let mut found = FOUND_RS_DLC.lock().unwrap_or_else(|e| e.into_inner());
+    if !found.iter().any(|d| same_dir(d, dlc)) {
+        found.push(dlc.to_path_buf());
+    }
+}
+
+/// RS2014's dlc folders on this machine: the Python app's defaults that exist, then Steam's, then those found
+/// elsewhere this run (`note_rs_dlc`).
 pub fn rs_dlc_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = DEFAULT_LIBRARY_DIRS
         .iter()
         .map(PathBuf::from)
         .filter(|p| p.is_dir())
         .collect();
-    for d in steam_rs_dlc() {
+    let noted = FOUND_RS_DLC.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for d in steam_rs_dlc().into_iter().chain(noted) {
         if !dirs.iter().any(|x| same_dir(x, &d)) {
             dirs.push(d);
         }
@@ -413,6 +471,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn migration_steps_run_once_in_order_and_unknown_keys_stay() {
+        fn one(c: &mut Config) {
+            c.set("order", format!("{}1", c.str("order", "")));
+        }
+        fn two(c: &mut Config) {
+            c.set("order", format!("{}2", c.str("order", "")));
+        }
+        let steps: &[(i64, fn(&mut Config))] = &[(1, one), (2, two)];
+        let mut c = Config::default();
+        c.set("python_key", 5);
+        assert_eq!(c.schema_version(), 0);
+        assert!(c.migrate(steps));
+        assert_eq!(c.str("order", ""), "12");
+        assert_eq!(c.schema_version(), 2);
+        assert!(!c.migrate(steps), "nothing to do the second time");
+        assert_eq!(c.str("order", ""), "12");
+        // a config from version 1 runs step 2 only
+        let mut c = Config::default();
+        c.set(CONFIG_VERSION_KEY, 1);
+        c.migrate(steps);
+        assert_eq!(c.str("order", ""), "2");
+        // a newer build's config (version 9) read by this one: left at 9, nothing run
+        let mut c = Config::default();
+        c.set(CONFIG_VERSION_KEY, 9);
+        assert!(!c.migrate(steps));
+        assert_eq!(c.schema_version(), 9);
+        assert_eq!(Config::default().get("python_key"), None);
+    }
+
+    #[test]
     fn recording_folders_default_change_and_round_trip() {
         let dir = std::env::temp_dir().join(format!("qrs-config-rec-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
@@ -457,6 +545,36 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_config_is_never_saved_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"library_dirs": ["X:/songs"]}"#).unwrap();
+        let mut c = Config::load(&path);
+        assert!(c.unreadable.is_none());
+        c.unreadable = Some("in use".into());
+        c.set("volume", 0.5);
+        assert!(c.save().is_err());
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("volume"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_config_reads_as_unreadable() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, "{}").unwrap();
+        let _lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let c = Config::load(&path);
+        assert!(c.unreadable.is_some());
+        assert!(c.save().is_err());
+    }
+
+    #[test]
     fn unknown_keys_survive_a_save() {
         let dir = std::env::temp_dir().join(format!("qrs-config-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
@@ -471,6 +589,7 @@ mod tests {
         let portable = Config {
             path: PathBuf::from("/Volumes/USB/quickRS/quickRS Data/config.json"),
             doc: serde_json::from_str(r#"{"library_dirs": ["../Songs", "./more"]}"#).unwrap(),
+            unreadable: None,
         };
         assert_eq!(
             portable.library_dirs(),
@@ -581,14 +700,26 @@ mod tests {
     /// names, so the owner's library is still found.
     #[test]
     fn the_dlc_search_keeps_the_games_real_folder_names() {
-        use qrs_formats::game_names::REMASTERED_FOLDER;
         // (the config key too: the owner's config.json says it in full)
         assert_eq!(SEARCH_RS_DLC, ["search_rock", "smith_dlc"].concat());
-        assert_eq!(DEFAULT_LIBRARY_DIRS[0], format!(r"Y:\{REMASTERED_FOLDER}\dlc"));
         assert_eq!(
-            DEFAULT_LIBRARY_DIRS[1],
-            format!(r"C:\Program Files (x86)\Steam\steamapps\common\{GAME_FOLDER}\dlc")
+            DEFAULT_LIBRARY_DIRS,
+            [format!(
+                r"C:\Program Files (x86)\Steam\steamapps\common\{GAME_FOLDER}\dlc"
+            )]
         );
+        // (P54.1: no one's own drive among the defaults)
+        assert!(DEFAULT_LIBRARY_DIRS.iter().all(|d| !d.starts_with("Y:")));
+        // the owner's folder, listed in their config.json, is still scanned, and as RS's own dlc (search on)
+        let dir = scratch("owner-y");
+        let dlc = dir.join("RS Remastered").join("dlc");
+        std::fs::create_dir_all(&dlc).unwrap();
+        std::fs::write(dlc.parent().unwrap().join(GAME_EXE), b"").unwrap();
+        let mut c = Config::default();
+        c.set("library_dirs", vec![dlc.to_string_lossy().into_owned()]);
+        assert_eq!(c.scan_dirs_with(&[]), vec![dlc.clone()]);
+        assert!(looks_like_rs_dlc(&dlc));
+        let _ = std::fs::remove_dir_all(dir);
         // a dlc folder with the game's program or settings file beside it is the game's own
         for marker in [GAME_EXE, GAME_INI] {
             let dir = scratch(&format!("real-names-{marker}"));
@@ -599,5 +730,17 @@ mod tests {
             assert!(looks_like_rs_dlc(&dlc), "{marker}");
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    /// 0.6.0 QA (D699): an RS install found beside the keys' source counts as RS's from then on, once.
+    #[test]
+    fn an_rs_install_found_elsewhere_counts_everywhere() {
+        let dlc = std::env::temp_dir()
+            .join(format!("qrs-found-rs-{}", std::process::id()))
+            .join("dlc");
+        assert!(!rs_dlc_dirs().iter().any(|d| same_dir(d, &dlc)));
+        note_rs_dlc(&dlc);
+        note_rs_dlc(&dlc);
+        assert_eq!(rs_dlc_dirs().iter().filter(|d| same_dir(d, &dlc)).count(), 1);
     }
 }

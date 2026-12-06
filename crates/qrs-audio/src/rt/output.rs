@@ -19,7 +19,8 @@ pub enum MonitorSource {
     /// Handed to `process` by the duplex callback.
     Duplex,
     /// From another device's input callback, through a cushion kept at a steady fill.
-    Cushion(Cushion),
+    /// Boxed so a swap moves the Box in and out: nothing allocated or freed on the audio thread.
+    Cushion(Box<Cushion>),
     None,
 }
 
@@ -220,6 +221,8 @@ pub struct OutputSide {
     jam: Jam,
     /// The record tap (P23.9): what's heard, written after the limiter.
     record: Option<Arc<super::record::RecordTap>>,
+    /// The click on the song's beats (P54.9).
+    click: super::click::ClickPlayer,
     rec: Vec<f32>,
     mix: Vec<f32>,
     guitar: Vec<f32>,
@@ -261,6 +264,7 @@ impl OutputSide {
             guitar_delay: 0,
             jam: Jam::new(rate, max_block.max(64)),
             record: None,
+            click: Default::default(),
             rec: vec![0.0; max_block.max(64) * 2],
             mix: vec![0.0; max_block.max(64) * 2],
             guitar: vec![0.0; max_block.max(64)],
@@ -377,14 +381,15 @@ impl OutputSide {
                 }
                 OutCmd::Cushion(c) => {
                     let new = match c {
-                        Some(c) => MonitorSource::Cushion(*c),
+                        Some(c) => MonitorSource::Cushion(c),
                         None => MonitorSource::None,
                     };
                     if let MonitorSource::Cushion(old) = std::mem::replace(&mut self.monitor, new) {
-                        discard(&mut self.trash, Trash::Cushion(Box::new(old)));
+                        discard(&mut self.trash, Trash::Cushion(old));
                     }
                 }
                 OutCmd::Jam(c) => self.jam.command(c, &mut self.trash),
+                OutCmd::SongClick(c) => self.click.set(c, &mut self.trash),
                 OutCmd::Record(t) => {
                     if let Some(old) = std::mem::replace(&mut self.record, t) {
                         discard(&mut self.trash, Trash::Record(old));
@@ -540,6 +545,7 @@ impl OutputSide {
     /// A block of output of any length (split into pieces of at most `max_block` frames): `out` is interleaved
     /// with `channels` per frame; its first frame will be heard at `play_ns`.
     pub fn process(&mut self, out: &mut [f32], channels: usize, play_ns: u64) {
+        let t0 = now_ns();
         let channels = channels.max(1);
         let frames = out.len() / channels;
         let max = self.max_block();
@@ -549,6 +555,16 @@ impl OutputSide {
             let t = play_ns + (f as f64 / self.rate as f64 * 1e9) as u64;
             self.process_block(&mut out[f * channels..(f + n) * channels], channels, t, None);
             f += n;
+        }
+        self.note_if_late(t0, frames);
+    }
+
+    /// A callback that began at `t0` and made `frames` frames: counted late if it took longer than they last
+    /// (longer to make than to play: a glitch, D638). Two clock reads, no allocation. Duplex callbacks count here
+    /// too, the board's work in them included (P54.41, D651).
+    pub fn note_if_late(&self, t0: u64, frames: usize) {
+        if now_ns().saturating_sub(t0) > frames as u64 * 1_000_000_000 / self.rate.max(1) as u64 {
+            self.shared.late.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -571,8 +587,23 @@ impl OutputSide {
         self.mix[..2 * frames].fill(0.0);
 
         let was_playing = self.playing;
+        let start = self.frame;
         let ready = self.mix_song(frames);
         sh.buffering.store(was_playing && !ready, Ordering::Relaxed);
+        // the click on the beats the song just played (none when it didn't move)
+        let played = if was_playing {
+            self.frame.saturating_sub(start)
+        } else {
+            0
+        };
+        let song_t0 = start as f64 / self.rate as f64 * self.speed;
+        self.click.mix(
+            &mut self.mix[..2 * frames],
+            frames,
+            song_t0,
+            self.speed / self.rate as f64,
+            played,
+        );
         self.mix_preview(frames);
 
         // the guitar (toned, and dry for the looper and Rewind)
@@ -902,5 +933,93 @@ mod tests {
         o.process(&mut out, 2, 0);
         assert_eq!(tap.written(), 20 * 300, "nothing more once stopped");
         assert!(matches!(trash_rx.pop(), Ok(Trash::Record(_))));
+    }
+
+    /// The song click (P54.9) set, played over the song's beats, replaced and turned off: no allocator call on the
+    /// audio thread, the old clicks leave through the trash, and it's heard (P54.13: the review's missing test).
+    #[test]
+    fn the_song_click_plays_and_swaps_without_allocating() {
+        use super::super::click::SongClick;
+        let shared = Arc::new(Shared::new(12));
+        let (mut tx, rx) = rtrb::RingBuffer::<OutCmd>::new(16);
+        let (trash, mut trash_rx) = rtrb::RingBuffer::<Trash>::new(16);
+        // a silent song, so what's heard is the click
+        let song = SongBuffer {
+            rate: 48000,
+            samples: Arc::new(vec![0i16; 48000 * 2 * 2]),
+        };
+        let mut o = OutputSide::new(
+            48000,
+            OutputState {
+                song: Some(Arc::new(song)),
+                song_gain: 1.0,
+                ..OutputState::default()
+            },
+            shared,
+            rx,
+            trash,
+            MonitorSource::None,
+            256,
+        );
+        // (made off the audio thread, as the engine does)
+        let beats: Vec<(f64, bool)> = (0..8).map(|i| (i as f64 * 0.1, i % 4 == 0)).collect();
+        let a = Arc::new(SongClick::new(48000, beats.clone()));
+        let b = Arc::new(SongClick::new(48000, beats));
+        assert!(tx.push(OutCmd::Play(None)).is_ok());
+        assert!(tx.push(OutCmd::SongClick(Some(a))).is_ok());
+        let mut out = vec![0.0f32; 2 * 256];
+        let mut loudest = 0.0f32;
+        crate::alloc_count::watch();
+        for k in 0..60 {
+            if k == 20 {
+                let _ = tx.push(OutCmd::SongClick(Some(b.clone())));
+            }
+            if k == 50 {
+                let _ = tx.push(OutCmd::SongClick(None));
+            }
+            o.process(&mut out, 2, 0);
+            loudest = out.iter().fold(loudest, |m, v| m.max(v.abs()));
+        }
+        let calls = crate::alloc_count::calls();
+        assert_eq!(calls, 0, "allocator calls on the audio thread");
+        assert!(loudest > 0.01, "the click was heard ({loudest})");
+        assert!(matches!(trash_rx.pop(), Ok(Trash::SongClick(_))));
+        assert!(matches!(trash_rx.pop(), Ok(Trash::SongClick(_))));
+    }
+
+    /// Switching cushion monitoring on, to another cushion and off moves the boxes in and out: no allocator
+    /// call on the audio thread, and each old cushion leaves through the trash.
+    #[test]
+    fn swapping_the_cushion_does_not_allocate() {
+        let shared = Arc::new(Shared::new(12));
+        let (mut tx, rx) = rtrb::RingBuffer::<OutCmd>::new(16);
+        let (trash, mut trash_rx) = rtrb::RingBuffer::<Trash>::new(16);
+        let mut o = OutputSide::new(
+            48000,
+            OutputState::default(),
+            shared,
+            rx,
+            trash,
+            MonitorSource::None,
+            256,
+        );
+        let cushion = || {
+            let (_p, c) = rtrb::RingBuffer::<f32>::new(4096);
+            Box::new(Cushion::new(c, 256, 256))
+        };
+        let mut out = vec![0.0f32; 2 * 256];
+        for c in [Some(cushion()), Some(cushion()), None] {
+            assert!(tx.push(OutCmd::Cushion(c)).is_ok());
+            crate::alloc_count::watch();
+            o.process(&mut out, 2, 0);
+            assert_eq!(
+                crate::alloc_count::calls(),
+                0,
+                "allocator calls on the audio thread"
+            );
+        }
+        assert!(matches!(trash_rx.pop(), Ok(Trash::Cushion(_))));
+        assert!(matches!(trash_rx.pop(), Ok(Trash::Cushion(_))));
+        assert!(trash_rx.pop().is_err());
     }
 }

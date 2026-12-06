@@ -29,11 +29,11 @@ pub fn hold_onsets(on: bool) {
 }
 
 /// The click's tempo (bpm), the count-in and the clicks that count.
-pub const BPM: f64 = 133.0;
+pub const BPM: f64 = 100.0;
 pub const COUNT_IN: usize = 4;
 /// The fewest strums a run counts (it goes on from here until the estimate is good enough, up to `MAX_SCORED`).
 pub const SCORED: usize = 16;
-/// The most clicks a run goes on for: at 133 bpm about 19 seconds after the count-in.
+/// The most clicks a run goes on for: at 100 bpm about 25 seconds after the count-in.
 pub const MAX_SCORED: usize = 42;
 /// Clicks that must be hit, of `SCORED`.
 pub const NEED: usize = 12;
@@ -59,7 +59,11 @@ pub const SCREEN_RANGE: (f64, f64) = (-0.05, 0.25);
 /// How far a measured offset may be before it is held back, on this route ("input -> output (mode)"): a slow output
 /// (Bluetooth, a TV: `slow_output`) really does add a delay no driver reports, so it may be as large as the range.
 pub fn offset_limit(route: &str) -> f64 {
-    if slow_output(route) { GUITAR_RANGE.1 } else { SANE_OFFSET }
+    if slow_output(route) {
+        GUITAR_RANGE.1
+    } else {
+        SANE_OFFSET
+    }
 }
 
 /// The click period (s).
@@ -225,6 +229,8 @@ pub struct Run {
     pub residuals: Vec<f64>,
     /// None: trusted.
     pub problem: Option<Problem>,
+    /// The clicks it scored (at least `SCORED`; a run goes on to `MAX_SCORED`), for "n of these".
+    pub clicks: usize,
 }
 
 impl Run {
@@ -233,6 +239,7 @@ impl Run {
     }
 
     /// What it says, in a line (the result's words), for the guitar run (strum on the clicks).
+    #[cfg(test)] // (the app says `words_for` / `measure_for`)
     pub fn words(&self) -> String {
         self.words_for(false)
     }
@@ -255,17 +262,21 @@ impl Run {
                 self.fit.spread * 1000.0
             ),
             Some(Problem::Missed) if self.doubles >= 3 => format!(
-                "Only {} of {SCORED} {things} counted, and {} strums counted twice: lower the note sensitivity (Settings > Sound), then try again.",
-                self.fit.n, self.doubles
+                "Only {} of {} {things} counted, and {} strums counted twice: lower the note sensitivity (Settings > Sound), then try again.",
+                self.fit.n, self.clicks, self.doubles
             ),
             Some(Problem::Missed) => format!(
-                "Only {} of {SCORED} {things} heard a strum. Strum a little harder, {on}, or raise the note sensitivity (Settings > Sound), then try again.",
-                self.fit.n
+                "Only {} of {} {things} heard a strum. Strum a little harder, {on}, or raise the note sensitivity (Settings > Sound), then try again.",
+                self.fit.n, self.clicks
             ),
             Some(Problem::Scattered) => format!(
                 "The strums were spread too widely to tell ({:.0} ms apart). Strum short and muted, {}, and try again.",
                 self.fit.spread * 1000.0,
-                if screen { "the moment each dot fills the ring" } else { "right on the click" }
+                if screen {
+                    "the moment each dot fills the ring"
+                } else {
+                    "right on the click"
+                }
             ),
             Some(Problem::TooFar) => too_far_words(self.fit.offset),
         }
@@ -411,6 +422,7 @@ impl Say {
 
 /// Plucks against clicks: the estimate, and whether it's trusted (at least `NEED` clicks hit, its interval within
 /// `MAX_CI`, its size within `SANE_OFFSET`).
+#[cfg(test)] // (the app says `words_for` / `measure_for`)
 pub fn measure(clicks: &[f64], plucks: &[f64], skip: usize) -> Run {
     measure_for(clicks, plucks, skip, SANE_OFFSET)
 }
@@ -434,6 +446,7 @@ pub fn measure_for(clicks: &[f64], plucks: &[f64], skip: usize, limit: f64) -> R
         strays: m.strays,
         residuals: m.residuals,
         problem,
+        clicks: clicks.len().saturating_sub(skip),
     }
 }
 
@@ -560,6 +573,17 @@ pub fn offer(hit_dts: &[f64]) -> Option<f64> {
 /// the actual song, played as you play it.
 pub fn take_offer(n: usize, median_ms: f64, spread_ms: f64) -> Option<f64> {
     (n >= 30 && median_ms.abs() >= 15.0 && spread_ms < 70.0).then(|| ms_round(-median_ms / 1000.0))
+}
+
+/// The most `input_offset` a take may offer (s, `SCREEN_SANE`'s size): a take that says more is more likely off for
+/// a chart's sync (Settings' song sync) or a bad pass than the guitar; the click tool covers a slow output's larger.
+pub const TAKE_MAX: f64 = 0.120;
+
+/// The `input_offset` a take offer sets, from the one the take was made with (`io`, s) and `take_offer`'s `d`;
+/// None past `TAKE_MAX`.
+pub fn take_target(io: f64, d: f64) -> Option<f64> {
+    let t = ms_round(io + d);
+    (t.abs() <= TAKE_MAX).then_some(t)
 }
 
 // -- the note check's diagnosis (P1.3) ---------------------------------------------------------------------------
@@ -744,7 +768,11 @@ mod tests {
             assert!(run.ok(), "seed {seed}: {run:?}");
             assert!(run.fit.ci <= MAX_CI);
             // the words say how sure it is
-            assert!(run.words().contains("ms early") && run.words().contains('±'), "{}", run.words());
+            assert!(
+                run.words().contains("ms early") && run.words().contains('±'),
+                "{}",
+                run.words()
+            );
         }
     }
 
@@ -755,7 +783,10 @@ mod tests {
         assert_eq!(run.problem, Some(Problem::TooFar), "{run:?}");
         assert!(!run.ok());
         let w = run.words();
-        assert!(w.contains(" ms ahead of the beat") && w.contains("about 11"), "{w}");
+        assert!(
+            w.contains(" ms ahead of the beat") && w.contains("about 11"),
+            "{w}"
+        );
         assert!(w.contains("left as it was"), "{w}");
         // just inside the limit is set
         assert!(measure(&clicks(), &plucks(0.055, 0.008, 3), COUNT_IN).ok());
@@ -763,7 +794,10 @@ mod tests {
         // a slow output (Bluetooth) is allowed its real delay
         let slow = offset_limit("Guitar -> Headphones (WH-1000XM4 Hands-Free AG Audio) (WASAPI shared)");
         assert!(measure_for(&clicks(), &plucks(0.150, 0.008, 3), COUNT_IN, slow).ok());
-        assert_eq!(offset_limit("Katana -> Speakers (Realtek(R) Audio) (WASAPI exclusive)"), SANE_OFFSET);
+        assert_eq!(
+            offset_limit("Katana -> Speakers (Realtek(R) Audio) (WASAPI exclusive)"),
+            SANE_OFFSET
+        );
     }
 
     #[test]
@@ -780,7 +814,10 @@ mod tests {
             assert!(run.words().contains("click"), "{}", run.words());
         }
         let w = screen_too_far_words(0.15);
-        assert!(w.contains("150 ms behind the sound") && w.contains("silent"), "{w}");
+        assert!(
+            w.contains("150 ms behind the sound") && w.contains("silent"),
+            "{w}"
+        );
         assert!(!w.contains("listening") && !w.contains("drums"), "{w}");
         assert!(screen_too_far_words(-0.15).contains("ahead of the sound"));
     }
@@ -851,7 +888,11 @@ mod tests {
         let t = track(&[0.01, -0.02, 0.0], &[0, 1, 2], 3);
         assert_eq!(t.say, Say::Listening);
         // nothing for three clicks
-        let t = track(&[0.01, -0.02, 0.0, 0.01, 0.0, 0.02, 0.01], &[0, 1, 2, 3, 4, 5, 6], 11);
+        let t = track(
+            &[0.01, -0.02, 0.0, 0.01, 0.0, 0.02, 0.01],
+            &[0, 1, 2, 3, 4, 5, 6],
+            11,
+        );
         assert_eq!(t.say, Say::Missing);
         // a drift: 14 steady strums, then six 60 ms later
         let mut res: Vec<f64> = (0..14).map(|k| if k % 2 == 0 { 0.008 } else { -0.008 }).collect();
@@ -860,9 +901,19 @@ mod tests {
         assert_eq!(track(&res, &hits, res.len()).say, Say::Drifting);
         // a first-half-versus-second-half jump in the simulated run shows up too
         let (_, say, _) = simulate(0.0, 0.010, 4, Some((10, 0.07)));
-        assert!(matches!(say, Say::Drifting | Say::LockingIn | Say::Good(_) | Say::Uneven | Say::Erratic), "{say:?}");
+        assert!(
+            matches!(
+                say,
+                Say::Drifting | Say::LockingIn | Say::Good(_) | Say::Uneven | Say::Erratic
+            ),
+            "{say:?}"
+        );
         // good timing counts down
-        let t = track(&[0.004, -0.006, 0.002, 0.0, -0.003, 0.005, -0.001], &[0, 1, 2, 3, 4, 5, 6], 7);
+        let t = track(
+            &[0.004, -0.006, 0.002, 0.0, -0.003, 0.005, -0.001],
+            &[0, 1, 2, 3, 4, 5, 6],
+            7,
+        );
         assert!(matches!(t.say, Say::Good(m) if m >= 2), "{t:?}");
         // no wording says early or late
         for say in [
@@ -877,7 +928,10 @@ mod tests {
         ] {
             for screen in [false, true] {
                 let w = say.words(screen).to_lowercase();
-                assert!(!w.contains("early") && !w.contains("late") && !w.contains("ahead"), "{w}");
+                assert!(
+                    !w.contains("early") && !w.contains("late") && !w.contains("ahead"),
+                    "{w}"
+                );
             }
         }
         // the silent run's words are about dots
@@ -892,7 +946,13 @@ mod tests {
         let t = track(&res, &hits, 24);
         assert_eq!(t.verdict, Some(Verdict::Out), "{t:?}");
         // the cap
-        let t = track(&[0.0, 0.01, -0.01, 0.0, 0.005, 0.03, 0.04, 0.05, 0.06, 0.07, 0.0, 0.0], &(0..12).collect::<Vec<_>>(), MAX_SCORED);
+        let t = track(
+            &[
+                0.0, 0.01, -0.01, 0.0, 0.005, 0.03, 0.04, 0.05, 0.06, 0.07, 0.0, 0.0,
+            ],
+            &(0..12).collect::<Vec<_>>(),
+            MAX_SCORED,
+        );
         assert_eq!(t.verdict, Some(Verdict::Out));
     }
 
@@ -906,6 +966,10 @@ mod tests {
         assert_eq!(take_offer(66, -11.2, 43.0), None);
         assert_eq!(take_offer(20, 80.0, 30.0), None);
         assert_eq!(take_offer(60, 80.0, 90.0), None);
+        // from the delay the take was made with: a bad calibration (+116 ms) and a take 153 ms late come back near 0;
+        // a take that would set more than TAKE_MAX offers nothing
+        assert_eq!(take_target(0.116, -0.153), Some(-0.037));
+        assert_eq!(take_target(-0.05, -0.153), None);
     }
 
     #[test]
@@ -917,7 +981,7 @@ mod tests {
         }
         p.push(clicks()[COUNT_IN + 2] + 0.063);
         p.push(clicks()[COUNT_IN + 7] + 0.063);
-        p.push(clicks()[COUNT_IN + 10] + 0.20);
+        p.push(clicks()[COUNT_IN + 10] + 0.29);
         let run = measure(&clicks(), &p, COUNT_IN);
         assert!(run.ok(), "{run:?}");
         assert!((run.fit.offset - 0.023).abs() < 0.003);
@@ -941,12 +1005,12 @@ mod tests {
 
     #[test]
     fn a_big_offset_does_not_wrap_to_the_next_click() {
-        // 0.20 s late at 0.45 s a click: a stray, never read as 0.25 s early on the next click
-        let run = measure(&clicks(), &plucks(0.20, 0.0, 1), COUNT_IN);
+        // 0.28 s late at 0.6 s a click: never read as 0.32 s early (and a slow output's 250 ms is still in the window)
+        let run = measure(&clicks(), &plucks(0.28, 0.0, 1), COUNT_IN);
         assert!(!run.ok());
         assert_eq!(run.problem, Some(Problem::Missed));
         assert!(run.fit.n == 0);
-        assert!((window(period()) - (period() / 2.0 - 0.05)).abs() < 1e-12);
+        assert!((window(period()) - GUITAR_RANGE.1).abs() < 1e-12);
     }
 
     #[test]

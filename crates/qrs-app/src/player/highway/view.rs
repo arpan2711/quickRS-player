@@ -213,6 +213,61 @@ impl View {
         }
     }
 
+    /// The highest the highway reaches on screen (a y): its far end across the camera's frame (two frets wider each
+    /// side), as high as a chord's box and name over the top string. Things drawn over the stage above it (the lyric
+    /// band, P54.21) cover no lane. `cam` and `zoom` as in [`View::new`].
+    pub fn sky(&self, cam: (f32, f32), zoom: f32) -> f32 {
+        let cam = zoomed(cam, zoom);
+        let (fl, fr) = (
+            (cam.0 - 0.541 * cam.1 - 2.0).max(0.0),
+            cam.0 + 0.459 * cam.1 + 2.0,
+        );
+        const N: usize = 32;
+        (0..=N)
+            .map(|i| fl + (fr - fl) * i as f32 / N as f32)
+            .filter_map(|u| self.pt(v3(wire(u), self.top() + 3.0, self.far())))
+            .map(|q| q.y)
+            .fold(self.well.max.y, f32::min)
+            .max(self.well.min.y)
+    }
+
+    /// The highway on screen as a staircase of rects (P54.33): `n` slices from the far end to the strike plane across
+    /// the camera's frame (two frets wider each side, as [`View::sky`]), each as high as a chord's box over the top
+    /// string, the nearest reaching down past the fret numbers to the well's foot. What floats over the full screen
+    /// (the dock) keeps clear of them, so it covers no lane, note, chord name or the hit line.
+    pub fn lanes(&self, cam: (f32, f32), zoom: f32, n: usize) -> Vec<Rect> {
+        let cam = zoomed(cam, zoom);
+        let (fl, fr) = (
+            (cam.0 - 0.541 * cam.1 - 2.0).max(0.0),
+            cam.0 + 0.459 * cam.1 + 2.0,
+        );
+        let n = n.max(1);
+        let well = self.well;
+        let span = |z: f32, lo: f32| -> Option<Rect> {
+            let pts: Vec<Pos2> = [fl, fr]
+                .into_iter()
+                .flat_map(|u| [lo, self.top() + 3.0].map(|y| v3(wire(u), y, z)))
+                .filter_map(|p| self.pt(p))
+                .collect();
+            (!pts.is_empty()).then(|| Rect::from_points(&pts))
+        };
+        (0..n)
+            .filter_map(|i| {
+                let (z0, z1) = (
+                    self.far() * i as f32 / n as f32,
+                    self.far() * (i + 1) as f32 / n as f32,
+                );
+                let near = span(z0, if i == 0 { NUMBERS_BOTTOM } else { 0.0 })?;
+                let mut r = near.union(span(z1, 0.0)?);
+                if i == 0 {
+                    r.max.y = well.max.y;
+                }
+                let r = r.intersect(well);
+                r.is_positive().then_some(r)
+            })
+            .collect()
+    }
+
     /// A world point in camera coordinates (x right, y down, z forward).
     pub fn cam(&self, p: V3) -> V3 {
         let d = p - self.eye;
@@ -298,6 +353,19 @@ mod tests {
             6,
             false,
         )
+    }
+
+    /// P53.4: a 7-string chart gets seven rows, each its own, top to bottom (low string on top unless inverted).
+    #[test]
+    fn seven_strings_get_seven_rows() {
+        let mut v = view();
+        v.n_str = 7;
+        let ys: Vec<f32> = (0..7).map(|s| v.sy(s)).collect();
+        assert!(ys.windows(2).all(|w| w[0] > w[1]), "{ys:?}");
+        assert_eq!(ys[0], 5.0);
+        assert_eq!(ys[6], 0.0);
+        v.invert = true;
+        assert_eq!(v.sy(6), 5.0);
     }
 
     #[test]

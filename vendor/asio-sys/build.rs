@@ -12,6 +12,11 @@ use walkdir::WalkDir;
 
 const CPAL_ASIO_DIR: &str = "CPAL_ASIO_DIR";
 const ASIO_SDK_URL: &str = "https://www.steinberg.net/asiosdk";
+/// The SHA-256 of the SDK zip that URL served when checked (quickRS patch, P54.13, D412: ASIO SDK 2.3.4, 8,910,208
+/// bytes, 2026-12-05). A download with any other hash is refused. Steinberg replaces the zip without a new address,
+/// so when that happens the build says the new hash: check the new SDK, then put its hash here, or set
+/// QUICKRS_ASIO_SDK_SHA256 to it for one build, or point CPAL_ASIO_DIR at an SDK you have.
+const ASIO_SDK_SHA256: &str = "d5ebf0c20dd2c5f43771fd0c1418f4b361bf52434ee670097cfa6b3a335e2eca";
 
 const ASIO_HEADER: &str = "asio.h";
 const ASIO_SYS_HEADER: &str = "asiosys.h";
@@ -33,6 +38,7 @@ fn main() {
     }
 
     let is_msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+    find_libclang();
 
     println!("cargo:rerun-if-env-changed={}", CPAL_ASIO_DIR);
 
@@ -243,51 +249,91 @@ fn create_bindings(cpal_asio_dir: &PathBuf) {
         .expect("Couldn't write bindings!");
 }
 
+/// The SDK files the build needs (quickRS patch, P54.1): a folder missing any of them is not an SDK. Temp clean-up
+/// once emptied `%TEMP%\asio_sdk` (its folders kept, no files) and every build failed until it was deleted by hand.
+const SDK_FILES: &[&str] = &[
+    "common/asio.h",
+    "common/asiosys.h",
+    "common/asio.cpp",
+    "host/asiodrivers.h",
+    "host/asiodrivers.cpp",
+    "host/pc/asiolist.cpp",
+];
+
+/// Whether `dir` holds a whole ASIO SDK (every file in `SDK_FILES`).
+fn sdk_complete(dir: &Path) -> bool {
+    SDK_FILES.iter().all(|f| dir.join(f).is_file())
+}
+
 /// Gets the ASIO SDK directory
 ///
 /// If the CPAL_ASIO_DIR env var is set, it will use that.
 ///
-/// If not set, it will check the temp directory for the ASIO SDK.
+/// If not set, it uses `%TEMP%\asio_sdk` when that holds the SDK's files (quickRS patch: a folder that's there but
+/// incomplete is deleted and downloaded again).
 ///
-/// If not found, it will download the ASIO SDK to the temp directory.
-///
-/// It will then move the contents of the inner directory to the temp directory.
+/// If not found, it will download the ASIO SDK into a fresh folder in the temp directory, and move the folder that
+/// holds the SDK's files to `%TEMP%\asio_sdk` (quickRS patch: it took the first folder in temp named "asio*").
 ///
 /// It will then return the path to the ASIO SDK directory.
 fn get_asio_dir() -> PathBuf {
     // Check if CPAL_ASIO_DIR env var is set
     if let Ok(path) = env::var(CPAL_ASIO_DIR) {
         println!("CPAL_ASIO_DIR is set at {path}");
+        if !sdk_complete(Path::new(&path)) {
+            println!(
+                "cargo:warning=CPAL_ASIO_DIR ({path}) is missing ASIO SDK files (needs {})",
+                SDK_FILES.join(", ")
+            );
+        }
         return PathBuf::from(path);
     }
 
     // If not set, check temp directory for ASIO SDK, maybe it is previously downloaded
     let temp_dir = env::temp_dir();
     let asio_dir = temp_dir.join("asio_sdk");
-    if asio_dir.exists() {
-        println!("CPAL_ASIO_DIR is set at {}", asio_dir.display());
+    if sdk_complete(&asio_dir) {
+        println!("Using the ASIO SDK cached at {}", asio_dir.display());
         return asio_dir;
+    }
+    if asio_dir.exists() {
+        println!(
+            "cargo:warning={} is incomplete (temp clean-up?); downloading the ASIO SDK again",
+            asio_dir.display()
+        );
+        std::fs::remove_dir_all(&asio_dir).unwrap_or_else(|e| {
+            panic!(
+                "{} is incomplete and couldn't be deleted ({e}); delete it by hand or set CPAL_ASIO_DIR",
+                asio_dir.display()
+            )
+        });
     }
 
     // If not found, download ASIO SDK using PowerShell's Invoke-WebRequest
     println!("CPAL_ASIO_DIR is not set or contents are cached downloading from {ASIO_SDK_URL}",);
 
-    download_asio_sdk_to_temp_dir(&temp_dir);
+    // (a folder of this build's own: two builds at once used to download into one folder and fail, P54.13)
+    let download_dir = temp_dir.join(format!("asio_sdk_download-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&download_dir);
+    std::fs::create_dir_all(&download_dir).expect("Failed to create the ASIO SDK download folder");
+    download_asio_sdk_to_temp_dir(&download_dir);
 
-    // Move the contents of the inner directory to asio_dir
-    for entry in walkdir::WalkDir::new(&temp_dir).min_depth(1).max_depth(1) {
-        let entry = entry.unwrap();
-        if entry.file_type().is_dir()
-            && entry
-                .file_name()
-                .to_string_lossy()
-                .to_lowercase()
-                .starts_with("asio")
-        {
-            std::fs::rename(entry.path(), &asio_dir).expect("Failed to rename directory");
-            break;
+    // Move the folder holding the SDK's files (the zip's inner folder) to asio_dir
+    let found = walkdir::WalkDir::new(&download_dir)
+        .min_depth(0)
+        .max_depth(2)
+        .into_iter()
+        .filter_map(Result::ok)
+        .find(|e| e.file_type().is_dir() && sdk_complete(e.path()))
+        .map(|e| e.path().to_path_buf())
+        .unwrap_or_else(|| panic!("The downloaded ASIO SDK has no {}", SDK_FILES.join(", ")));
+    if let Err(e) = std::fs::rename(&found, &asio_dir) {
+        // (another build finished first: use its copy)
+        if !sdk_complete(&asio_dir) {
+            panic!("Failed to move the ASIO SDK to {}: {e}", asio_dir.display());
         }
     }
+    let _ = std::fs::remove_dir_all(&download_dir);
     println!("CPAL_ASIO_DIR is set at {}", asio_dir.display());
     asio_dir
 }
@@ -316,6 +362,7 @@ fn download_asio_sdk_to_temp_dir(temp_dir: &Path) {
             panic!("Failed to download ASIO SDK");
         }
         println!("Downloaded ASIO SDK successfully");
+        check_sdk_zip(&asio_zip_path);
 
         // Unzip using PowerShell's Expand-Archive
         println!("Extracting ASIO SDK..");
@@ -350,6 +397,7 @@ fn download_asio_sdk_to_temp_dir(temp_dir: &Path) {
             panic!("Failed to download ASIO SDK");
         }
         println!("Downloaded ASIO SDK successfully");
+        check_sdk_zip(&asio_zip_path);
 
         // Extract using `unzip`
         println!("Extracting ASIO SDK..");
@@ -366,6 +414,64 @@ fn download_asio_sdk_to_temp_dir(temp_dir: &Path) {
         if !status.success() {
             panic!("Failed to extract ASIO SDK");
         }
+    }
+}
+
+/// libclang for bindgen (quickRS patch, P54.13): when LIBCLANG_PATH isn't set, or names a folder without
+/// libclang.dll (the owner's path from .cargo/config.toml on another PC), the usual installs are tried: LLVM's own
+/// (`winget install LLVM.LLVM`) and the one Visual Studio's C++ tools bring. Otherwise bindgen fails after minutes.
+fn find_libclang() {
+    println!("cargo:rerun-if-env-changed=LIBCLANG_PATH");
+    let has = |d: &Path| d.join("libclang.dll").is_file();
+    if env::var_os("LIBCLANG_PATH").is_some_and(|p| has(Path::new(&p))) {
+        return;
+    }
+    let mut tries: Vec<PathBuf> = Vec::new();
+    for var in ["ProgramFiles", "ProgramW6432"] {
+        if let Some(pf) = env::var_os(var) {
+            tries.push(PathBuf::from(&pf).join("LLVM").join("bin"));
+        }
+    }
+    for pf in ["ProgramFiles", "ProgramFiles(x86)"].iter().filter_map(env::var_os) {
+        for year in ["2022", "2019"] {
+            for ed in ["BuildTools", "Community", "Professional", "Enterprise"] {
+                tries.push(
+                    PathBuf::from(&pf)
+                        .join("Microsoft Visual Studio")
+                        .join(year)
+                        .join(ed)
+                        .join("VC")
+                        .join("Tools")
+                        .join("Llvm")
+                        .join("x64")
+                        .join("bin"),
+                );
+            }
+        }
+    }
+    match tries.into_iter().find(|d| has(d)) {
+        Some(d) => {
+            println!("Using libclang in {}", d.display());
+            env::set_var("LIBCLANG_PATH", &d);
+        }
+        None => println!(
+            "cargo:warning=libclang.dll not found: install LLVM (winget install LLVM.LLVM) or set LIBCLANG_PATH              to the folder holding libclang.dll"
+        ),
+    }
+}
+
+/// Refuse a downloaded SDK zip whose SHA-256 isn't the pinned one (`ASIO_SDK_SHA256`, or QUICKRS_ASIO_SDK_SHA256).
+fn check_sdk_zip(zip: &Path) {
+    use sha2::{Digest, Sha256};
+    println!("cargo:rerun-if-env-changed=QUICKRS_ASIO_SDK_SHA256");
+    let bytes = std::fs::read(zip).unwrap_or_else(|e| panic!("couldn't read {}: {e}", zip.display()));
+    let got: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let want = env::var("QUICKRS_ASIO_SDK_SHA256").unwrap_or_else(|_| ASIO_SDK_SHA256.to_string());
+    if !got.eq_ignore_ascii_case(want.trim()) {
+        let _ = std::fs::remove_file(zip);
+        panic!(
+ "The ASIO SDK downloaded from {ASIO_SDK_URL} isn't the one this build was checked with (SHA-256 {got}, expected {want}). Steinberg may have released a new SDK: check it, then set QUICKRS_ASIO_SDK_SHA256={got} (or update ASIO_SDK_SHA256 in vendor/asio-sys/build.rs), or set CPAL_ASIO_DIR to an SDK folder you have."
+        );
     }
 }
 

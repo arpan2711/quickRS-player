@@ -557,14 +557,14 @@ impl SettingsView {
             let lines = [
                 (
                     pc::timing_words(o, inst, &delay),
-                    if o.ok() { th.hit } else { th.late },
+                    if o.ok() { th.hit } else { th.warn },
                 ),
                 (
                     pc::notes_words(o, inst),
                     if o.heard() == o.total() {
                         th.text_2
                     } else {
-                        th.late
+                        th.warn
                     },
                 ),
             ];
@@ -608,7 +608,7 @@ impl SettingsView {
                 n,
                 pos2(area.min.x + px(4.0), y),
                 Align2::LEFT_TOP,
-                Style::new(14.0, 700, th.late),
+                Style::new(14.0, 700, th.warn),
                 Some(rw),
             );
             y += lh;
@@ -685,7 +685,7 @@ impl SettingsView {
                     inst,
                     &delay_label(set.unwrap_or(st.config.f64("input_offset", 0.0))),
                 ),
-                if o.ok() { th.hit } else { th.late },
+                if o.ok() { th.hit } else { th.warn },
             ),
             None => (
                 format!(
@@ -757,7 +757,7 @@ fn draw_tab(
         p.rect_filled(band, px(10.0), th.screen_hi);
     }
     // strings and their names ("E A D G B e")
-    let names: Vec<&'static str> = opens.iter().map(|&m| qrs_formats::model::note_name(m)).collect();
+    let names = qrs_formats::model::open_names(&opens);
     let labels = qrs_formats::model::string_labels(&names, inst.is_bass());
     for s in 0..n {
         let y = ys(s);
@@ -935,12 +935,18 @@ fn draw_picture(p: &egui::Painter, r: Rect, phase: f32) {
     let line = Rect::from_min_max(pos2(cx - px(1.0), y - px(18.0)), pos2(cx + px(1.0), y + px(14.0)));
     paint::glow(p, line, th.accent, 4.0, None, None);
     p.rect_filled(line, 0.0, th.accent);
-    text::draw(
-        p,
-        "play as the line reaches each note",
-        pos2(r.center().x, r.max.y - px(9.0)),
-        Align2::CENTER_CENTER,
-        Style::new(10.0, 600, th.caption),
-        None,
-    );
+    // (only when it fits under the picture: at a larger text size it ran into the words beside it, which say the
+    // same, P54.15)
+    let cap = "play as the line reaches each note";
+    let cst = Style::new(10.0, 600, th.caption);
+    if text::width(p.ctx(), cap, cst) <= r.width() - px(8.0) {
+        text::draw(
+            p,
+            cap,
+            pos2(r.center().x, r.max.y - px(9.0)),
+            Align2::CENTER_CENTER,
+            cst,
+            None,
+        );
+    }
 }

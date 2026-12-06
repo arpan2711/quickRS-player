@@ -13,6 +13,8 @@
 //!   lyrics.json             the vocals chart; Japanese songs also get a romaji track (lyric_tracks)
 //!   vocal_pitch.json        only when the vocals carry a real melody
 //!   cover.png               the 256 px album art
+//!   showlights.json         RS's light show ([{"time", "note"}], named by the manifest's `rocksmith.showlights`;
+//!                           a part's crowd and other events go under its `rocksmith.events`; P54.29)
 //!
 //! RS maps onto feedpak's note fields as in Rocksmith2014.NET and feedBack's own import: a single note's
 //! fret-hand mute is `mt`, a chord-wide one `fhm` on each chord note; chord-wide palm mute, accent and ignore go
@@ -40,6 +42,10 @@ use serde_json::{Map, Value, json};
 use text::{manifest_yaml, to_json};
 
 pub const FEEDPAK_VERSION: &str = "1.19.0";
+/// What this converter writes, as a number in the manifest's `rocksmith.export_version` (round-3 E2, D616): bump it
+/// when the export gains data a reader uses (1: RS's finger numbers, DNA, dd phrases and links, events, the light
+/// show, custom-song tags, P54.10-P54.29), so the folder converter makes older packs again.
+pub const EXPORT_VERSION: i64 = 1;
 const JSON_WIDTH: usize = 180;
 
 /// Note mask bits -> feedpak boolean fields (single notes and chord notes alike).
@@ -67,9 +73,10 @@ const CHORD_WIDE: [(u32, &str); 4] = [
     (MASK_IGNORE, "ig"),
 ];
 /// Field order inside a note object (the spec's listing).
-const FIELD_ORDER: [&str; 26] = [
+/// (`rs_num` is quickRS's extension: RS's "numbered" flag, P54.10; other readers ignore it.)
+const FIELD_ORDER: [&str; 27] = [
     "t", "s", "f", "sus", "sl", "slu", "bn", "bt", "bnv", "ho", "po", "hm", "hp", "pm", "mt", "vb", "tr",
-    "ac", "tp", "ln", "fhm", "plk", "slp", "pkd", "fg", "ig",
+    "ac", "tp", "ln", "fhm", "plk", "slp", "pkd", "fg", "rs_num", "ig",
 ];
 
 #[derive(Debug)]
@@ -226,6 +233,9 @@ fn note(n: &SngNote, ctx: &mut BendContext) -> Value {
     }
     if (0..=4).contains(&n.left_hand) {
         d.push(("fg", json!(n.left_hand as i64)));
+    }
+    if n.flags & sng::NOTE_FLAG_NUMBERED != 0 && !n.is_chord() {
+        d.push(("rs_num", Value::Bool(true)));
     }
     ctx.set(n.string as i32, n.mask & MASK_PARENT != 0, end_bend);
     ordered(d)
@@ -391,7 +401,10 @@ fn phrase_windows(s: &Sng, song_end: f64) -> Vec<(f64, f64, i32, f64, f64)> {
     let mut out = Vec::new();
     for (i, pi) in pis.iter().enumerate() {
         let max_diff = if pi.phrase_id >= 0 && (pi.phrase_id as usize) < s.phrases.len() {
-            s.phrases[pi.phrase_id as usize].max_difficulty
+            // (capped: a hostile file's max difficulty sets the level loop below; round-3 E1)
+            s.phrases[pi.phrase_id as usize]
+                .max_difficulty
+                .min(qrs_formats::ladder::MAX_LEVEL)
         } else {
             0
         };
@@ -422,12 +435,9 @@ fn arrangement_body(s: &Sng, strings: usize, song_end: f64) -> Res<Map<String, V
         by_diff.insert(lv.difficulty, LevelIndex::of(lv));
     }
     let level = |d: i32| -> &LevelIndex {
-        for k in (0..=d).rev() {
-            if let Some(l) = by_diff.get(&k) {
-                return l;
-            }
-        }
-        by_diff.values().next().unwrap()
+        // the hardest level at or under d, else the first (a range, not a count down: round-3 E1)
+        let hit = (d >= 0).then(|| by_diff.range(0..=d).next_back()).flatten();
+        hit.map_or_else(|| by_diff.values().next().unwrap(), |(_, l)| l)
     };
     let mut full_notes: Vec<&SngNote> = Vec::new();
     let mut full_anchors: Vec<&sng::SngAnchor> = Vec::new();
@@ -507,6 +517,61 @@ fn sections(s: &Sng) -> Vec<Value> {
         .iter()
         .map(|x| json!({"name": x.name, "number": x.number as i64, "time": r3(x.start as f64)}))
         .collect()
+}
+
+/// What dynamic difficulty needs beside the levels (P54.28, an extension under the part's `rocksmith` block):
+/// `phrases`, one per entry of the part's `phrases` in the same order, each `{"id", "name", "hero"}` (the phrase
+/// the iteration is one of, its name, RS's Easy / Medium / Hard level for it), and `nld`, the phrases RS levels
+/// together (`[{"level_break", "phrases": [ids]}]`).
+fn dd(s: &Sng) -> Value {
+    let phrases: Vec<Value> = s
+        .phrase_iterations
+        .iter()
+        .map(|pi| {
+            let name = usize::try_from(pi.phrase_id)
+                .ok()
+                .and_then(|k| s.phrases.get(k))
+                .map(|p| p.name.as_str())
+                .unwrap_or("");
+            json!({"id": pi.phrase_id, "name": name, "hero": pi.hero})
+        })
+        .collect();
+    let nld: Vec<Value> = s
+        .linked
+        .iter()
+        .map(|l| json!({"level_break": l.level_break, "phrases": l.phrases}))
+        .collect();
+    json!({"phrases": phrases, "nld": nld})
+}
+
+/// RS's events as `[{"time", "code"}]` (P54.29), less those carried elsewhere (DNA, tone changes).
+fn rs_events(s: &Sng) -> Vec<Value> {
+    s.events
+        .iter()
+        .filter(|(t, c)| t.is_finite() && !c.trim().is_empty() && !qrs_formats::stage::carried_elsewhere(c))
+        .map(|(t, c)| json!({"time": r3(*t as f64), "code": c.trim()}))
+        .collect()
+}
+
+/// The song's light show as `[{"time", "note"}]` (P54.29).
+fn showlights(v: &[qrs_formats::stage::ShowLight]) -> Value {
+    Value::Array(
+        v.iter()
+            .map(|l| json!({"time": r3(l.time), "note": l.note}))
+            .collect(),
+    )
+}
+
+/// RS's DNA marks as `[{"time", "dna"}]` (none / solo / riff / chords), repeats dropped.
+fn dna(s: &Sng) -> Vec<Value> {
+    sng::dna_spans(
+        s.dna
+            .iter()
+            .map(|&(t, id)| (r3(t as f64), qrs_formats::model::Dna::from_id(id))),
+    )
+    .into_iter()
+    .map(|(t, d)| json!({"time": t, "dna": d.code()}))
+    .collect()
 }
 
 fn attr_str<'a>(attrs: &'a Map<String, Value>, k: &str) -> &'a str {
@@ -978,8 +1043,19 @@ pub fn build(pkg: &mut Package, source_name: &str, multi: bool, converter: &str)
         if Value::Array(my_sections.clone()) != timeline["sections"] {
             own.insert("sections".into(), Value::Array(my_sections));
         }
+        let dna = dna(s);
+        if !dna.is_empty() {
+            own.insert("dna".into(), Value::Array(dna)); // (P54.10: RS's riff / chords / solo spans)
+        }
+        if arr.contains_key("phrases") {
+            own.insert("dd".into(), dd(s)); // (P54.28: which phrase each iteration is, RS's hero levels, links)
+        }
+        let ev = rs_events(s);
+        if !ev.is_empty() {
+            own.insert("events".into(), Value::Array(ev)); // (P54.29: the crowd's and other RS events)
+        }
         if !own.is_empty() {
-            arr.insert("rocksmith".into(), Value::Object(own)); // this part's own beats / sections
+            arr.insert("rocksmith".into(), Value::Object(own)); // this part's own beats / sections / DNA / events
         }
         let path = format!("arrangements/{}.json", ids[&i]);
         files.insert(path.clone(), json_file(&Value::Object(arr)));
@@ -1014,6 +1090,10 @@ pub fn build(pkg: &mut Package, source_name: &str, multi: bool, converter: &str)
                 "path": route,
                 "bonus": info.bonus,
                 "represent": is_one(props.get("represent")),
+                // (P54.10: RS's ArrangementProperties that are on, for the library's technique filters)
+                "properties": props.iter().filter(|(_, v)| is_one(Some(v))).map(|(k, _)| k.clone()).collect::<Vec<_>>(),
+                // (P54.13: from a custom song's psarc, whose properties the technique tags don't trust alone, D440)
+                "custom": info.custom,
                 "chart": chart_paths(info).0.unwrap_or_default(),
                 // (an extension key: RS's highway density per level, for a highway that scrolls as the game's)
                 "visualDensity": at.get("DynamicVisualDensity").cloned().unwrap_or(Value::Array(Vec::new())),
@@ -1151,7 +1231,14 @@ pub fn build(pkg: &mut Package, source_name: &str, multi: bool, converter: &str)
     {
         rs.insert("average_tempo".into(), json!(r3(t)));
     }
+    // the song's light show (P54.29), a file of its own named here
+    let lights = pkg.load_showlights(&song_key);
+    if !lights.is_empty() {
+        files.insert("showlights.json".into(), json_file(&showlights(&lights)));
+        rs.insert("showlights".into(), json!("showlights.json"));
+    }
     rs.insert("converter".into(), json!(converter));
+    rs.insert("export_version".into(), json!(EXPORT_VERSION));
     m.insert("rocksmith".into(), Value::Object(rs));
     let header = format!(
         "{artist} - {title}\nConverted from RS2014 ({source_name}) by {converter}.\n\
@@ -1189,16 +1276,27 @@ fn local_stamp(t: chrono::DateTime<chrono::Local>) -> Stamp {
 
 const STORED: [&str; 7] = [".ogg", ".png", ".jpg", ".wav", ".mp3", ".flac", ".opus"];
 
+/// Where a pack is written before it's renamed into place: `<name>.<process id>-<n>.part`, so two converters writing
+/// the same song into one folder at once (the app's Converter and `quickrs-cli convert-folder`, say, or two
+/// threads) never write into the same file: each finishes its own whole pack and the last rename wins (P54.41, D653;
+/// they shared `<name>.part`, and one's rename found it gone, or their writes could interleave).
+fn part_path(out: &Path) -> PathBuf {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    out.with_file_name(format!(
+        "{}.{}-{}.part",
+        out.file_name().map(|n| n.to_string_lossy()).unwrap_or_default(),
+        std::process::id(),
+        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ))
+}
+
 /// Write the pack as a .feedpak zip (manifest first; audio and images stored, text deflated), atomically.
 pub fn write_zip(files: &BTreeMap<String, Vec<u8>>, out: &Path, stamp: Option<Stamp>) -> Res<()> {
     use zip::write::SimpleFileOptions;
     if let Some(dir) = out.parent() {
         std::fs::create_dir_all(dir).map_err(|e| ExportError(e.to_string()))?;
     }
-    let tmp = out.with_file_name(format!(
-        "{}.part",
-        out.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()
-    ));
+    let tmp = part_path(out);
     let f = std::fs::File::create(&tmp).map_err(|e| ExportError(e.to_string()))?;
     let mut zw = zip::ZipWriter::new(f);
     // as Python: none is now, and before 1980 (zip's epoch) is 1980-01-01
@@ -1231,16 +1329,38 @@ pub fn write_zip(files: &BTreeMap<String, Vec<u8>>, out: &Path, stamp: Option<St
     std::fs::rename(&tmp, out).map_err(|e| ExportError(e.to_string()))
 }
 
-/// Write the pack in its directory form (song.feedpak/), for hand editing.
+/// Write the pack in its directory form (song.feedpak/), for hand editing: into `song.feedpak.part/`, renamed into
+/// place when whole (as `write_zip`), so a stopped or failed run never leaves a half pack that later runs would
+/// skip as converted.
 pub fn write_dir(files: &BTreeMap<String, Vec<u8>>, out: &Path) -> Res<()> {
-    for (name, data) in files {
-        let target = out.join(name);
-        if let Some(d) = target.parent() {
-            std::fs::create_dir_all(d).map_err(|e| ExportError(e.to_string()))?;
-        }
-        std::fs::write(&target, data).map_err(|e| ExportError(e.to_string()))?;
+    let io = |e: std::io::Error| ExportError(e.to_string());
+    let tmp = part_path(out);
+    if tmp.exists() {
+        std::fs::remove_dir_all(&tmp).map_err(io)?;
     }
-    Ok(())
+    for (name, data) in files {
+        let target = tmp.join(name);
+        if let Some(d) = target.parent() {
+            std::fs::create_dir_all(d).map_err(io)?;
+        }
+        std::fs::write(&target, data).map_err(io)?;
+    }
+    if out.is_dir() {
+        // replaced only when it's a pack (or a half one: nothing in it a pack doesn't write), never another folder
+        let ours: std::collections::HashSet<&str> =
+            files.keys().filter_map(|k| k.split('/').next()).collect();
+        let pack = out.join("manifest.yaml").is_file()
+            || std::fs::read_dir(out)
+                .map_err(io)?
+                .flatten()
+                .all(|e| ours.contains(e.file_name().to_string_lossy().as_ref()));
+        if !pack {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return err(format!("{} is a folder that isn't a feedpak", out.display()));
+        }
+        std::fs::remove_dir_all(out).map_err(io)?;
+    }
+    std::fs::rename(&tmp, out).map_err(io)
 }
 
 /// 'Artist - Title' made safe for Windows, macOS and Linux file names (rsfeedpak/library.py `file_name`).
@@ -1334,6 +1454,157 @@ pub fn default_out(psarc: &Path, keys: &Keys, song_key: Option<&str>) -> PathBuf
 mod tests {
     use super::*;
 
+    /// P54.14: a capo part's capo is read from the psarc (SNG and manifest) with its frets as charted (an open
+    /// string under the capo stays 0); `build` writes it as each part's and manifest entry's `capo` (the whole export
+    /// needs real audio: checked by hand on the owner's capo songs, D272), read back in qrs-formats' feedpak tests.
+    #[test]
+    fn a_capo_is_read_from_the_psarc() {
+        use qrs_formats::testutil::*;
+        let dir = std::env::temp_dir().join(format!("qrs-capo-trip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let spec = SngSpec {
+            capo: 3,
+            ..demo_spec()
+        };
+        let sng = pack_test_sng(&build_sng_plain(&spec));
+        let manifest = |name: &str, bass: i32| {
+            let mut m: serde_json::Value =
+                serde_json::from_slice(&demo_manifest(name, "demo", bass)).unwrap();
+            m["Entries"]["ABC123"]["Attributes"]["CapoFret"] = serde_json::json!(3);
+            serde_json::to_vec(&m).unwrap()
+        };
+        let files: Vec<(String, Vec<u8>)> = demo_psarc_files()
+            .into_iter()
+            .map(|(name, data)| match name.as_str() {
+                n if n.ends_with(".sng") => (name, sng.clone()),
+                n if n.ends_with("demo_lead.json") => (name, manifest("Lead", 0)),
+                n if n.ends_with("demo_bass.json") => (name, manifest("Bass", 1)),
+                _ => (name, data),
+            })
+            .collect();
+        let psarc = dir.join("capo_p.psarc");
+        std::fs::write(
+            &psarc,
+            qrs_formats::psarc::write_psarc(&files, Some(&TEST_PSARC_KEY), 65536, true),
+        )
+        .unwrap();
+        let keys = test_keys();
+        let mut src = Package::open(&psarc, &keys, None).unwrap();
+        assert!(src.arrangements.iter().all(|a| a.capo == 3));
+        let charted = src.load(Some("lead"), 1.0).unwrap();
+        assert_eq!(charted.capo, 3);
+        assert!(
+            charted.notes.iter().any(|n| n.fret == 0),
+            "an open string stays 0 under the capo"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P54.10: the finger, RS's numbered notes and the DNA go into the part's JSON (extension keys an older pack
+    /// simply doesn't have; the reader's side: qrs-formats tests `feedpak_reads_rs_hints_and_old_packs_still_load`).
+    #[test]
+    fn rs_hints_are_written() {
+        let s = sng::parse_sng(&qrs_formats::testutil::demo_sng_plain()).unwrap();
+        let level = s.levels.iter().find(|l| l.difficulty == 1).unwrap();
+        let mut ctx = BendContext::default();
+        let notes: Vec<String> = level
+            .notes
+            .iter()
+            .filter(|n| !n.is_chord())
+            .map(|n| text::compact(&note(n, &mut ctx)))
+            .collect();
+        assert_eq!(notes[0], r#"{"t": 1.0, "s": 0, "f": 3, "rs_num": true}"#);
+        assert_eq!(notes[1], r#"{"t": 1.25, "s": 0, "f": 5, "ho": true, "fg": 3}"#);
+        assert!(
+            notes[2..]
+                .iter()
+                .all(|n| !n.contains("rs_num") && !n.contains("fg"))
+        );
+        assert_eq!(
+            text::compact(&Value::Array(dna(&s))),
+            r#"[{"time": 1.0, "dna": "riff"}, {"time": 5.0, "dna": "none"}]"#
+        );
+        // (P54.28) which phrase each iteration is, its hero levels, the linked phrases
+        let d = dd(&s);
+        assert_eq!(d["phrases"].as_array().unwrap().len(), s.phrase_iterations.len());
+        assert_eq!(
+            text::compact(&d["phrases"][1]),
+            r#"{"id": 1, "name": "riff", "hero": [0, 1, 1]}"#
+        );
+        assert_eq!(
+            text::compact(&d["nld"]),
+            r#"[{"level_break": -1, "phrases": [0, 1]}]"#
+        );
+    }
+
+    /// Round-3 E1: a hostile max difficulty in the SNG writes at most MAX_LEVEL + 1 levels for the phrase.
+    #[test]
+    fn a_hostile_max_difficulty_is_capped() {
+        use qrs_formats::testutil::*;
+        let mut spec = demo_spec();
+        spec.phrases[1].0 = i32::MAX;
+        let s = sng::parse_sng(&build_sng_plain(&spec)).unwrap();
+        let body = arrangement_body(&s, 6, 6.5).unwrap();
+        let p = &body["phrases"][1];
+        assert_eq!(p["max_difficulty"], json!(qrs_formats::ladder::MAX_LEVEL));
+        assert_eq!(
+            p["levels"].as_array().unwrap().len(),
+            qrs_formats::ladder::MAX_LEVEL as usize + 1
+        );
+    }
+
+    /// P54.29: RS's events (less DNA and tone changes, carried elsewhere) and the light show are written in the
+    /// shapes the reader takes (qrs-formats `feedpak_reads_events_and_showlights_and_old_packs_have_none`).
+    #[test]
+    fn stage_data_is_written() {
+        let mut s = sng::parse_sng(&qrs_formats::testutil::demo_sng_plain()).unwrap();
+        s.events.push((2.0, "dna_solo".into()));
+        s.events.push((3.0, "tone_b".into()));
+        assert_eq!(
+            text::compact(&Value::Array(rs_events(&s))),
+            r#"[{"time": 1.0, "code": "e0"}, {"time": 6.0, "code": "E13"}]"#
+        );
+        let mut pkg = Package::from_psarc_bytes(
+            qrs_formats::testutil::demo_psarc(Some(&qrs_formats::testutil::TEST_PSARC_KEY)),
+            "demo_p.psarc",
+            &qrs_formats::testutil::test_keys(),
+            None,
+        )
+        .unwrap();
+        let lights = pkg.load_showlights("demo");
+        assert_eq!(
+            text::compact(&showlights(&lights[..2])),
+            r#"[{"time": 0.0, "note": 26}, {"time": 0.0, "note": 50}]"#
+        );
+    }
+
+    /// The folder form is written aside and renamed into place: a half pack left by a stopped run is replaced
+    /// whole, and a folder that isn't a pack is never deleted.
+    #[test]
+    fn the_folder_form_goes_into_place_whole() {
+        let dir = std::env::temp_dir().join(format!("qrs-writedir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out = dir.join("A - B.feedpak");
+        let mut files = BTreeMap::new();
+        files.insert("manifest.yaml".to_string(), b"title: B".to_vec());
+        files.insert("arrangements/lead.json".to_string(), b"{}".to_vec());
+        // a half pack from before: no manifest yet
+        std::fs::create_dir_all(out.join("arrangements")).unwrap();
+        std::fs::write(out.join("arrangements/old.json"), b"x").unwrap();
+        write_dir(&files, &out).unwrap();
+        assert!(out.join("manifest.yaml").is_file());
+        assert!(!out.join("arrangements/old.json").exists());
+        assert!(no_parts(&dir));
+        // someone's own folder isn't a pack: left alone
+        let mine = dir.join("Music");
+        std::fs::create_dir_all(&mine).unwrap();
+        std::fs::write(mine.join("song.mp3"), b"x").unwrap();
+        assert!(write_dir(&files, &mine).is_err());
+        assert!(mine.join("song.mp3").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn rounding_like_python() {
         assert_eq!(r3(2.6755), 2.675); // 2.6755 is 2.67549999... in binary
@@ -1391,6 +1662,55 @@ mod tests {
         assert_eq!(file_name("CON", "x"), "CON - x"); // the part before the first "." is "CON - x"
         assert_eq!(file_name("Con.", ""), "_Con. - Untitled"); // ... here it's "Con", reserved on Windows
     }
+    /// No `.part` left in `dir`.
+    fn no_parts(dir: &Path) -> bool {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .all(|e| !e.file_name().to_string_lossy().ends_with(".part"))
+    }
+
+    /// P54.41 (D653): converters writing the same pack at once each write their own file, and what's left is one
+    /// of their whole packs (they shared `<name>.part`: a rename found it gone, writes could interleave).
+    #[test]
+    fn packs_written_at_once_never_mix() {
+        let dir = std::env::temp_dir().join(format!("qrs-feedpak-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out = dir.join("x.feedpak");
+        let threads: Vec<_> = (0..4u8)
+            .map(|k| {
+                let out = out.clone();
+                std::thread::spawn(move || {
+                    let mut files = BTreeMap::new();
+                    files.insert(
+                        "manifest.yaml".to_string(),
+                        format!(
+                            "title: \"{k}\"
+"
+                        )
+                        .into_bytes(),
+                    );
+                    files.insert("stems/full.ogg".to_string(), vec![k; 200_000]);
+                    for _ in 0..10 {
+                        write_zip(&files, &out, None).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let mut z = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+        let mut ogg = Vec::new();
+        std::io::Read::read_to_end(&mut z.by_name("stems/full.ogg").unwrap(), &mut ogg).unwrap();
+        assert!(
+            ogg.len() == 200_000 && ogg.iter().all(|&b| b == ogg[0]),
+            "one writer's whole pack"
+        );
+        assert!(no_parts(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn zip_layout_like_export_py() {
         let dir = std::env::temp_dir().join(format!("qrs-feedpak-zip-{}", std::process::id()));
@@ -1405,7 +1725,7 @@ mod tests {
         files.insert("cover.png".to_string(), vec![0x89, b'P', b'N', b'G']);
         let out = dir.join("x.feedpak");
         write_zip(&files, &out, Some((1979, 6, 1, 12, 0, 0))).unwrap();
-        assert!(!dir.join("x.feedpak.part").exists());
+        assert!(no_parts(&dir));
         let mut z = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
         let names: Vec<String> = (0..z.len())
             .map(|i| z.by_index(i).unwrap().name().unwrap().to_string())

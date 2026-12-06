@@ -3,8 +3,9 @@
 //! psarc: gfxassets/album_art/album_<key>_{64,128,256}.dds textures (DXT1 in RS's own songs; DXT3/DXT5 or
 //! uncompressed in some custom songs), decoded as Pillow decodes them. feedpak: the manifest's `cover` (PNG, JPEG
 //! or WebP).
-//! Covers are decoded once and cached as PNGs, named like the Python app's cache (`<song id>.png` and
-//! `<song id>@256.png`, with unsafe characters folded to `_`), so that cache can be reused as is.
+//! Covers are decoded once and cached, named like the Python app's cache (`<song id>` and `<song id>@256`, with unsafe
+//! characters folded to `_`): as JPEG since P54.13 (D443; about a third of the PNGs' size, and covers are drawn opaque
+//! anyway), and a PNG cached before (or the Python app's) is still read as is.
 
 use std::path::{Path, PathBuf};
 
@@ -243,7 +244,7 @@ pub fn safe_name(s: &str) -> String {
     out
 }
 
-/// Covers cached as PNG files.
+/// Covers cached as JPEG files (PNG ones from before still read).
 #[derive(Clone, Debug)]
 pub struct ArtCache {
     pub dir: PathBuf,
@@ -256,12 +257,21 @@ impl ArtCache {
 
     /// The cache file for a song id ("file name|song key") at 128 px or 256 px.
     pub fn file(&self, song_id: &str, res: u32) -> PathBuf {
+        self.named(song_id, res, "jpg")
+    }
+
+    /// Where the cover was cached before P54.13 (and where the Python app caches it): a PNG.
+    pub fn legacy_file(&self, song_id: &str, res: u32) -> PathBuf {
+        self.named(song_id, res, "png")
+    }
+
+    fn named(&self, song_id: &str, res: u32, ext: &str) -> PathBuf {
         let key = if res > 128 {
             format!("{song_id}@256")
         } else {
             song_id.to_string()
         };
-        self.dir.join(format!("{}.png", safe_name(&key)))
+        self.dir.join(format!("{}.{ext}", safe_name(&key)))
     }
 
     /// The cached cover, decoding and caching it first if needed. None when the song has no cover.
@@ -277,14 +287,81 @@ impl ArtCache {
         if file.is_file() {
             return Some(file);
         }
+        let old = self.legacy_file(song_id, res);
+        if old.is_file() {
+            return Some(old);
+        }
         let mut pkg = Package::open(path, keys, (!song_key.is_empty()).then_some(song_key)).ok()?;
         let img = cover(&mut pkg, res)?;
         std::fs::create_dir_all(&self.dir).ok()?;
-        let tmp = file.with_extension("tmp.png");
-        img.save(&tmp).ok()?;
-        std::fs::rename(&tmp, &file).ok()?;
+        crate::paths::write_atomic(&file, &jpeg(&img)?).ok()?;
         Some(file)
     }
+
+    /// Delete the cached covers (both sizes, JPEG or an older PNG) of songs not among `song_ids` (P54.4): only `*.jpg`
+    /// and `*.png` files directly in the cache folder, nothing else in it and nothing outside it. Returns how many
+    /// files went.
+    pub fn prune<'a>(&self, song_ids: impl IntoIterator<Item = &'a str>) -> usize {
+        self.prune_older(song_ids, None)
+    }
+
+    /// `prune`, but only covers cached at least `min_age` ago (P54.39c, D603): while a library folder is missing
+    /// (a drive unplugged) its songs aren't in the list, so only long-unused covers go, not all of that drive's.
+    pub fn prune_older<'a>(
+        &self,
+        song_ids: impl IntoIterator<Item = &'a str>,
+        min_age: Option<std::time::Duration>,
+    ) -> usize {
+        let keep: std::collections::HashSet<std::ffi::OsString> = song_ids
+            .into_iter()
+            .flat_map(|id| {
+                [
+                    self.file(id, 128),
+                    self.file(id, 256),
+                    self.legacy_file(id, 128),
+                    self.legacy_file(id, 256),
+                ]
+            })
+            .filter_map(|f| f.file_name().map(|n| n.to_os_string()))
+            .collect();
+        let Ok(rd) = std::fs::read_dir(&self.dir) else {
+            return 0;
+        };
+        let mut gone = 0;
+        for e in rd.filter_map(|e| e.ok()) {
+            let is_file = e.file_type().is_ok_and(|t| t.is_file());
+            let name = e.file_name();
+            let cover = Path::new(&name)
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("jpg") || x.eq_ignore_ascii_case("png"));
+            let old_enough = min_age.is_none_or(|age| {
+                e.metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|el| el >= age)
+            });
+            if is_file
+                && cover
+                && old_enough
+                && !keep.contains(&name)
+                && std::fs::remove_file(e.path()).is_ok()
+            {
+                gone += 1;
+            }
+        }
+        gone
+    }
+}
+
+/// A cover as a JPEG file's bytes (opaque: covers are drawn on an opaque surface, D443).
+fn jpeg(img: &RgbaImage) -> Option<Vec<u8>> {
+    let rgb = image::DynamicImage::ImageRgba8(img.clone()).to_rgb8();
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90)
+        .encode_image(&rgb)
+        .ok()?;
+    Some(out)
 }
 
 #[cfg(test)]
@@ -315,6 +392,95 @@ mod tests {
         let img = decode_dds(&dds).unwrap();
         assert_eq!(img.get_pixel(2, 0).0, [131, 0, 0, 255]);
         assert_eq!(img.get_pixel(3, 0).0, [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn covers_cache_as_jpeg_and_old_pngs_still_read() {
+        let img = RgbaImage::from_fn(16, 16, |x, y| image::Rgba([x as u8 * 16, y as u8 * 16, 90, 255]));
+        let bytes = jpeg(&img).unwrap();
+        assert_eq!(image::guess_format(&bytes).unwrap(), image::ImageFormat::Jpeg);
+        let back = image::load_from_memory(&bytes).unwrap();
+        assert_eq!((back.width(), back.height()), (16, 16));
+        // a PNG from before P54.13 is used as it is (the song needn't even open)
+        let dir = std::env::temp_dir().join(format!("qrs-art-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = ArtCache::new(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = "Old_p.psarc|OldKey";
+        assert!(
+            cache
+                .file(id, 256)
+                .to_string_lossy()
+                .ends_with("Old_p.psarc_OldKey_256.jpg")
+        );
+        std::fs::write(cache.legacy_file(id, 256), b"png").unwrap();
+        let keys = qrs_formats::Keys::default();
+        let got = cache.ensure(id, &dir.join("missing_p.psarc"), "OldKey", &keys, 256);
+        assert_eq!(got, Some(cache.legacy_file(id, 256)));
+        assert_eq!(
+            cache.ensure(id, &dir.join("missing_p.psarc"), "OldKey", &keys, 128),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn covers_of_songs_gone_from_the_library_are_deleted() {
+        let dir = std::env::temp_dir().join(format!("qrs-art-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = ArtCache::new(dir.join("art"));
+        std::fs::create_dir_all(&cache.dir).unwrap();
+        let ids = [
+            "Kept Song.feedpak|",
+            "kept_p.psarc|KeptKey",
+            "Gone_p.psarc|GoneKey",
+        ];
+        for id in ids {
+            for res in [128, 256] {
+                std::fs::write(cache.file(id, res), b"jpg").unwrap();
+            }
+        }
+        // a PNG cached before P54.13: kept for a song still here, gone with one that isn't
+        std::fs::write(cache.legacy_file(ids[0], 128), b"png").unwrap();
+        std::fs::write(cache.legacy_file(ids[2], 256), b"png").unwrap();
+        // not covers: another kind of file, a folder named like a cover, and a file beside the cache folder
+        std::fs::write(cache.dir.join("notes.txt"), b"x").unwrap();
+        std::fs::create_dir_all(cache.dir.join("folder.png")).unwrap();
+        std::fs::write(dir.join("outside.png"), b"x").unwrap();
+        assert_eq!(cache.prune(ids[..2].iter().copied()), 3);
+        assert!(cache.legacy_file(ids[0], 128).is_file() && !cache.legacy_file(ids[2], 256).exists());
+        for id in &ids[..2] {
+            assert!(
+                cache.file(id, 128).is_file() && cache.file(id, 256).is_file(),
+                "{id}"
+            );
+        }
+        assert!(!cache.file(ids[2], 128).exists() && !cache.file(ids[2], 256).exists());
+        assert!(cache.dir.join("notes.txt").is_file() && cache.dir.join("folder.png").is_dir());
+        assert!(dir.join("outside.png").is_file());
+        // a cache folder that isn't there yet
+        assert_eq!(ArtCache::new(dir.join("none")).prune([]), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn with_a_folder_missing_only_old_covers_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ArtCache::new(dir.path().join("art"));
+        std::fs::create_dir_all(&cache.dir).unwrap();
+        let (old, new) = ("old_p.psarc|Old", "away_p.psarc|Away");
+        std::fs::write(cache.file(old, 128), b"jpg").unwrap();
+        std::fs::write(cache.file(new, 128), b"jpg").unwrap();
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(200 * 86_400);
+        std::fs::File::options()
+            .write(true)
+            .open(cache.file(old, 128))
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+        let age = Some(std::time::Duration::from_secs(90 * 86_400));
+        assert_eq!(cache.prune_older([], age), 1);
+        assert!(!cache.file(old, 128).exists() && cache.file(new, 128).is_file());
     }
 
     #[test]

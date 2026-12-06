@@ -2,14 +2,13 @@
 //! family, the open unit's wheel places.
 
 use eframe::egui;
-use egui::{Align2, Color32, Painter, Pos2, Rect, Stroke, pos2, vec2};
-use qrs_audio::board::{Block, Kind, MODELS, Unit};
+use egui::{Align2, Color32, Painter, Pos2, Rect, Stroke, pos2};
+use qrs_audio::board::{Block, Unit};
 use qrs_ui::text::{self, Style};
 use qrs_ui::theme::t;
 use qrs_ui::units::px;
 
 use super::RoomView;
-use crate::ampbutton::{rgb, rgba};
 use crate::state::AppState;
 
 /// Where the wheel turns something of the room's: (where, block, knob).
@@ -21,9 +20,19 @@ pub struct Spot {
 }
 
 /// A big knob (the selected card's): its scale as an arc, the value's arc in the accent, a black cap and its
-/// pointer; the name above, the value under.
+/// pointer; the name above (in at most `name_w`, its column), the value under.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn big_knob(p: &Painter, c: Pos2, r: f32, u: f32, name: &str, value: &str, hot: bool, held: bool) {
+pub(super) fn big_knob(
+    p: &Painter,
+    c: Pos2,
+    r: f32,
+    u: f32,
+    name: &str,
+    value: &str,
+    name_w: f32,
+    hot: bool,
+    held: bool,
+) {
     let th = t();
     if hot {
         p.circle_filled(c, r + px(16.0), th.accent.gamma_multiply(0.07));
@@ -43,41 +52,19 @@ pub(super) fn big_knob(p: &Painter, c: Pos2, r: f32, u: f32, name: &str, value: 
     if u > 0.004 {
         arc(-135.0, a, th.accent);
     }
-    if qrs_ui::knob_art::on() {
-        // the dark themes: the knob pack's pedal black, the room in it (P34.8)
-        qrs_ui::knobs::knob_in(
-            p,
-            c,
-            2.0 * r,
-            u,
-            qrs_ui::knobs::Scale {
-                ticks: false,
-                ..Default::default()
-            },
-            Some(qrs_ui::knobs::KnobStyle::Pedal),
-            qrs_ui::glass::State::of(hot, held),
-        );
-    } else {
-        // the cap: a shadow, a dark body, a ribbed rim, a lit top
-        p.circle_filled(c + vec2(0.0, px(3.0)), r, rgba(0, 0, 0, 0.45));
-        p.circle_filled(c, r, rgb([0x16, 0x17, 0x1a]));
-        for i in 0..36 {
-            let aa = (i as f32 * 10.0).to_radians();
-            let o = pos2(c.x + r * aa.sin(), c.y - r * aa.cos());
-            let n = pos2(c.x + (r - px(2.6)) * aa.sin(), c.y - (r - px(2.6)) * aa.cos());
-            p.line_segment([o, n], Stroke::new(1.0, rgba(255, 255, 255, 0.07)));
-        }
-        p.circle_filled(c, r * 0.72, rgb([0x24, 0x26, 0x2a]));
-        p.circle_filled(c + vec2(-r * 0.15, -r * 0.2), r * 0.42, rgba(255, 255, 255, 0.04));
-        let ar = a.to_radians();
-        p.line_segment(
-            [
-                pos2(c.x + r * 0.25 * ar.sin(), c.y - r * 0.25 * ar.cos()),
-                pos2(c.x + r * 0.86 * ar.sin(), c.y - r * 0.86 * ar.cos()),
-            ],
-            Stroke::new(px(3.0), rgb([0xee, 0xee, 0xea])),
-        );
-    }
+    // the knob pack's pedal black, the room in it (P34.8)
+    qrs_ui::knobs::knob_in(
+        p,
+        c,
+        2.0 * r,
+        u,
+        qrs_ui::knobs::Scale {
+            ticks: false,
+            ..Default::default()
+        },
+        Some(qrs_ui::knobs::KnobStyle::Pedal),
+        qrs_ui::glass::State::of(hot, held),
+    );
     text::caps(
         p,
         name,
@@ -85,7 +72,8 @@ pub(super) fn big_knob(p: &Painter, c: Pos2, r: f32, u: f32, name: &str, value: 
         10.5,
         th.caption,
         Align2::CENTER_CENTER,
-        Some(r * 3.2),
+        // (its column, not three radii: a small knob cut "EFFECTS" to "EFFEC…", P54.15)
+        Some(name_w.max(r * 3.2)),
     );
     text::draw(
         p,
@@ -124,34 +112,6 @@ impl Entry {
                 b
             }
         }
-    }
-
-    pub(super) fn about(self) -> String {
-        match self {
-            Entry::Model(m) => format!("{} \u{b7} after {}", MODELS[m].shown_name(), MODELS[m].after),
-            Entry::Capture(id) => {
-                crate::captures::with(|l| l.get(id).map(|i| format!("{} \u{b7} {}", i.name, i.detail())))
-                    .unwrap_or_default()
-            }
-        }
-    }
-}
-
-/// Our model's family, for a capture: its skin's kind (a pedal without one is a drive).
-pub(super) fn capture_family(i: &crate::captures::Item) -> Kind {
-    use crate::captures::Kind as C;
-    let skin = i
-        .skin
-        .as_deref()
-        .and_then(qrs_audio::board::catalog::find)
-        .map(|m| MODELS[m].kind);
-    match i.kind {
-        C::Nam => Kind::Amp,
-        C::Ir => Kind::Cab,
-        C::Pedal => match skin {
-            Some(Kind::Fuzz) => Kind::Fuzz,
-            _ => Kind::Drive,
-        },
     }
 }
 

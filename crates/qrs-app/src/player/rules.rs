@@ -1,6 +1,6 @@
 //! The practice rules (new in quickRS, P37.11, owner request; D119-D121): how the practice features go together,
 //! kept in one place so each feature asks here instead of checking the others itself.
-//! - The practice range (D119): one stretch being practised, `loop_a`..`loop_b`. A Ctrl-drag on the tab, `[` `]`,
+//! - The practice range (D119): one stretch being practised, `loop_a`..`loop_b`. A drag across the tab, `[` `]`,
 //!   L (a section), a review spot or a saved lick each set it (`set_range`), replacing the one before; `\`, Ctrl+[,
 //!   the selection's x or Esc clear it (`clear_range`), with continuous mode and the review spot that need it.
 //!   Setting a range with the playhead outside it takes the playhead to its lead-in. The loop catches the song only
@@ -31,7 +31,7 @@ pub(super) enum RangeFrom {
     Marks,
     /// L: this section (its index).
     Section(usize),
-    /// A Ctrl-drag across the tab (the tab's selection shows it).
+    /// A drag across the tab, Ctrl+click or its right-click menu (the tab's selection shows it).
     Selection,
     /// A review spot.
     Spot,
@@ -121,8 +121,14 @@ impl PlayerView {
         self.loop_acc = None;
         let now = self.now();
         if now < a - LOOP_LEAD_IN - 0.05 || now >= b {
-            self.seek((a - LOOP_LEAD_IN).max(0.0) + self.offset);
+            self.seek_lead_in(a);
         }
+    }
+
+    /// To the lead-in of a stretch starting at chart time `a`: `LOOP_LEAD_IN` before it (not before the chart's
+    /// start), as song time (`seek` takes song time: the chart's sync offset added, wherever a lead-in is sought).
+    pub(super) fn seek_lead_in(&mut self, a: f64) {
+        self.seek(lead_in_song_time(a, self.offset));
     }
 
     /// No range: the loop, the selection, continuous mode and the review's spot all go.
@@ -267,5 +273,26 @@ impl PlayerView {
                 }
             }
         }
+    }
+}
+
+/// The song time of the lead-in to a stretch starting at chart time `a`, with the chart's sync `offset` (song time
+/// = chart time + offset): `LOOP_LEAD_IN` before `a`, not before the chart's start.
+pub(super) fn lead_in_song_time(a: f64, offset: f64) -> f64 {
+    (a - LOOP_LEAD_IN).max(0.0) + offset
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lead_in_is_the_same_stretch_of_chart_whatever_the_offset() {
+        for offset in [-2.0, -0.3, 0.0, 0.25, 1.0] {
+            // (chart time = song time - offset: always 1.5 s before the stretch)
+            assert!((lead_in_song_time(10.0, offset) - offset - (10.0 - LOOP_LEAD_IN)).abs() < 1e-9);
+        }
+        // not before the chart's start
+        assert!((lead_in_song_time(0.5, 0.25) - 0.25).abs() < 1e-9);
     }
 }

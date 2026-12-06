@@ -59,7 +59,7 @@ const CAB_TIPS: &[KnobTip] = &[
     ),
     t(
         "mic_model",
-        "A named mic in place of the Mic type: a 57-style dynamic (lean lows, a bright bite), a 121-style ribbon (full          and smooth), a 421-style dynamic (fuller, a broad upper-mid lift) or an 87-style condenser (even, open top).          As type keeps the Mic type's sound.",
+        "A named mic in place of the Mic type: a 57-style dynamic (lean lows, a bright bite), a 121-style ribbon (full and smooth), a 421-style dynamic (fuller, a broad upper-mid lift) or an 87-style condenser (even, open top). As type keeps the Mic type's sound.",
         (0.0, 2.0),
         "a 57 for rock; the 121 ribbon to tame fizz",
     ),
@@ -405,13 +405,13 @@ pub static ABOUT: &[About] = &[
             ),
             t(
                 "range",
-                "How far it turns the sound down when closed. A gentle -30 dB leaves a breath of the room; Full is                  dead silence for stop-start riffs.",
+                "How far it turns the sound down when closed. A gentle -30 dB leaves a breath of the room; Full is dead silence for stop-start riffs.",
                 (-60.0, -24.0),
                 "-30 for crunch, -60 for high gain",
             ),
             t(
                 "key",
-                "What it listens to. Input: your guitar as it comes in, so the gate can sit after the amp and fade the                  amp's hiss and sustain together. Here: what reaches it, as gates always did.",
+                "What it listens to. Input: your guitar as it comes in, so the gate can sit after the amp and fade the amp's hiss and sustain together. Here: what reaches it, as gates always did.",
                 (0.0, 0.0),
                 "Input",
             ),
@@ -3919,7 +3919,7 @@ pub(super) static NEW_TIPS: &[(&str, &[KnobTip])] = &[
             ),
             t(
                 "gate",
-                "A noise gate in front of the capture: it silences hiss between notes. At the bottom it is off. The strip's \n                 gate at the foot of the room gates the whole chain: use one or the other, not both.",
+                "A noise gate in front of the capture: it silences hiss between notes. At the bottom it is off. The strip's gate at the foot of the room gates the whole chain: use one or the other, not both.",
                 (-90.0, -55.0),
                 "off for cleans; about -60 dB for high gain",
             ),

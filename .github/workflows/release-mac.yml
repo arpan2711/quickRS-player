@@ -3,6 +3,9 @@
 # workflow artifact and, for a tag (pushed, or named when started by hand), attaches them to that tag's release and
 # adds their lines to the release's SHA256SUMS.txt (the updater checks downloads against it). Windows builds are
 # made on the owner's PC and uploaded by hand. Unsigned (ad hoc): a beta until tried on real Macs.
+# Hardened (P54.1, D200): read-only token by default, write only in the `attach` job (no cache action, no build there);
+# every action pinned to a commit SHA (the tag it was in the comment; bump on purpose); the tag input reaches shell
+# only through env and must look like v1.2.3.
 name: release-mac
 
 # Started by hand only (D63): from 0.3.0 the release's Mac files are built and tested on the owner's Mac and uploaded
@@ -15,8 +18,9 @@ on:
         required: false
         default: ""
 
+# read-only unless a job asks for more (only `attach` does)
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-mac-${{ github.ref }}
@@ -28,11 +32,26 @@ jobs:
     if: github.repository == 'arpan2711/quickRS-player'
     runs-on: macos-15  # macos-14 was retired (2026-11)
     timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
     env:
       CARGO_TERM_COLOR: always
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
-      - uses: actions/checkout@v4
+      - name: Check the tag input
+        env:
+          TAG_IN: ${{ github.event.inputs.tag }}
+        run: |
+          if [ -n "$TAG_IN" ] && ! printf '%s' "$TAG_IN" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'; then
+            echo "::error::tag must look like v1.2.3 (or v1.2.3-beta.1)"; exit 1
+          fi
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Rust (the repo's toolchain, both Mac targets)
         run: |
@@ -48,7 +67,7 @@ jobs:
           done
           echo "no libclang.dylib" >&2; exit 1
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
 
       - name: Test (native arm64)
         run: cargo test --workspace --no-fail-fast
@@ -58,17 +77,19 @@ jobs:
 
       - name: Version
         id: ver
+        env:
+          TAG_IN: ${{ github.event.inputs.tag }}
         run: |
           v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           echo "version=$v" >> "$GITHUB_OUTPUT"
-          tag="${{ github.event.inputs.tag }}"
-          if [ "${{ github.event_name }}" = "push" ]; then tag="${GITHUB_REF_NAME}"; fi
+          tag="$TAG_IN"
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then tag="$GITHUB_REF_NAME"; fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           if [ -n "$tag" ] && [ "$tag" != "v$v" ]; then
             echo "::warning::tag $tag but Cargo.toml says $v: the zip is named for $v"
           fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: quickRS-${{ steps.ver.outputs.version }}-macos-universal
           path: |
@@ -77,11 +98,25 @@ jobs:
             dist/mac/SHA256SUMS.txt
           if-no-files-found: error
 
+  # the only job with write access: no checkout of code to build, no cache action, just the files the build made
+  attach:
+    needs: mac
+    if: needs.mac.outputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: quickRS-${{ needs.mac.outputs.version }}-macos-universal
+          path: dist/mac
+
       - name: Attach to the release
-        if: steps.ver.outputs.tag != ''
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.ver.outputs.tag }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.mac.outputs.tag }}
         run: |
           cd dist/mac
           # a release made here (none yet for the tag) is a draft: the owner adds the Windows zip and publishes it

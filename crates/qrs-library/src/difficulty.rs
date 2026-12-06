@@ -7,7 +7,11 @@ use qrs_formats::model::{Arrangement, Techs};
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the sums below change: songs indexed with an older one are read again (kept on the list meanwhile).
-pub const LEVEL_VERSION: u32 = 1;
+/// (2, P54.10: the parts' technique tags, `PartEntry::tags`, are worked out with the level.)
+/// (3, P54.14: the parts' capo is read in the same pass, so indexes from before it are read again once.)
+/// (4, P54.13: a custom song's technique tags add the chart's own, D440. Another P54.13 branch may bump it as well:
+/// whichever merges second makes it one higher.)
+pub const LEVEL_VERSION: u32 = 4;
 
 /// What the level was made of (kept in the index for the library's tooltip).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

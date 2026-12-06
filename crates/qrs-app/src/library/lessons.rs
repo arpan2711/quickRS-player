@@ -255,7 +255,7 @@ impl LibView {
         let e = st.song(g);
         if e.needs_keys {
             st.say(format!(
-                "{} needs RS's keys: add them in Settings > Directories",
+                "{} needs RS's keys: add them in Settings > Library",
                 r.title
             ));
             return;
@@ -800,7 +800,7 @@ impl LibView {
                 Kind::Ear => th.text_2,
                 Kind::Learn => th.accent_ink,
                 Kind::Scale => th.hit,
-                Kind::Theory => th.late,
+                Kind::Theory => th.warn,
             };
             let bw = text::width(&ctx, &badge, Style::new(9.0, 800, badge_col)) + px(14.0);
             let nr = txt(

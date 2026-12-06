@@ -1,13 +1,17 @@
 //! The controls in place of the tiles. Was a port of the controls half of rsplay/app.py `PlayerView`; redesigned in
 //! P35.1 (D90, the owner's layout A of the controls review): three tabs, Practise / Sound / View, as a segmented strip
 //! at the top, each fitting the panel at 1440 x 900 (it scrolls only in a smaller window).
-//! - Practise: Settings' Reduce delay card first (the FAST low-latency output, P41.4, `settings/fastout.rs`), speed
-//!   (a stepper and presets 50 / 75 / 90 / 100), difficulty (a notched slider) with level-up, the loop and Save as a
-//!   lick, the practice modes (note by note, continuous, ear) with a line each, the take, the review, and a "Go to"
-//!   line of keys.
-//! - Sound: your guitar (hear it, the tone, recorded or synth guitar in the song, your sounds), pitch, the stems one
-//!   row each, and a link to the timing settings.
-//! - View: tab or highway, what the tab shows, the highway's strings, two tiles and a link to the rest.
+//! - Practise: speed (a stepper and presets 50 / 70 / 100), difficulty (a notched slider) with level-up, the
+//!   loop and Save as a lick, the practice modes (note by note, continuous, ear, count-in: its one home) with a line
+//!   each, the take, the review.
+//! - Sound: your guitar (hear it: its one home, the tone, recorded or synth guitar in the song), pitch, the stems one
+//!   row each, and TIMING: the low-latency (FAST) switch (P54.20, D341: the same switch as the note widget's pill
+//!   and Settings › Timing's, through `fastout::apply`) and a link to Settings › Timing (the buffer, the sync).
+//! - View: what the tab shows (notation on or off: its one home), the highway's strings.
+//!
+//! P54.5 (D208) took out what had a home elsewhere: the Reduce delay card (Settings › Timing; D174 had put it
+//! first here), "Go to" (the transport), "Your sounds on the Rig" (Shift T, the Rig tile), Tab or highway (the
+//! toolbar's pill, V) and the two tile switches (each tile folds on its own header, Y for the lyrics).
 //!
 //! One on/off style throughout (`widgets::switch`), no knobs (the header's SPEED knob opens Practise). The panel
 //! remembers its tab (config `controls_tab`). Every control here is also a key; the keys are drawn beside them.
@@ -23,9 +27,20 @@ use qrs_ui::theme::{fmt_time, t};
 use qrs_ui::units::{px, snap};
 use qrs_ui::widgets::{self, ButtonStyle, Segmented, interact};
 
-use super::{PlayerView, SPEEDS, tiles, tone_label};
+use super::{PlayerView, SPEEDS, tone_label};
 use crate::settings::fastout;
-use crate::state::AppState;
+use crate::state::{AppState, AudioMode};
+
+/// The Sound tab's low-latency switch's action (the player hands it to `fastout::apply`, as Settings does).
+pub const FASTOUT_ACT: &str = "fastout:exclusive";
+
+/// Low-latency output (FAST) now: None when there's nothing to switch (no audio engine, or Silent mode).
+pub fn fastout_state(st: &AppState) -> Option<bool> {
+    match &st.audio {
+        Some(a) if st.audio_mode != AudioMode::Silent => Some(a.prefs().exclusive),
+        _ => None,
+    }
+}
 
 /// The panel's tabs, in the strip's order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,8 +83,9 @@ pub fn set_ctrl_tab(cfg: &mut Config, tab: CtrlTab) {
     cfg.set("controls_tab", tab.key());
 }
 
-/// The speed presets beside the stepper.
-pub const PRESETS: [f64; 4] = [0.5, 0.75, 0.9, 1.0];
+/// The speed presets beside the stepper: three, so none has to go at a narrow card, and 50 (where learning a song
+/// starts) always shows (P54.39b, D582; 90 went: the ladder climbs from 85 to 100 by itself).
+pub const PRESETS: [f64; 3] = [0.5, 0.7, 1.0];
 
 /// The speed step nearest `v` (the presets, and anything typed into `speed_set:`, land on one of `SPEEDS`).
 pub fn snap_speed(v: f64) -> f64 {
@@ -84,17 +100,6 @@ pub fn snap_speed(v: f64) -> f64 {
 pub fn diff_step(cur: f64, target: f64) -> f64 {
     let to = (target.clamp(0.0, 1.0) * 10.0).round() / 10.0;
     ((to - cur) * 100.0).round() / 100.0
-}
-
-/// The panel's action for a click on the Reduce delay card ("fastout:exclusive", "fastout:buffer:128"): the player
-/// hands it to `fastout::apply`, as Settings does its own.
-pub fn fastout_action(a: fastout::Act) -> String {
-    format!("fastout:{}", a.action())
-}
-
-/// The panel's action back to what it asks for.
-pub fn fastout_act(action: &str) -> Option<fastout::Act> {
-    action.strip_prefix("fastout:").and_then(fastout::Act::parse)
 }
 
 /// The difficulty slider's stops (0, 10, ... 100 %).
@@ -115,12 +120,13 @@ fn note(p: &Painter, s: &str, at: Pos2, anchor: Align2, max_w: Option<f32>) -> R
     text::draw(p, s, at, anchor, Style::new(11.5, 500, t().caption), max_w)
 }
 
-/// Key caps (with "/" between alternatives as text) ending at `right`, centred on `cy`. Returns their left edge.
+/// Key caps (with "/" between alternatives as text; the keys between, a chord, on one cap) ending at `right`, centred
+/// on `cy`. Returns their left edge.
 fn keys_left_of(p: &Painter, keys: &[&str], right: f32, cy: f32) -> f32 {
     let th = t();
     let mut x = right;
-    for k in keys.iter().rev() {
-        if *k == "/" {
+    for (i, chord) in keys.split(|k| *k == "/").rev().enumerate() {
+        if i > 0 {
             let r = text::draw(
                 p,
                 "/",
@@ -130,22 +136,25 @@ fn keys_left_of(p: &Painter, keys: &[&str], right: f32, cy: f32) -> f32 {
                 None,
             );
             x = r.min.x - px(3.0);
-        } else {
-            let r = keycap(p, k, pos2(x, cy), Align2::RIGHT_CENTER, 11.0, cap_on());
+        }
+        if !chord.is_empty() {
+            let r = keycap(
+                p,
+                &chord.join(" "),
+                pos2(x, cy),
+                Align2::RIGHT_CENTER,
+                11.0,
+                cap_on(),
+            );
             x = r.min.x - px(3.0);
         }
     }
     x
 }
 
-/// What key caps on the panel sit on: outlined in the glass ink on the dark themes (as on the glass keys), sunk
-/// into the material in Daylight and the classic look.
+/// What key caps on the panel sit on: outlined in the glass ink (as on the glass keys).
 fn cap_on() -> CapOn {
-    if qrs_ui::glass::on() {
-        CapOn::Ivory
-    } else {
-        CapOn::Material
-    }
+    CapOn::Ivory
 }
 
 /// A card: a well sunk into the console.
@@ -359,11 +368,18 @@ impl PlayerView {
         active: bool,
         enabled: bool,
     ) {
+        let size = if matches!(label, "−" | "+") { 17.0 } else { 12.5 };
+        // (the key cap goes when label and cap don't both fit: "Record a t… Ctrl R" at 980 wide, P54.13)
+        let key = if !key.is_empty() && widgets::button_width(ui.ctx(), label, key, size, false) > r.width() {
+            ""
+        } else {
+            key
+        };
         let style = ButtonStyle {
             active,
             enabled,
             // (a stepper's − and + read as signs)
-            size: if matches!(label, "−" | "+") { 17.0 } else { 12.5 },
+            size,
             r: Some(12.0),
             align: if key.is_empty() {
                 widgets::Align::Center
@@ -387,6 +403,8 @@ impl PlayerView {
             pad: 4.0,
             ..Segmented::new(labels, Some(sel))
         };
+        // (sized to their bold labels: halves cut "As charted", P54.13)
+        let seg = widgets::fit_segmented(ui.ctx(), r.width(), seg, None);
         let (_, hit) = widgets::segmented(ui, r, id, &seg);
         if hit.is_some_and(|i| i != sel) {
             self.acts.push(action.into());
@@ -441,26 +459,39 @@ impl PlayerView {
 
     // -- Practise ------------------------------------------------------------------------------------------------
 
-    /// Settings' Reduce delay card first (the FAST low-latency output, P41.4, D174), then speed and difficulty, the
-    /// loop, the practice modes, "Go to". Returns the page's bottom.
+    /// Speed and difficulty, the loop, the practice modes. Returns the page's bottom.
     fn draw_practise_page(&mut self, ui: &Ui, st: &mut AppState, x: f32, y: f32, w: f32) -> f32 {
-        let shown = fastout::Shown::of(st);
-        let (r, act) = fastout::draw(ui, x, y, w, fastout::Frame::Panel, &shown, "ctrl");
-        if let Some(a) = act {
-            self.acts.push(fastout_action(a));
-        }
-        let y = r.max.y + px(GAP);
-        let y = self.draw_speed_card(ui, x, y, w) + px(GAP);
+        let dd = (
+            super::dd::auto_on(&st.config),
+            super::dd::StartAt::from_config(&st.config),
+        );
+        let y = self.draw_speed_card(ui, x, y, w, dd) + px(GAP);
         let y = self.draw_loop_card(ui, x, y, w) + px(GAP);
-        let y = self.draw_modes_card(ui, x, y, w) + px(GAP);
-        self.draw_goto_row(ui, x + px(PAD), y + px(10.0), w - 2.0 * px(PAD)) + px(4.0)
+        self.draw_modes_card(ui, x, y, w)
     }
 
-    /// SPEED (a stepper and the presets) and DIFFICULTY (a notched slider) with level-up. Returns its bottom.
-    fn draw_speed_card(&mut self, ui: &Ui, x: f32, y: f32, w: f32) -> f32 {
+    /// SPEED (a stepper and the presets) and DIFFICULTY (a notched slider: the song's level) with the loop's ladder,
+    /// "Adapt as I play" and where new songs start (P54.28; `dd`: those two as the config has them). Returns its
+    /// bottom.
+    fn draw_speed_card(
+        &mut self,
+        ui: &Ui,
+        x: f32,
+        y: f32,
+        w: f32,
+        (auto, start): (bool, super::dd::StartAt),
+    ) -> f32 {
         let p = ui.painter().clone();
         let th = t();
-        let h = px(PAD) * 2.0 + px(26.0) + px(KEY_H) + px(16.0) + px(26.0) + px(26.0) + px(8.0) + px(28.0);
+        let h = px(PAD) * 2.0
+            + px(26.0)
+            + px(KEY_H)
+            + px(16.0)
+            + px(26.0)
+            + px(26.0)
+            + px(8.0)
+            + px(28.0)
+            + px(4.0 + 28.0 + 10.0 + 22.0 + 30.0);
         let r = Rect::from_min_size(pos2(x, y), vec2(w, h));
         card(&p, r);
         let (lx, rx) = (x + px(PAD), r.max.x - px(PAD));
@@ -471,8 +502,10 @@ impl PlayerView {
         // the presets: equal keys in what's left, lit when the speed is on one
         let gap = px(4.0);
         let x0 = right + px(10.0);
-        let pw = ((rx - x0 - gap * 3.0) / 4.0).floor();
-        for (i, v) in PRESETS.iter().enumerate() {
+        let shown: &[f64] = &PRESETS;
+        let n = shown.len() as f32;
+        let pw = ((rx - x0 - gap * (n - 1.0)) / n).floor();
+        for (i, v) in shown.iter().enumerate() {
             let pr = Rect::from_min_size(pos2(x0 + i as f32 * (pw + gap), yy), vec2(pw, px(KEY_H)));
             // (lit by an amber label: a light wouldn't fit beside the number)
             let style = ButtonStyle {
@@ -539,17 +572,59 @@ impl PlayerView {
             resp.hovered() || resp.dragged(),
         );
         yy += px(26.0) + px(8.0);
-        let auto = self.auto_level;
+        // one switch, Auto (P54.39b, D581: "Step up after clean loops" and "Adapt the level as I play" both raised
+        // the level after clean play): the phrases' levels follow the passes, a loop steps its speed then its level.
+        // The Teacher tile is its home (Auto | By hand, this phrase, the lock); this is the same switch
+        let levels = self.teacher_levels();
         self.switch_row(
             ui,
             Rect::from_min_max(pos2(lx, yy), pos2(rx, yy + px(28.0))),
-            "Level up after a clean loop",
+            "Auto: adapt as I play",
             "",
             "",
             auto,
-            "auto_level",
+            "dd_auto",
             true,
         );
+        yy += px(28.0 + 4.0);
+        note(
+            &p,
+            "This phrase's level and its lock: the Teacher tile",
+            pos2(lx, yy + px(14.0)),
+            Align2::LEFT_CENTER,
+            Some(rx - lx),
+        );
+        yy += px(28.0 + 10.0);
+        let hr = heading(&p, "NEW SONGS START AT", lx, yy + px(9.0));
+        if !levels {
+            note(
+                &p,
+                "this chart has one level",
+                pos2(rx, hr.center().y),
+                Align2::RIGHT_CENTER,
+                Some(rx - hr.max.x - px(10.0)),
+            );
+        }
+        yy += px(22.0);
+        let labels: Vec<&str> = super::dd::StartAt::ALL.iter().map(|s| s.label()).collect();
+        let sel = super::dd::StartAt::ALL
+            .iter()
+            .position(|s| *s == start)
+            .unwrap_or(0);
+        let sr = Rect::from_min_size(pos2(lx, yy), vec2(rx - lx, px(30.0)));
+        let seg = Segmented {
+            size: 12.0,
+            r: 13.0,
+            inner_r: 10.0,
+            pad: 4.0,
+            ..Segmented::new(&labels, Some(sel))
+        };
+        let seg = widgets::fit_segmented(ui.ctx(), sr.width(), seg, None);
+        let (_, hit) = widgets::segmented(ui, sr, "ctrl-dd-start", &seg);
+        if let Some(i) = hit.filter(|i| *i != sel) {
+            self.acts
+                .push(format!("dd_start:{}", super::dd::StartAt::ALL[i].key()));
+        }
         r.max.y
     }
 
@@ -561,15 +636,7 @@ impl PlayerView {
         let r = Rect::from_min_size(pos2(x, y), vec2(w, h));
         card(&p, r);
         let (lx, rx) = (x + px(PAD), r.max.x - px(PAD));
-        let mut yy = self.card_top(
-            &p,
-            "LOOP",
-            lx,
-            rx,
-            y + px(PAD),
-            "or Ctrl-drag across the tab",
-            &[],
-        );
+        let mut yy = self.card_top(&p, "LOOP", lx, rx, y + px(PAD), "or drag across the tab", &[]);
         let disp = Rect::from_min_max(pos2(lx, yy), pos2(rx, yy + px(40.0)));
         paint::display(&p, disp, Some(12.0), 3.0);
         let cy = disp.center().y;
@@ -601,14 +668,21 @@ impl PlayerView {
                         None,
                     );
                 }
-                if self.loop_passes > 0 {
-                    let s = format!(
-                        "pass {}{}",
-                        self.loop_passes,
-                        self.loop_acc
-                            .map(|a| format!("  ·  {}%", (a * 100.0).round_ties_even() as i64))
-                            .unwrap_or_default()
-                    );
+                // the ladder's rung when it has a clean pass to its name ("75% → 80% · 1 of 2 clean"), else the
+                // pass (P54.13: the ladder's state was only ever a toast)
+                let ladder = self.ladder_state();
+                if !ladder.is_empty() || self.loop_passes > 0 {
+                    let s = if ladder.is_empty() {
+                        format!(
+                            "pass {}{}",
+                            self.loop_passes,
+                            self.loop_acc
+                                .map(|a| format!("  ·  {}%", (a * 100.0).round_ties_even() as i64))
+                                .unwrap_or_default()
+                        )
+                    } else {
+                        ladder
+                    };
                     text::draw(
                         &p,
                         &s,
@@ -662,12 +736,22 @@ impl PlayerView {
                     yy + row as f32 * (px(KEY_H) + px(8.0)) + px(KEY_H),
                 ),
             );
+            // (the key cap goes when the label and cap don't both fit: "Secti… L" at 980x574, P54.13)
+            let key = if widgets::button_width(ui.ctx(), label, key, 12.0, false) > kr.width() {
+                ""
+            } else {
+                key
+            };
             let style = ButtonStyle {
                 active: on,
                 enabled,
                 size: 12.0,
                 r: Some(12.0),
-                align: widgets::Align::Split,
+                align: if key.is_empty() {
+                    widgets::Align::Center
+                } else {
+                    widgets::Align::Split
+                },
                 ..Default::default()
             };
             if widgets::button(ui, kr, ("ctrl-loop", action), label, key, style).clicked() {
@@ -682,7 +766,7 @@ impl PlayerView {
     fn draw_modes_card(&mut self, ui: &Ui, x: f32, y: f32, w: f32) -> f32 {
         let p = ui.painter().clone();
         let row_h = px(39.0);
-        let h = px(PAD) * 2.0 + px(26.0) + 4.0 * row_h + px(8.0) + px(KEY_H) + px(10.0) + px(22.0);
+        let h = px(PAD) * 2.0 + px(26.0) + 5.0 * row_h + px(8.0) + px(KEY_H) + px(10.0) + px(22.0);
         let r = Rect::from_min_size(pos2(x, y), vec2(w, h));
         card(&p, r);
         let (lx, rx) = (x + px(PAD), r.max.x - px(PAD));
@@ -715,6 +799,13 @@ impl PlayerView {
                 "3, 2, 1 before playing: songs, loops, spots, takes",
                 self.countdown_on,
                 "countdown",
+            ),
+            (
+                "Click",
+                "Shift M",
+                "a metronome on the song's beats, at its speed",
+                self.practice.click_on,
+                "song_click",
             ),
         ];
         for (label, key, explain, on, action) in modes {
@@ -763,52 +854,6 @@ impl PlayerView {
         r.max.y
     }
 
-    /// "Go to": the start, the previous or next section, back 5 seconds, each a key. Returns its bottom.
-    fn draw_goto_row(&mut self, ui: &Ui, x: f32, cy: f32, w: f32) -> f32 {
-        let p = ui.painter().clone();
-        let th = t();
-        let gr = note(&p, "Go to", pos2(x, cy), Align2::LEFT_CENTER, None);
-        let items: [(&str, &[(&str, &str)]); 3] = [
-            ("start", &[("Home", "start")]),
-            ("section", &[("PgUp", "prev_section"), ("PgDn", "next_section")]),
-            ("−5 s", &[("−", "rewind")]),
-        ];
-        let mut xx = gr.max.x + px(14.0);
-        for (label, keys) in items {
-            let lr = text::draw(
-                &p,
-                label,
-                pos2(xx, cy),
-                Align2::LEFT_CENTER,
-                Style::new(12.0, 600, th.text_2),
-                None,
-            );
-            let mut kx = lr.max.x + px(6.0);
-            for (key, action) in keys {
-                let kr = keycap(&p, key, pos2(kx, cy), Align2::LEFT_CENTER, 10.0, cap_on());
-                let resp = interact(
-                    ui,
-                    kr.expand2(vec2(px(2.0), px(6.0))),
-                    ("ctrl-goto", *action),
-                    Sense::click(),
-                );
-                if resp.hovered() {
-                    paint::ring(&p, kr.expand(px(1.0)), Some(5.0), 1.0, th.accent, false);
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-                if resp.clicked() {
-                    self.acts.push((*action).into());
-                }
-                kx = kr.max.x + px(3.0);
-            }
-            xx = kx + px(14.0);
-            if xx > x + w {
-                break;
-            }
-        }
-        cy + px(12.0)
-    }
-
     // -- Sound ---------------------------------------------------------------------------------------------------
 
     /// Your guitar, pitch, the stems, timing. Returns the page's bottom.
@@ -820,10 +865,10 @@ impl PlayerView {
         } else {
             y
         };
-        self.draw_timing_card(ui, x, y, w)
+        self.draw_timing_card(ui, st, x, y, w)
     }
 
-    /// YOUR GUITAR: hear it, the tone, recorded or synth guitar in the song, your sounds. Returns its bottom.
+    /// YOUR GUITAR: hear it, the tone, recorded or synth guitar in the song. Returns its bottom.
     fn draw_guitar_card(&mut self, ui: &Ui, st: &AppState, x: f32, y: f32, w: f32) -> f32 {
         let p = ui.painter().clone();
         let row_h = px(36.0);
@@ -852,7 +897,7 @@ impl PlayerView {
             );
             return r.max.y;
         };
-        let h = px(PAD) * 2.0 + px(26.0) + 3.0 * row_h + px(6.0) + px(22.0);
+        let h = px(PAD) * 2.0 + px(26.0) + 3.0 * row_h;
         let r = Rect::from_min_size(pos2(x, y), vec2(w, h));
         card(&p, r);
         let (lx, rx) = (x + px(PAD), r.max.x - px(PAD));
@@ -914,17 +959,6 @@ impl PlayerView {
             &["Recorded", "Synth"],
             usize::from(synth),
             "song_synth",
-        );
-        yy += row_h + px(6.0);
-        let _ = st;
-        self.link_row(
-            ui,
-            lx,
-            yy + px(11.0),
-            rx - lx,
-            "Your sounds on the Rig",
-            "Shift T",
-            "sounds",
         );
         r.max.y
     }
@@ -1065,17 +1099,31 @@ impl PlayerView {
         r.max.y
     }
 
-    /// TIMING: where its settings are. Returns its bottom.
-    fn draw_timing_card(&mut self, ui: &Ui, x: f32, y: f32, w: f32) -> f32 {
+    /// TIMING: where its settings are (and Reduce delay's, P54.5: its card was first on Practise). Returns its bottom.
+    fn draw_timing_card(&mut self, ui: &Ui, st: &AppState, x: f32, y: f32, w: f32) -> f32 {
         let p = ui.painter().clone();
-        let h = px(PAD) * 2.0 + px(26.0) + px(20.0) + px(24.0);
+        let row_h = px(40.0);
+        let h = px(PAD) * 2.0 + px(26.0) + row_h + px(20.0) + px(24.0);
         let r = Rect::from_min_size(pos2(x, y), vec2(w, h));
         card(&p, r);
         let (lx, rx) = (x + px(PAD), r.max.x - px(PAD));
         let yy = self.card_top(&p, "TIMING", lx, rx, y + px(PAD), "", &[]);
+        // the low-latency (FAST) switch, as the note widget's pill and Settings › Timing's card (P54.20, D341)
+        let fast = fastout_state(st);
+        self.switch_row(
+            ui,
+            Rect::from_min_max(pos2(lx, yy), pos2(rx, yy + row_h)),
+            fastout::LABEL,
+            "",
+            &format!("{}: {}", fastout::BADGE, fastout::HINT),
+            fast.unwrap_or(false),
+            FASTOUT_ACT,
+            fast.is_some(),
+        );
+        let yy = yy + row_h;
         note(
             &p,
-            "Chart sync, and when your notes count: set once",
+            "The buffer, when your notes count, chart sync: set once",
             pos2(lx, yy + px(10.0)),
             Align2::LEFT_CENTER,
             Some(rx - lx),
@@ -1094,31 +1142,112 @@ impl PlayerView {
 
     // -- View ----------------------------------------------------------------------------------------------------
 
-    /// Tab or highway, the tab's options, the highway's, two tiles. Returns the page's bottom.
-    fn draw_view_page(&mut self, ui: &Ui, st: &mut AppState, x: f32, y: f32, w: f32) -> f32 {
+    /// The tab's options, the highway's. Returns the page's bottom.
+    /// CAPO (P54.14, D270), only for a capo song: play it without one, its open strings moved to the capo's fret on the
+    /// tab, the highway and in the scoring. Returns where the next card starts.
+    fn draw_capo_card(&mut self, ui: &Ui, x: f32, y: f32, w: f32) -> f32 {
+        let capo = self.song_capo();
+        if capo == 0 {
+            return y;
+        }
         let p = ui.painter().clone();
-        let row_h = px(36.0);
-        // SHOW THE PART AS
-        let h = px(PAD) * 2.0 + px(26.0) + px(KEY_H);
+        let row_h = px(40.0);
+        // (counting from the capo only means something with the capo on)
+        let rows = if self.no_capo { 1.0 } else { 2.0 };
+        let h = px(PAD) * 2.0 + px(26.0) + rows * row_h;
         let r = Rect::from_min_size(pos2(x, y), vec2(w, h));
         card(&p, r);
         let (lx, rx) = (x + px(PAD), r.max.x - px(PAD));
-        let yy = self.card_top(&p, "SHOW THE PART AS", lx, rx, y + px(PAD), "", &["V"]);
-        let hw = self.hw_on;
-        self.choice(
+        let title = format!("CAPO ON FRET {capo}");
+        let yy = self.card_top(&p, &title, lx, rx, y + px(PAD), "", &[]);
+        let off = self.no_capo;
+        let explain = format!("Open strings played on fret {capo}");
+        self.switch_row(
             ui,
-            Rect::from_min_max(pos2(lx, yy), pos2(rx, yy + px(KEY_H))),
-            "ctrl-view",
-            &["Tab", "Highway"],
-            usize::from(hw),
-            "view",
+            Rect::from_min_max(pos2(lx, yy), pos2(rx, yy + row_h)),
+            "Play without a capo",
+            "",
+            &explain,
+            off,
+            "no_capo",
+            true,
         );
-        // ON THE TAB
-        let y = r.max.y + px(GAP);
-        let h = px(PAD) * 2.0 + px(26.0) + 4.0 * row_h + px(18.0);
+        if !off {
+            // frets written from the capo, as lessons write them (P54.13, D424)
+            let yy = yy + row_h;
+            let explain = format!("fret {} is written 1; chords named as the shape", capo + 1);
+            self.switch_row(
+                ui,
+                Rect::from_min_max(pos2(lx, yy), pos2(rx, yy + row_h)),
+                "Count frets from the capo",
+                "",
+                &explain,
+                super::from_capo(),
+                "frets_from_capo",
+                true,
+            );
+        }
+        r.max.y + px(GAP)
+    }
+
+    fn draw_view_page(&mut self, ui: &Ui, _st: &mut AppState, x: f32, y: f32, w: f32) -> f32 {
+        let y = self.draw_capo_card(ui, x, y, w);
+        let p = ui.painter().clone();
+        let row_h = px(36.0);
+        // ON THE TAB (Tab or Highway: the toolbar's pill, V)
+        let pdf_h = px(28.0);
+        let h = tab_card_h(row_h, pdf_h);
         let r = Rect::from_min_size(pos2(x, y), vec2(w, h));
         card(&p, r);
+        let (lx, rx) = (x + px(PAD), r.max.x - px(PAD));
         let mut yy = self.card_top(&p, "ON THE TAB", lx, rx, y + px(PAD), "", &[]);
+        // written as: tab, notation over the tab, or notation alone (S; P53.3: only the toolbar's icon had it)
+        let cy = yy + row_h / 2.0;
+        let nr = self.row_name(&p, "Written as", "S", lx, cy);
+        let cw = (rx - nr.max.x - px(12.0)).min((rx - lx) * 0.66);
+        let scores = [
+            super::tab::Score::Tab,
+            super::tab::Score::Both,
+            super::tab::Score::Staff,
+        ];
+        let sel = scores.iter().position(|&sc| sc == self.tab_score).unwrap_or(0);
+        // (sized to its bold labels: equal thirds cut "Notation" at 980 wide, P54.13)
+        let seg = widgets::fit_segmented(
+            ui.ctx(),
+            cw,
+            Segmented {
+                size: 12.0,
+                r: 13.0,
+                inner_r: 10.0,
+                pad: 4.0,
+                ..Segmented::new(&["Tab", "Both", "Notation"], Some(sel))
+            },
+            None,
+        );
+        let (_, hit) = widgets::segmented(
+            ui,
+            Rect::from_min_size(pos2(rx - cw, cy - px(15.0)), vec2(cw, px(30.0))),
+            "ctrl-score",
+            &seg,
+        );
+        if let Some(i) = hit.filter(|&i| i != sel) {
+            self.acts.push(format!("tab_score:{}", scores[i].key()));
+        }
+        yy += row_h;
+        // the lyric line under the notes, with any of the three (P54.21, D351; resting for a song without lyrics)
+        let (lyr, has) = (self.tab_lyrics, !self.lyrics.is_empty());
+        self.switch_row(
+            ui,
+            Rect::from_min_max(pos2(lx, yy), pos2(rx, yy + row_h)),
+            "Lyrics under the notes",
+            "",
+            if has { "" } else { "this song has no lyrics" },
+            lyr,
+            super::TAB_LYRICS,
+            has,
+        );
+        yy += row_h;
+        // (under a staff the rhythm row isn't drawn, the staff has the rhythm: the switch rests then)
         let nota = self.nota.show;
         self.switch_row(
             ui,
@@ -1128,7 +1257,7 @@ impl PlayerView {
             "",
             nota,
             "nota:show",
-            true,
+            !self.tab_score.staff(),
         );
         yy += row_h;
         let cy = yy + row_h / 2.0;
@@ -1167,19 +1296,90 @@ impl PlayerView {
             true,
         );
         yy += row_h;
+        // every bar of a row as wide, whatever it holds (P54.27, D457)
+        self.switch_row(
+            ui,
+            Rect::from_min_max(pos2(lx, yy), pos2(rx, yy + row_h)),
+            "Bars the same width",
+            "",
+            "",
+            self.tab.even,
+            super::TAB_EVEN,
+            true,
+        );
+        yy += row_h;
+        // below full difficulty (P54.39b, D579-D580): the notes left out, faded; and what the PDF prints
+        let levelled = self.dd_levelled();
+        self.switch_row(
+            ui,
+            Rect::from_min_max(pos2(lx, yy), pos2(rx, yy + row_h)),
+            "Notes the level leaves out, faded",
+            "",
+            if levelled.is_some() {
+                ""
+            } else {
+                "every note shows now"
+            },
+            self.tab_faded,
+            super::TAB_FADED,
+            levelled.is_some(),
+        );
+        yy += row_h;
+        self.switch_row(
+            ui,
+            Rect::from_min_max(pos2(lx, yy), pos2(rx, yy + row_h)),
+            "PDF as I play it now",
+            "",
+            match levelled {
+                Some(_) if self.pdf_levelled => "",
+                Some(_) => "off: it prints every note",
+                None => "every note shows now",
+            },
+            self.pdf_levelled,
+            super::PDF_LEVELLED,
+            levelled.is_some(),
+        );
+        yy += row_h;
         note(
             &p,
-            "Zoom, bar width, string spacing: the tab's toolbar",
+            "Zoom, bar width, string spacing: Tab size, on the tab's toolbar",
             pos2(lx, yy + px(9.0)),
             Align2::LEFT_CENTER,
             Some(rx - lx),
         );
+        yy += px(18.0) + px(EXPORT_GAP);
+        // the song as it's written here, on paper (P54.22): last, under every option it follows, saying what it
+        // prints (P54.27, D455-D456: "under Lyrics" it read as the lyrics alone)
+        let items = super::tab::print::contents(&self.print_ctx());
+        let room = rx - lx - px(16.0) - px(2.0);
+        let ctx = ui.ctx().clone();
+        let label = super::tab::print::export_label(&items, |s| {
+            text::width(&ctx, s, Style::new(12.0, 600, t().caption)) <= room
+        });
+        self.link_row(ui, lx, yy + pdf_h / 2.0 - px(4.0), rx - lx, &label, "", "tab_pdf");
+        debug_assert!(
+            yy + pdf_h <= r.max.y - px(PAD) + 0.5,
+            "the card holds the export row"
+        );
         // ON THE HIGHWAY
         let y = r.max.y + px(GAP);
-        let h = px(PAD) * 2.0 + px(26.0) + row_h + px(18.0);
+        let h = px(PAD) * 2.0 + px(26.0) + 2.0 * row_h + px(18.0);
         let r = Rect::from_min_size(pos2(x, y), vec2(w, h));
         card(&p, r);
-        let yy = self.card_top(&p, "ON THE HIGHWAY", lx, rx, y + px(PAD), "", &[]);
+        let mut yy = self.card_top(&p, "ON THE HIGHWAY", lx, rx, y + px(PAD), "", &[]);
+        // RS's karaoke line over the stage (P54.21, D357; Shift Y, the highway's Lyrics key; resting without lyrics)
+        let has = !self.lyrics.is_empty();
+        self.switch_row(
+            ui,
+            Rect::from_min_max(pos2(lx, yy), pos2(rx, yy + row_h)),
+            "Lyrics over the highway",
+            "Shift Y",
+            if has { "" } else { "this song has no lyrics" },
+            self.hw_lyrics,
+            super::HW_LYRICS,
+            has,
+        );
+        yy += row_h;
         let inv = self.highway.invert;
         self.switch_row(
             ui,
@@ -1198,54 +1398,42 @@ impl PlayerView {
             Align2::LEFT_CENTER,
             Some(rx - lx),
         );
-        // TILES
-        let y = r.max.y + px(GAP);
-        let h = px(PAD) * 2.0 + px(26.0) + 2.0 * row_h + px(24.0);
-        let r = Rect::from_min_size(pos2(x, y), vec2(w, h));
-        card(&p, r);
-        let mut yy = self.card_top(&p, "TILES", lx, rx, y + px(PAD), "on: open  ·  off: folded", &[]);
-        let (lyrics, note_on) = (tiles::tile_open(st, "lyrics"), tiles::tile_open(st, "note"));
-        self.switch_row(
-            ui,
-            Rect::from_min_max(pos2(lx, yy), pos2(rx, yy + row_h)),
-            "Lyrics",
-            "Y",
-            "",
-            lyrics,
-            "lyrics",
-            true,
-        );
-        yy += row_h;
-        self.switch_row(
-            ui,
-            Rect::from_min_max(pos2(lx, yy), pos2(rx, yy + row_h)),
-            "Note & chord",
-            "",
-            "",
-            note_on,
-            "tile:note",
-            true,
-        );
-        yy += row_h;
-        self.link_row(
-            ui,
-            lx,
-            yy + px(12.0),
-            rx - lx,
-            "All tiles, their order, the note tile: Settings › Display",
-            "",
-            "settings:display",
-        );
         r.max.y
     }
 }
+
+/// ON THE TAB's height (P54.27): its title, nine rows (Written as, lyrics, rhythm, chord names, compact, full
+/// screen, bars the same width, the faded notes and the PDF's notes, P54.39b), the Tab size note, a gap, then the
+/// export row last.
+fn tab_card_h(row_h: f32, pdf_h: f32) -> f32 {
+    px(PAD) * 2.0 + px(26.0) + 9.0 * row_h + px(18.0) + px(EXPORT_GAP) + pdf_h
+}
+
+/// Air between the Tab size note and the export row under it (P54.27: it read as the note's second line).
+const EXPORT_GAP: f32 = 8.0;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// P54.27: ON THE TAB is tall enough for every row and the export row under them, inside its padding.
+    #[test]
+    fn the_tab_card_holds_the_export_row() {
+        let (row_h, pdf_h) = (px(36.0), px(28.0));
+        let top = px(PAD) + px(26.0); // (card_top's title)
+        let bottom = top + 9.0 * row_h + px(18.0) + px(EXPORT_GAP) + pdf_h;
+        let h = tab_card_h(row_h, pdf_h);
+        assert!((bottom + px(PAD) - h).abs() < 1e-3, "{bottom} {h}");
+        // three rows more than before P54.27 (bars the same width; P54.39b's faded notes and PDF notes); the export
+        // row moved, not added
+        let before = px(PAD) * 2.0 + px(26.0) + 6.0 * row_h + pdf_h + px(18.0);
+        assert!((h - before - 3.0 * row_h - px(EXPORT_GAP)).abs() < 1e-3);
+    }
+
     #[test]
     fn presets_land_on_speeds() {
+        // (50% is where learning a song starts: it is never the one that goes, P54.39b)
+        assert_eq!(PRESETS, [0.5, 0.7, 1.0]);
         for v in PRESETS {
             assert!(SPEEDS.iter().any(|s| (s - v).abs() < 1e-9), "{v} is a speed step");
             assert_eq!(snap_speed(v), v);

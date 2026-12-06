@@ -2,7 +2,7 @@
 //! rsplay/audio.py's vgmstream step and feedpak's pedalboard decode.
 //!
 //! Ogg Vorbis (every psarc song after the lossless .wem rewrap, and most feedpak stems) is decoded with lewton;
-//! WAV, MP3 and FLAC with symphonia. Opus has no pure-Rust decoder yet and is reported as unsupported.
+//! WAV, MP3 and FLAC with symphonia (built without its own Vorbis and Ogg: one decoder, D204). Opus has no pure-Rust decoder yet and is reported as unsupported.
 
 use std::io::Cursor;
 use std::sync::Arc;
@@ -51,9 +51,7 @@ impl Pcm {
 
 pub fn decode(audio: &EncodedAudio) -> Result<Pcm, DecodeError> {
     match audio.codec {
-        Codec::Ogg => {
-            decode_vorbis(&audio.data).or_else(|e| decode_symphonia(&audio.data, "ogg").map_err(|_| e))
-        }
+        Codec::Ogg => decode_vorbis(&audio.data),
         Codec::Opus => Err(derr(format!("{}: Opus audio isn't supported yet", audio.origin))),
         c => decode_symphonia(&audio.data, c.ext()),
     }
@@ -219,14 +217,69 @@ pub fn f32_to_i16(s: f32) -> i16 {
 /// Decoded audio in the engine's format.
 pub fn to_song_buffer(pcm: Pcm, rate: u32) -> Result<SongBuffer, DecodeError> {
     let from = pcm.rate;
-    let stereo = to_stereo(&pcm);
-    drop(pcm);
+    // (stereo already: its samples taken as they are, not copied)
+    let stereo = if pcm.channels == 2 {
+        pcm.samples
+    } else {
+        to_stereo(&pcm)
+    };
     let stereo = resample(stereo, 2, from, rate)?;
     let samples: Vec<i16> = stereo.iter().map(|&s| f32_to_i16(s)).collect();
     Ok(SongBuffer {
         rate,
         samples: Arc::new(samples),
     })
+}
+
+/// The song in the engine's format straight from its encoded audio. An Ogg Vorbis at the engine's rate (every RS
+/// song: 48 kHz, as the engine) is turned into i16 packet by packet, never held whole as f32: half the memory and
+/// about half the time of `decode` then `to_song_buffer`, with the same samples (P54.39f, D636).
+pub fn decode_song(audio: &EncodedAudio, rate: u32) -> Result<SongBuffer, DecodeError> {
+    if audio.codec == Codec::Ogg
+        && let Some(b) = vorbis_i16(&audio.data, rate)?
+    {
+        return Ok(b);
+    }
+    to_song_buffer(decode(audio)?, rate)
+}
+
+/// `decode_vorbis` + `to_song_buffer` for a mono or stereo stream at `rate`; None for anything else.
+fn vorbis_i16(data: &[u8], rate: u32) -> Result<Option<SongBuffer>, DecodeError> {
+    use lewton::inside_ogg::OggStreamReader;
+    use lewton::samples::InterleavedSamples;
+    let mut r = OggStreamReader::new(Cursor::new(data)).map_err(|e| derr(format!("Ogg Vorbis: {e}")))?;
+    let channels = r.ident_hdr.audio_channels;
+    if r.ident_hdr.audio_sample_rate != rate || !(1..=2).contains(&channels) {
+        return Ok(None);
+    }
+    let mut out: Vec<i16> = Vec::with_capacity(last_granule(data).map_or(0, |g| 2 * g as usize + 8192));
+    loop {
+        match r.read_dec_packet_generic::<InterleavedSamples<f32>>() {
+            Ok(Some(p)) if channels == 2 => out.extend(p.samples.iter().map(|&s| f32_to_i16(s))),
+            Ok(Some(p)) => out.extend(p.samples.iter().flat_map(|&s| [f32_to_i16(s); 2])),
+            Ok(None) => break,
+            Err(e) => {
+                if out.is_empty() {
+                    return Err(derr(format!("Ogg Vorbis: {e}")));
+                }
+                break; // a damaged tail: keep what decoded
+            }
+        }
+    }
+    out.shrink_to_fit();
+    Ok(Some(SongBuffer {
+        rate,
+        samples: Arc::new(out),
+    }))
+}
+
+/// The stream's length in frames, from its last Ogg page's granule position (a size to reserve; None when the tail
+/// doesn't look like a page).
+fn last_granule(data: &[u8]) -> Option<u64> {
+    let tail = data.len().saturating_sub(1 << 16);
+    let at = data[tail..].windows(4).rposition(|w| w == b"OggS")? + tail;
+    let g = u64::from_le_bytes(data.get(at + 6..at + 14)?.try_into().ok()?);
+    (g < 1 << 33).then_some(g)
 }
 
 // --- WAV (16-bit PCM) ---------------------------------------------------------------------------------------
@@ -318,6 +371,27 @@ mod tests {
         assert!((out.len() as i64 - 48000).abs() <= 2, "{}", out.len());
         let peak = out[1000..47000].iter().fold(0f32, |m, s| m.max(s.abs()));
         assert!((peak - 0.5).abs() < 0.01, "{peak}");
+    }
+
+    /// P54.39f (D636): the Ogg Vorbis fast path gives the same samples as decoding to f32 and converting.
+    #[test]
+    fn vorbis_straight_to_i16_is_the_same() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../qrs-formats/tests/fixtures/feedpak/extended.feedpak/stems/full.ogg");
+        let enc = EncodedAudio {
+            codec: Codec::Ogg,
+            data: std::fs::read(dir).unwrap(),
+            origin: "full.ogg".into(),
+        };
+        let pcm = decode(&enc).unwrap();
+        let slow = to_song_buffer(pcm.clone(), pcm.rate).unwrap();
+        let fast = vorbis_i16(&enc.data, pcm.rate).unwrap().expect("the fast path");
+        assert!(!slow.samples.is_empty());
+        assert_eq!(slow.samples, fast.samples);
+        assert_eq!(decode_song(&enc, pcm.rate).unwrap().samples, slow.samples);
+        // another rate: the resampling path
+        assert!(vorbis_i16(&enc.data, pcm.rate + 1).unwrap().is_none());
+        assert!(last_granule(&enc.data).is_some_and(|g| g as usize >= pcm.frames()));
     }
 
     #[test]

@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 
 use crate::error::{Error, Result};
+use crate::ladder::{Ladder, LadderLevel, LadderPhrase, cap_level};
 use crate::lyrics::{Line, RawSyllable, build_lines};
 use crate::model::{Anchor, Arrangement, Beat, Chord, HandShape, Note, Section, Techs, ToneChange};
 use crate::package::ArrangementInfo;
@@ -38,6 +39,8 @@ pub struct StemInfo {
 
 pub const SUFFIXES: [&str; 2] = ["feedpak", "sloppak"];
 pub const SUPPORTED_MAJOR: u32 = 1;
+/// The largest file `read` takes from a zipped pack (a lossless stem of a long song is ~100 MB; P54.1).
+pub const MAX_MEMBER: u64 = 512 << 20;
 
 pub fn is_feedpak(path: &Path) -> bool {
     path.extension()
@@ -253,6 +256,12 @@ fn parse_note(d: &Map<String, Value>, time: Option<f64>) -> Note {
         slide_unpitch_to: slu,
         bend,
         bend_curve: curve,
+        // (the spec's fretting finger: 1 index .. 4 pinky, 0 thumb)
+        finger: Some(int32(d.get("fg"), -1))
+            .filter(|f| (0..=4).contains(f))
+            .unwrap_or(-1),
+        // (an extension key the converter writes: RS's "numbered" flag, the note whose fret number RS shows)
+        numbered: flag(d.get("rs_num")),
     }
 }
 
@@ -410,7 +419,11 @@ impl FeedpakPackage {
                 root: path.canonicalize()?,
             }
         } else if path.is_file() {
-            let f = File::open(path)?;
+            let mut f = File::open(path)?;
+            // (a cheap look first: the zip reader searches a whole non-zip for its directory, 4.8 s for 2 GB)
+            if !looks_like_zip(&mut f) {
+                return Err(ferr(format!("{}: not a zip archive", file_name(path))));
+            }
             let zip = zip::ZipArchive::new(f)
                 .map_err(|_| ferr(format!("{}: not a zip archive", file_name(path))))?;
             let names: HashSet<String> = zip
@@ -485,9 +498,25 @@ impl FeedpakPackage {
                 let mut f = zip
                     .by_name(&member)
                     .map_err(|e| ferr(format!("{name}: can't read {rel} ({e})")))?;
-                let mut out = Vec::with_capacity(f.size() as usize);
-                f.read_to_end(&mut out)
+                // the zip's declared size, from the file: refuse past MAX_MEMBER, reserve at most 64 MB, and read no
+                // further than it (P54.1: a member inflating past its declared size would otherwise go on to GBs)
+                let declared = f.size();
+                if declared > MAX_MEMBER {
+                    return Err(ferr(format!(
+                        "{name}: {rel} is {declared} bytes, more than the {} MB a file in a pack may have",
+                        MAX_MEMBER >> 20
+                    )));
+                }
+                let mut out = Vec::with_capacity(declared.min(64 << 20) as usize);
+                (&mut f)
+                    .take(declared + 1)
+                    .read_to_end(&mut out)
                     .map_err(|e| ferr(format!("{name}: can't read {rel} ({e})")))?;
+                if out.len() as u64 > declared {
+                    return Err(ferr(format!(
+                        "{name}: {rel} inflates past the {declared} bytes the zip says"
+                    )));
+                }
                 Ok(out)
             }
             Store::Dir { root } => {
@@ -645,6 +674,19 @@ impl FeedpakPackage {
                 .cloned()
                 .unwrap_or_default();
             let bonus = flag(rs.get("bonus")) || name.to_lowercase().starts_with("bonus");
+            // (extension keys the converter writes: RS's ArrangementProperties that are on, and the represent flag)
+            let mut props: Vec<String> = match rs.get("properties") {
+                Some(Value::Array(a)) => a
+                    .iter()
+                    .map(|v| vstr(Some(v)))
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let represent = rs.get("represent").map(|v| flag(Some(v)));
+            if represent == Some(false) && !bonus {
+                props.push(crate::package::ALTERNATE.into());
+            }
             self.arrangements.push(ArrangementInfo {
                 key,
                 name,
@@ -660,6 +702,9 @@ impl FeedpakPackage {
                 source_chart: vstr(rs.get("chart")),
                 // (an extension key the converter writes: RS's DynamicVisualDensity)
                 visual_density: densities(rs.get("visualDensity")),
+                props,
+                // (an extension key the converter writes for a custom song's psarc, D440)
+                custom: flag(rs.get("custom")),
                 ..Default::default()
             });
         }
@@ -713,6 +758,26 @@ impl FeedpakPackage {
     /// One part at a mastery between 0 and 1 (each phrase's level picked as the SNG reader does) when the chart
     /// has a difficulty ladder (`phrases`); the full chart otherwise.
     pub fn load(&mut self, info: &ArrangementInfo, mastery: f64) -> Result<Arrangement> {
+        Ok(self.load_with(info, mastery, false)?.0)
+    }
+
+    /// The part at a mastery and its ladder (P54.28: each phrase iteration at each of its levels). Which phrase
+    /// an iteration is, its name and hero levels and the linked phrases come from the converter's extension
+    /// (`rocksmith.dd`); a pack without it still gives a ladder (`Ladder::link` fills them in).
+    pub fn load_ladder(
+        &mut self,
+        info: &ArrangementInfo,
+        mastery: f64,
+    ) -> Result<(Arrangement, Option<Ladder>)> {
+        self.load_with(info, mastery, true)
+    }
+
+    fn load_with(
+        &mut self,
+        info: &ArrangementInfo,
+        mastery: f64,
+        want_ladder: bool,
+    ) -> Result<(Arrangement, Option<Ladder>)> {
         let file = info
             .chart
             .feedpak_file()
@@ -768,6 +833,21 @@ impl FeedpakPackage {
         if !own_sections.is_empty() {
             sections = own_sections;
         }
+        // (an extension key the converter writes: RS's DNA, [{"time", "dna": "solo" | "riff" | "chords" | "none"}])
+        arr.dna = crate::sng::dna_spans(dicts(own.get("dna")).into_iter().filter_map(|d| {
+            let kind = crate::model::Dna::from_code(&vstr(d.get("dna")))?;
+            Some((num(d.get("time"), 0.0), kind))
+        }));
+        // (P54.29, extension keys the converter writes: RS's events [{"time", "code"}] and the song's light show,
+        // a file named in the manifest's `rocksmith.showlights`, [{"time", "note"}]; both optional)
+        arr.events = dicts(own.get("events"))
+            .into_iter()
+            .filter_map(|d| {
+                let code = vstr(d.get("code"));
+                (!code.is_empty()).then(|| (num(d.get("time"), 0.0), code))
+            })
+            .collect();
+        arr.showlights = self.showlights();
         arr.beats = beats
             .iter()
             .map(|b| Beat {
@@ -812,18 +892,109 @@ impl FeedpakPackage {
                 width: int32(a.get("width"), 4),
             });
         }
-        for h in shapes {
+        let shape = |h: &Map<String, Value>| -> Option<HandShape> {
             let cid = int32(h.get("chord_id"), 0);
-            if let Some(t) = usize::try_from(cid).ok().and_then(|k| tpls.get(k)) {
-                arr.handshapes.push(HandShape {
-                    start: num(h.get("start_time"), 0.0),
-                    end: num(h.get("end_time"), 0.0),
-                    name: t.name.clone(),
-                    frets: t.frets.clone(),
-                    fingers: t.fingers.clone(),
-                    arpeggio: flag(h.get("arp")),
+            let t = usize::try_from(cid).ok().and_then(|k| tpls.get(k))?;
+            Some(HandShape {
+                start: num(h.get("start_time"), 0.0),
+                end: num(h.get("end_time"), 0.0),
+                name: t.name.clone(),
+                frets: t.frets.clone(),
+                fingers: t.fingers.clone(),
+                arpeggio: flag(h.get("arp")),
+            })
+        };
+        arr.handshapes.extend(shapes.iter().filter_map(&shape));
+        let mut ladder = None;
+        if want_ladder && arr.has_levels {
+            let mut l = Ladder::default();
+            // the converter's extension: which phrase each iteration is, its name and hero levels, the links
+            let dd = own.get("dd").and_then(|v| v.as_object());
+            let phrases = dicts(data.get("phrases"));
+            let ext: Vec<&Map<String, Value>> =
+                dicts(dd.and_then(|d| d.get("phrases"))).into_iter().collect();
+            let ext = if ext.len() == phrases.len() {
+                ext
+            } else {
+                Vec::new()
+            };
+            for (k, p) in phrases.into_iter().enumerate() {
+                let e = ext.get(k).copied();
+                let mut levels = dicts(p.get("levels"));
+                levels.sort_by_key(|lv| int(lv.get("difficulty"), 0));
+                let top = if levels.is_empty() {
+                    0
+                } else {
+                    cap_level(int(p.get("max_difficulty"), 0))
+                };
+                let start = num(p.get("start_time").or_else(|| p.get("time")), 0.0);
+                let mut hero = [0; 3];
+                if let Some(Value::Array(h)) = e.and_then(|e| e.get("hero")) {
+                    for (slot, v) in hero.iter_mut().zip(h) {
+                        *slot = int32(Some(v), 0);
+                    }
+                }
+                let at = |d: i32| -> LadderLevel {
+                    // (the level asked for, else the nearest easier one, as `events_at` picks)
+                    let Some(mut pick) = levels.first() else {
+                        return LadderLevel::default();
+                    };
+                    for lv in &levels {
+                        if int(lv.get("difficulty"), 0) <= d as i64 {
+                            pick = lv;
+                        }
+                    }
+                    let mut notes: Vec<Note> = dicts(pick.get("notes"))
+                        .into_iter()
+                        .map(|n| parse_note(n, None))
+                        .collect();
+                    notes.sort_by(|a, b| a.time.total_cmp(&b.time).then(a.string.cmp(&b.string)));
+                    LadderLevel {
+                        notes,
+                        chords: dicts(pick.get("chords"))
+                            .into_iter()
+                            .map(|c| parse_chord(c, &tpls))
+                            .collect(),
+                        anchors: dicts(pick.get("anchors"))
+                            .into_iter()
+                            .map(|a| Anchor {
+                                start: num(a.get("time"), 0.0),
+                                end: f64::INFINITY,
+                                fret: int32(a.get("fret"), 1),
+                                width: int32(a.get("width"), 4),
+                            })
+                            .collect(),
+                        handshapes: dicts(pick.get("handshapes"))
+                            .into_iter()
+                            .filter_map(&shape)
+                            .collect(),
+                    }
+                };
+                l.phrases.push(LadderPhrase {
+                    start,
+                    end: num(p.get("end_time"), start),
+                    phrase: e.and_then(|e| e.get("id")).map_or(-1, |v| int32(Some(v), -1)),
+                    name: vstr(e.and_then(|e| e.get("name"))),
+                    top,
+                    hero,
+                    group: 0,
+                    link: None,
+                    levels: (0..=top).map(at).collect(),
                 });
             }
+            l.phrases.sort_by(|a, b| a.start.total_cmp(&b.start));
+            let linked: Vec<(i32, Vec<i32>)> = dicts(dd.and_then(|d| d.get("nld")))
+                .into_iter()
+                .map(|g| {
+                    let ids = match g.get("phrases") {
+                        Some(Value::Array(a)) => a.iter().map(|v| int32(Some(v), -1)).collect(),
+                        _ => Vec::new(),
+                    };
+                    (int32(g.get("level_break"), -1), ids)
+                })
+                .collect();
+            l.link_with_breaks(&linked);
+            ladder = l.has_levels().then_some(l);
         }
         if let Some(tones) = data.get("tones").and_then(|v| v.as_object()) {
             for c in dicts(tones.get("changes")) {
@@ -835,7 +1006,7 @@ impl FeedpakPackage {
             arr.base_tone = vstr(tones.get("base"));
             arr.rig = crate::rig::parse_tones(tones.get("definitions"));
         }
-        Ok(arr)
+        Ok((arr, ladder))
     }
 
     // -- lyrics ----------------------------------------------------------------------------------------
@@ -850,6 +1021,26 @@ impl FeedpakPackage {
             Ok(Value::Array(a)) => a.into_iter().filter_map(|x| x.as_object().cloned()).collect(),
             _ => Vec::new(),
         }
+    }
+
+    /// The song's light show (P54.29): the file the manifest's `rocksmith.showlights` names; empty without one.
+    pub fn showlights(&mut self) -> Vec<crate::stage::ShowLight> {
+        let rel = vstr(self.rs_block().get("showlights"));
+        if rel.is_empty() || safe_relpath(&rel).is_err() || !self.exists(&rel) {
+            return Vec::new();
+        }
+        let Ok(v) = self.read_json(&rel) else {
+            return Vec::new();
+        };
+        crate::stage::clean(
+            dicts(Some(&v))
+                .into_iter()
+                .map(|d| crate::stage::ShowLight {
+                    time: num(d.get("time"), f64::NAN),
+                    note: int32(d.get("note"), 0),
+                })
+                .collect(),
+        )
     }
 
     /// The lyrics as display lines: the main track or, with `prefer_latin`, when that track is in a non-Latin
@@ -981,6 +1172,36 @@ impl std::fmt::Debug for FeedpakPackage {
     }
 }
 
+/// Whether a file can be a feedpak zip, from 64 KB at most (P54.41's open issue 3, P54.45, D688): it starts with a
+/// zip record (`PK\x03\x04`, or `PK\x05\x06` for an empty zip) and its end-of-directory record (`PK\x05\x06`, also
+/// in a zip64) lies in its last 22 + 65,535 bytes, where the zip format puts it. Nothing else is read, so a huge
+/// file that isn't a zip is refused at once.
+fn looks_like_zip(f: &mut File) -> bool {
+    use std::io::{Seek, SeekFrom};
+    const EOCD: &[u8; 4] = b"PK\x05\x06";
+    let Ok(len) = f.seek(SeekFrom::End(0)) else {
+        return false;
+    };
+    if len < 22 {
+        return false;
+    }
+    let mut head = [0u8; 4];
+    if f.seek(SeekFrom::Start(0)).is_err() || f.read_exact(&mut head).is_err() {
+        return false;
+    }
+    if &head != b"PK\x03\x04" && &head != EOCD {
+        return false;
+    }
+    let tail_len = len.min(22 + 65_535);
+    let mut tail = vec![0u8; tail_len as usize];
+    if f.seek(SeekFrom::Start(len - tail_len)).is_err() || f.read_exact(&mut tail).is_err() {
+        return false;
+    }
+    let ok = tail.windows(4).any(|w| w == EOCD);
+    let _ = f.seek(SeekFrom::Start(0));
+    ok
+}
+
 fn file_name(p: &Path) -> String {
     p.file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -1049,6 +1270,52 @@ fn events_at(data: &Map<String, Value>, mastery: f64) -> Events {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A huge file named .feedpak that isn't a zip (a zip's first bytes, then nothing) is refused without reading
+    /// it whole (P54.41's open issue 3: 4.8 s for 2 GB before; P54.45, D688); a real zip, with a comment too, opens.
+    #[test]
+    fn a_huge_non_zip_feedpak_is_refused_at_once() {
+        let d = tempfile::tempdir().unwrap();
+        let big = d.path().join("huge.feedpak");
+        {
+            let mut f = File::create(&big).unwrap();
+            std::io::Write::write_all(&mut f, b"PK\x03\x04").unwrap();
+            f.set_len(400 * 1024 * 1024).unwrap();
+        }
+        let t0 = std::time::Instant::now();
+        let Err(e) = FeedpakPackage::open(&big) else {
+            panic!("a huge non-zip opened")
+        };
+        let took = t0.elapsed();
+        assert!(e.to_string().contains("not a zip archive"), "{e}");
+        assert!(took < std::time::Duration::from_millis(300), "took {took:?}");
+        // the look itself: garbage, a cut zip and tiny files are no zips; whole zips are
+        let zip_bytes = |comment: &[u8]| {
+            let mut buf = std::io::Cursor::new(Vec::new());
+            let mut z = zip::ZipWriter::new(&mut buf);
+            z.start_file("manifest.yaml", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            std::io::Write::write_all(&mut z, b"title: x\n").unwrap();
+            z.set_raw_comment(comment.to_vec().into_boxed_slice()).unwrap();
+            z.finish().unwrap();
+            buf.into_inner()
+        };
+        let look = |name: &str, bytes: &[u8]| {
+            let p = d.path().join(name);
+            std::fs::write(&p, bytes).unwrap();
+            looks_like_zip(&mut File::open(&p).unwrap())
+        };
+        let whole = zip_bytes(b"");
+        assert!(look("a.feedpak", &whole));
+        assert!(look("b.feedpak", &zip_bytes(&[b'c'; 60_000])));
+        assert!(!look("c.feedpak", &whole[..whole.len() - 22]));
+        assert!(!look("d.feedpak", b"PK"));
+        assert!(!look("e.feedpak", &[7u8; 4096]));
+        assert!(look(
+            "empty.feedpak",
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        ));
+    }
 
     #[test]
     fn jsonc_comments_are_stripped_outside_strings() {

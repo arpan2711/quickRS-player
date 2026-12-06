@@ -93,7 +93,8 @@ impl DevStatus {
             let _ = audio.events();
             return Vec::new();
         }
-        if self.known.is_none() {
+        // (the devices as first listed: not before the device manager has listed them, D233)
+        if self.known.is_none() && audio.ready() {
             self.known = Some(audio.ranked_inputs().into_iter().map(|r| r.device.id).collect());
         }
         let mut out = Vec::new();
@@ -144,8 +145,10 @@ impl DevStatus {
     /// Something was plugged in or out: offer a new guitar input if you'd picked another device.
     fn devices_changed(&mut self, audio: &Audio) {
         let ranked = audio.ranked_inputs();
-        let before = self.known.take().unwrap_or_default();
+        let before = self.known.take();
         self.known = Some(ranked.iter().map(|r| r.device.id.clone()).collect());
+        // (the first listing isn't something plugged in)
+        let Some(before) = before else { return };
         // an offer turned down can come back the next time the device is plugged in
         self.dismissed
             .retain(|d| ranked.iter().any(|r| r.device.id == *d));
@@ -177,19 +180,30 @@ impl DevStatus {
         }
     }
 
+    #[cfg(feature = "shots")]
     /// Screenshot mode: an offer and a notice as they'd look when a guitar is plugged in.
     pub fn stage(&mut self, label: &str, what: &str) {
+        // (an ASIO driver on Windows; the system's audio elsewhere, P54.42)
+        let backend = if cfg!(windows) {
+            qrs_audio::backend::Backend::Asio
+        } else {
+            qrs_audio::backend::Backend::System
+        };
         self.offer = Some(Offer {
             pref: DevicePref {
-                backend: qrs_audio::backend::Backend::Asio,
+                backend,
                 id: label.into(),
                 name: label.into(),
             },
             id: DeviceId {
-                backend: qrs_audio::backend::Backend::Asio,
+                backend,
                 id: label.into(),
             },
-            label: format!("{label} (ASIO)"),
+            label: if cfg!(windows) {
+                format!("{label} (ASIO)")
+            } else {
+                label.to_string()
+            },
             what: what.into(),
             since: Instant::now(),
         });

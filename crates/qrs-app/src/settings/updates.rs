@@ -1,6 +1,7 @@
 //! The About page (P20.1, D36; the Updates page until P35.3, D92; new in quickRS): this version, the check on start,
 //! Check for updates, Update now (the work is `crate::update`'s; this page draws its phase and queues `update:<what>`
-//! actions), Report a bug and the log file, the first-time setup again and Reset all settings… (asks first).
+//! actions), Report a bug and the log file, the first-time setup again and Reset all settings… (asks first), What's
+//! new, and your data's backups with Restore (P54.39c, D594, D597).
 
 use eframe::egui;
 use egui::{Align2, Rect, Ui, pos2, vec2};
@@ -10,16 +11,22 @@ use qrs_ui::theme::t;
 use qrs_ui::units::px;
 use qrs_ui::widgets::{self, ButtonStyle};
 
-use super::{SettingsView, caption_lines, snap};
+use super::{Confirm, SettingsView, caption_lines, snap};
 use crate::state::AppState;
 use crate::update::{self, Phase, Version};
 
 const BUG: &str = "Something wrong, or an idea? Report a bug opens a new issue on quickRS's GitHub page in your browser, with this version and your system filled in: say what happened and what you did just before. If quickRS crashed or showed an error, attach the log file (Show the log file). Nothing is sent without you.";
 
+#[cfg(any(windows, target_os = "macos"))]
 const ABOUT: &str = "Update now downloads the new version from quickRS's GitHub releases, checks it against the \
     release's SHA256SUMS.txt (a download that doesn't match is refused), puts the new program files in place of the \
     old ones and starts quickRS again. Your keys, settings, scores, licks and song folders are never touched. If \
     quickRS's folder can't be written to, the release page opens in your browser instead.";
+/// Linux (P54.43, D676): an AppImage isn't swapped in place (D74); Update now opens the release page.
+#[cfg(not(any(windows, target_os = "macos")))]
+const ABOUT: &str = "Update now opens the new version's release page on quickRS's GitHub in your browser: \
+    download the new AppImage (or .tar.gz) there and put it in place of this one. Your keys, settings, scores, licks \
+    and song folders are kept in your data folder, so the new version finds them.";
 
 impl SettingsView {
     pub(super) fn draw_about(&mut self, ui: &mut Ui, st: &mut AppState, body: Rect) -> f32 {
@@ -89,7 +96,10 @@ impl SettingsView {
             ..Default::default()
         };
         let mut bx = x;
-        let mut buttons = vec![("Check for updates", "update:check", false)];
+        let mut buttons = vec![
+            ("Check for updates", "update:check", false),
+            ("What's new", "whatsnew", false),
+        ];
         if matches!(phase, Phase::Available(_)) {
             buttons.push(("Update now", "update:install", true));
             buttons.push(("Release notes", "update:notes", false));
@@ -132,7 +142,15 @@ impl SettingsView {
         let skipped = st.config.str(update::KEY_SKIP, "");
         let x2 = body.min.x + colw + gap;
         let about = text::wrap(&ctx, ABOUT, cap, wd);
-        let mut h2 = 2.0 * pad + hh + about.len() as f32 * px(19.0);
+        // (each line as tall as the font draws it: at text 125 the last line ran out of the card)
+        let lh = text::line_height(&ctx, cap).max(px(19.0));
+        let mut h2 = 2.0 * pad + hh + about.len() as f32 * lh;
+        // (a Desktop shortcut, P54.39d, D612: Windows; Linux's app-menu entry, P54.43, D672; the line says when
+        // there's one already)
+        let has_desktop = crate::shortcut::OFFERED;
+        if has_desktop {
+            h2 += px(18.0) + bh;
+        }
         if !skipped.is_empty() {
             h2 += px(18.0) + px(19.0) + px(12.0) + bh;
         }
@@ -141,6 +159,31 @@ impl SettingsView {
         let x2 = x2 + pad;
         let y2 = self.heading(&p, "WHAT AN UPDATE CHANGES", x2, card2.min.y + pad, None, "", "");
         let mut y2 = caption_lines(&p, ABOUT, x2, y2, wd, 13.0, about.len());
+        if has_desktop {
+            y2 += px(18.0);
+            let there = crate::shortcut::exists();
+            let label = match (cfg!(target_os = "linux"), there) {
+                (false, true) => "Make the desktop shortcut again",
+                (false, false) => "Create desktop shortcut",
+                (true, true) => "Update quickRS in the app menu",
+                (true, false) => "Add quickRS to the app menu",
+            };
+            let bw = widgets::button_width(&ctx, label, "", 14.0, false).min(wd);
+            self.button(
+                ui,
+                Rect::from_min_size(pos2(x2, y2), vec2(bw, bh)),
+                label,
+                "",
+                "shortcut",
+                ButtonStyle {
+                    size: 14.0,
+                    r: Some(14.0),
+                    plain: true,
+                    ..Default::default()
+                },
+            );
+            y2 += bh;
+        }
         if !skipped.is_empty() {
             y2 += px(18.0);
             text::draw(
@@ -200,8 +243,8 @@ impl SettingsView {
         }
         // the first-time setup again (P23.14; at the panel's top before P35.3) and Reset all (P35.7), side by side
         let top = card3.max.y + gap;
-        let setup_words = "The welcome's steps again: the look, your guitar, low-latency output, the note widget, \
-                           your folders and keys. Nothing changes until you change it.";
+        let setup_words = "The welcome's steps again: your songs and RS's keys, your guitar, and the extras (the \
+                           look, the note widget, low latency, NAM captures). Nothing changes until you change it.";
         let reset_words = "Every page but your tone back to its defaults. Kept: your song folders, RS's keys, \
                            scores, your tones and each input's level check. It asks first.";
         let sl = text::wrap(&ctx, setup_words, cap, wd);
@@ -248,6 +291,198 @@ impl SettingsView {
                 },
             );
         }
-        top + h
+        self.draw_backups(ui, st, body, top + h + gap)
+    }
+
+    /// Your data's backups (P54.39c, D594): what's kept and when, the newest few each with Restore… (asks first),
+    /// and the folder. Returns the bottom.
+    fn draw_backups(&mut self, ui: &mut Ui, st: &mut AppState, body: Rect, top: f32) -> f32 {
+        let th = t();
+        let p = ui.painter().clone();
+        let ctx = ui.ctx().clone();
+        let (gap, pad) = (px(24.0), px(22.0));
+        let colw = snap((body.width() - gap) / 2.0);
+        let w = 2.0 * colw + gap;
+        let wd = w - 2.0 * pad;
+        let hh = Self::h_heading(&ctx);
+        let stale = self
+            .backups
+            .as_ref()
+            .is_none_or(|(at, _)| at.elapsed() > std::time::Duration::from_secs(3));
+        if stale {
+            self.backups = Some((
+                std::time::Instant::now(),
+                qrs_library::backup::list(&st.data.backups()),
+            ));
+        }
+        let list: Vec<qrs_library::backup::Backup> = self
+            .backups
+            .as_ref()
+            .map(|b| b.1.iter().take(SHOWN).cloned().collect())
+            .unwrap_or_default();
+        let cap = Style::new(13.0, 500, th.caption);
+        let lines = text::wrap(&ctx, BACKUPS, cap, wd);
+        let (bh, rh) = (px(46.0), px(44.0));
+        let rows_h = if list.is_empty() {
+            px(24.0)
+        } else {
+            list.len() as f32 * rh
+        };
+        let card = Rect::from_min_size(
+            pos2(body.min.x, top),
+            vec2(
+                w,
+                2.0 * pad + hh + lines.len() as f32 * px(19.0) + px(12.0) + rows_h + px(12.0) + bh,
+            ),
+        );
+        paint::card(&p, card, 24.0, false);
+        let x = card.min.x + pad;
+        let y = self.heading(&p, "YOUR DATA · BACKUPS", x, card.min.y + pad, None, "", "");
+        let mut y = caption_lines(&p, BACKUPS, x, y, wd, 13.0, lines.len()) + px(12.0);
+        if list.is_empty() {
+            text::draw(
+                &p,
+                "No backups yet: the first is made today.",
+                pos2(x, y),
+                Align2::LEFT_TOP,
+                Style::new(14.0, 600, th.text_2),
+                Some(wd),
+            );
+            y += px(24.0);
+        }
+        for (i, b) in list.iter().enumerate() {
+            let label = "Restore\u{2026}";
+            let bw = widgets::button_width(&ctx, label, "", 13.0, false);
+            text::draw(
+                &p,
+                &b.label(),
+                pos2(x, y + rh / 2.0),
+                Align2::LEFT_CENTER,
+                Style::new(14.0, 600, th.text),
+                Some(wd - bw - px(16.0)),
+            );
+            let name = b
+                .dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            self.button(
+                ui,
+                Rect::from_min_size(pos2(x + wd - bw, y + (rh - px(36.0)) / 2.0), vec2(bw, px(36.0))),
+                label,
+                "",
+                &format!("backups:ask:{name}"),
+                ButtonStyle {
+                    size: 13.0,
+                    r: Some(12.0),
+                    plain: i > 0,
+                    ..Default::default()
+                },
+            );
+            y += rh;
+        }
+        y += px(12.0);
+        let label = "Open the backups folder";
+        let bw = widgets::button_width(&ctx, label, "", 14.0, false);
+        self.button(
+            ui,
+            Rect::from_min_size(pos2(x, y), vec2(bw, bh)),
+            label,
+            "",
+            "backups:open",
+            ButtonStyle {
+                size: 14.0,
+                r: Some(14.0),
+                ..Default::default()
+            },
+        );
+        card.max.y
+    }
+
+    /// About's What's new: this version's notes and those of any versions skipped since the one updated from
+    /// (`setup_prompt_from`, as the Home card lists them: P54.45, D690), in a note.
+    pub(super) fn show_whats_new(&mut self, cfg: &qrs_library::Config) {
+        let now = Version::current();
+        let from = crate::whatsnew::notes_from(cfg).filter(|f| *f < now);
+        let notes = crate::whatsnew::notes_since(from.as_ref(), &now);
+        let several = notes.len() > 1;
+        let text = if notes.is_empty() {
+            "No notes for this version.".to_string()
+        } else {
+            notes
+                .iter()
+                .map(|(v, lines)| {
+                    let items = lines
+                        .iter()
+                        .map(|l| format!("\u{2022} {l}"))
+                        .collect::<Vec<_>>()
+                        .join("   ");
+                    if several { format!("{v}:   {items}") } else { items }
+                })
+                .collect::<Vec<_>>()
+                .join("      ")
+        };
+        let title = match &from {
+            Some(f) if several => format!("What's new since {f}"),
+            _ => format!("What's new in {now}"),
+        };
+        self.confirm = Some(Confirm {
+            title,
+            text,
+            action: String::new(),
+            ok: "Close",
+        });
+    }
+
+    /// `backups:ask:<folder>` (asks first), `backups:do:<folder>` (restores, then quickRS starts again), `open`.
+    pub(super) fn backups_act(&mut self, st: &mut AppState, arg: &str) {
+        let (what, name) = arg.split_once(':').unwrap_or((arg, ""));
+        let find = |st: &AppState| {
+            qrs_library::backup::list(&st.data.backups())
+                .into_iter()
+                .find(|b| b.dir.file_name().is_some_and(|n| n.to_string_lossy() == name))
+        };
+        match what {
+            "open" => {
+                let dir = st.data.backups();
+                let _ = std::fs::create_dir_all(&dir);
+                crate::recording::open_dir(&dir);
+            }
+            "ask" => {
+                let Some(b) = find(st) else { return };
+                let files: Vec<String> = b
+                    .files
+                    .iter()
+                    .map(|(f, _)| f.rsplit('/').next().unwrap_or(f).to_string())
+                    .collect();
+                self.confirm = Some(Confirm {
+                    title: "Restore this backup?".into(),
+                    text: format!(
+                        "{}. Puts back {} as they were then; anything since (scores, settings, favourites) goes. What's \
+                         there now is backed up first, so this can be undone the same way. quickRS starts again.",
+                        b.label(),
+                        files.join(", ")
+                    ),
+                    action: format!("backups:do:{name}"),
+                    ok: "Restore",
+                });
+            }
+            "do" => {
+                let Some(b) = find(st) else { return };
+                match crate::state::restore_backup(st, &b) {
+                    Ok(n) => self.say(format!("Restored {n} files: quickRS is starting again")),
+                    Err(e) => self.say(format!("Couldn't restore: {e}")),
+                }
+                self.backups = None;
+            }
+            _ => {}
+        }
     }
 }
+
+/// Backups shown on About (the folder holds more: the last 7 days and the last few before updates and restores).
+const SHOWN: usize = 6;
+
+const BACKUPS: &str = "quickRS copies your settings, scores, bests, reviews and captures list once a day (the \
+    last 7 days are kept) and before each update. If something goes wrong (a damaged file, a bad update, a mistake) \
+    restore one: quickRS starts again with it. Your songs, keys, takes and recordings aren't touched.";

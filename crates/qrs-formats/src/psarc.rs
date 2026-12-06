@@ -27,6 +27,10 @@ use crate::keys::Key;
 pub const HEADER_SIZE: usize = 32;
 pub const ENTRY_SIZE: usize = 30;
 pub const FLAG_ENCRYPTED_TOC: u32 = 4;
+/// The largest entry `read_entry` will build (a song's audio is tens of MB). With each block capped at the block
+/// size, this keeps a crafted package (a deflated run of zeros inflates ~1000:1) from running the process out of
+/// memory, which aborts it past any `catch_unwind` (P54.1).
+pub const MAX_ENTRY: u64 = 512 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Platform {
@@ -172,6 +176,12 @@ impl Psarc {
         if toc_length < HEADER_SIZE + entry_count * entry_size {
             return Err(Error::Psarc("TOC length is smaller than its entries".into()));
         }
+        // a damaged header can claim a TOC of up to 4 GB: check it against the file before allocating it
+        let file_size = src.seek(SeekFrom::End(0))?;
+        if toc_length as u64 > file_size {
+            return Err(Error::Psarc("TOC length is larger than the file".into()));
+        }
+        src.seek(SeekFrom::Start(HEADER_SIZE as u64))?;
         let encrypted_toc = flags & FLAG_ENCRYPTED_TOC != 0;
         let mut toc = vec![0u8; toc_length - HEADER_SIZE];
         if src.read_exact(&mut toc).is_err() {
@@ -192,7 +202,6 @@ impl Psarc {
         let width = block_table_width(block_size)?;
         let table_bytes = &toc[entry_count * ENTRY_SIZE..];
         let block_table: Vec<u32> = table_bytes.chunks_exact(width).map(|c| be(c) as u32).collect();
-        let file_size = src.seek(SeekFrom::End(0))?;
         for (i, (_, zindex, length, offset)) in raw.iter().enumerate() {
             if *offset > file_size || (*length > 0 && *zindex as usize >= block_table.len()) {
                 let hint = if encrypted_toc { " (wrong PSARC key?)" } else { "" };
@@ -296,7 +305,15 @@ impl Psarc {
         } else {
             entry.name.as_str()
         };
-        let mut out = Vec::with_capacity(entry.length as usize);
+        // the length comes from the TOC (up to 1 TB in a damaged one): reserve at most 64 MB, the Vec grows past
+        if entry.length > MAX_ENTRY {
+            return Err(Error::Psarc(format!(
+                "{label}: {} bytes, more than the {} MB an entry may have",
+                entry.length,
+                MAX_ENTRY >> 20
+            )));
+        }
+        let mut out = Vec::with_capacity(entry.length.min(64 << 20) as usize);
         self.src.seek(SeekFrom::Start(entry.offset))?;
         let mut z = entry.zindex as usize;
         let mut chunk = Vec::new();
@@ -318,8 +335,15 @@ impl Psarc {
                     return Err(Error::Psarc(format!("{label}: unexpected end of file")));
                 }
                 if looks_like_zlib(&chunk) {
-                    match inflate(&chunk) {
+                    // a block never inflates past the block size (P54.1: a bomb block is refused, not inflated)
+                    match inflate_limited(&chunk, self.block_size as usize) {
                         Ok(d) => out.extend_from_slice(&d),
+                        Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
+                            return Err(Error::Psarc(format!(
+                                "{label}: a block inflates past the block size ({})",
+                                self.block_size
+                            )));
+                        }
                         // Some raw blocks (e.g. in .wem audio) happen to start like a zlib header.
                         Err(_) => out.extend_from_slice(&chunk),
                     }
@@ -366,11 +390,19 @@ fn read_up_to(r: &mut dyn Source, buf: &mut [u8]) -> Result<usize> {
     Ok(n)
 }
 
-/// zlib-decompress a complete stream (trailing bytes after the stream end are ignored).
-pub fn inflate(data: &[u8]) -> std::io::Result<Vec<u8>> {
-    let mut d = flate2::read::ZlibDecoder::new(data);
+/// zlib-decompress a complete stream (trailing bytes after the stream end are ignored), at most `max` bytes: past
+/// that it stops and returns an error of kind `FileTooLarge` (P54.1), so a crafted stream can't inflate to gigabytes.
+/// The only inflate (the uncapped one went in P54.3).
+pub fn inflate_limited(data: &[u8], max: usize) -> std::io::Result<Vec<u8>> {
+    let mut d = flate2::read::ZlibDecoder::new(data).take(max as u64 + 1);
     let mut out = Vec::new();
     d.read_to_end(&mut out)?;
+    if out.len() > max {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::FileTooLarge,
+            format!("inflates past {max} bytes"),
+        ));
+    }
     Ok(out)
 }
 
@@ -505,6 +537,58 @@ mod tests {
         ]
     }
 
+    /// A plain-TOC archive by hand: the manifest naming `a.bin`, then `a.bin` declared `length` bytes long and
+    /// stored as the one block `block` (block size 64 KB).
+    fn crafted(length: u64, block: &[u8]) -> Vec<u8> {
+        let manifest = b"a.bin";
+        let toc_length = HEADER_SIZE + 2 * ENTRY_SIZE + 2 * 2;
+        let mut out = b"PSAR".to_vec();
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&4u16.to_be_bytes());
+        out.extend_from_slice(b"zlib");
+        for v in [toc_length as u32, ENTRY_SIZE as u32, 2, 65536, 0] {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        let entry = |out: &mut Vec<u8>, zindex: u32, len: u64, offset: u64| {
+            out.extend_from_slice(&[0u8; 16]);
+            out.extend_from_slice(&zindex.to_be_bytes());
+            out.extend_from_slice(&len.to_be_bytes()[3..]);
+            out.extend_from_slice(&offset.to_be_bytes()[3..]);
+        };
+        entry(&mut out, 0, manifest.len() as u64, toc_length as u64);
+        entry(&mut out, 1, length, (toc_length + manifest.len()) as u64);
+        out.extend_from_slice(&(manifest.len() as u16).to_be_bytes());
+        out.extend_from_slice(&(block.len() as u16).to_be_bytes());
+        out.extend_from_slice(manifest);
+        out.extend_from_slice(block);
+        out
+    }
+
+    #[test]
+    fn a_bomb_block_is_refused_not_inflated() {
+        // 4 MB of zeros deflate to ~4 KB: one block may hold at most the block size (64 KB)
+        let bomb = deflate(&vec![0u8; 4 << 20]);
+        assert!(bomb.len() < 65536);
+        let mut p = Psarc::from_bytes(crafted(4 << 20, &bomb), None).unwrap();
+        let err = p.read("a.bin").unwrap_err().to_string();
+        assert!(err.contains("past the block size"), "{err}");
+        // a block that inflates to exactly the block size is fine
+        let full = deflate(&vec![7u8; 65536]);
+        let mut p = Psarc::from_bytes(crafted(65536, &full), None).unwrap();
+        assert_eq!(p.read("a.bin").unwrap(), vec![7u8; 65536]);
+        // an entry declaring more than MAX_ENTRY is refused before reading
+        let mut p = Psarc::from_bytes(crafted(MAX_ENTRY + 1, &full), None).unwrap();
+        assert!(p.read("a.bin").unwrap_err().to_string().contains("more than"));
+    }
+
+    #[test]
+    fn inflate_limited_stops_at_the_cap() {
+        let z = deflate(&vec![0u8; 1 << 20]);
+        assert_eq!(inflate_limited(&z, 1 << 20).unwrap().len(), 1 << 20);
+        let e = inflate_limited(&z, 1000).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::FileTooLarge);
+    }
+
     #[test]
     fn roundtrip_encrypted_and_plain() {
         for key in [Some(&KEY), None] {
@@ -540,6 +624,32 @@ mod tests {
         assert_eq!(p.entries[0].name, "songs/bin/generic/x_lead.sng");
         assert_eq!(p.read("songs/bin/macos/X_LEAD.sng").unwrap(), vec![1, 2, 3]);
         assert_eq!(p.find("songs/bin/*.sng").len(), 1);
+    }
+
+    /// A damaged header or TOC entry gives an error, never a huge allocation (which aborts the app).
+    #[test]
+    fn huge_sizes_from_a_damaged_file_are_errors() {
+        let files = sample();
+        let good = write_psarc(&files, None, 65536, true);
+        let mut bad = good.clone();
+        bad[12..16].copy_from_slice(&0xFFFF_FFF0u32.to_be_bytes());
+        let Err(e) = Psarc::from_bytes(bad, None) else {
+            panic!("rejected")
+        };
+        assert!(e.to_string().contains("TOC length"), "{e}");
+        // an entry claims 1 TB
+        let p = Psarc::from_bytes(good.clone(), None).unwrap();
+        let last = p
+            .entries
+            .iter()
+            .position(|e| e.name.ends_with("demo_lead.sng"))
+            .unwrap();
+        let at = HEADER_SIZE + (p.entries[last].index) * ENTRY_SIZE + 20;
+        let mut bad = good;
+        bad[at..at + 5].copy_from_slice(&[0xFF; 5]);
+        let mut p = Psarc::from_bytes(bad, None).unwrap();
+        let e = p.entries[last].clone();
+        assert!(p.read_entry(&e).is_err());
     }
 
     #[test]

@@ -106,18 +106,6 @@ pub fn suggested_captures(
     (list, covered, songs.len())
 }
 
-/// TONE3000's search for a unit's words (the amp room's "Suggested captures" opens it in the browser; the user picks
-/// and downloads there). `/search?q=word+word` is the site's own search page (checked 2026-11-05, P37.4: its
-/// canonical link and title echo the words, and the results match; `&gears=amp|pedal|cab` would narrow it).
-pub fn search_url(query: &str) -> String {
-    let q: Vec<String> = query
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
-    format!("https://www.tone3000.com/search?q={}", q.join("+"))
-}
-
 /// The units (amps, pedals, cabs), as `tools/nam/harvest.py` targets them.
 pub const UNITS: &[Unit] = &[
     Unit {
@@ -1068,10 +1056,6 @@ mod tests {
         assert!(top[0].have);
         assert_eq!(covered, 2);
         assert!(rank(&[], |_| false, 5, false).0.is_empty());
-        assert_eq!(
-            search_url("Fender Hot-Rod Deville"),
-            "https://www.tone3000.com/search?q=Fender+Hot+Rod+Deville"
-        );
     }
 
     /// P37.6a: a bass player's list is bass gear only, led by the heads their bass parts use most; a guitarist's

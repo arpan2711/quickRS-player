@@ -106,10 +106,19 @@ pub struct Meters {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
     pub dropouts: u32,
+    /// Output callbacks that took longer than the audio they made (D638).
+    pub late: u32,
     pub monitor_gaps: u32,
     pub max_work_ns: u64,
     pub in_callbacks: u64,
     pub out_callbacks: u64,
+}
+
+impl Stats {
+    /// Everything heard as a glitch: the device's dropouts and the callbacks that were late (D638).
+    pub fn glitches(&self) -> u32 {
+        self.dropouts.saturating_add(self.late)
+    }
 }
 
 /// What the app set, kept to rebuild a reopened stream.
@@ -127,6 +136,8 @@ struct Persist {
     onset_bass: bool,
     tone: ToneSpec,
     jam: JamPersist,
+    /// The click on the song's beats (P54.9).
+    song_click: Option<Arc<crate::rt::click::SongClick>>,
 }
 
 impl Default for Persist {
@@ -144,6 +155,7 @@ impl Default for Persist {
             onset_bass: false,
             tone: ToneSpec::AsIs,
             jam: JamPersist::default(),
+            song_click: None,
         }
     }
 }
@@ -220,6 +232,19 @@ impl Ctl {
         self.out_tx = tx;
         if self.out_tx.is_some() {
             self.resend_jam();
+            // the song's click, its sounds made again at a new rate
+            if let Some(c) = self.persist.song_click.clone() {
+                let c = if c.rate == self.rate {
+                    c
+                } else {
+                    let c = Arc::new(crate::rt::click::SongClick::new(self.rate, c.beats.clone()));
+                    self.persist.song_click = Some(c.clone());
+                    c
+                };
+                if let Some(tx) = self.out_tx.as_mut() {
+                    let _ = tx.push(OutCmd::SongClick(Some(c)));
+                }
+            }
         }
     }
 
@@ -565,6 +590,20 @@ impl Engine {
             c.persist.speed = 1.0;
         }
         self.out(OutCmd::Song(None));
+        let _ = self.set_song_click(None);
+    }
+
+    /// A click on the song's beats (P54.9): `beats` are (song seconds, starts a bar); None turns it off. The click
+    /// plays where the song plays, at its speed, and isn't under the song's volume. False when the output's queue
+    /// was full and it didn't get there (send it again; with no output open it's kept and sent when one opens).
+    pub fn set_song_click(&self, beats: Option<Vec<(f64, bool)>>) -> bool {
+        let c = beats.map(|b| Arc::new(crate::rt::click::SongClick::new(self.rate(), b)));
+        let mut ctl = self.inner.ctl.lock();
+        ctl.persist.song_click = c.clone();
+        match ctl.out_tx.as_mut() {
+            Some(tx) => tx.push(OutCmd::SongClick(c)).is_ok(),
+            None => true,
+        }
     }
 
     pub fn duration(&self) -> f64 {
@@ -907,6 +946,7 @@ impl Engine {
         let s = &self.inner.shared;
         Stats {
             dropouts: s.dropouts.load(Ordering::Relaxed),
+            late: s.late.load(Ordering::Relaxed),
             monitor_gaps: s.mon_gaps.load(Ordering::Relaxed),
             max_work_ns: s.max_work_ns.load(Ordering::Relaxed),
             in_callbacks: s.in_callbacks.load(Ordering::Relaxed),
@@ -917,6 +957,7 @@ impl Engine {
     pub fn reset_stats(&self) {
         let s = &self.inner.shared;
         s.dropouts.store(0, Ordering::Relaxed);
+        s.late.store(0, Ordering::Relaxed);
         s.mon_gaps.store(0, Ordering::Relaxed);
         s.max_work_ns.store(0, Ordering::Relaxed);
     }
@@ -1678,12 +1719,18 @@ fn supervise(inner: &Arc<Inner>, run: &mut Running, events: &Sender<Event>) {
         let had_input = run.input.is_some();
         if run.duplex || matches!(run.route.output.as_ref().map(|d| d.backend), Some(Backend::Asio)) {
             // a duplex route reopens as a whole
+            let was_duplex = run.duplex;
             close_all(inner, run);
             open_route(inner, run, events);
             if !run.silent {
                 let _ = events.send(Event::OutputBack(
                     st.output.map(|o| o.device_name).unwrap_or_default(),
                 ));
+                // (its input was said lost with it: say it's back too, P54.41)
+                let input = inner.ctl.lock().status.input.clone();
+                if was_duplex && let Some(i) = input {
+                    let _ = events.send(Event::InputBack(i.device_name));
+                }
             }
             return;
         }

@@ -5,6 +5,9 @@
 //! Looked for in order: the data folder (keys.json, then keys.json.txt and keys.json.json: Notepad's names), then
 //! `qrs_formats::keys::candidate_files` with the program's folder ($RSPLAY_KEYS_FILE, the working folder, the
 //! program's folder, ~/.config/rsplay). The environment's RSPLAY_*_KEY variables win over any file.
+//!
+//! "Find my keys" (P54.2, D198): `KeyFind` runs `qrs_library::keyfind` on a thread (RSMods / Toolkit / CFSM / DLC
+//! Builder files, or a file picked) and the state saves what it finds as keys.json, as typed keys are saved.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -186,6 +189,154 @@ pub fn watch(files: Vec<PathBuf>, wake: impl Fn() + Send + 'static) -> Arc<Atomi
     changed
 }
 
+/// A key search on its own thread (`AppState::find_keys`), and what the last one came to.
+#[derive(Default)]
+pub struct KeyFind {
+    rx: Option<std::sync::mpsc::Receiver<qrs_library::keyfind::Found>>,
+    /// Started by itself (no keys at the start): nothing said while it runs, and nothing when it finds nothing.
+    pub silent: bool,
+    /// Tried by itself this run already.
+    pub tried: bool,
+    /// What the last search came to, for Settings and the first-time setup (message, good).
+    pub note: Option<(String, bool)>,
+    /// RS's dlc folder beside the tool the keys came from (an install outside Steam), offered as a song folder
+    /// (P54.13).
+    pub rs_dlc: Option<PathBuf>,
+    /// Where the search is now and how many keys it has found so far (P54.39d, D607): ("" before it starts).
+    progress: Arc<std::sync::Mutex<(String, usize)>>,
+    /// When the running (or last) search started (its time goes in the log).
+    pub started: Option<std::time::Instant>,
+}
+
+impl KeyFind {
+    /// Where the running search is looking and the keys found so far, in a line (None when none runs).
+    pub fn looking(&self) -> Option<String> {
+        if !self.running() {
+            return None;
+        }
+        let (place, n) = self.progress.lock().map(|g| g.clone()).unwrap_or_default();
+        Some(looking_note(&place, n))
+    }
+
+    pub fn running(&self) -> bool {
+        self.rx.is_some()
+    }
+
+    /// Look in `files`, or (None) in the usual places from the song folders `dirs`; `wake` when done.
+    pub fn start(
+        &mut self,
+        dirs: Vec<PathBuf>,
+        files: Option<Vec<PathBuf>>,
+        silent: bool,
+        wake: impl Fn() + Send + 'static,
+    ) {
+        if self.running() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.rx = Some(rx);
+        self.silent = silent;
+        self.started = Some(std::time::Instant::now());
+        let progress = self.progress.clone();
+        if let Ok(mut g) = progress.lock() {
+            *g = (String::new(), 0);
+        }
+        std::thread::Builder::new()
+            .name("qrs-keys-find".into())
+            .spawn(move || {
+                use qrs_library::keyfind;
+                let found = match files {
+                    Some(f) => keyfind::scan_files(&f, &keyfind::RS_KEY_HASHES),
+                    None => keyfind::find_with(&dirs, |place, found| {
+                        if let Ok(mut g) = progress.lock() {
+                            *g = (place.to_string(), found.count());
+                        }
+                        wake();
+                    }),
+                };
+                let _ = tx.send(found);
+                wake();
+            })
+            .ok();
+    }
+
+    /// The search's result once it's done (None while it runs, or with none running).
+    pub fn poll(&mut self) -> Option<qrs_library::keyfind::Found> {
+        let got = match self.rx.as_ref()?.try_recv() {
+            Ok(f) => f,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Default::default(),
+        };
+        self.rx = None;
+        Some(got)
+    }
+}
+
+/// Where keys were found, in short: the file and the folder it's in ("RSMods\RocksmithToolkitLib.dll").
+pub fn short_source(p: &Path) -> String {
+    let file = p
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    match p.parent().and_then(|d| d.file_name()) {
+        Some(d) => format!("{}{}{file}", d.to_string_lossy(), std::path::MAIN_SEPARATOR),
+        None => file,
+    }
+}
+
+/// RSMods' page (its releases): the free RS mod whose files Find my keys reads; offered when nothing was found
+/// (P54.13: the round-2 beginner had no tool and nowhere to go).
+pub const RSMODS_PAGE: &str = "https://github.com/Lovrom8/RSMods/releases";
+
+/// A running search in a line (P54.39d, D607): where it's looking ("RS's folder", "Program Files") and, once it
+/// has some, how many of the three keys it has found.
+pub fn looking_note(place: &str, found: usize) -> String {
+    let at = if place.is_empty() {
+        "Looking for RS's keys\u{2026}".to_string()
+    } else {
+        format!("Looking in {place}\u{2026}")
+    };
+    match found {
+        0 => at,
+        n => format!("{at} found {n} of 3"),
+    }
+}
+
+/// What a search came to, said in a line: (message, good). `had`: the keys already in use.
+pub fn found_note(found: &qrs_library::keyfind::Found, had: &Keys) -> (String, bool) {
+    let n = found.count();
+    let from = found
+        .sources()
+        .iter()
+        .map(|p| short_source(p))
+        .collect::<Vec<_>>()
+        .join(" and ");
+    if found.can_read_psarc() || (n > 0 && had.can_read_psarc()) {
+        (format!("Found {n} of 3 keys in {from}: saved, and in use"), true)
+    } else if n > 0 {
+        (
+            format!("Only {n} of 3 keys in {from}: paste the rest below"),
+            false,
+        )
+    } else {
+        (no_tool_note().into(), false)
+    }
+}
+
+/// Nothing found: where the keys can come from. RSMods and the Toolkit are Windows programs, so a Mac (or Linux)
+/// is told about the keys file and typing them instead, and gets no "Get RSMods…" (which shows only for a line that
+/// names it; P54.42, D667).
+fn no_tool_note() -> &'static str {
+    if cfg!(windows) {
+        "No RS tool with the keys here: install RSMods (free, for RS on Steam), then press Find my keys again"
+    } else if cfg!(target_os = "linux") {
+        // (P54.43: the Windows tools run under Wine or Proton too, and those prefixes were looked in, D675)
+        "No keys found on this computer (nor in Wine or RS's Proton folder): load a keys file, or type them in"
+    } else {
+        "No keys found on this computer (the tools that hold them run on Windows): load a keys file, or type them in"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,6 +383,21 @@ mod tests {
         std::fs::write(d.join("keys.json"), format!(r#"{{"psarc_key": "{A}"}}"#)).unwrap();
         assert!(matches!(load(&files).1, KeyState::Partial { .. }));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_running_search_says_where_it_is_and_how_many_it_has() {
+        assert_eq!(looking_note("", 0), "Looking for RS's keys\u{2026}");
+        assert_eq!(
+            looking_note("Program Files", 0),
+            "Looking in Program Files\u{2026}"
+        );
+        assert_eq!(
+            looking_note("Downloads", 2),
+            "Looking in Downloads\u{2026} found 2 of 3"
+        );
+        // none running: nothing to say
+        assert_eq!(KeyFind::default().looking(), None);
     }
 
     #[test]

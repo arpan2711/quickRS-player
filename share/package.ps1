@@ -1,13 +1,14 @@
 # Builds the version to share (GitHub release, Reddit) and zips it: dist\quickRS-<version>-windows-x64.zip (next to
 # this script). The source is the repo this script sits in (the public repo keeps it in share\), else the private
 # repo next to this folder (..\quickRS-rust: this folder is quickRS-public, the release kit kept outside it).
-# It differs from tools\package.ps1 (the owner's own zip) in three ways:
-#   - the NUX MG-300 support is left out (built without the "nux" feature, so the qrs-mg300 crate isn't in quickrs
-#     or quickrs-cli, and assets\mg300 isn't included);
+# It differs from tools\package.ps1 (the owner's own zip) in these ways:
+#   - no default features: no Lessons, no brand names, and quickrs-cli without its developer commands (`dev`, D202);
 #   - there are no keys, only keys.example.json;
-#   - it includes the psarc-to-feedpak converter: "quickRS Converter.exe" (a window) and "Convert songs.bat";
+#   - (as the owner's zip) the psarc-to-feedpak converter is a page of quickrs.exe (quickRS-rust P54.31, D502): no
+#     Converter exe and no "Convert songs.bat" any more; `quickrs-cli convert-folder` is the console's way;
 #   - it writes dist\SHA256SUMS.txt beside the zip, which the in-app updater checks downloads against.
-# It builds into target\share, so the owner's own target\release build is left alone (and can stay running).
+# The zip's README.txt is written from README.template.txt with this version in it (never kept as a file here).
+# It builds with the `dist` profile (fat LTO, ../quickRS-rust D212) into target\share\dist, so the owner's own target\release build is left alone (and can stay running).
 # Run from anywhere: powershell -ExecutionPolicy Bypass -File package.ps1
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
@@ -19,9 +20,10 @@ if (-not (Test-Path (Join-Path $root 'Cargo.toml'))) {
 }
 Push-Location $root
 try {
-    cargo build --release --target-dir target\share -p qrs-app --no-default-features --features qrs-app/nam -p qrs-cli -p qrs-convert
+    # (no default features: no brand names, D58, and no screenshot / test harness, the `shots` feature, D445)
+    cargo build --profile dist --target-dir target\share -p qrs-app --no-default-features --features qrs-app/nam -p qrs-cli
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
-    $bin = Join-Path $root 'target\share\release'
+    $bin = Join-Path $root 'target\share\dist'
     $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
     $name = "quickRS-$version"
     $dist = if ((Split-Path -Leaf $here) -eq 'share') { Join-Path $root 'dist\share' } else { Join-Path $here 'dist' }
@@ -29,25 +31,35 @@ try {
     if (Test-Path $out) { Remove-Item -Recurse -Force $out }
     New-Item -ItemType Directory -Force (Join-Path $out 'licences') | Out-Null
     Copy-Item (Join-Path $bin 'quickrs.exe'), (Join-Path $bin 'quickrs-cli.exe') $out
-    Copy-Item (Join-Path $bin 'quickrs-convert.exe') (Join-Path $out 'quickRS Converter.exe')
-    Copy-Item (Join-Path $here 'README.txt'), (Join-Path $here 'keys.example.json'), (Join-Path $here 'make_shortcut.ps1') $out
-    # (cmd wants CRLF line endings)
-    $bat = (Get-Content -Raw (Join-Path $here 'Convert songs.bat')) -replace "`r?`n", "`r`n"
-    [IO.File]::WriteAllText((Join-Path $out 'Convert songs.bat'), $bat, [Text.Encoding]::ASCII)
+    Copy-Item (Join-Path $here 'keys.example.json'), (Join-Path $here 'make_shortcut.ps1') $out
+    # README.txt is made here from README.template.txt, its one source (quickRS-rust D331): the version filled in, so
+    # it can't name an old one; words from older versions' menus refuse to zip.
+    $readme = (Get-Content -Raw -Encoding UTF8 (Join-Path $here 'README.template.txt'))
+    $title = "quickRS $version"
+    $readme = $readme.Replace('{{VERSION}}', $version).Replace('{{RULE}}', ('=' * $title.Length))
+    if ($readme -match '\{\{') { throw "README.template.txt has a placeholder package.ps1 doesn't fill" }
+    foreach ($old in 'Directories', 'Settings (F2) > Updates', 'Audio input / output', 'ROCKSMITH KEYS', 'Ctrl+drag', 'Ctrl-drag', 'quickRS Converter.exe', 'Convert songs.bat') {
+        if ($readme.Contains($old)) { throw "README.template.txt still says '$old' (an older version's words)" }
+    }
+    [IO.File]::WriteAllText((Join-Path $out 'README.txt'), ($readme -replace "`r?`n", "`r`n"), (New-Object Text.UTF8Encoding $false))
     Copy-Item LICENSE (Join-Path $out 'licences\quickRS.txt')
     Copy-Item assets\fonts\OFL.txt (Join-Path $out 'licences\Manrope-OFL.txt')
+    Copy-Item assets\fonts\Bravura-OFL.txt (Join-Path $out 'licences\Bravura-OFL.txt')
+    Copy-Item assets\fonts\pedal-fonts-OFL.txt (Join-Path $out 'licences\pedal-fonts-OFL.txt')
     Copy-Item assets\wem\LICENSE-ww2ogg.txt (Join-Path $out 'licences\ww2ogg.txt')
-    # nothing private: no keys, no songs, no NUX pictures
+    # nothing private: no keys, no songs
     foreach ($bad in 'keys.json', 'assets', 'config.json', 'userdata.json') {
         if (Test-Path (Join-Path $out $bad)) { throw "$bad must not be in the shared zip" }
     }
-    # and no NUX code in the programs (qrs-mg300 carries QuickTone's catalog)
+    # and no NUX QuickTone text in the programs (the MG-300 support left the source in P54.3; kept as a check)
     foreach ($exe in Get-ChildItem $out -Filter *.exe) {
         if (Select-String -Path $exe.FullName -Pattern 'QuickTone|BASSGUY' -SimpleMatch -Quiet) { throw "$($exe.Name) has the NUX code in it" }
     }
     $zip = Join-Path $dist "$name-windows-x64.zip"
     if (Test-Path $zip) { Remove-Item -Force $zip }
-    Compress-Archive -Path $out -DestinationPath $zip
+    # the files at the zip's top (quickRS-rust P54.39d, D613): Extract All makes one folder with quickrs.exe in it,
+    # not a folder in a folder; the in-app updater takes either shape (update.rs `staged_root`, since 0.2.0)
+    Compress-Archive -Path (Join-Path $out '*') -DestinationPath $zip
     $mb = [math]::Round((Get-Item $zip).Length / 1MB, 1)
     Write-Host "Made $zip ($mb MB)"
     # SHA256SUMS.txt for the updater (D36 in ../quickRS-rust): this zip's line replaces its old one; lines for other

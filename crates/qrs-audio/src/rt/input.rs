@@ -172,6 +172,7 @@ impl InputSide {
     /// A block of interleaved input (`channels` per frame) whose first frame was captured at `capture_ns`, of any
     /// length (split into pieces of at most `max_block` frames).
     pub fn process(&mut self, data: &[f32], channels: usize, capture_ns: u64) {
+        let t0 = now_ns();
         let channels = channels.max(1);
         let frames = data.len() / channels;
         let max = self.max_block();
@@ -181,6 +182,11 @@ impl InputSide {
             let t = capture_ns + (f as f64 / self.rate as f64 * 1e9) as u64;
             self.process_block(&data[f * channels..(f + n) * channels], channels, t);
             f += n;
+        }
+        // (the board runs here when the guitar has its own device: a callback that took longer than its audio is
+        // a glitch as the output's are, D638; it was never counted, P54.41, D651)
+        if now_ns().saturating_sub(t0) > frames as u64 * 1_000_000_000 / self.rate.max(1) as u64 {
+            self.shared.late.fetch_add(1, Ordering::Relaxed);
         }
     }
 

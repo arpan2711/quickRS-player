@@ -60,17 +60,6 @@ impl Face {
         }
     }
 
-    /// Short, for Settings' row of keys.
-    pub fn short(self) -> &'static str {
-        match self {
-            Face::Digital => "Digital",
-            Face::Needle => "Needle",
-            Face::Strobe => "Strobe",
-            Face::Pedal => "Pedal",
-            Face::Arc => "Lamps",
-        }
-    }
-
     /// The next in `ALL` (a click on the tuner's caption).
     pub fn next(self) -> Face {
         let i = Face::ALL.iter().position(|&f| f == self).unwrap_or(0);
@@ -232,9 +221,14 @@ impl Anim {
 
 /// Draw `face` (not Digital: the tile draws that one itself) in `r` (its height from `Face::height`).
 pub fn draw(p: &Painter, r: Rect, face: Face, a: &mut Anim, rd: &Reading) {
+    // (the dial's lettering is drawn to it: the text size leaves it be, D241)
+    qrs_ui::text::fixed(|| draw_dial(p, r, face, a, rd))
+}
+
+fn draw_dial(p: &Painter, r: Rect, face: Face, a: &mut Anim, rd: &Reading) {
     let now = p.ctx().input(|i| i.time);
     if a.step(now, rd) {
-        p.ctx().request_repaint();
+        crate::repaint::request_moving(p.ctx());
     }
     let (w, h) = face.size();
     let fit = Fit::new(r, w, h, [0.0; 4]);

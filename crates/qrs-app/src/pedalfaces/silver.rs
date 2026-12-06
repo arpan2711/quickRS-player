@@ -10,7 +10,6 @@ use qrs_ui::knobs::{self, KnobStyle, Scale};
 use qrs_ui::raster::Image;
 use qrs_ui::text::{self, Style};
 
-use super::pedals::kit::{self, Cv, Fit};
 use super::{Detail, Hot, Layout};
 
 /// The unit's dials and switches (front controls).
@@ -87,44 +86,138 @@ pub(super) fn layout(b: &Block, r: Rect, _detail: Detail) -> Layout {
     l
 }
 
-/// The panel: brushed aluminium, a lit top edge, four screws (cached per size by the caller).
-pub(super) fn body(_b: &Block, r: Rect, _l: &Layout, ppp: f32) -> Image {
-    let (w, h) = (r.width(), r.height());
-    let fit = Fit::new(r, w, h, [0.0; 4]);
-    let Some(mut cv) = Cv::new(r, &fit, ppp) else {
-        return Image {
-            w: 1,
-            h: 1,
-            rgba: vec![0; 4],
+/// The grille head's body art (P55.1, D530): per height (124 points: one row of controls; 176: knobs over switches),
+/// a left cap, a middle tile and a right cap, rendered at `ART_PX` px a point (tools/ampface).
+const ART: [[&[u8]; 3]; 2] = [
+    [
+        include_bytes!("../../../../assets/ampface/grille_124_l.webp"),
+        include_bytes!("../../../../assets/ampface/grille_124_m.webp"),
+        include_bytes!("../../../../assets/ampface/grille_124_r.webp"),
+    ],
+    [
+        include_bytes!("../../../../assets/ampface/grille_176_l.webp"),
+        include_bytes!("../../../../assets/ampface/grille_176_m.webp"),
+        include_bytes!("../../../../assets/ampface/grille_176_r.webp"),
+    ],
+];
+
+/// The body art's resolution (px a point).
+#[cfg(test)]
+const ART_PX: u32 = 4;
+
+/// The face's inks (P55.1, D531): all on the dark body, so the same in every theme (D291).
+pub mod inks {
+    use eframe::egui::Color32;
+    /// Labels, values, ladder detents, the hover ring.
+    pub const LABEL: Color32 = Color32::from_rgb(0xe2, 0xde, 0xd4);
+    /// The facts line under the badge.
+    pub const FACTS: Color32 = Color32::from_rgb(0xc4, 0xbe, 0xb0);
+    /// The facts line of a block that plays nothing of its own (red stays miss / error, D310: this is that).
+    pub const MISSING: Color32 = Color32::from_rgb(0xff, 0x8a, 0x7a);
+    /// Text on an ivory (chosen) option.
+    pub const ON_IVORY: Color32 = Color32::from_rgb(0x1c, 0x1d, 0x20);
+    /// The badge (the name plate) and its cream rim.
+    pub const BADGE: Color32 = Color32::from_rgb(0x17, 0x18, 0x1b);
+    pub const BADGE_RIM: Color32 = Color32::from_rgba_premultiplied(0x54, 0x50, 0x46, 0x60);
+    pub const NAME: Color32 = Color32::from_rgb(0xf2, 0xf2, 0xf0);
+    /// The pilot lamp: green while it plays, amber while it plays nothing of its own (never red), dark when off.
+    pub const LAMP: Color32 = Color32::from_rgb(0x3e, 0xd4, 0x6d);
+    pub const LAMP_IDLE: Color32 = Color32::from_rgb(0xff, 0xb3, 0x47);
+    pub const LAMP_OFF: Color32 = Color32::from_rgb(0x4a, 0x4d, 0x52);
+    /// A miniature's knob dots.
+    pub const DOT: Color32 = Color32::from_rgba_premultiplied(0xb1, 0xae, 0xa6, 0xc8);
+}
+
+/// The body art decoded once (premultiplied, so a resize doesn't darken the anti-aliased edge).
+struct Art {
+    l: image::RgbaImage,
+    m: image::RgbaImage,
+    r: image::RgbaImage,
+}
+
+fn art(two: bool) -> &'static Art {
+    static ARTS: std::sync::OnceLock<[Art; 2]> = std::sync::OnceLock::new();
+    let load = |i: usize| {
+        let dec = |j: usize| {
+            let mut im = image::load_from_memory(ART[i][j])
+                .expect("assets/ampface sprite")
+                .to_rgba8();
+            for p in im.pixels_mut() {
+                let a = p[3] as u32;
+                for c in 0..3 {
+                    p[c] = ((p[c] as u32 * a + 127) / 255) as u8;
+                }
+            }
+            im
         };
+        Art {
+            l: dec(0),
+            m: dec(1),
+            r: dec(2),
+        }
     };
-    let rad = (h * 0.05).clamp(3.0, 8.0);
-    if let Some(p) = kit::rrect(0.0, 0.0, w, h, rad) {
-        cv.fill(
-            &p,
-            &kit::lin(
-                0.0,
-                0.0,
-                0.0,
-                h,
-                &[(0.0, 0xd9dcdf, 1.0), (0.45, 0xbfc3c7, 1.0), (1.0, 0xa9aeb3, 1.0)],
-            ),
+    &ARTS.get_or_init(|| [load(0), load(1)])[two as usize]
+}
+
+/// Whether a block's unit is the two-row one (knobs over switches: 176 points tall at 1x).
+fn two_rows(b: &Block) -> bool {
+    let (dials, chs) = split(b);
+    !dials.is_empty() && !chs.is_empty()
+}
+
+/// The panel: the grille head (P55.1, D530; was brushed aluminium with screws): the caps at the ends and copies of the
+/// middle between them, stretched to fill, all scaled to the face's height (cached per size by the caller).
+pub(super) fn body(b: &Block, r: Rect, _l: &Layout, ppp: f32) -> Image {
+    grille_body(two_rows(b), r.width() * ppp, r.height() * ppp)
+}
+
+/// The grille head `w` x `h` pixels (rounded as `Cv` rounds).
+pub fn grille_body(two: bool, w: f32, h: f32) -> Image {
+    use image::imageops::{self, FilterType};
+    let (w, h) = (w.round().max(2.0) as u32, h.round().max(2.0) as u32);
+    let a = art(two);
+    let k = h as f32 / a.l.height() as f32;
+    let cap = ((a.l.width() as f32 * k).round() as u32).clamp(1, w / 2);
+    let mut out = image::RgbaImage::new(w, h);
+    let mid = w - 2 * cap;
+    if mid > 0 {
+        // (whole copies of the tile, stretched to fill: its texture wraps, so the joins don't show)
+        let n = (mid as f32 / (a.m.width() as f32 * k)).round().max(1.0) as u32;
+        let tw = a.m.width();
+        let strip = image::RgbaImage::from_fn(tw * n, a.m.height(), |x, y| *a.m.get_pixel(x % tw, y));
+        imageops::replace(
+            &mut out,
+            &imageops::resize(&strip, mid, h, FilterType::CatmullRom),
+            cap as i64,
+            0,
         );
-        let m = cv.mask(&p);
-        kit::brushed(&mut cv, &m, (0.0, 0.0, w, h), 37, 1.0);
-        cv.stroke(&p, &kit::col(0x2a2d31, 0.55), 1.2);
     }
-    cv.rect(1.0, 1.0, w - 2.0, 1.0, 0.0, &kit::col(0xffffff, 0.6));
-    let sr = (h * 0.03).clamp(2.0, 5.0);
-    for (x, y) in [
-        (sr * 2.2, sr * 2.2),
-        (w - sr * 2.2, sr * 2.2),
-        (sr * 2.2, h - sr * 2.2),
-        (w - sr * 2.2, h - sr * 2.2),
-    ] {
-        kit::screw(&mut cv, x, y, sr, 30.0, true);
+    imageops::replace(
+        &mut out,
+        &imageops::resize(&a.l, cap, h, FilterType::CatmullRom),
+        0,
+        0,
+    );
+    imageops::replace(
+        &mut out,
+        &imageops::resize(&a.r, cap, h, FilterType::CatmullRom),
+        (w - cap) as i64,
+        0,
+    );
+    let mut rgba = out.into_raw();
+    for p in rgba.chunks_exact_mut(4) {
+        let a = p[3] as u32;
+        if a > 0 && a < 255 {
+            for c in 0..3 {
+                p[c] = ((p[c] as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
     }
-    cv.image()
+    Image {
+        w: w as usize,
+        h: h as usize,
+        rgba,
+    }
 }
 
 /// A knob's value as read on the unit: a capture step of -1 is "as captured" (the sound agent's Gain on NAM blocks).
@@ -172,9 +265,10 @@ fn words(b: &Block) -> (String, String, Option<&'static str>) {
         _ if def.file => Some("NAM"),
         _ => None,
     };
+    // (the badge says NAM: the kind line says what of, P54.16)
     let kind = match def.id {
-        "amp_nam" => "NAM AMP CAPTURE",
-        "pedal_nam" => "NAM PEDAL CAPTURE",
+        "amp_nam" => "AMP CAPTURE",
+        "pedal_nam" => "PEDAL CAPTURE",
         "cab_ir" => "IMPULSE RESPONSE",
         _ => "",
     };
@@ -215,6 +309,11 @@ fn words(b: &Block) -> (String, String, Option<&'static str>) {
     }
 }
 
+/// The tallest mark that shows the glyph alone (a miniature's mark never prints its word).
+fn px_glyph() -> f32 {
+    qrs_ui::units::px(qrs_ui::capmark::FACE_GLYPH_ONLY - 0.5)
+}
+
 /// Whether a file block plays nothing of its own (no file, or one not in the library): the dry guitar passes.
 pub fn missing(b: &Block) -> bool {
     b.def().file && crate::captures::with(|l| l.get(b.asset).is_none())
@@ -230,22 +329,28 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
         124.0
     };
     let s = (r.height() / base_h).clamp(0.3, 3.0);
-    let ink = Color32::from_rgb(0x22, 0x25, 0x29);
+    let ink = inks::LABEL;
     let (name, facts, stamp) = words(b);
     // (a miniature, P37.12: knobs as dots, no print)
     let mini = super::mini_now();
     let small = r.height() < 70.0 || mini;
     // the plate
-    p.rect_filled(l.name, 4.0 * s, Color32::from_rgb(0x1b, 0x1d, 0x21));
+    // the badge on the grille band: a raised dark plate with a cream rim (P55.1)
+    p.rect_filled(
+        l.name.translate(vec2(0.0, 1.2 * s)),
+        4.0 * s,
+        Color32::from_black_alpha(120),
+    );
+    p.rect_filled(l.name, 4.0 * s, inks::BADGE);
     p.rect_stroke(
         l.name,
         4.0 * s,
-        Stroke::new(1.0, Color32::from_white_alpha(30)),
+        Stroke::new((0.9 * s).max(0.75), inks::BADGE_RIM),
         eframe::egui::StrokeKind::Inside,
     );
     if !small {
         // (a long name wraps onto two smaller lines on the plate, never cut, P37.6c)
-        let white = Color32::from_rgb(0xf2, 0xf2, 0xf0);
+        let white = inks::NAME;
         let big = Style::new((12.5 * s).clamp(6.0, 20.0), 800, white);
         let room = l.name.width() - 14.0 * s;
         if text::width(p.ctx(), &name, big) <= room {
@@ -259,83 +364,80 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
             );
         } else {
             let st = Style::new((9.0 * s).clamp(5.0, 15.0), 800, white);
-            let lines = text::wrap(p.ctx(), &name, st, room);
             let lh = l.name.height() / 2.0;
-            for (n, line) in lines.iter().take(2).enumerate() {
+            // (two lines only where they fit the plate: at a card's size the smallest letters are taller than half
+            // the plate and the second line ran over the kind line, P54.16; one line, cut, there)
+            if text::line_height(p.ctx(), st) <= lh * 1.08 {
+                let lines = text::wrap(p.ctx(), &name, st, room);
+                for (n, line) in lines.iter().take(2).enumerate() {
+                    text::draw(
+                        p,
+                        line,
+                        pos2(l.name.min.x + 8.0 * s, l.name.min.y + lh * (n as f32 + 0.5)),
+                        Align2::LEFT_CENTER,
+                        st,
+                        Some(room),
+                    );
+                }
+            } else {
                 text::draw(
                     p,
-                    line,
-                    pos2(l.name.min.x + 8.0 * s, l.name.min.y + lh * (n as f32 + 0.5)),
+                    &name,
+                    pos2(l.name.min.x + 8.0 * s, l.name.center().y),
                     Align2::LEFT_CENTER,
                     st,
                     Some(room),
                 );
             }
         }
-        text::caps(
-            p,
-            &facts,
-            pos2(l.name.min.x + 2.0 * s, l.name.max.y + 10.0 * s),
-            (8.5 * s).clamp(5.0, 13.0),
-            if missing(b) {
-                Color32::from_rgb(0xb8, 0x2e, 0x26)
-            } else {
-                ink
-            },
-            Align2::LEFT_CENTER,
-            Some(r.width() - 30.0 * s),
-        );
-    }
-    // the stamp (NAM / IR) at the top right
-    if let Some(word) = stamp {
-        let sr = Rect::from_min_size(
-            pos2(r.max.x - 66.0 * s, r.min.y + 12.0 * s),
-            vec2(48.0 * s, 18.0 * s),
-        );
-        let red = Color32::from_rgb(0xb8, 0x2e, 0x26);
-        p.rect_filled(sr, 3.0 * s, Color32::from_rgb(0xf1, 0xec, 0xe0));
-        p.rect_stroke(
-            sr,
-            3.0 * s,
-            Stroke::new(1.4 * s, red),
-            eframe::egui::StrokeKind::Inside,
-        );
-        if !small {
-            text::draw(
+        // (the facts line only where it clears the knobs' labels under it: with large text on a small face it ran
+        // through them, "you hear yourself dry" over "In Out Gain"; the plate says it already, P54.35)
+        let fy = l.name.max.y + 10.0 * s;
+        let fz = (8.5 * s).clamp(5.0, 13.0);
+        let lab = (8.5 * s).clamp(5.0, 13.0);
+        let label_top = l
+            .knobs
+            .iter()
+            .map(|&(_, c, d)| c.y - d * 0.85 - 4.0 * s)
+            .fold(f32::INFINITY, f32::min)
+            - text::line_height(p.ctx(), Style::caps(lab, ink)) / 2.0;
+        if fy + text::line_height(p.ctx(), Style::caps(fz, ink)) / 2.0 <= label_top {
+            text::caps(
                 p,
-                word,
-                sr.center(),
-                Align2::CENTER_CENTER,
-                Style::new((10.5 * s).clamp(5.0, 16.0), 900, red),
-                None,
+                &facts,
+                pos2(l.name.min.x + 2.0 * s, fy),
+                fz,
+                if missing(b) { inks::MISSING } else { inks::FACTS },
+                Align2::LEFT_CENTER,
+                Some(r.width() - 30.0 * s),
             );
         }
     }
+    // the mark (NAM / IR) at the top right (P54.16, D310: the red stamp's place; the glyph alone when small)
+    if let Some(word) = stamp {
+        let h = (18.0 * s).clamp(9.0, 30.0);
+        qrs_ui::capmark::on_face(
+            p,
+            pos2(r.max.x - 18.0 * s, r.min.y + 12.0 * s),
+            Align2::RIGHT_TOP,
+            if small { h.min(px_glyph()) } else { h },
+            word == "IR",
+        );
+    }
     // the LED (lit while on; amber while it plays nothing of its own)
-    let lit = if missing(b) {
-        Color32::from_rgb(0xff, 0xb3, 0x47)
-    } else {
-        Color32::from_rgb(0x3e, 0xd4, 0x6d)
-    };
+    let lit = if missing(b) { inks::LAMP_IDLE } else { inks::LAMP };
     let lr = 4.5 * s;
     p.circle_filled(l.led, lr + 1.5 * s, Color32::from_black_alpha(90));
-    p.circle_filled(
-        l.led,
-        lr,
-        if b.on {
-            lit
-        } else {
-            Color32::from_rgb(0x55, 0x58, 0x5c)
-        },
-    );
+    p.circle_filled(l.led, lr, if b.on { lit } else { inks::LAMP_OFF });
     if hot.switch {
         p.circle_stroke(l.led, lr + 4.0 * s, Stroke::new(1.0, ink));
     }
     // the knobs
-    let dot = super::knob_dot(Face::Rack, r.height());
+    // (a miniature's dots are light on this dark body, P55.1)
+    let dot = super::knob_dot(Face::Rack, r.height()).0;
     for &(i, c, d) in &l.knobs {
         if mini {
-            p.circle_filled(c, dot.0, dot.1);
+            p.circle_filled(c, dot, inks::DOT);
             continue;
         }
         let kd = def.knobs[i];
@@ -359,11 +461,7 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
         );
         if let Some(t) = &steps {
             if t.len() <= 1 {
-                p.circle_filled(
-                    c,
-                    d * 0.5 + 2.0,
-                    Color32::from_rgba_unmultiplied(0xc8, 0xcc, 0xd0, 150),
-                );
+                p.circle_filled(c, d * 0.5 + 2.0, Color32::from_black_alpha(115));
             } else {
                 // a detent per capture of the unit, where its gain sits on the dial
                 for &tu in t {
@@ -424,7 +522,7 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
             );
         }
     }
-    // choices: their options as a row, the chosen one dark
+    // choices: their options as a row, the chosen one ivory (dark print on it)
     for &(i, cr) in &l.choices {
         let kd = def.knobs[i];
         let Unit::Choice(opts) = kd.unit else { continue };
@@ -432,8 +530,8 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
         let cw = cr.width() / n as f32;
         if stepped(p.ctx(), opts, cr, s) {
             // (too many words for its row: the value between arrows; a click's side steps it, P37.13)
-            p.rect_filled(cr.shrink(1.0), 3.0 * s, Color32::from_rgb(0x22, 0x25, 0x29));
-            let st = Style::new((8.0 * s).clamp(5.0, 12.0), 800, Color32::WHITE);
+            p.rect_filled(cr.shrink(1.0), 3.0 * s, inks::LABEL);
+            let st = Style::new((8.0 * s).clamp(5.0, 12.0), 800, inks::ON_IVORY);
             let cur = opts.get(b.v[i].round() as usize).copied().unwrap_or("");
             text::draw(
                 p,
@@ -468,9 +566,9 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
                     or.shrink(1.0),
                     3.0 * s,
                     if on {
-                        Color32::from_rgb(0x22, 0x25, 0x29)
+                        inks::LABEL
                     } else {
-                        Color32::from_black_alpha(25)
+                        Color32::from_white_alpha(20)
                     },
                 );
                 if !small {
@@ -482,7 +580,7 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
                         Style::new(
                             (8.0 * s).clamp(5.0, 12.0),
                             800,
-                            if on { Color32::WHITE } else { ink },
+                            if on { inks::ON_IVORY } else { ink },
                         ),
                         Some(cw - 2.0),
                     );
@@ -558,4 +656,148 @@ pub fn choice_stepped(ctx: &eframe::egui::Context, b: &Block, k: usize, cr: Rect
         124.0
     };
     stepped(ctx, opts, cr, (face_h / base_h).clamp(0.3, 3.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lum(c: [f64; 3]) -> f64 {
+        let f = |v: f64| {
+            let v = v / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2])
+    }
+
+    fn rgb(c: Color32) -> [f64; 3] {
+        let [r, g, b, _] = c.to_srgba_unmultiplied();
+        [r as f64, g as f64, b as f64]
+    }
+
+    fn contrast(a: [f64; 3], b: [f64; 3]) -> f64 {
+        let (x, y) = (lum(a), lum(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    /// `c` (unmultiplied, with alpha) over the opaque `bg`.
+    fn over(c: Color32, bg: [f64; 3]) -> [f64; 3] {
+        let [r, g, b, a] = c.to_srgba_unmultiplied();
+        let a = a as f64 / 255.0;
+        [
+            r as f64 * a + bg[0] * (1.0 - a),
+            g as f64 * a + bg[1] * (1.0 - a),
+            b as f64 * a + bg[2] * (1.0 - a),
+        ]
+    }
+
+    /// The body's mean colour between two heights (points at 1x) across its middle, as rendered.
+    fn band(two: bool, y0: f32, y1: f32) -> [f64; 3] {
+        let h = if two { 176.0 } else { 124.0 };
+        let im = grille_body(two, 466.0 * 2.0, h * 2.0);
+        let mut sum = [0.0; 3];
+        let mut n = 0.0;
+        for y in (y0 * 2.0) as usize..(y1 * 2.0) as usize {
+            for x in 60..im.w - 60 {
+                let p = &im.rgba[(y * im.w + x) * 4..][..4];
+                assert_eq!(p[3], 255, "the body is opaque inside ({x}, {y})");
+                for c in 0..3 {
+                    sum[c] += p[c] as f64;
+                }
+                n += 1.0;
+            }
+        }
+        sum.map(|v| v / n)
+    }
+
+    #[test]
+    fn the_grille_head_renders_at_every_size() {
+        // the open unit at 2.4x on a 150% screen, the board, the rig tile, the chain, a catalogue card, the list
+        for two in [false, true] {
+            let h = if two { 176.0 } else { 124.0 };
+            for (w, hh) in [
+                (600.0 * 3.6, h * 3.6),
+                (466.0, h),
+                (466.0 * 0.6, h * 0.6),
+                (300.0, 90.0),
+                (185.0, 55.0),
+                (64.0, 19.0),
+                (240.0, 124.0),
+                (3.0, 40.0),
+                (1.0, 1.0),
+            ] {
+                let im = grille_body(two, w, hh);
+                assert_eq!(
+                    (im.w, im.h),
+                    (w.round().max(2.0) as usize, hh.round().max(2.0) as usize)
+                );
+                assert_eq!(im.rgba.len(), im.w * im.h * 4);
+                if im.w >= 40 && im.h >= 15 {
+                    // rounded corners see through (where they're a few pixels round), the middle is solid
+                    if im.h >= 50 {
+                        assert!(im.rgba[3] < 128, "corner at {w}x{hh}");
+                    }
+                    let mid = ((im.h / 2) * im.w + im.w / 2) * 4;
+                    assert_eq!(im.rgba[mid + 3], 255, "middle at {w}x{hh}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_new_assets_load() {
+        for two in [false, true] {
+            let a = art(two);
+            let h = if two { 176 } else { 124 } * ART_PX;
+            assert_eq!(a.l.height(), h);
+            assert_eq!(a.m.height(), h);
+            assert_eq!(a.r.height(), h);
+            assert_eq!(a.l.width(), 32 * ART_PX);
+            assert_eq!(a.r.width(), 32 * ART_PX);
+            assert_eq!(a.m.width(), 128 * ART_PX);
+        }
+    }
+
+    #[test]
+    fn the_inks_read_on_the_body() {
+        for two in [false, true] {
+            let panel = band(two, 60.0, if two { 160.0 } else { 110.0 });
+            let tolex = band(two, 38.0, 46.0);
+            let grille = band(two, 10.0, 31.0);
+            // labels, values and the choices' print on the panel
+            assert!(contrast(rgb(inks::LABEL), panel) >= 7.0, "labels {panel:?}");
+            let off = over(Color32::from_white_alpha(20), panel);
+            assert!(contrast(rgb(inks::LABEL), off) >= 4.5, "an option's print");
+            assert!(
+                contrast(rgb(inks::ON_IVORY), rgb(inks::LABEL)) >= 7.0,
+                "the chosen option's print"
+            );
+            // the facts line on the tolex under the grille (a missing file's in a light red)
+            assert!(contrast(rgb(inks::FACTS), tolex) >= 4.5, "facts {tolex:?}");
+            assert!(contrast(rgb(inks::MISSING), tolex) >= 4.5, "missing");
+            // the name on its badge, and the badge apart from the grille band
+            assert!(contrast(rgb(inks::NAME), rgb(inks::BADGE)) >= 7.0);
+            assert!(
+                contrast(rgb(inks::BADGE), grille) >= 2.0,
+                "badge on the grille {grille:?}"
+            );
+            // the grille band is told from the tolex at the list's size (the art lead's caveat, D530)
+            assert!(
+                contrast(grille, tolex) >= 1.8,
+                "grille {grille:?} / tolex {tolex:?}"
+            );
+            // a miniature's dots and the lamp off still show
+            assert!(contrast(over(inks::DOT, panel), panel) >= 3.0, "dots");
+            assert!(contrast(rgb(inks::LAMP_OFF), panel) >= 1.5, "lamp off");
+        }
+        // the pilot lamp is green or amber, never red (red is miss / REC / error, D310)
+        let [r, g, _, _] = inks::LAMP.to_srgba_unmultiplied();
+        assert!(g > r);
+        let [r, g, b, _] = inks::LAMP_IDLE.to_srgba_unmultiplied();
+        assert!(r > g && g > b && g as f32 > r as f32 * 0.6, "amber, not red");
+    }
 }

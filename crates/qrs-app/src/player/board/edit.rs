@@ -11,6 +11,16 @@ use crate::gearindex;
 use crate::player::PlayerReq;
 use crate::player::gearinfo as gi;
 
+/// The room's inspector pages for a unit beside its face (P54.24): Back panel, Info, Starting points, Tempo, Mic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnitPage {
+    Back,
+    Info,
+    Starts,
+    Tempo,
+    Mic,
+}
+
 /// The tip column beside the face.
 const GUIDE_W: f32 = 290.0;
 
@@ -23,7 +33,7 @@ fn num(v: f32) -> String {
 }
 
 /// A sweet spot as words: "4\u{2013}6", "60\u{2013}100 Hz", "Dynamic or Ribbon".
-fn sweet_text(kd: &board::KnobDef, (lo, hi): (f32, f32)) -> String {
+pub(crate) fn sweet_text(kd: &board::KnobDef, (lo, hi): (f32, f32)) -> String {
     match kd.unit {
         Unit::Choice(c) => (lo.round() as usize..=hi.round() as usize)
             .filter_map(|i| c.get(i).copied())
@@ -58,7 +68,7 @@ fn bubble_at(p: &Painter, anchor: Pos2, label: &str, value: &str, under: bool) -
     let th = t();
     let ctx = p.ctx();
     let ls = Style::new(12.0, 700, Color32::from_rgb(232, 234, 238));
-    let vs = Style::new(12.5, 800, th.accent);
+    let vs = Style::new(12.5, 800, th.accent_ink);
     let lw = if label.is_empty() {
         0.0
     } else {
@@ -267,28 +277,36 @@ impl Rack {
         self.apply_values(st, blk.uid, v);
     }
 
+    /// Undo the newest step (a tagged one, `step_as_one`, leaves its tag in `stepped` for the amp room).
     pub(crate) fn undo_edit(&mut self, st: &mut AppState) {
-        let Some((b, label)) = self.board.hist.pop() else {
+        let Some((b, label, tag)) = self.board.hist.pop() else {
             return;
         };
         let cur = self.board_now(st);
-        self.board.redo.push((cur, label.clone()));
+        self.board.redo.push((cur, label.clone(), tag));
         self.board.kept = Some(b.clone());
         self.board_edit(st, |x| *x = b);
         self.board_commit(st);
         self.say(format!("Undid {label}"), "");
+        if tag != 0 {
+            self.board.stepped = Some((tag, false));
+        }
     }
 
+    /// Redo the step undone last (its tag as `undo_edit`).
     pub(crate) fn redo_edit(&mut self, st: &mut AppState) {
-        let Some((b, label)) = self.board.redo.pop() else {
+        let Some((b, label, tag)) = self.board.redo.pop() else {
             return;
         };
         let cur = self.board_now(st);
-        self.board.hist.push((cur, label.clone()));
+        self.board.hist.push((cur, label.clone(), tag));
         self.board.kept = Some(b.clone());
         self.board_edit(st, |x| *x = b);
         self.board_commit(st);
         self.say(format!("Redid {label}"), "");
+        if tag != 0 {
+            self.board.stepped = Some((tag, true));
+        }
     }
 
     /// A or B: the other slot's values go on, the ones playing are kept in it. The first B is a copy of A.
@@ -396,7 +414,13 @@ impl Rack {
         let y2 = r.min.y + px(72.0);
         let onr = Rect::from_min_size(pos2(x0, y2 - px(15.0)), vec2(px(78.0), px(30.0)));
         let resp = interact(ui, onr, "board-bar-on", Sense::click());
-        lamp_key(&p, onr, if blk.on { "ON" } else { "OFF" }, blk.on, resp.hovered());
+        lamp_key(
+            &p,
+            onr,
+            &[if blk.on { "ON" } else { "OFF" }],
+            blk.on,
+            resp.hovered(),
+        );
         if resp.clicked() {
             self.toggle_block(st, blk.uid);
         }
@@ -430,21 +454,16 @@ impl Rack {
         // NAM captures (P31): which amp plays, and the file a capture or IR block runs
         let mut hx = dr.max.x;
         if def.file {
-            let cr = Rect::from_min_size(pos2(hx + px(8.0), onr.min.y), vec2(px(150.0), px(30.0)));
-            if widgets::button(
-                ui,
-                cr,
-                "board-bar-choose",
-                if def.kind == Kind::Cab {
-                    "Choose IR\u{2026}"
-                } else {
-                    "Choose capture\u{2026}"
-                },
-                "",
-                widgets::ButtonStyle::primary(),
-            )
-            .clicked()
-            {
+            let label = if def.kind == Kind::Cab {
+                "Choose IR\u{2026}"
+            } else {
+                "Choose capture\u{2026}"
+            };
+            let bs = widgets::ButtonStyle::primary();
+            // (as wide as its words at this text size: 150 points cut "Choose captur…" at 125%, P54.32)
+            let bw = widgets::button_width(ui.ctx(), label, "", bs.size, false).max(px(150.0));
+            let cr = Rect::from_min_size(pos2(hx + px(8.0), onr.min.y), vec2(bw, px(30.0)));
+            if widgets::button(ui, cr, "board-bar-choose", label, "", bs).clicked() {
                 self.choose_file(blk);
             }
             hx = cr.max.x;
@@ -476,6 +495,70 @@ impl Rack {
                 Style::new(12.0, 700, th.text_2),
                 Some(r.width() - px(36.0)),
             );
+        }
+    }
+
+    // -- the amp room's inspector pages (P54.24) ---------------------------------------------------------------------
+
+    /// The tempo a unit's time or rate follows, when it has one: (its knob, a rate's range or None for a delay time).
+    pub(crate) fn tempo_knob(def: &board::ModelDef) -> Option<(usize, Option<(f32, f32)>)> {
+        def.knobs
+            .iter()
+            .position(|k| k.key == "time" && k.unit == Unit::Ms && def.kind == Kind::Delay)
+            .map(|k| (k, None))
+            .or_else(|| {
+                def.knobs
+                    .iter()
+                    .enumerate()
+                    .find_map(|(k, kd)| gi::rate_range(def.id, kd.key).map(|r| (k, Some(r))))
+            })
+    }
+
+    /// One of the editor's pages in the room's inspector (the overlay folded in, the review's §6.2): what's behind
+    /// the panel, its info, its starting points (with Save as my default), its tempo, a cab's mic.
+    pub(crate) fn unit_page(&mut self, ui: &Ui, st: &mut AppState, r: Rect, blk: Block, page: UnitPage) {
+        let def = blk.def();
+        let gap = px(12.0);
+        let split = |r: Rect, k: f32| {
+            let x = r.min.x + (r.width() * k).round();
+            (
+                Rect::from_min_max(r.min, pos2(x - gap / 2.0, r.max.y)),
+                Rect::from_min_max(pos2(x + gap / 2.0, r.min.y), r.max),
+            )
+        };
+        match page {
+            UnitPage::Back if def.has_back() => {
+                self.board.back = true;
+                // (the card's five columns need ~900 points: in a narrow knob panel it has the width alone and the
+                // picture of the tubes is left out)
+                if r.width() >= px(1500.0) {
+                    let (art, card) = split(r, 0.4);
+                    self.back_art(ui, st, art, blk);
+                    self.back_card(ui, st, card, blk);
+                } else {
+                    self.back_card(ui, st, r, blk);
+                }
+            }
+            UnitPage::Back | UnitPage::Info => self.about_card(ui, st, r, blk),
+            UnitPage::Starts => {
+                let (pic, card) = split(r, 0.45);
+                paint::display(&ui.painter().clone(), pic, Some(18.0), 6.0);
+                self.picture_ui(&ui.painter().clone(), pic, &blk);
+                self.starts_card(ui, st, card, blk);
+            }
+            UnitPage::Tempo => match Self::tempo_knob(def) {
+                Some((k, rate)) => self.tempo_card(ui, st, r, blk, k, rate),
+                None => self.about_card(ui, st, r, blk),
+            },
+            UnitPage::Mic => {
+                let (pad, card) = split(r, 0.5);
+                paint::display(&ui.painter().clone(), pad, Some(18.0), 6.0);
+                let _ = self.cab_pad(ui, st, pad.shrink(px(14.0)), blk);
+                self.mic_card(ui, st, card, blk);
+            }
+        }
+        if page != UnitPage::Back {
+            self.board.back = false;
         }
     }
 
@@ -958,11 +1041,17 @@ impl Rack {
             vec2(px(70.0), bar.height()),
         );
         let resp = interact(ui, onr, "board-ed-on", Sense::click());
-        lamp_key(&p, onr, if blk.on { "ON" } else { "OFF" }, blk.on, resp.hovered());
+        lamp_key(
+            &p,
+            onr,
+            &[if blk.on { "ON" } else { "OFF" }],
+            blk.on,
+            resp.hovered(),
+        );
         if resp.clicked() {
             self.toggle_block(st, blk.uid);
         }
-        if let Some((_, label)) = self.board.hist.last() {
+        if let Some((_, label, _)) = self.board.hist.last() {
             text::draw(
                 &p,
                 &format!("\u{21b6} {label}"),

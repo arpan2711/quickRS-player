@@ -11,8 +11,14 @@ workspace = true
 
 [features]
 default = ["nam"]
+# the screenshot / layout-check / drive harness and the dev-only checks (--screenshots, --gallery, QUICKRS_DRIVE,
+# --nam-check, --song-tones, --nam-calibrate): on in dev builds (tools/dev-build.ps1, testshots.py, layoutcheck.py,
+# cargo test), off in the shared builds (tools/package.ps1, the public kit and the Mac / Linux bundles build with
+# --no-default-features), so users' exes don't carry it (P54.13, D445)
+shots = []
 # the Lessons page and the coach: off in every build for now (D152, the owner put Lessons aside; was the owner's
-# build only, D50). `--features lessons` builds them back in
+# build only, D50). `--features lessons` builds them back in; without it the coach, the Lessons page and the
+# lesson JSON are cfg'd out of the binary (P54.3, D203), not just hidden
 lessons = []
 # NAM captures and TONE3000 on the pedalboard (P31, D80; in the shared build too from 0.5.4, D179)
 nam = []
@@ -37,17 +43,32 @@ serde_json.workspace = true
 rfd = { version = "0.15", default-features = false }
 ureq.workspace = true
 sha2.workspace = true
+ring.workspace = true
 getrandom.workspace = true
 zip.workspace = true
+# the tab's PDF pages (P54.22): their pictures in Flate
+flate2.workspace = true
+
+[dev-dependencies]
+# synthetic psarcs and test keys for the converter's tests (P54.31)
+qrs-formats = { workspace = true, features = ["testutil"] }
+tempfile = "3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Linux: the desktop's own file picker, through its xdg portal (GNOME, KDE, ...); no GTK to build against (P28.1)
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+# the screen kept on while a song plays: the desktop's screensaver inhibitor over D-Bus (P54.43; rfd's portal brings
+# zbus already, this adds its blocking calls)
+zbus = { version = "5", default-features = false, features = ["tokio", "blocking-api"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# a second start brings the running quickRS forward by its process id (P54.42, D662; winit has these already)
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "libc", "NSRunningApplication"] }
 
 [target.'cfg(windows)'.dependencies]
 # ASIO drivers (RS_ASIO-style setups, audio interfaces' own drivers)
 qrs-audio = { workspace = true, features = ["asio"] }
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_Console", "Win32_System_Power", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_Console", "Win32_System_Power", "Win32_System_Threading", "Win32_System_Com", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1.34"

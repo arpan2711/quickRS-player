@@ -10,13 +10,13 @@ use egui::{Align2, Color32, CursorIcon, Id, Painter, Pos2, Rect, Response, Sense
 use crate::anim;
 use crate::glass;
 use crate::icons::{self, Icon};
-use crate::keys::{self, CapOn, Gem, keycap, keycap_width};
+use crate::keys::{self, CapOn, Gem, keycap, keycap_width, keycaps, keycaps_width};
 use crate::material::Mat;
 use crate::paint::{self, Fill, PxRect, ipx, pt, pxr, sc};
 use crate::quiet;
 use crate::raster::{mix, pg};
 use crate::text::{self, Style};
-use crate::theme::{self, IVORY_INK, t};
+use crate::theme::t;
 
 /// Hover and click on a rect. Never keyboard-focusable: Tab, Enter and Space are the app's own keys.
 pub fn interact(ui: &Ui, rect: Rect, id: impl egui::AsId, sense: Sense) -> Response {
@@ -71,11 +71,11 @@ pub struct ButtonStyle {
     pub icon_size: f32,
     /// A grey well instead of a raised key: it sinks further while pressed (like the tab toolbar's keys).
     pub sunk: bool,
-    /// On the glass look (the dark themes), a text key: its label and icon on the panel, a faint glass plate while
-    /// hovered (P34.5's keep-or-drop: keys used rarely, or beside the one main action). Elsewhere an ivory key.
+    /// A text key: its label and icon on the panel, a faint glass plate while hovered (P34.5's keep-or-drop: keys
+    /// used rarely, or beside the one main action).
     pub plain: bool,
     /// On the dark themes, the page's main action that isn't `primary`: it keeps the glass key where every other key
-    /// is quiet (P37.3, D110). No effect in Daylight or the classic look.
+    /// is quiet (P37.3, D110).
     pub main: bool,
 }
 
@@ -93,21 +93,21 @@ pub enum Look {
     Quiet,
     /// The dark themes' glass key: the main action (`primary` or `main`).
     Glass,
-    /// An ivory key (or cut from a material): Daylight, the classic look, and material keys everywhere.
+    /// A key cut from a material (`ButtonStyle::mat`).
     Key,
 }
 
-/// The look `st` takes, `glass_on` being whether the glass look is on (the dark themes, not classic).
-pub fn look(st: &ButtonStyle, glass_on: bool) -> Look {
+/// The look `st` takes.
+pub fn look(st: &ButtonStyle) -> Look {
     if st.value {
         Look::Value
     } else if !st.enabled {
         Look::Disabled
     } else if st.sunk {
         Look::Sunk
-    } else if st.plain && glass_on {
+    } else if st.plain {
         Look::Plain
-    } else if st.mat.is_none() && glass_on {
+    } else if st.mat.is_none() {
         if st.primary || st.main {
             Look::Glass
         } else {
@@ -188,7 +188,7 @@ pub fn button_width(ctx: &egui::Context, label: &str, key: &str, size: f32, icon
     let s = sc(ppp);
     let mut w = tw(ctx, label, Style::new(size, 700, Color32::WHITE)) + pxr(28.0, s);
     if !key.is_empty() {
-        w += (keycap_width(ctx, key, 11.0) * ppp).round() as i32 + pxr(8.0, s);
+        w += (keycaps_width(ctx, key, 11.0) * ppp).round() as i32 + pxr(8.0, s);
     }
     if icon {
         w += pxr(22.0, s);
@@ -247,10 +247,10 @@ pub fn draw_button(
     let mut lift = 0;
     let mut on_key = CapOn::Material;
     let mut shadow = 0.0;
-    // a glass key (P34.5): its state; the label is engraved under the plate and the room drawn over both
+    // a glass key (P34.5, liquid since P54.17): its state; the label sits on the plate
     let mut glass_st = None;
     let (col, weight);
-    let lk = look(&st, glass::on());
+    let lk = look(&st);
     if lk == Look::Value {
         paint::display_px(p, r, Some(rad), 3.0);
         col = st.color.unwrap_or(th.accent_ink);
@@ -298,15 +298,23 @@ pub fn draw_button(
             lift = -one;
         }
     } else if lk == Look::Glass {
-        // the plate's sprites are lifted (hover) and sunk (pressed) already; the label follows them
+        // liquid glass (P54.17): the label lifts a pixel on hover and sinks one pressed
         let gs = glass::State::of(hot, down);
-        glass::plate(p, r.to_rect(ppp), gs, 1.0);
+        if st.primary {
+            // the page's one main action outweighs the quiet keys beside it (P54.7, D243): amber glass, an amber
+            // edge, not a bright white key
+            glass::primary(p, r.to_rect(ppp), gs);
+        } else {
+            glass::plate(p, r.to_rect(ppp), gs, 1.0);
+        }
         glass_st = Some(gs);
         on_key = if st.primary { CapOn::Accent } else { CapOn::Ivory };
         col = if st.danger {
             th.miss
+        } else if st.primary {
+            glass::primary_ink()
         } else {
-            glass::ink(st.primary || st.accent)
+            glass::ink(st.accent)
         };
         weight = if st.primary || st.active || st.accent {
             800
@@ -321,25 +329,17 @@ pub fn draw_button(
     } else {
         lift = if hot && !down { one } else { 0 };
         let face = r.moved(0, -lift + if down { one } else { 0 });
-        if let Some(mat) = st.mat {
-            let m = mat.get();
-            keys::mat_key_px(p, face, mat, Some(rad), down, st.seed);
-            on_key = CapOn::for_mat(mat);
-            shadow = m.shadow;
-            col = if st.accent || st.primary {
-                m.play.unwrap_or(th.accent)
-            } else {
-                m.ink
-            };
+        // (`look` gives a key only to one cut from a material)
+        let mat = st.mat.expect("a material key");
+        let m = mat.get();
+        keys::mat_key_px(p, face, mat, Some(rad), down, st.seed);
+        on_key = CapOn::for_mat(mat);
+        shadow = m.shadow;
+        col = if st.accent || st.primary {
+            m.play.unwrap_or(th.accent)
         } else {
-            keys::key_face_px(p, face, Some(rad), st.primary, down);
-            on_key = if st.primary { CapOn::Accent } else { CapOn::Ivory };
-            col = if st.primary {
-                th.on_accent
-            } else {
-                keys::ink_on_ivory(st.danger, st.accent)
-            };
-        }
+            m.ink
+        };
         weight = if st.primary || st.active || st.accent {
             800
         } else {
@@ -362,7 +362,7 @@ pub fn draw_button(
     } else {
         0
     };
-    let key_w = (keycap_width(ctx, key, 11.0) * ppp).round() as i32;
+    let key_w = (keycaps_width(ctx, key, 11.0) * ppp).round() as i32;
     let gap_k = if !key.is_empty() && (!label.is_empty() || st.icon.is_some()) {
         pxr(8.0, s)
     } else {
@@ -401,7 +401,7 @@ pub fn draw_button(
             };
         }
         if !key.is_empty() {
-            keycap(
+            keycaps(
                 p,
                 key,
                 ptp(right - pxr(9.0, s), cy, ppp),
@@ -409,9 +409,6 @@ pub fn draw_button(
                 11.0,
                 on_key,
             );
-        }
-        if let Some(gs) = glass_st {
-            glass::room(p, r.to_rect(ppp), gs);
         }
         return;
     }
@@ -448,10 +445,7 @@ pub fn draw_button(
         x = (tr.max.x * ppp).round() as i32 + gap_k;
     }
     if !key.is_empty() {
-        keycap(p, key, ptp(x, cy, ppp), Align2::LEFT_CENTER, 11.0, on_key);
-    }
-    if let Some(gs) = glass_st {
-        glass::room(p, r.to_rect(ppp), gs);
+        keycaps(p, key, ptp(x, cy, ppp), Align2::LEFT_CENTER, 11.0, on_key);
     }
 }
 
@@ -462,7 +456,7 @@ pub enum RoundKind {
     Gem(Gem),
     /// A material, with the icon in `ink` (else the material's own).
     Mat(Mat, u32, Option<Color32>),
-    /// A white Go stone (the transport's back and forward keys; ivory in the classic look).
+    /// The transport's back and forward keys: a glass disc.
     Stone,
 }
 
@@ -542,7 +536,7 @@ pub fn draw_round_button(
             );
             icons::icon(p, icon, ptp(cx, cy, ppp), icon_size, spec.ink);
         }
-        RoundKind::Ivory if quiet::on() => {
+        RoundKind::Ivory => {
             // a quiet disc (P37.3): pressed into the panel, the icon in the text colours (held down while active)
             let qs = quiet::State::of(hot || active, down || active);
             quiet::key_px(p, r, None, qs);
@@ -550,32 +544,11 @@ pub fn draw_round_button(
             let dy = if down || active { one } else { 0 };
             icons::icon(p, icon, ptp(cx, r.y + r.h / 2 + dy, ppp), icon_size, ink);
         }
-        RoundKind::Stone if glass::on() => {
+        RoundKind::Stone => {
             // a glass disc (P34.5; the transport's stones are its own art), the sprites lifted and sunk already
             let gs = glass::State::of(hot, down || active);
             glass::plate(p, rect, gs, 1.0);
             glass::icon(p, icon, ptp(cx, cy, ppp), icon_size, glass::ink(false), gs);
-            glass::room(p, rect, gs);
-        }
-        RoundKind::Ivory => {
-            keys::key_face_px(p, face, None, false, down || active);
-            icons::icon(p, icon, ptp(cx, cy, ppp), icon_size, IVORY_INK);
-        }
-        RoundKind::Stone if theme::classic() => {
-            keys::key_face_px(p, face, None, false, down || active);
-            icons::icon(p, icon, ptp(cx, cy, ppp), icon_size, IVORY_INK);
-        }
-        RoundKind::Stone => {
-            keys::stone_px(p, face, down || active);
-            // inlaid: a light under the ink's lower edge
-            icons::icon(
-                p,
-                icon,
-                ptp(cx, cy + one, ppp),
-                icon_size,
-                Color32::from_white_alpha(150),
-            );
-            icons::icon(p, icon, ptp(cx, cy, ppp), icon_size, IVORY_INK);
         }
     }
 }
@@ -600,7 +573,13 @@ pub struct Segmented<'a> {
     /// On the glass look, the chosen option is its text and light alone, no key (a state, not an action: the
     /// player's part tabs, P34.5).
     pub plain: bool,
+    /// An icon before each label (the player's Tiles | Controls switch).
+    pub icons: Option<&'a [Icon]>,
 }
+
+/// How fast a segmented control's chosen key slides to a new choice (the time constant: about 95 % of the way in
+/// 0.2 s, easing out; P54.17, D294).
+pub const SLIDE_TAU: f32 = 0.07;
 
 impl<'a> Segmented<'a> {
     pub fn new(labels: &'a [&'a str], sel: Option<usize>) -> Segmented<'a> {
@@ -617,6 +596,7 @@ impl<'a> Segmented<'a> {
             mat: None,
             extra: false,
             plain: false,
+            icons: None,
         }
     }
 }
@@ -633,8 +613,52 @@ pub fn segment_widths(ctx: &egui::Context, labels: &[&str], size: f32, pad: f32)
         .collect()
 }
 
-/// A sunken track of options; the chosen one is an ivory key with a small accent light (it glides across when the
-/// choice changes), the others are flat. Returns the options' rects and the one clicked.
+/// Sizes a segmented control to `width` (P54.13, D420): each option as wide as its label needs in bold (the chosen
+/// label is bolder, so equal shares cut "Controls" while it was chosen) and the slack shared; the icons first, then
+/// a smaller size, go when the labels don't fit, and only then are the widths squeezed.
+pub fn fit_segmented<'a>(
+    ctx: &egui::Context,
+    width: f32,
+    mut seg: Segmented<'a>,
+    icons: Option<&'a [Icon]>,
+) -> Segmented<'a> {
+    let px = crate::units::px;
+    let n = seg.labels.len().max(1) as f32;
+    let avail = width - 2.0 * px(seg.pad) - (n - 1.0) * px(seg.gap);
+    let base = seg.size;
+    let mut tries: Vec<(f32, bool)> = Vec::new();
+    if icons.is_some() {
+        tries.push((base, true));
+    }
+    for size in [base, 13.0, 12.0] {
+        if size <= base {
+            tries.push((size, false));
+        }
+    }
+    let last = tries.len() - 1;
+    for (i, (size, with_icons)) in tries.into_iter().enumerate() {
+        let mut nat = segment_widths(ctx, seg.labels, size, seg.pad);
+        if with_icons {
+            for w in &mut nat {
+                *w += px(size + 2.0) + px(7.0);
+            }
+        }
+        let sum: f32 = nat.iter().sum();
+        if sum <= avail || i == last {
+            let k = if sum > avail { avail / sum } else { 1.0 };
+            let slack = ((avail - sum * k) / n).max(0.0);
+            seg.size = size;
+            seg.icons = if with_icons { icons } else { None };
+            seg.widths = Some(nat.iter().map(|w| w * k + slack).collect());
+            break;
+        }
+    }
+    seg
+}
+
+/// A sunken track of options; the chosen one is a key with a small accent light (a liquid-glass thumb, P54.17) that
+/// slides across when the choice changes, the others flat. Returns the
+/// options' rects and the one clicked.
 pub fn segmented(
     ui: &Ui,
     rect: Rect,
@@ -648,13 +672,9 @@ pub fn segmented(
     let s = sc(ppp);
     let r = PxRect::of(rect, ppp);
     // the quiet look (P37.3): the track a dark well, the chosen option a low pad standing in it, accent ink
-    let quiet_sel = quiet::on() && o.mat.is_none() && !o.plain;
-    if quiet::on() {
-        quiet::key_px(p, r, Some(o.r as f64), quiet::State::Normal);
-    } else {
-        paint::inset_px(p, r, Some(o.r as f64), 6.0, Fill::Base);
-    }
-    let plain_sel = o.plain && glass::on();
+    let quiet_sel = o.mat.is_none() && !o.plain;
+    quiet::key_px(p, r, Some(o.r as f64), quiet::State::Normal);
+    let plain_sel = o.plain;
     let (pd, g) = (pxr(o.pad, s), pxr(o.gap, s));
     let inner = PxRect {
         x: r.x + pd,
@@ -694,8 +714,8 @@ pub fn segmented(
         && sel < rects.len()
     {
         let tgt = rects[sel];
-        let sx = anim::smooth(ctx, (Id::new(id), "x"), (tgt.x - r.x) as f32, 0.05, None);
-        let sw = anim::smooth(ctx, (Id::new(id), "w"), tgt.w as f32, 0.05, None);
+        let sx = anim::smooth(ctx, (Id::new(id), "x"), (tgt.x - r.x) as f32, SLIDE_TAU, None);
+        let sw = anim::smooth(ctx, (Id::new(id), "w"), tgt.w as f32, SLIDE_TAU, None);
         let kr = PxRect {
             x: r.x + sx as i32,
             y: tgt.y,
@@ -706,7 +726,15 @@ pub fn segmented(
             Some(m) => keys::mat_key_px(p, kr, m, Some(o.inner_r as f64), false, 2),
             None if plain_sel => {}
             None if quiet_sel => {
-                paint::raised_px(p, kr, Some(o.inner_r as f64), 3.0, Fill::Color(quiet::pad()), 0)
+                // the thumb: a pad of the panel's material under a liquid-glass plate, sliding in the well
+                paint::raised_px(p, kr, Some(o.inner_r as f64), 2.0, Fill::Color(quiet::pad()), 0);
+                let kp = kr.to_rect(ppp);
+                crate::liquid::plate(
+                    p,
+                    kp,
+                    o.inner_r.min(kp.height() / 2.0),
+                    &crate::liquid::Params::key(glass::State::Normal),
+                );
             }
             None => keys::key_face_px(p, kr, Some(o.inner_r as f64), false, false),
         }
@@ -748,8 +776,14 @@ pub fn segmented(
             rr.y + rr.h / 2
         };
         let k = o.keys.and_then(|k| k.get(i).copied()).unwrap_or("");
-        let lw = tw(ctx, label, st);
-        let led_w = if chosen && rr.w > lw + pxr(30.0, s) {
+        let icon = o.icons.and_then(|ic| ic.get(i).copied());
+        let icon_w = if icon.is_some() {
+            pxr(o.size + 2.0, s) + pxr(7.0, s)
+        } else {
+            0
+        };
+        let lw = tw(ctx, label, st) + icon_w;
+        let led_w = if chosen && rr.w > lw + pxr(24.0, s) {
             pxr(7.0, s) + pxr(7.0, s)
         } else {
             0
@@ -764,6 +798,11 @@ pub fn segmented(
         if led_w > 0 {
             paint::led_px(p, x0 + pxr(3.0, s), cy, 7.0, th.accent);
             x0 += led_w;
+        }
+        if let Some(ic) = icon {
+            let isz = o.size + 2.0;
+            icons::icon(p, ic, ptp(x0 + pxr(isz, s) / 2, cy, ppp), isz, col);
+            x0 += icon_w;
         }
         let shadow = if chosen {
             m.map(|m| m.shadow).unwrap_or(0.0)
@@ -841,31 +880,23 @@ fn screen_line(p: &Painter, color: Color32, a: (i32, i32), b: (i32, i32), width:
 }
 
 pub fn draw_switch(p: &Painter, rect: Rect, id: Id, on: bool) {
-    let th = t();
-    let ppp = p.pixels_per_point();
-    let s = sc(ppp);
-    let r = PxRect::of(rect, ppp);
-    if quiet::on() {
-        draw_switch_quiet(p, r, id, on);
+    draw_switch_quiet(p, PxRect::of(rect, p.pixels_per_point()), id, on);
+    off_edge(p, rect, on);
+}
+
+/// An off switch's track edged in the caption's ink (P54.13, D426: the track against its card was 1.2-1.5:1 in
+/// every theme, under WCAG's 3:1 for a control's edge; the thumb's place still says which way it is).
+fn off_edge(p: &Painter, rect: Rect, on: bool) {
+    if on {
         return;
     }
-    if on {
-        paint::pill_px(p, r, th.accent);
-        screen_line(
-            p,
-            th.accent_lo,
-            (r.x + r.h / 2, r.y + 1),
-            (r.x + r.w - r.h / 2, r.y + 1),
-            pxr(1.0, s).max(1),
-        );
-    } else {
-        paint::inset_px(p, r, None, 3.0, Fill::Base);
-    }
-    let m = pxr(3.0, s).max(2);
-    let k = r.h - 2 * m;
-    let tt = anim::smooth(p.ctx(), (id, "switch"), if on { 1.0 } else { 0.0 }, 0.05, None) as f64;
-    let x = r.x as f64 + m as f64 + tt * (r.w - 2 * m - k) as f64;
-    keys::thumb_px(p, (x + k as f64 / 2.0) as i32, r.y + r.h / 2, k);
+    let w = 1.0 / p.pixels_per_point() * sc(p.pixels_per_point()).max(1.0) as f32;
+    p.rect_stroke(
+        rect,
+        rect.height() / 2.0,
+        egui::Stroke::new(w, t().caption.gamma_multiply(0.85)),
+        egui::StrokeKind::Inside,
+    );
 }
 
 /// The quiet look's switch (P37.3, D111): a dark well (its floor a little lit when on), a graphite thumb that slides
@@ -1000,15 +1031,11 @@ fn slider_with(
         }
     }
     let d = pxr(knob + if hot { 2.0 } else { 0.0 }, s);
-    if quiet::on() {
-        // a graphite thumb (P37.3) with a small accent light: the fill beside it already says where the value is
-        let r = keys::quiet_thumb_px(p, x as i32, gr.y + gr.h / 2, d);
-        let led = (d as f32 / s as f32 * 0.28).clamp(3.0, 7.0);
-        paint::led_px(p, x as i32, gr.y + gr.h / 2, led, color);
-        r.to_rect(ppp)
-    } else {
-        keys::thumb_px(p, x as i32, gr.y + gr.h / 2, d).to_rect(ppp)
-    }
+    // a graphite thumb (P37.3) with a small accent light: the fill beside it already says where the value is
+    let r = keys::quiet_thumb_px(p, x as i32, gr.y + gr.h / 2, d);
+    let led = (d as f32 / s as f32 * 0.28).clamp(3.0, 7.0);
+    paint::led_px(p, x as i32, gr.y + gr.h / 2, led, color);
+    r.to_rect(ppp)
 }
 
 /// A sunken scrollbar groove with a raised thumb (wider than the groove; or cut from a material) and an accent
@@ -1139,7 +1166,7 @@ pub const FOLD_ROW_H: f32 = 52.0;
 
 /// A fold (the settings' "›" rows, one level deep, P35.5): a shallow well across `rect` with a chevron (right when
 /// closed, down when open), the title and a hint line under it; the whole row opens or closes what's under it.
-/// On the glass look a faint glass plate lights it while hovered, elsewhere it rises. Returns the row's response
+/// A faint glass plate lights it while hovered. Returns the row's response
 /// (`clicked()` toggles).
 pub fn fold_row(ui: &Ui, rect: Rect, id: impl egui::AsId, title: &str, hint: &str, open: bool) -> Response {
     let th = t();
@@ -1150,13 +1177,9 @@ pub fn fold_row(ui: &Ui, rect: Rect, id: impl egui::AsId, title: &str, hint: &st
     if hot {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    if (hot || open) && !glass::on() {
-        paint::raised(p, rect, Some(14.0), if down { 2.0 } else { 3.0 }, Fill::Base, 0.0);
-    } else {
-        paint::inset(p, rect, Some(14.0), 2.0, Fill::Base);
-        if hot && glass::on() {
-            glass::plate(p, rect, glass::State::of(hot, down), 0.45);
-        }
+    paint::inset(p, rect, Some(14.0), 2.0, Fill::Base);
+    if hot {
+        glass::plate(p, rect, glass::State::of(hot, down), 0.45);
     }
     let px = crate::units::px;
     let cy = rect.center().y;
@@ -1200,15 +1223,64 @@ pub fn fold_row(ui: &Ui, rect: Rect, id: impl egui::AsId, title: &str, hint: &st
     resp
 }
 
-/// A raised pill with a short message (the part in `tail` in the accent): `neu.toast`, the text's box plus
-/// `px(44)` by `px(20)`, centred on `int(center)`.
-pub fn toast(p: &Painter, msg: &str, center: Pos2, tail: &str) {
+/// A toast's key cap's size (its tail when that names a key).
+pub const TOAST_CAP: f32 = 12.0;
+
+/// A toast's words and tail, laid out (pixels): the words (trailing spaces dropped before a key cap), the tail's
+/// width, the gap between, and whether the tail is a key cap (`keys::is_key_label`, P54.20, D343).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ToastLayout<'a> {
+    pub msg: &'a str,
+    pub msg_w: i32,
+    pub gap: i32,
+    pub tail_w: i32,
+    pub key: bool,
+}
+
+impl ToastLayout<'_> {
+    pub fn w(&self) -> i32 {
+        self.msg_w + self.gap + self.tail_w
+    }
+}
+
+pub fn toast_layout<'a>(ctx: &egui::Context, msg: &'a str, tail: &str) -> ToastLayout<'a> {
+    let st = Style::new(16.0, 700, Color32::WHITE);
+    let ppp = ctx.pixels_per_point();
+    if keys::is_key_label(tail) {
+        let msg = msg.trim_end();
+        ToastLayout {
+            msg,
+            msg_w: tw(ctx, msg, st),
+            gap: if msg.is_empty() {
+                0
+            } else {
+                pxr(keys::WORD_CAP_GAP, sc(ppp))
+            },
+            tail_w: (keycap_width(ctx, tail, TOAST_CAP) * ppp).round() as i32,
+            key: true,
+        }
+    } else {
+        ToastLayout {
+            msg,
+            msg_w: tw(ctx, msg, st),
+            gap: 0,
+            tail_w: tw(ctx, tail, st),
+            key: false,
+        }
+    }
+}
+
+/// A raised pill with a short message (the part in `tail` in the accent; a key cap after a gap when it names a key,
+/// P54.20): `neu.toast`, the text's box plus `px(44)` by `px(20)`, centred on `int(center)`. Returns the pill.
+pub fn toast(p: &Painter, msg: &str, center: Pos2, tail: &str) -> Rect {
     let th = t();
     let ctx = p.ctx();
     let ppp = p.pixels_per_point();
     let s = sc(ppp);
     let st = Style::new(16.0, 700, th.text);
-    let w = tw(ctx, msg, st) + tw(ctx, tail, st);
+    let lay = toast_layout(ctx, msg, tail);
+    let msg = lay.msg;
+    let w = lay.w();
     let h = (text::line_height(ctx, st) * ppp).round() as i32;
     let (rw, rh) = (w + pxr(44.0, s), h + pxr(20.0, s));
     let (cx, cy) = (ipx(center.x, ppp), ipx(center.y, ppp));
@@ -1228,7 +1300,17 @@ pub fn toast(p: &Painter, msg: &str, center: Pos2, tail: &str) {
         st,
         None,
     );
-    if !tail.is_empty() {
+    let tx = r.x + pxr(22.0, s) + lay.msg_w + lay.gap;
+    if lay.key {
+        keycap(
+            p,
+            tail,
+            ptp(tx, mid, ppp),
+            Align2::LEFT_CENTER,
+            TOAST_CAP,
+            CapOn::Material,
+        );
+    } else if !tail.is_empty() {
         text::draw(
             p,
             tail,
@@ -1241,6 +1323,7 @@ pub fn toast(p: &Painter, msg: &str, center: Pos2, tail: &str) {
             None,
         );
     }
+    r.to_rect(ppp)
 }
 
 #[cfg(test)]
@@ -1248,86 +1331,122 @@ mod tests {
     use super::*;
     use crate::theme::{self, ThemeName};
 
-    fn styles() -> Vec<ButtonStyle> {
-        let d = ButtonStyle::default();
-        vec![
-            d,
-            ButtonStyle::primary(),
-            ButtonStyle::main(),
-            ButtonStyle::active(true),
-            ButtonStyle { accent: true, ..d },
-            ButtonStyle { danger: true, ..d },
-            ButtonStyle { plain: true, ..d },
-            ButtonStyle { sunk: true, ..d },
-            ButtonStyle {
-                mat: Some(Mat::Tortoise),
-                ..d
-            },
-            ButtonStyle::value(),
-            ButtonStyle { enabled: false, ..d },
-        ]
-    }
-
-    /// Daylight and the classic look take the old path for every style: no quiet or glass key there.
+    /// In every theme (one set of art, P54.17) only the main action is glass; the rest are quiet (materials, plain,
+    /// sunk, values as before).
     #[test]
-    fn daylight_and_classic_keep_the_old_keys() {
+    fn every_theme_keeps_glass_for_the_main_action() {
         let _lock = crate::raster::THEME_LOCK.lock();
-        for (name, classic) in [
-            (ThemeName::Daylight, false),
-            (ThemeName::Daylight, true),
-            (ThemeName::Midnight, true),
-            (ThemeName::Graphite, true),
-        ] {
+        for name in ThemeName::ALL {
             theme::set_theme(name);
-            theme::set_classic(classic);
-            assert!(!glass::on() && !quiet::on());
-            for st in styles() {
-                let lk = look(&st, glass::on());
-                assert!(
-                    !matches!(lk, Look::Quiet | Look::Glass | Look::Plain),
-                    "{name:?} {st:?}"
-                );
-            }
-            // `main` changes nothing outside the dark themes
+            let d = ButtonStyle::default();
+            assert_eq!(look(&d), Look::Quiet);
+            assert_eq!(look(&ButtonStyle::active(true)), Look::Quiet);
+            assert_eq!(look(&ButtonStyle { danger: true, ..d }), Look::Quiet);
+            assert_eq!(look(&ButtonStyle::primary()), Look::Glass);
+            assert_eq!(look(&ButtonStyle::main()), Look::Glass);
+            assert_eq!(look(&ButtonStyle { plain: true, ..d }), Look::Plain);
+            assert_eq!(look(&ButtonStyle { sunk: true, ..d }), Look::Sunk);
             assert_eq!(
-                look(&ButtonStyle::main(), glass::on()),
-                look(&ButtonStyle::default(), glass::on())
+                look(&ButtonStyle {
+                    mat: Some(Mat::Tortoise),
+                    ..d
+                }),
+                Look::Key
             );
+            assert_eq!(look(&ButtonStyle::value()), Look::Value);
+            assert_eq!(look(&ButtonStyle { enabled: false, ..d }), Look::Disabled);
         }
-        theme::set_classic(false);
         theme::set_theme(ThemeName::Midnight);
     }
 
-    /// On the dark themes only the main action is glass; the rest are quiet (materials, plain, sunk, values as before).
+    /// P54.20 (D343): a toast whose tail is a key ("Tab" + V) draws a cap a clear gap after the word, its trailing
+    /// spaces dropped; a text tail still runs on from the words.
     #[test]
-    fn the_dark_themes_keep_glass_for_the_main_action() {
-        let _lock = crate::raster::THEME_LOCK.lock();
-        for name in [ThemeName::Midnight, ThemeName::Graphite] {
-            theme::set_theme(name);
-            theme::set_classic(false);
-            let on = glass::on();
-            assert!(on);
-            let d = ButtonStyle::default();
-            assert_eq!(look(&d, on), Look::Quiet);
-            assert_eq!(look(&ButtonStyle::active(true), on), Look::Quiet);
-            assert_eq!(look(&ButtonStyle { danger: true, ..d }, on), Look::Quiet);
-            assert_eq!(look(&ButtonStyle::primary(), on), Look::Glass);
-            assert_eq!(look(&ButtonStyle::main(), on), Look::Glass);
-            assert_eq!(look(&ButtonStyle { plain: true, ..d }, on), Look::Plain);
-            assert_eq!(look(&ButtonStyle { sunk: true, ..d }, on), Look::Sunk);
+    fn a_key_after_a_word_in_a_toast_has_room() {
+        let ctx = egui::Context::default();
+        crate::text::install(&ctx);
+        let ppp = ctx.pixels_per_point();
+        let st = Style::new(16.0, 700, Color32::WHITE);
+        for (msg, tail) in [
+            ("Tab", "V"),
+            ("Highway ", "V"),
+            ("Chord names as charted", "K"),
+            ("Notation", "Ctrl S"),
+        ] {
+            let lay = toast_layout(&ctx, msg, tail);
+            assert!(lay.key, "{msg} {tail}");
+            assert_eq!(lay.msg, msg.trim_end());
+            assert!(lay.gap as f32 / ppp >= 6.0, "{msg}: gap {}", lay.gap);
+            assert_eq!(lay.msg_w, tw(&ctx, msg.trim_end(), st));
             assert_eq!(
-                look(
-                    &ButtonStyle {
-                        mat: Some(Mat::Tortoise),
-                        ..d
-                    },
-                    on
-                ),
-                Look::Key
+                lay.tail_w,
+                (keycap_width(&ctx, tail, TOAST_CAP) * ppp).round() as i32
             );
-            assert_eq!(look(&ButtonStyle::value(), on), Look::Value);
-            assert_eq!(look(&ButtonStyle { enabled: false, ..d }, on), Look::Disabled);
         }
+        let lay = toast_layout(&ctx, "Back ", "1 s");
+        assert!(!lay.key && lay.gap == 0 && lay.msg == "Back ");
+        assert_eq!(lay.w(), tw(&ctx, "Back ", st) + tw(&ctx, "1 s", st));
+    }
+
+    /// A segmented control reports the option clicked (the player's Tiles | Controls switch, P54.17), and its thumb
+    /// slides there over a few frames rather than jumping.
+    #[test]
+    fn a_segmented_control_reports_the_clicked_option_and_slides() {
+        let _lock = crate::raster::THEME_LOCK.lock();
+        theme::set_theme(ThemeName::Midnight);
+        let ctx = egui::Context::default();
+        crate::text::install(&ctx);
+        let rect = Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(300.0, 44.0));
+        let labels = ["Tiles", "Controls"];
+        let icons = [Icon::Grid, Icon::Sliders];
+        let mut frame = 0;
+        let mut run = |sel: usize, evs: Vec<egui::Event>| -> (Vec<Rect>, Option<usize>) {
+            frame += 1;
+            let input = egui::RawInput {
+                events: evs,
+                time: Some(frame as f64 * 0.02),
+                predicted_dt: 0.02,
+                ..Default::default()
+            };
+            let mut got = (Vec::new(), None);
+            let mut out = ctx.run_ui(input, |ui| {
+                let seg = Segmented {
+                    icons: Some(&icons),
+                    ..Segmented::new(&labels, Some(sel))
+                };
+                got = segmented(ui, rect, "test-switch", &seg);
+            });
+            out.textures_delta.clear();
+            got
+        };
+        let (rects, _) = run(0, vec![]);
+        assert_eq!(rects.len(), 2);
+        let at = rects[1].center();
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let mut hits = Vec::new();
+        for evs in [
+            vec![egui::Event::PointerMoved(at)],
+            vec![press(true)],
+            vec![press(false)],
+        ] {
+            hits.push(run(0, evs).1);
+        }
+        assert_eq!(hits.into_iter().flatten().collect::<Vec<_>>(), [1]);
+        // chosen now: the thumb starts where it was and moves toward option 1 over frames (peeked with a time
+        // constant so long it doesn't move it)
+        let key = (Id::new("test-switch"), "x");
+        let peek = || anim::smooth(&ctx, key, 0.0, 1e9, None);
+        let x0 = peek();
+        run(1, vec![]);
+        let x1 = peek();
+        let ppp = ctx.pixels_per_point();
+        let target = (rects[1].min.x - rect.min.x) * ppp;
+        assert!(x0 < x1 && x1 < target - 1.0, "{x0} -> {x1} (target {target})");
         theme::set_theme(ThemeName::Midnight);
     }
 }

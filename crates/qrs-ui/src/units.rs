@@ -9,12 +9,33 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// window's whole-pixel size, in f64). 0 until the app sets it: numbers then pass through unchanged.
 static SCALE: AtomicU64 = AtomicU64::new(0);
 
+thread_local! {
+    /// A scale for this thread only (`with_scale`: the PDF export lays a page out at the paper's).
+    static LOCAL: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
 pub fn set_scale(s: f64) {
     SCALE.store(s.to_bits(), Ordering::Relaxed);
 }
 
 pub fn scale() -> f64 {
-    f64::from_bits(SCALE.load(Ordering::Relaxed))
+    LOCAL
+        .with(|l| l.get())
+        .unwrap_or_else(|| f64::from_bits(SCALE.load(Ordering::Relaxed)))
+}
+
+/// Run `f` with this thread's scale at `s`, as it was after (also if `f` panics). The window's scale, and every other
+/// thread's, are left alone (P54.13, D448: the PDF export set the process's scale, and tests drawing at the same
+/// time came out at the paper's).
+pub fn with_scale<R>(s: f64, f: impl FnOnce() -> R) -> R {
+    struct Back(Option<f64>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            LOCAL.with(|l| l.set(self.0));
+        }
+    }
+    let _back = Back(LOCAL.with(|l| l.replace(Some(s))));
+    f()
 }
 
 /// `int(n * s)`: `n` scale-1 pixels as the Python app's screens make them, whole pixels rounded toward zero, in

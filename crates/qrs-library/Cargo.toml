@@ -17,6 +17,11 @@ image.workspace = true
 directories.workspace = true
 zip.workspace = true
 chrono.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 qrs-formats = { workspace = true, features = ["testutil"] }
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Storage_FileSystem"] }

@@ -20,15 +20,15 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use egui::{Align2, Rect, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use qrs_analysis::take::{Status, TakeInput, TakeJob, TakeReport, TakeTiming, Tendency};
 use qrs_analysis::{Judgement, SampleSource};
 use qrs_audio::rt::Clip;
 use qrs_ui::paint::{self, Fill};
 use qrs_ui::text::{self, Style};
-use qrs_ui::theme::t;
+use qrs_ui::theme::{fmt_time, t};
 use qrs_ui::units::px;
-use qrs_ui::widgets::{ButtonStyle, button, interact};
+use qrs_ui::widgets::{self, ButtonStyle, button, interact};
 
 use super::tab::TabView;
 use super::{LOOP_LEAD_IN, PlayerView};
@@ -185,6 +185,9 @@ pub struct Session {
     cap: Option<Capture>,
     last_now: f64,
     pub report: Option<Arc<TakeReport>>,
+    /// The guitar timing (`input_offset`, s) the report was made with: the card's delay offer is from there, so it
+    /// doesn't move on again once taken.
+    report_io: f64,
     /// What was analysed (the take, mono, and where it is): for saving and listening back.
     input: Option<Arc<TakeInput>>,
     /// "Your tab" over the chart: (scorer group, how it went).
@@ -216,6 +219,7 @@ impl Session {
             group_times: Vec::new(),
             label: String::new(),
             last_wall: Instant::now(),
+            report_io: 0.0,
             lesson,
             phase: Phase::CountIn,
             cap: None,
@@ -236,6 +240,12 @@ impl Session {
             self.phase,
             Phase::CountIn | Phase::Recording | Phase::Tail(_) | Phase::Starting(_) | Phase::Analysing(_)
         )
+    }
+
+    /// Tests: "your tab" set by hand (scorer group, how it went).
+    #[cfg(test)]
+    pub(super) fn set_marks(&mut self, marks: Vec<(usize, Option<Judgement>)>) {
+        self.marks = marks;
     }
 
     /// Whether it's counting in or recording (the rec lamp).
@@ -351,6 +361,15 @@ pub fn bar_tone(acc: Option<f64>) -> u8 {
     }
 }
 
+/// What was clicked on a take's result.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum TakeClick {
+    /// A bar of the strip (its start).
+    Bar(f64),
+    /// "Do it": the next step set up.
+    DoIt,
+}
+
 impl PlayerView {
     // -- recording ---------------------------------------------------------------------------------------------
 
@@ -378,7 +397,7 @@ impl PlayerView {
         s.group_times = self.scorer.groups.iter().map(|g| g.t).collect();
         s.label = bars_label(&s.arr, a, b);
         self.take = Some(s);
-        self.seek((a - LOOP_LEAD_IN).max(0.0));
+        self.seek_lead_in(a);
         self.count_in();
         self.run_scored = false;
         true
@@ -430,6 +449,7 @@ impl PlayerView {
         if self.transport.playing() {
             self.transport.pause();
         }
+        #[cfg(feature = "lessons")]
         if let Some(c) = self.coach.as_mut() {
             c.take = super::practise::Take::Ready;
         }
@@ -489,9 +509,9 @@ impl PlayerView {
                             stop = true;
                         } else if wrapped || !playing {
                             abort = Some(if cfg!(feature = "lessons") {
-                                "Take stopped part way: R (or Enter in a lesson) for another"
+                                "Take stopped part way: Ctrl R (or Enter in a lesson) for another"
                             } else {
-                                "Take stopped part way: R for another"
+                                "Take stopped part way: Ctrl R for another"
                             });
                         } else if jumped(s.last_now, now, wall, s.speed) {
                             abort = Some("Take stopped: the song jumped ahead");
@@ -508,7 +528,7 @@ impl PlayerView {
                 self.transport.pause();
             }
             let a = self.take.as_ref().map(|s| s.a).unwrap_or(0.0);
-            self.seek((a - LOOP_LEAD_IN).max(0.0));
+            self.seek_lead_in(a);
             if let Some(s) = self.take.as_mut() {
                 s.phase = Phase::Tail(Instant::now() + Duration::from_secs_f32(TAIL));
             }
@@ -602,6 +622,7 @@ impl PlayerView {
                 _ => {}
             }
         }
+        #[cfg(feature = "lessons")]
         if let Some(c) = self.coach.as_mut()
             && self
                 .take
@@ -616,6 +637,7 @@ impl PlayerView {
             {
                 s.phase = Phase::Failed("the analysis didn't finish".into());
             }
+            #[cfg(feature = "lessons")]
             if let Some(c) = self.coach.as_mut() {
                 c.take = super::practise::Take::Ready;
             }
@@ -667,20 +689,30 @@ impl PlayerView {
         let (lesson, speed) = (s.lesson, s.speed);
         // (None: nothing in the stretch could be checked, never a pass)
         let acc = r.accuracy_checked();
-        let problem = r.problems.first().cloned();
+        // what to do next (P54.9) rather than what went wrong, when there's a step to give
+        let next = qrs_analysis::take::next_step(&r);
+        let problem = if next.is_empty() {
+            r.problems.first().cloned()
+        } else {
+            Some(format!("next: {}", lower_first(&next)))
+        };
         s.report = Some(Arc::new(r));
+        s.report_io = self.input_offset;
+        #[cfg(feature = "lessons")]
         if lesson && self.coach.is_some() {
             let pass = self.coach.as_ref().map(|c| c.riff.pass).unwrap_or(0.9);
             let outcome = super::practise::take_outcome(acc, speed, pass);
             self.take_result(st, outcome);
-        } else {
-            match acc {
-                Some(a) => self.say(
-                    format!("Take: {}%  ·  ", (a * 100.0).round() as i64),
-                    problem.unwrap_or_else(|| "B listens back".into()),
-                ),
-                None => self.say("Take: ", "nothing here could be checked"),
-            }
+            return;
+        }
+        #[cfg(not(feature = "lessons"))]
+        let _ = (lesson, speed, st);
+        match acc {
+            Some(a) => self.say(
+                format!("Take: {}%  ·  ", (a * 100.0).round() as i64),
+                problem.unwrap_or_else(|| "B listens back".into()),
+            ),
+            None => self.say("Take: ", "nothing here could be checked"),
         }
     }
 
@@ -833,17 +865,64 @@ impl PlayerView {
                     job.cancel();
                 }
             }
+            "doit" => self.take_do_next(),
             _ => {
                 if let Some(t0) = what.strip_prefix("bar:").and_then(|x| x.parse::<f64>().ok()) {
-                    self.seek((t0 - LOOP_LEAD_IN + self.offset).max(0.0));
+                    self.seek_lead_in(t0);
                 }
             }
         }
     }
 
+    /// The take card's "Do it" (P54.13, the teacher's review: NEXT was words the student had to carry out by hand):
+    /// the loop on the stretch it names, the speed it names, the click or note by note when it says so; the card
+    /// closes on the loop, ready to play.
+    pub(super) fn take_do_next(&mut self) {
+        let Some(plan) = self
+            .take
+            .as_ref()
+            .and_then(|s| s.report.as_ref())
+            .map(|r| qrs_analysis::take::next_plan(r))
+        else {
+            return;
+        };
+        self.take_act("close");
+        if let Some((a, b)) = plan.stretch {
+            self.set_range(a, b, super::rules::RangeFrom::Marks);
+            self.seek_lead_in(a);
+        }
+        if let Some(v) = plan.speed
+            && (v - self.speed()).abs() > 1e-6
+            && self.engine().is_some()
+        {
+            self.pending_speed = Some(v);
+            self.speed_at = std::time::Instant::now();
+        }
+        if plan.click && !self.practice.click_on {
+            self.acts.push("song_click".into());
+        }
+        if plan.nbn && !self.nbn {
+            self.set_note_by_note(true);
+        }
+        let mut what = Vec::new();
+        if let (Some(a), Some(b)) = (self.loop_a, self.loop_b) {
+            what.push(format!("looping {}–{}", fmt_time(a), fmt_time(b)));
+        }
+        if let Some(v) = plan.speed {
+            what.push(format!("at {}%", (v * 100.0).round() as i64));
+        }
+        if plan.click {
+            what.push("click on".into());
+        }
+        if plan.nbn {
+            what.push("note by note".into());
+        }
+        self.say_for("Next: ", what.join("  ·  "), 3.0);
+    }
+
     /// Whether the console shows the take's card (a take outside a lesson).
     pub(super) fn take_panel_up(&self) -> bool {
-        self.coach.is_none() && self.take.as_ref().is_some_and(|s| !s.lesson)
+        !self.in_lesson() && self.take.as_ref().is_some_and(|s| !s.lesson)
     }
 
     // -- drawing --------------------------------------------------------------------------------------------------
@@ -860,52 +939,39 @@ impl PlayerView {
         let p = ui.painter().with_clip_rect(self.tab.view_rect());
         let n = self.chart.n_strings;
         let snap = self.nota.snap;
+        let gap = self.tab.string_gap();
+        // each a small badge raised over its note, centred on it (not beside it, where the next fret is: on a
+        // dense bar it ran into it); a wrong fret ringed in red, an extra note fainter
+        let badge = |at: Pos2, fret: i32, col: Color32, fill: Color32| {
+            let label = fret.to_string();
+            let r_ = take_badge(at, text::width(p.ctx(), &label, Style::new(9.0, 800, col)), gap);
+            p.rect_filled(r_, px(4.0), fill);
+            p.rect_stroke(r_, px(4.0), Stroke::new(px(1.0), col), egui::StrokeKind::Inside);
+            txt(
+                &p,
+                &label,
+                r_.center(),
+                9.0,
+                col,
+                800,
+                Align2::CENTER_CENTER,
+                None,
+            );
+        };
         for e in r.events.iter().filter(|e| e.status == Status::Wrong) {
             let tt = TabView::tt(&self.chart, snap, e.t);
             for pl in &e.played {
-                let Some(at) = self.tab.note_pos(tt, pl.string, n) else {
-                    continue;
-                };
-                let label = pl.fret.to_string();
-                let w = text::width(p.ctx(), &label, Style::new(10.0, 800, th.miss)) + px(8.0);
-                let r_ = Rect::from_min_size(pos2(at.x + px(9.0), at.y - px(15.0)), vec2(w, px(13.0)));
-                p.rect_filled(r_, px(4.0), th.screen);
-                p.rect_stroke(
-                    r_,
-                    px(4.0),
-                    Stroke::new(px(1.0), th.miss),
-                    egui::StrokeKind::Inside,
-                );
-                txt(
-                    &p,
-                    &label,
-                    r_.center(),
-                    10.0,
-                    th.miss,
-                    800,
-                    Align2::CENTER_CENTER,
-                    None,
-                );
+                if let Some(at) = self.tab.note_pos(tt, pl.string, n) {
+                    badge(at, pl.fret, th.miss, th.screen);
+                }
             }
         }
         for x in &r.extras {
             let tt = TabView::tt(&self.chart, snap, x.t);
             for pl in &x.played {
-                let Some(at) = self.tab.note_pos(tt, pl.string, n) else {
-                    continue;
-                };
-                let col = th.miss.gamma_multiply(0.75);
-                p.circle_stroke(at, px(8.0), Stroke::new(px(1.2), col));
-                txt(
-                    &p,
-                    &pl.fret.to_string(),
-                    at,
-                    10.0,
-                    col,
-                    700,
-                    Align2::CENTER_CENTER,
-                    None,
-                );
+                if let Some(at) = self.tab.note_pos(tt, pl.string, n) {
+                    badge(at, pl.fret, th.miss.gamma_multiply(0.75), Color32::TRANSPARENT);
+                }
             }
         }
     }
@@ -938,10 +1004,10 @@ impl PlayerView {
         txt(
             &p,
             &format!(
-                "{} · {:.1}-{:.1} s at {}%",
+                "{} · {}-{} at {}%",
                 self.part_name,
-                s.a,
-                s.b,
+                fmt_time(s.a),
+                fmt_time(s.b),
                 (s.speed * 100.0).round() as i64
             ),
             pos2(x, y),
@@ -964,14 +1030,18 @@ impl PlayerView {
         let listening = s.listen.is_some();
         // (a take is the best witness to the timing: 30+ notes of the song as played to what's heard; when they sat
         // one way, offer the delay that centres them: `gtime_set`, as the results card's offer does)
+        // (only a take at full speed: below it the notes' offsets are in stretched time and don't map back; none once
+        // the delay it offers is set)
         let offer = s
             .report
             .as_ref()
-            .filter(|_| !going)
+            .filter(|r| !going && (r.speed - 1.0).abs() < 0.01)
             .and_then(|r| {
                 crate::timing_cal::take_offer(r.timing.n, r.timing.median_ms, r.timing.spread_ms)
-                    .map(|d| (d, r.timing.median_ms))
-            });
+                    .and_then(|d| crate::timing_cal::take_target(s.report_io, d))
+                    .map(|target| (target, r.timing.median_ms))
+            })
+            .filter(|&(target, _)| (target - self.input_offset).abs() > 0.0005);
         let r_offer = Rect::from_min_size(pos2(x, r_row1.min.y - bh - px(8.0)), vec2(w, bh));
         let room_end = if offer.is_some() {
             r_offer.min.y - px(26.0)
@@ -980,8 +1050,10 @@ impl PlayerView {
         };
         let room = Rect::from_min_max(pos2(x, y), pos2(x + w, room_end));
         if let Some(r) = s.report.clone().filter(|_| !going) {
-            if let Some(t0) = self.draw_take_report(ui, &p, &r, room) {
-                acts.push(format!("take:bar:{t0}"));
+            match self.draw_take_report(ui, &p, &r, room) {
+                Some(TakeClick::Bar(t0)) => acts.push(format!("take:bar:{t0}")),
+                Some(TakeClick::DoIt) => acts.push("take:doit".into()),
+                None => {}
             }
         } else {
             self.draw_take_status(&p, s, room);
@@ -1000,8 +1072,7 @@ impl PlayerView {
         } else {
             ("Record again", !done)
         };
-        if let Some((d, median)) = offer {
-            let target = crate::timing_cal::ms_round(self.input_offset + d);
+        if let Some((target, median)) = offer {
             txt(
                 &p,
                 &format!(
@@ -1020,7 +1091,11 @@ impl PlayerView {
                 ui,
                 r_offer,
                 "take-offer",
-                &format!("Set delay to {}", crate::settings::delay_label(target)),
+                &format!(
+                    "Set {} delay to {}",
+                    self.instrument.noun_cap(),
+                    crate::settings::delay_label(target)
+                ),
                 "",
                 style(false),
             )
@@ -1038,8 +1113,9 @@ impl PlayerView {
             "take-listen",
             if listening { "Stop" } else { "Listen back" },
             "B",
+            // (as B: once the take is in, while it's analysed and if the analysis failed)
             ButtonStyle {
-                enabled: done,
+                enabled: s.input.is_some(),
                 ..style(false)
             },
         )
@@ -1082,7 +1158,7 @@ impl PlayerView {
         let hy = r.min.y + px(28.0);
         if matches!(s.phase, Phase::CountIn | Phase::Recording | Phase::Tail(_)) {
             let pulse = 0.6 + 0.4 * (p.ctx().input(|i| i.time) as f32 * 4.0).sin();
-            p.ctx().request_repaint();
+            crate::repaint::request_moving(p.ctx());
             let hw = text::width(p.ctx(), &head, Style::new(22.0, 800, col));
             paint::led(
                 p,
@@ -1123,19 +1199,19 @@ impl PlayerView {
                     th.miss
                 },
             );
-            p.ctx().request_repaint();
+            crate::repaint::request_moving(p.ctx());
         }
     }
 
     /// A take's result in `r`: the score, the timing, a strip of its bars (a click goes to one: returns its start),
-    /// the problems in words (as many as fit). Returns the bar clicked.
+    /// the next step with its "Do it" key, the problems in words (as many as fit). Returns what was clicked.
     pub(super) fn draw_take_report(
         &self,
         ui: &Ui,
         p: &egui::Painter,
         r: &TakeReport,
         area: Rect,
-    ) -> Option<f64> {
+    ) -> Option<TakeClick> {
         let th = t();
         let (x, w) = (area.min.x, area.width());
         let mut y = area.min.y;
@@ -1209,7 +1285,7 @@ impl PlayerView {
             let cr = Rect::from_min_size(pos2(x + i as f32 * (cw + gap), y), vec2(cw, ch));
             let c = match bar_tone(b.accuracy()) {
                 0 => th.hit,
-                1 => th.late,
+                1 => th.warn,
                 2 => th.miss,
                 _ => th.unlit,
             };
@@ -1239,7 +1315,7 @@ impl PlayerView {
                 );
             }
             if resp.clicked() {
-                clicked = Some(b.t0);
+                clicked = Some(TakeClick::Bar(b.t0));
             }
         }
         if let (Some(f), Some(l)) = (r.bars.first(), r.bars.last()) {
@@ -1265,10 +1341,63 @@ impl PlayerView {
             );
         }
         y += ch + px(26.0);
-        // the problems, as many lines as fit
+        // the next step first (P54.9: one concrete thing to do), then the problems, as many lines as fit
         let lh = px(17.0);
         let st = Style::new(12.0, 600, th.text);
         let ctx = p.ctx().clone();
+        let plan = qrs_analysis::take::next_plan(r);
+        if !plan.text.is_empty() {
+            // (three lines at most, the last cut with "…": two were cut without one, P54.13); "Do it" under it, the
+            // card's main key across its width (P54.39b, D585: a small key in the corner beside the line that
+            // matters most, round 3)
+            let nst = Style::new(12.0, 700, th.text);
+            let lines = text::wrap_max(&ctx, &plan.text, nst, w - px(14.0), 3);
+            let kh = px(24.0);
+            let do_h = if plan.doable() { px(30.0) + px(6.0) } else { 0.0 };
+            if y + kh + lh * lines.len() as f32 + do_h <= area.max.y {
+                caps(
+                    p,
+                    "NEXT",
+                    pos2(x, y + (kh - px(13.0)) / 2.0),
+                    10.0,
+                    Align2::LEFT_TOP,
+                    None,
+                );
+                y += kh + px(2.0);
+                for line in &lines {
+                    txt(
+                        p,
+                        line,
+                        pos2(x, y),
+                        12.0,
+                        th.accent_ink,
+                        700,
+                        Align2::LEFT_TOP,
+                        None,
+                    );
+                    y += lh;
+                }
+                if plan.doable() {
+                    let br = Rect::from_min_size(pos2(x, y + px(6.0)), vec2(w, px(30.0)));
+                    let style = ButtonStyle {
+                        size: 13.0,
+                        r: Some(12.0),
+                        primary: true,
+                        align: widgets::Align::Center,
+                        ..Default::default()
+                    };
+                    let resp = button(ui, br, "take-doit", "Do it", "", style);
+                    if resp.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
+                        clicked = Some(TakeClick::DoIt);
+                    }
+                    y += do_h;
+                }
+                y += px(8.0);
+            }
+        }
         let mut first = true;
         'outer: for prob in r.problems.iter().take(5) {
             let lines = text::wrap(&ctx, prob, st, w - px(14.0));
@@ -1305,7 +1434,17 @@ impl PlayerView {
     }
 }
 
+/// "Your tab"'s badge for a fret played (its label `w` wide) at a note at `at`: on the note's own string line, just
+/// right of the chart's number (P54.13, the teacher's review: raised into the string gap it sat between two strings,
+/// and which string it was couldn't be told), as high as the gap `gap` allows.
+fn take_badge(at: Pos2, w: f32, gap: f32) -> Rect {
+    let (bw, bh) = (w + px(6.0), px(11.0).min(gap * 0.8));
+    let x0 = at.x + px(5.0);
+    Rect::from_min_size(pos2(x0, at.y - bh / 2.0), vec2(bw, bh))
+}
+
 impl PlayerView {
+    #[cfg(any(test, feature = "shots"))]
     /// Screenshot mode: a take of the 8 s before the moment shown: "take_analysing" (outside a lesson, part way
     /// through its analysis), "take_result" (its card and "your tab", a made-up report), or for a lesson's Record
     /// step "lesson" (the result, the coach staged already) and "lesson_analysing".
@@ -1345,6 +1484,7 @@ impl PlayerView {
             s.overlay = true;
             s.phase = Phase::Done;
             s.report = Some(Arc::new(r));
+            s.report_io = self.input_offset;
         }
         if !lesson {
             self.loop_a = Some(a);
@@ -1386,6 +1526,7 @@ pub fn bars_label(arr: &qrs_formats::Arrangement, a: f64, b: f64) -> String {
     }
 }
 
+#[cfg(any(test, feature = "shots"))]
 /// Screenshot mode and tests: a report as if [a, b] had been played at `speed` with a few slips (a wrong note now
 /// and then, one missed, a late one, an extra), from the scorer's groups of `arr`.
 pub fn synthetic_report(
@@ -1416,7 +1557,13 @@ pub fn synthetic_report(
             .strings
             .iter()
             .zip(&g.midis)
-            .map(|(&s, &m)| neck.pos(s, m - neck.opens.get(s as usize).copied().unwrap_or(m)))
+            .map(|(&s, &m)| {
+                neck.pos(
+                    s,
+                    neck.fret_on(s, m)
+                        .unwrap_or(m - neck.opens.get(s as usize).copied().unwrap_or(m)),
+                )
+            })
             .collect();
         let (status, played, offset) = if i % 11 == 3 {
             let p = expected.first().map(|e| neck.pos(e.string, e.fret + 2));
@@ -1475,6 +1622,7 @@ pub fn synthetic_report(
                 index: k + 1,
                 t0: bar.t0,
                 t1: bar.t1,
+                beats: bar.beats.clone(),
                 hits: count(Status::Hit),
                 wrong: count(Status::Wrong),
                 missed: count(Status::Missed),
@@ -1531,6 +1679,15 @@ pub fn synthetic_report(
     };
     r.problems = qrs_analysis::take::problems(&r);
     r
+}
+
+/// "Loop bars 3–4 ..." as "loop bars 3–4 ..." (the toast's tail after "next: ").
+fn lower_first(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_lowercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
 }
 
 #[cfg(test)]

@@ -73,3 +73,7 @@ version = "1.2"
 
 [build-dependencies.walkdir]
 version = "2"
+
+# the SDK zip's pinned hash (quickRS patch, P54.13)
+[build-dependencies.sha2]
+version = "0.11"

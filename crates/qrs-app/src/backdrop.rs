@@ -69,7 +69,7 @@ impl Backdrop {
         if let Some(img) = got {
             if self.pending.is_some_and(|(k, _)| k == now) {
                 let small = soften(&img);
-                let frost = soften(&small);
+                let frost = vibrant(&soften(&small), VIBRANCY);
                 match &mut self.tex {
                     Some(t) => t.set(small, TextureOptions::LINEAR),
                     None => self.tex = Some(ctx.load_texture("backdrop", small, TextureOptions::LINEAR)),
@@ -126,6 +126,24 @@ impl Backdrop {
         self.key = None;
         self.pending = None;
     }
+}
+
+/// How much more saturated the page seen through liquid glass is (Apple's vibrancy; Kyant's `vibrancy()` is 1.5).
+const VIBRANCY: f32 = 1.4;
+
+/// `img` with its saturation times `k` (Rec. 709 luma kept): the colour behind liquid glass (P54.17, D292).
+pub fn vibrant(img: &ColorImage, k: f32) -> ColorImage {
+    let px = img
+        .pixels
+        .iter()
+        .map(|c| {
+            let (r, g, b) = (c.r() as f32, c.g() as f32, c.b() as f32);
+            let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            let f = |v: f32| (l + (v - l) * k).round().clamp(0.0, 255.0) as u8;
+            Color32::from_rgb(f(r), f(g), f(b))
+        })
+        .collect();
+    ColorImage::new(img.size, px)
 }
 
 /// A quarter of the size (each pixel the mean of 4 x 4), then a 3 x 3 box blur (pygame's smoothscale down and
@@ -195,5 +213,16 @@ mod tests {
         assert_eq!(s.pixels[0], Color32::BLACK);
         assert_eq!(s.pixels[3], Color32::WHITE);
         assert!(s.pixels[1].r() > 0 && s.pixels[2].r() < 255);
+    }
+
+    #[test]
+    fn vibrancy_keeps_greys_and_deepens_colours() {
+        let img = ColorImage::new(
+            [2, 1],
+            vec![Color32::from_gray(90), Color32::from_rgb(120, 100, 80)],
+        );
+        let v = vibrant(&img, 1.4);
+        assert_eq!(v.pixels[0], Color32::from_gray(90));
+        assert!(v.pixels[1].r() > 120 && v.pixels[1].b() < 80);
     }
 }

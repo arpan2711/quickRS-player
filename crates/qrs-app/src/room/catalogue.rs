@@ -1,5 +1,5 @@
-//! The Catalogue (P37.13, D127; owner: "a catalog of all my equipment... all the pedals, all the cabinets"): one
-//! full page of everything the room has, our models and your NAM captures and IRs, grouped (Amps, Bass amps, Cabs,
+//! The Catalogue (P37.13, D127; owner: "a catalog of all my equipment... all the pedals, all the cabinets"; since
+//! P54.24 the browser's Gear tab beside the chain, no longer a page over it): everything the room has, our models and your NAM captures and IRs, grouped (Amps, Bass amps, Cabs,
 //! Drive, Fuzz, Dynamics, EQ, Filter, Modulation, Pitch, Delay, Reverb, Captures, IRs), searched as you type, filtered
 //! (Models | Captures | Both, All | Guitar | Bass). Each card: the unit's face, its name, what it's inspired by (the
 //! brand only in the `brands` build, D42/D58), its character; Add to rig, Replace selected, Info. Arrows move, Enter
@@ -47,6 +47,9 @@ pub struct Cat {
     cols: usize,
     grid: Rect,
     content_h: f32,
+    /// The groups' column: where it was, how far it's scrolled.
+    side: Rect,
+    gscroll: f32,
 }
 
 impl Cat {
@@ -62,6 +65,8 @@ impl Cat {
             cols: 1,
             grid: Rect::NOTHING,
             content_h: 0.0,
+            side: Rect::NOTHING,
+            gscroll: 0.0,
         }
     }
 }
@@ -91,19 +96,13 @@ const G_IR: usize = 15;
 /// The order the groups are listed in: each bass group after its guitar one.
 pub const ORDER: [usize; 16] = [0, 1, 2, 13, 3, 14, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15];
 
-/// Everything the catalogue holds, as its "Everything" counts it with no filter (a gain ladder one card): the Sounds
-/// tab says the same.
-pub fn gear_total() -> usize {
-    total_of(&entries(&Cat::new(false)))
-}
-
 /// A pitch unit (octaver, pitch shifter): its own group, whatever its kind.
 fn is_pitch(id: &str) -> bool {
     id.contains("octav") || id.contains("pitch") || id.contains("whammy") || id.contains("harmon")
 }
 
 /// The group a model is in.
-fn model_group(m: usize) -> usize {
+pub(super) fn model_group(m: usize) -> usize {
     let d = &MODELS[m];
     if is_pitch(d.id) {
         return 9;
@@ -123,6 +122,12 @@ fn model_group(m: usize) -> usize {
         Kind::Delay => 10,
         Kind::Reverb => 11,
     }
+}
+
+/// The group of a file unit on the chain (a NAM capture, an IR), else None (a model: `model_group`).
+pub(super) fn block_group(b: &Block) -> Option<usize> {
+    let d = b.def();
+    d.file.then_some(if d.kind == Kind::Cab { G_IR } else { G_NAM })
 }
 
 /// Everything, grouped: (group, its entries) for the groups with any, filtered by the page's search and filters.
@@ -341,19 +346,39 @@ fn name_parts(n: &str) -> (&str, &str) {
     (n, "")
 }
 
+/// A control's sweet spot in the info card: " (sweet spot: 5-7 for rhythm crunch; 8+ for leads)", the range
+/// in the knob's own units first (P53.6: only the note was printed, "sweet spot: for rhythm crunch").
+pub fn sweet_words(kd: &qrs_audio::board::KnobDef, sweet: (f32, f32), note: &str) -> String {
+    let range = crate::player::board::sweet_text(kd, sweet);
+    match (range.is_empty(), note.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => format!(" (sweet spot: {note})"),
+        (false, true) => format!(" (sweet spot: {range})"),
+        // ("5-7 for rhythm crunch", but "3.5-5.5; lower it as the gain goes up": P53.9)
+        (false, false) if note.starts_with("for ") => format!(" (sweet spot: {range} {note})"),
+        (false, false) => format!(" (sweet spot: {range}; {note})"),
+    }
+}
+
 /// An entry's name, its "inspired by" line and its character line.
 pub fn words(e: Entry) -> (String, String, String) {
     match e {
         Entry::Model(m) => {
             let d = &MODELS[m];
             let info = gearinfo::info(d.id);
-            let insp = info.map(|i| i.inspired_line()).unwrap_or_else(|| {
-                if d.file {
-                    "load your own file into it".into()
-                } else {
-                    format!("after {}", d.after)
-                }
-            });
+            // (a unit that plays your file isn't inspired by anything: what it plays, P53.6)
+            let insp = match d.id {
+                "amp_nam" => "plays a NAM capture of a real amp".to_string(),
+                "pedal_nam" => "plays a NAM capture of a real pedal".to_string(),
+                "cab_ir" => "plays an impulse response of a cab".to_string(),
+                _ => info.map(|i| i.inspired_line()).unwrap_or_else(|| {
+                    if d.file {
+                        "load your own file into it".into()
+                    } else {
+                        format!("after {}", d.after)
+                    }
+                }),
+            };
             let ch = info
                 .map(|i| i.character.to_string())
                 .unwrap_or_else(|| d.blurb.to_string());
@@ -440,56 +465,130 @@ pub fn info_dot(ui: &Ui, c: Pos2, id: impl egui::AsId) -> egui::Response {
     resp
 }
 
-/// The page, in the room's body.
-pub fn page(room: &mut RoomView, ui: &Ui, st: &mut AppState, body: Rect) {
+/// The browser's Gear tab in `r` (P54.24: the Catalogue page folded into the browser, so the chain stays in view
+/// while you pick): the add mode's line when + or Swap opened it, the search, Models / Captures / Both and All /
+/// Guitar / Bass, the groups down the left, the cards (or rows, when the window is short).
+pub fn gear(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
     let p = ui.painter().clone();
     let th = t();
     let ctx = ui.ctx().clone();
-    draw::card(&p, body, px(18.0));
-    let Some(mut c) = room.cat.take() else { return };
-    let groups = entries(&c);
-    let total: usize = groups.iter().map(|g| g.1.len()).sum();
-    // the header: the title, the search, the filters, back
-    let hy = body.min.y + px(26.0);
-    let x0 = body.min.x + px(22.0);
-    text::caps(
+    let mut c = std::mem::replace(&mut room.browser.cat, Cat::new(false));
+    let mut y = r.min.y;
+    // the add mode, visible (it's a mode: amber, with its way out)
+    if let Some(words) = room.slot_words(st) {
+        let lr = Rect::from_min_size(pos2(r.min.x, y), vec2(r.width(), px(30.0)));
+        p.rect_filled(lr, px(10.0), th.accent.gamma_multiply(0.14));
+        p.rect_stroke(
+            lr,
+            px(10.0),
+            Stroke::new(1.0, th.accent.gamma_multiply(0.7)),
+            egui::StrokeKind::Inside,
+        );
+        let cw = text::width(&ctx, "Cancel", Style::new(11.5, 800, th.accent_ink));
+        let cr = Rect::from_min_size(pos2(lr.max.x - px(12.0) - cw, lr.min.y), vec2(cw, lr.height()));
+        text::draw(
+            &p,
+            &words,
+            pos2(lr.min.x + px(12.0), lr.center().y),
+            Align2::LEFT_CENTER,
+            Style::new(11.5, 800, th.accent_ink),
+            Some(cr.min.x - lr.min.x - px(24.0)),
+        );
+        let resp = interact(ui, cr, "gear-slot-cancel", Sense::click());
+        if resp.hovered() {
+            ctx.set_cursor_icon(CursorIcon::PointingHand);
+        }
+        text::draw(
+            &p,
+            "Cancel",
+            cr.left_center(),
+            Align2::LEFT_CENTER,
+            Style::new(11.5, 800, if resp.hovered() { th.text } else { th.accent_ink }),
+            None,
+        );
+        if resp.clicked() {
+            room.browser.slot = None;
+        }
+        y = lr.max.y + px(8.0);
+    }
+    // the search: a click types into it (Ctrl F too)
+    let typing = room.typing == Some(super::Typing::Gear);
+    let sr = Rect::from_min_size(pos2(r.min.x, y), vec2(r.width(), px(32.0)));
+    let sresp = interact(ui, sr, "gear-find", Sense::click());
+    paint::inset(&p, sr, Some(px(12.0)), 1.5, paint::Fill::Base);
+    if typing {
+        p.rect_stroke(
+            sr,
+            px(12.0),
+            Stroke::new(1.5, th.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if sresp.hovered() {
+        ctx.set_cursor_icon(CursorIcon::Text);
+    }
+    if sresp.clicked() {
+        room.typing = Some(super::Typing::Gear);
+    }
+    draw::icon_search(&p, pos2(sr.min.x + px(16.0), sr.center().y), px(14.0), th.caption);
+    let (shown, ink) = if c.query.is_empty() && !typing {
+        (
+            "Find any unit: a name, a sound (\u{201c}fuzz\u{201d}), a player".to_string(),
+            th.caption,
+        )
+    } else {
+        (c.query.clone(), th.text)
+    };
+    let qr = text::draw(
         &p,
-        &format!("CATALOGUE  \u{b7}  {total} UNITS"),
-        pos2(x0, hy),
-        11.0,
-        th.caption,
+        &shown,
+        pos2(sr.min.x + px(32.0), sr.center().y),
         Align2::LEFT_CENTER,
-        None,
+        Style::new(12.0, 700, ink),
+        Some(sr.width() - px(44.0)),
     );
-    let back_w = draw::key_w(&ctx, "Back to the rig", "Esc", false);
-    let back = Rect::from_min_size(
-        pos2(body.max.x - px(18.0) - back_w, hy - px(16.0)),
-        vec2(back_w, px(32.0)),
-    );
-    let mut close = draw::key(
-        ui,
-        back,
-        "cat-back",
-        KeyLook::Dark,
-        "Back to the rig",
-        "Esc",
-        None,
-    )
-    .clicked();
-    let mut x = back.min.x - px(20.0);
+    if typing {
+        draw::caret(
+            &p,
+            if c.query.is_empty() {
+                sr.min.x + px(32.0)
+            } else {
+                qr.max.x
+            },
+            sr.center().y,
+            px(16.0),
+            th.accent,
+        );
+    }
+    y = sr.max.y + px(8.0);
+    // the filters on one row: Models | Captures | Both (with captures), All | Guitar | Bass, Suggested ›
+    let fy = y + px(12.0);
+    let mut x = r.min.x;
     let chips = |ui: &Ui, labels: &[&str], on: usize, tag: &str, x: &mut f32| -> Option<usize> {
         let mut hit = None;
-        for (k, l) in labels.iter().enumerate().rev() {
+        for (k, l) in labels.iter().enumerate() {
             let w = draw::chip_w(ui.ctx(), l, false, 11.0);
-            let r = Rect::from_min_size(pos2(*x - w, hy - px(13.0)), vec2(w, px(26.0)));
-            *x = r.min.x - px(5.0);
-            if draw::chip(ui, r, (tag, k), l, None, k == on, 11.0).clicked() {
+            let cr = Rect::from_min_size(pos2(*x, fy - px(12.0)), vec2(w, px(24.0)));
+            *x = cr.max.x + px(4.0);
+            if draw::chip(ui, cr, (tag, k), l, None, k == on, 11.0).clicked() {
                 hit = Some(k);
             }
         }
-        *x -= px(14.0);
+        *x += px(10.0);
         hit
     };
+    if crate::captures::ON {
+        let mode_on = match c.mode {
+            ShelfMode::Models => 0,
+            ShelfMode::Captures => 1,
+            ShelfMode::Both => 2,
+        };
+        if let Some(k) = chips(ui, &["Models", "Captures", "Both"], mode_on, "cat-mode", &mut x) {
+            c.mode = [ShelfMode::Models, ShelfMode::Captures, ShelfMode::Both][k];
+            c.sel = 0;
+            c.scroll = 0.0;
+        }
+    }
     let inst_on = match c.inst {
         Inst::All => 0,
         Inst::Guitar => 1,
@@ -500,51 +599,50 @@ pub fn page(room: &mut RoomView, ui: &Ui, st: &mut AppState, body: Rect) {
         c.sel = 0;
         c.scroll = 0.0;
     }
-    let mode_on = match c.mode {
-        ShelfMode::Models => 0,
-        ShelfMode::Captures => 1,
-        ShelfMode::Both => 2,
-    };
-    if let Some(k) = chips(ui, &["Models", "Captures", "Both"], mode_on, "cat-mode", &mut x) {
-        c.mode = [ShelfMode::Models, ShelfMode::Captures, ShelfMode::Both][k];
-        c.sel = 0;
-        c.scroll = 0.0;
+    if crate::captures::ON {
+        let sw = text::width(&ctx, "Suggested \u{203a}", Style::new(11.0, 800, th.accent_ink));
+        let sx = if x + sw <= r.max.x { r.max.x - sw } else { f32::NAN };
+        if sx.is_finite() {
+            let lr = Rect::from_min_size(pos2(sx, fy - px(11.0)), vec2(sw, px(22.0)));
+            let resp = interact(ui, lr, "gear-suggest", Sense::click());
+            if resp.hovered() {
+                ctx.set_cursor_icon(CursorIcon::PointingHand);
+                room.rack.tip = Some((
+                    "NAM captures of the gear your songs use most, to get from TONE3000".into(),
+                    String::new(),
+                    pos2(lr.center().x, lr.max.y + px(4.0)),
+                    Align2::RIGHT_TOP,
+                ));
+            }
+            text::draw(
+                &p,
+                if room.browser.suggest {
+                    "Back to the gear"
+                } else {
+                    "Suggested \u{203a}"
+                },
+                lr.left_center(),
+                Align2::LEFT_CENTER,
+                Style::new(11.0, 800, th.accent_ink),
+                None,
+            );
+            if resp.clicked() {
+                room.browser.suggest = !room.browser.suggest;
+            }
+        }
     }
-    // the search: always listening (type to find)
-    let sx0 =
-        x0 + text::width(
-            &ctx,
-            &format!("CATALOGUE  \u{b7}  {total} UNITS"),
-            Style::caps(11.0, th.caption),
-        ) + px(24.0);
-    let sr = Rect::from_min_max(
-        pos2(sx0, hy - px(15.0)),
-        pos2(x.max(sx0 + px(120.0)), hy + px(15.0)),
-    );
-    paint::inset(&p, sr, Some(px(15.0)), 1.5, paint::Fill::Base);
-    draw::icon_search(&p, pos2(sr.min.x + px(16.0), hy), px(14.0), th.caption);
-    let (shown, ink) = if c.query.is_empty() {
-        (
-            "Type to find any unit: a name, a brand, a sound (\u{201c}fuzz\u{201d}, \u{201c}bass\u{201d})"
-                .to_string(),
-            th.caption,
-        )
-    } else {
-        (format!("{}\u{2581}", c.query), th.text)
-    };
-    text::draw(
-        &p,
-        &shown,
-        pos2(sr.min.x + px(32.0), hy),
-        Align2::LEFT_CENTER,
-        Style::new(12.0, 700, ink),
-        Some(sr.width() - px(44.0)),
-    );
-    // the groups, down the left
-    let side = Rect::from_min_max(
-        pos2(x0, body.min.y + px(52.0)),
-        pos2(x0 + px(170.0), body.max.y - px(40.0)),
-    );
+    y = fy + px(20.0);
+    let body = Rect::from_min_max(pos2(r.min.x, y), r.max);
+    if room.browser.suggest && crate::captures::ON {
+        let key = crate::captures::tone3000::client_id(&st.config);
+        super::rig::suggestions(room, ui, body, st.instrument(), key);
+        room.browser.cat = c;
+        return;
+    }
+    let groups = entries(&c);
+    // the groups, down the left (scrolled by the wheel when they don't all fit)
+    let side_w = (body.width() * 0.26).clamp(px(104.0), px(150.0));
+    let side = Rect::from_min_size(body.min, vec2(side_w, body.height()));
     let all_groups = {
         let mut probe = Cat::new(false);
         probe.query = c.query.clone();
@@ -552,7 +650,6 @@ pub fn page(room: &mut RoomView, ui: &Ui, st: &mut AppState, body: Rect) {
         probe.inst = c.inst;
         entries(&probe)
     };
-    let mut y = side.min.y;
     let rows: Vec<(Option<usize>, String, usize)> =
         std::iter::once((None, "Everything".to_string(), total_of(&all_groups)))
             .chain(
@@ -561,34 +658,53 @@ pub fn page(room: &mut RoomView, ui: &Ui, st: &mut AppState, body: Rect) {
                     .map(|(g, v)| (Some(*g), GROUPS[*g].to_string(), v.len())),
             )
             .collect();
-    let rh = ((side.height()) / rows.len().max(1) as f32).min(px(30.0));
+    let rh = px(26.0);
+    let side_h = rows.len() as f32 * rh;
+    c.gscroll = c.gscroll.clamp(0.0, (side_h - side.height()).max(0.0));
+    let sp = p.with_clip_rect(side.intersect(ui.clip_rect()));
+    let mut gy = side.min.y - c.gscroll;
     for (g, label, n) in rows {
-        let rr = Rect::from_min_size(pos2(side.min.x, y), vec2(side.width(), rh - px(2.0)));
-        let resp = interact(ui, rr, ("cat-group", g.unwrap_or(99)), Sense::click());
+        let rr = Rect::from_min_size(pos2(side.min.x, gy), vec2(side.width(), rh - px(2.0)));
+        gy += rh;
+        if rr.max.y < side.min.y || rr.min.y > side.max.y {
+            continue;
+        }
+        let resp = interact(
+            ui,
+            rr.intersect(side),
+            ("cat-group", g.unwrap_or(99)),
+            Sense::click(),
+        );
         let on = c.group == g;
         if on {
-            p.rect_filled(rr, px(8.0), th.accent.gamma_multiply(0.16));
+            sp.rect_filled(rr, px(8.0), th.accent.gamma_multiply(0.16));
         } else if resp.hovered() {
-            p.rect_filled(rr, px(8.0), th.screen_hi);
+            sp.rect_filled(rr, px(8.0), th.screen_hi);
         }
         if resp.hovered() {
             ctx.set_cursor_icon(CursorIcon::PointingHand);
         }
-        let ink = if on { th.accent_ink } else { th.text_2 };
+        let nw = text::width(&ctx, &n.to_string(), Style::new(10.5, 700, th.caption));
+        // (a narrow column: the short form, "Captures" under the Captures filter, never "NAM captur…"; P54.35)
+        let gs = Style::new(12.0, 700, if on { th.accent_ink } else { th.text_2 });
+        let label = match g {
+            Some(G_NAM) => text::first_fit(&ctx, &[&label, "Captures"], gs, rr.width() - px(22.0) - nw),
+            _ => label,
+        };
         text::draw(
-            &p,
+            &sp,
             &label,
-            pos2(rr.min.x + px(10.0), rr.center().y),
+            pos2(rr.min.x + px(8.0), rr.center().y),
             Align2::LEFT_CENTER,
-            Style::new(12.5, 700, ink),
-            Some(rr.width() - px(44.0)),
+            gs,
+            Some(rr.width() - px(22.0) - nw),
         );
         text::draw(
-            &p,
+            &sp,
             &n.to_string(),
-            pos2(rr.max.x - px(10.0), rr.center().y),
+            pos2(rr.max.x - px(8.0), rr.center().y),
             Align2::RIGHT_CENTER,
-            Style::new(11.0, 700, th.caption),
+            Style::new(10.5, 700, th.caption),
             None,
         );
         if resp.clicked() {
@@ -596,18 +712,21 @@ pub fn page(room: &mut RoomView, ui: &Ui, st: &mut AppState, body: Rect) {
             c.sel = 0;
             c.scroll = 0.0;
         }
-        y += rh;
     }
-    // the cards
-    let grid = Rect::from_min_max(
-        pos2(side.max.x + px(22.0), body.min.y + px(52.0)),
-        pos2(body.max.x - px(18.0), body.max.y - px(40.0)),
-    );
-    let card = vec2(px(214.0), px(232.0));
-    let gap = px(14.0);
+    c.side = side;
+    // the cards (rows when the grid is too short for a card and a half)
+    let grid = Rect::from_min_max(pos2(side.max.x + px(12.0), body.min.y), body.max);
+    let compact = grid.height() < px(330.0);
+    let gap = px(10.0);
+    let card = if compact {
+        vec2(grid.width(), px(58.0))
+    } else {
+        let cols = (((grid.width() + gap) / (px(176.0) + gap)).floor() as usize).max(1);
+        vec2((grid.width() - gap * (cols - 1) as f32) / cols as f32, px(232.0))
+    };
     let cols = (((grid.width() + gap) / (card.x + gap)).floor() as usize).max(1);
     let cw = (grid.width() - gap * (cols - 1) as f32) / cols as f32;
-    let clip = p.with_clip_rect(grid);
+    let clip = p.with_clip_rect(grid.intersect(ui.clip_rect()));
     let mut cards: Vec<(Entry, Rect)> = Vec::new();
     let mut yy = grid.min.y - c.scroll;
     let flat: Vec<Entry> = groups.iter().flat_map(|g| g.1.iter().copied()).collect();
@@ -620,6 +739,11 @@ pub fn page(room: &mut RoomView, ui: &Ui, st: &mut AppState, body: Rect) {
         .sel
         .and_then(|u| b.index_of(u))
         .map(|i| b.blocks[i]);
+    let mode = match room.browser.slot {
+        Some(super::browser::Slot::Swap { .. }) => CardMode::Swap,
+        Some(super::browser::Slot::Add { .. }) => CardMode::Slot,
+        None => CardMode::Free,
+    };
     let mut act: Option<(Entry, &str)> = None;
     let info_none = room.info.is_none();
     for (g, list) in &groups {
@@ -627,13 +751,13 @@ pub fn page(room: &mut RoomView, ui: &Ui, st: &mut AppState, body: Rect) {
             text::caps(
                 &clip,
                 &format!("{}  \u{b7}  {}", GROUPS[*g].to_uppercase(), list.len()),
-                pos2(grid.min.x, yy + px(12.0)),
-                10.5,
+                pos2(grid.min.x, yy + px(10.0)),
+                10.0,
                 th.caption,
                 Align2::LEFT_CENTER,
                 None,
             );
-            yy += px(28.0);
+            yy += px(24.0);
         }
         for (j, &e) in list.iter().enumerate() {
             let r = Rect::from_min_size(
@@ -651,13 +775,17 @@ pub fn page(room: &mut RoomView, ui: &Ui, st: &mut AppState, body: Rect) {
                     c.sel = idx;
                 }
                 if resp.double_clicked() {
-                    act = Some((e, "add"));
+                    act = Some((e, if mode == CardMode::Swap { "replace" } else { "add" }));
                 }
-                // (P38.1: hot while the pointer is anywhere on the card, its own keys included. egui's `hovered()`
-                // goes false once a key on top has the pointer, so the keys came and went each frame (the card
-                // "shivered") and a first click on Add / Replace / i landed on the card behind and only selected it)
+                // (P38.1: hot while the pointer is anywhere on the card, its own keys included)
                 let hot = resp.hovered() || (info_none && ui.rect_contains_pointer(vis));
-                if let Some(a) = card_ui(ui, &clip, r, vis, e, sel, hot, sel_unit.as_ref()) {
+                let tip = &mut room.rack.tip;
+                let a = if compact {
+                    row_ui(ui, &clip, tip, r, vis, e, sel, hot, mode, sel_unit.as_ref())
+                } else {
+                    card_ui(ui, &clip, tip, r, vis, e, sel, hot, mode, sel_unit.as_ref())
+                };
+                if let Some(a) = a {
                     c.sel = idx;
                     act = Some((e, a));
                 }
@@ -665,7 +793,7 @@ pub fn page(room: &mut RoomView, ui: &Ui, st: &mut AppState, body: Rect) {
             cards.push((e, r));
             idx += 1;
         }
-        yy += list.len().div_ceil(cols) as f32 * (card.y + gap) + px(6.0);
+        yy += list.len().div_ceil(cols) as f32 * (card.y + gap) + px(4.0);
     }
     if flat.is_empty() {
         text::draw(
@@ -673,54 +801,127 @@ pub fn page(room: &mut RoomView, ui: &Ui, st: &mut AppState, body: Rect) {
             "Nothing matches. Try fewer words, or Both and All above.",
             grid.center(),
             Align2::CENTER_CENTER,
-            Style::new(13.0, 700, th.caption),
-            None,
+            Style::new(12.0, 700, th.caption),
+            Some(grid.width() - px(20.0)),
         );
     }
     c.content_h = yy + c.scroll - grid.min.y;
+    c.scroll = c.scroll.min((c.content_h - grid.height()).max(0.0));
     c.cards = cards;
     c.cols = cols;
     c.grid = grid;
-    // the foot: the keys
-    text::draw(
-        &p,
-        "Arrows move  \u{b7}  Enter adds to the rig  \u{b7}  Shift+Enter replaces the open unit  \u{b7}  Ctrl+I its info  \u{b7}  type to search  \u{b7}  Esc back",
-        pos2(x0, body.max.y - px(20.0)),
-        Align2::LEFT_CENTER,
-        Style::new(11.0, 600, th.caption),
-        Some(body.width() - px(44.0)),
-    );
-    if close {
-        room.cat = None;
-        return;
-    }
-    room.cat = Some(c);
+    room.browser.cat = c;
     if let Some((e, a)) = act {
-        close = do_act(room, st, e, a);
-        if close {
-            room.cat = None;
+        do_act(room, st, e, a);
+    }
+}
+
+/// What a card's keys say: free (Add / Replace / Info), adding into a slot (Add here / Info), swapping (Swap in /
+/// Info).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardMode {
+    Free,
+    Slot,
+    Swap,
+}
+
+impl CardMode {
+    /// The card's keys: (label, act, live).
+    fn keys(self, open: bool) -> Vec<(&'static str, &'static str, bool)> {
+        match self {
+            CardMode::Free => vec![
+                ("Add", "add", true),
+                ("Replace", "replace", open),
+                ("Info", "info", true),
+            ],
+            CardMode::Slot => vec![("Add here", "add", true), ("Info", "info", true)],
+            CardMode::Swap => vec![("Swap in", "replace", true), ("Info", "info", true)],
         }
     }
+}
+
+/// A compact row for a short window: the face small at the left, the name and what it's after, its keys at the
+/// right on hover.
+#[allow(clippy::too_many_arguments)]
+fn row_ui(
+    ui: &Ui,
+    p: &Painter,
+    tip: &mut draw::Tip,
+    r: Rect,
+    vis: Rect,
+    e: Entry,
+    sel: bool,
+    hot: bool,
+    mode: CardMode,
+    open: Option<&Block>,
+) -> Option<&'static str> {
+    let th = t();
+    if sel {
+        p.rect_filled(r, px(10.0), th.accent.gamma_multiply(0.08));
+        p.rect_stroke(
+            r.shrink(0.5),
+            px(10.0),
+            Stroke::new(1.5, th.accent),
+            egui::StrokeKind::Inside,
+        );
+    } else {
+        paint::inset(p, r, Some(px(10.0)), 1.0, paint::Fill::Base);
+    }
+    let bed = Rect::from_min_size(
+        r.min + vec2(px(6.0), px(6.0)),
+        vec2(px(70.0), r.height() - px(12.0)),
+    );
+    let blk = e.block();
+    let fs = faces::board_size(&blk);
+    let k = ((bed.width() - px(6.0)) / fs.x).min((bed.height() - px(4.0)) / fs.y);
+    faces::miniature(p, Rect::from_center_size(bed.center(), fs * k), &blk, 0.0);
+    let (name, insp, _) = words(e);
+    let keys = mode.keys(open.is_some());
+    let mut out = None;
+    let mut kx = r.max.x - px(8.0);
+    if sel || hot {
+        for (label, a, live) in keys.iter().rev() {
+            let w = draw::key_w(ui.ctx(), label, "", false) - px(8.0);
+            let kr = Rect::from_min_size(pos2(kx - w, r.center().y - px(13.0)), vec2(w, px(26.0)));
+            kx = kr.min.x - px(4.0);
+            if !vis.contains_rect(kr) {
+                continue;
+            }
+            let resp = draw::key(ui, kr, ("cat-key", e.key(), *a), KeyLook::Dark, label, "", None);
+            if !live {
+                paint::wash(p, kr, th.base, 0.55);
+            } else if resp.clicked() {
+                out = Some(*a);
+            }
+        }
+    }
+    let tx = bed.max.x + px(10.0);
+    let tw = (kx - tx - px(6.0)).max(px(20.0));
+    // (its keys take the row's right: a name cut short is the row's tooltip, P54.35)
+    draw::name_w(
+        ui,
+        p,
+        tip,
+        vis,
+        &name,
+        pos2(tx, r.center().y - px(8.0)),
+        Style::new(12.5, 800, th.text),
+        Align2::LEFT_CENTER,
+        tw,
+    );
+    text::draw(
+        p,
+        &insp,
+        pos2(tx, r.center().y + px(10.0)),
+        Align2::LEFT_CENTER,
+        Style::new(10.5, 700, th.accent_ink),
+        Some(tw),
+    );
+    out
 }
 
 fn total_of(g: &[(usize, Vec<Entry>)]) -> usize {
     g.iter().map(|x| x.1.len()).sum()
-}
-
-/// How many units the catalogue lists with no search or filter (the top bar's key says it, P41.5), counted again at
-/// most every 2 s, so a capture that just came in shows up without counting every frame.
-pub fn unit_count() -> usize {
-    use std::cell::Cell;
-    use std::time::{Duration, Instant};
-    thread_local!(static LAST: Cell<Option<(Instant, usize)>> = const { Cell::new(None) });
-    LAST.with(|last| match last.get() {
-        Some((at, n)) if at.elapsed() < Duration::from_secs(2) => n,
-        _ => {
-            let n = total_of(&entries(&Cat::new(false)));
-            last.set(Some((Instant::now(), n)));
-            n
-        }
-    })
 }
 
 /// A card: the face, the name, inspired by, its character; on hover or selected its keys and its "i" dot. Returns
@@ -729,11 +930,13 @@ pub fn unit_count() -> usize {
 fn card_ui(
     ui: &Ui,
     p: &Painter,
+    tip: &mut draw::Tip,
     r: Rect,
     vis: Rect,
     e: Entry,
     sel: bool,
     hot: bool,
+    mode: CardMode,
     open: Option<&Block>,
 ) -> Option<&'static str> {
     let th = t();
@@ -763,7 +966,7 @@ fn card_ui(
     );
     paint::inset(p, bed, Some(px(9.0)), 1.5, paint::Fill::Base);
     let blk = e.block();
-    // (P37.6c: a capture is drawn as the gear it stands for (its skin's face, with the NAM sticker), not one more
+    // (P37.6c: a capture is drawn as the gear it stands for (its skin's face, with the NAM mark), not one more
     // silver brick, under a strip naming its maker; captures with no skin keep the silver unit)
     let (art, maker) = match e {
         Entry::Capture(id) => crate::captures::with(|l| {
@@ -792,7 +995,7 @@ fn card_ui(
     let fr = Rect::from_center_size(well.center(), fs * k);
     faces::miniature(p, fr, &shown, 0.0);
     if art.is_some() {
-        faces::neural_sticker(p, fr);
+        faces::capture_mark(p, fr, blk.def().id == "cab_ir");
     }
     if !maker.is_empty() {
         let sr = Rect::from_min_size(bed.min, vec2(bed.width(), strip_h));
@@ -834,20 +1037,33 @@ fn card_ui(
         800,
         th.text,
     );
-    let nl = text::wrap(ui.ctx(), &name, ns, tw);
+    let mut nl = text::wrap(ui.ctx(), &name, ns, tw);
     let two = nl.len() > 1;
-    for (n, l) in nl.iter().take(2).enumerate() {
-        text::draw(
-            p,
-            l,
-            pos2(
-                tx,
-                bed.max.y + px(if two { 12.0 } else { 16.0 }) + px(15.0) * n as f32,
-            ),
-            Align2::LEFT_CENTER,
-            ns,
-            Some(tw),
+    // (longer than two lines: the second ends in "…" and the whole name is the card's tooltip, P54.35)
+    let rest = (nl.len() > 2).then(|| nl[1..].join(" "));
+    nl.truncate(2);
+    for (n, l) in nl.iter().enumerate() {
+        let at = pos2(
+            tx,
+            bed.max.y + px(if two { 12.0 } else { 16.0 }) + px(15.0) * n as f32,
         );
+        match &rest {
+            Some(rest) if n == 1 => {
+                let shown = text::fit_tipped(ui.ctx(), rest, ns, tw);
+                text::draw(p, &shown, at, Align2::LEFT_CENTER, ns, None);
+                if ui.rect_contains_pointer(vis) {
+                    *tip = Some((
+                        name.clone(),
+                        String::new(),
+                        pos2(r.center().x, r.min.y - px(4.0)),
+                        Align2::CENTER_BOTTOM,
+                    ));
+                }
+            }
+            _ => {
+                text::draw(p, l, at, Align2::LEFT_CENTER, ns, Some(tw));
+            }
+        }
     }
     let dy = if two { px(12.0) } else { 0.0 };
     text::draw(
@@ -863,13 +1079,8 @@ fn card_ui(
         // its keys
         let ky = r.max.y - px(26.0);
         let mut kx = tx;
-        let keys: [(&str, &'static str, bool); 3] = [
-            ("Add", "add", true),
-            ("Replace", "replace", open.is_some()),
-            ("Info", "info", true),
-        ];
-        for (label, a, live) in keys {
-            let w = draw::key_w(ui.ctx(), label, "", false) - px(6.0);
+        for (label, a, live) in mode.keys(open.is_some()) {
+            let w = draw::key_w(ui.ctx(), label, "", false) - px(8.0);
             let kr = Rect::from_min_size(pos2(kx, ky - px(13.0)), vec2(w, px(26.0)));
             kx = kr.max.x + px(6.0);
             if !vis.contains_rect(kr) {
@@ -905,114 +1116,108 @@ fn card_ui(
     out
 }
 
-/// Do a card's key: add it after the open unit, put it in the open unit's place, or open its info. Returns whether
-/// the page closes (it does after an add or a replace, on the rig with the new unit open).
-fn do_act(room: &mut RoomView, st: &mut AppState, e: Entry, a: &str) -> bool {
+/// Do a card's key: add it (into the slot + opened, else after the open unit), put it in the place of the unit Swap
+/// opened it for (or the open unit), or open its info. An add or a swap ends the add mode with the new unit open.
+fn do_act(room: &mut RoomView, st: &mut AppState, e: Entry, a: &str) {
     let b = room.rack.board_now(st);
     match a {
-        "info" => {
-            room.info = Some(e);
-            false
-        }
+        "info" => room.info = Some(e),
         "replace" => {
-            let Some(uid) = room.rack.board.sel else {
-                return false;
+            let Some(uid) = room.browser.swap_target().or(room.rack.board.sel) else {
+                return;
             };
-            room.rig_ui.change = Some(uid);
+            room.browser.slot = Some(super::browser::Slot::Swap { uid });
             super::rig::place_entry(room, st, e, &b);
-            room.say("Replaced the open unit", "  \u{b7}  Ctrl Z undoes");
-            true
+            let (name, _, _) = words(e);
+            room.say(format!("Swapped in {name}"), "  \u{b7}  Ctrl Z undoes");
         }
         _ => {
-            room.rig_ui.change = None;
+            if !matches!(room.browser.slot, Some(super::browser::Slot::Add { .. })) {
+                room.browser.slot = None;
+            }
+            let at = room.browser.add_at(&b, room.rack.board.sel);
             super::rig::place_entry(room, st, e, &b);
             // (the new unit open)
             let now = room.rack.board_now(st);
-            let at = room.rack.board.sel.and_then(|u| now.index_of(u)).map(|i| i + 1);
-            if let Some(i) = at.filter(|&i| i < now.blocks.len()) {
-                room.rack.board.sel = Some(now.blocks[i].uid);
+            if let Some(blk) = now.blocks.get(at) {
+                room.rack.board.sel = Some(blk.uid);
             }
             let (name, _, _) = words(e);
+            room.tut_event(super::tutorial::Event::Added(e.block().def().kind));
             room.say(format!("Added {name}"), "  \u{b7}  Ctrl Z undoes");
-            true
         }
     }
 }
 
-/// The page's keys and wheel.
-pub fn handle(room: &mut RoomView, st: &mut AppState, ev: &Event) {
-    let Some(c) = room.cat.as_mut() else { return };
-    match ev {
-        Event::Text(s) => {
-            for ch in s.chars().filter(|ch| !ch.is_control()) {
-                if c.query.chars().count() < 40 {
-                    c.query.push(ch);
+/// The Gear tab's keys while it has the focus (typing in its search, the add mode, or a click in it): arrows move,
+/// Enter adds, Shift+Enter replaces (swaps in the add mode's Swap), Ctrl+I opens its info. Returns whether it took
+/// the key.
+pub fn gear_key(room: &mut RoomView, st: &mut AppState, key: Key, modifiers: egui::Modifiers) -> bool {
+    let c = &mut room.browser.cat;
+    let n = c.cards.len();
+    let cols = c.cols.max(1);
+    match key {
+        Key::ArrowRight => c.sel = (c.sel + 1).min(n.saturating_sub(1)),
+        Key::ArrowLeft => c.sel = c.sel.saturating_sub(1),
+        Key::ArrowDown => c.sel = (c.sel + cols).min(n.saturating_sub(1)),
+        Key::ArrowUp => c.sel = c.sel.saturating_sub(cols),
+        Key::Enter | Key::I => {
+            let Some(&(e, _)) = c.cards.get(c.sel) else {
+                return true;
+            };
+            let swap = room.browser.swap_target().is_some();
+            let a = if key == Key::I {
+                if !modifiers.command {
+                    return false;
                 }
-            }
-            c.sel = 0;
-            c.scroll = 0.0;
+                "info"
+            } else if modifiers.shift || swap {
+                "replace"
+            } else {
+                "add"
+            };
+            do_act(room, st, e, a);
+            return true;
         }
-        Event::MouseWheel { unit, delta, .. } => {
-            let n = crate::library::wheel_notches(*unit, delta.y);
-            let max = (c.content_h - c.grid.height()).max(0.0);
-            c.scroll = (c.scroll - n * px(60.0)).clamp(0.0, max);
-        }
-        Event::Key {
-            key,
-            pressed: true,
-            modifiers,
-            ..
-        } => {
-            let n = c.cards.len();
-            let cols = c.cols.max(1);
-            match key {
-                Key::Escape => {
-                    if !c.query.is_empty() {
-                        c.query.clear();
-                    } else {
-                        room.cat = None;
-                    }
-                    return;
-                }
-                Key::Backspace => {
-                    c.query.pop();
-                    c.sel = 0;
-                }
-                Key::ArrowRight => c.sel = (c.sel + 1).min(n.saturating_sub(1)),
-                Key::ArrowLeft => c.sel = c.sel.saturating_sub(1),
-                Key::ArrowDown => c.sel = (c.sel + cols).min(n.saturating_sub(1)),
-                Key::ArrowUp => c.sel = c.sel.saturating_sub(cols),
-                Key::Enter | Key::I => {
-                    let Some(&(e, _)) = c.cards.get(c.sel) else { return };
-                    let a = if *key == Key::I {
-                        if !modifiers.command {
-                            return;
-                        }
-                        "info"
-                    } else if modifiers.shift {
-                        "replace"
-                    } else {
-                        "add"
-                    };
-                    if do_act(room, st, e, a) {
-                        room.cat = None;
-                    }
-                    return;
-                }
-                _ => {}
-            }
-            // (the selected card kept in view)
-            if let Some(&(_, r)) = c.cards.get(c.sel) {
-                let top = r.min.y + c.scroll - c.grid.min.y;
-                if top < c.scroll {
-                    c.scroll = (top - px(30.0)).max(0.0);
-                } else if top + r.height() > c.scroll + c.grid.height() {
-                    c.scroll = top + r.height() - c.grid.height() + px(10.0);
-                }
-            }
-        }
-        _ => {}
+        _ => return false,
     }
+    // (the selected card kept in view)
+    if let Some(&(_, r)) = c.cards.get(c.sel) {
+        let top = r.min.y + c.scroll - c.grid.min.y;
+        if top < c.scroll {
+            c.scroll = (top - px(30.0)).max(0.0);
+        } else if top + r.height() > c.scroll + c.grid.height() {
+            c.scroll = top + r.height() - c.grid.height() + px(10.0);
+        }
+    }
+    true
+}
+
+/// The wheel over the Gear tab: the cards, or the groups when it's over them. Returns whether it was there.
+pub fn gear_wheel(room: &mut RoomView, pos: Pos2, notches: f32) -> bool {
+    let c = &mut room.browser.cat;
+    if c.side.contains(pos) {
+        c.gscroll = (c.gscroll - notches * px(52.0)).max(0.0);
+        return true;
+    }
+    if c.grid.contains(pos) {
+        let max = (c.content_h - c.grid.height()).max(0.0);
+        c.scroll = (c.scroll - notches * px(60.0)).clamp(0.0, max);
+        return true;
+    }
+    false
+}
+
+/// A letter typed into the Gear tab's search.
+pub fn gear_type(room: &mut RoomView, s: &str) {
+    let c = &mut room.browser.cat;
+    for ch in s.chars().filter(|ch| !ch.is_control()) {
+        if c.query.chars().count() < 40 {
+            c.query.push(ch);
+        }
+    }
+    c.sel = 0;
+    c.scroll = 0.0;
 }
 
 // -- the info card ----------------------------------------------------------------------------------------------------
@@ -1086,13 +1291,23 @@ pub fn info_card(room: &mut RoomView, ui: &Ui, area: Rect) {
         text::draw(
             &p,
             l,
-            pos2(hx, y + px(if two { 26.0 } else { 32.0 }) + px(21.0) * n as f32),
+            pos2(
+                hx,
+                y + px(if two { 26.0 } else { 32.0 }) + line_step(&ctx, ns, 21.0) * n as f32,
+            ),
             Align2::LEFT_CENTER,
             ns,
             Some(hw),
         );
     }
     let head = match e {
+        // (a unit that plays your file isn't inspired by anything: what it plays, P54.16)
+        Entry::Model(m) if MODELS[m].file => {
+            let mut c = insp.chars();
+            c.next()
+                .map(|f| f.to_uppercase().chain(c).collect())
+                .unwrap_or_default()
+        }
         Entry::Model(m) => gearinfo::info(MODELS[m].id)
             .map(|i| format!("Inspired by {}", i.inspired_by))
             .unwrap_or_else(|| insp.clone()),
@@ -1111,7 +1326,7 @@ pub fn info_card(room: &mut RoomView, ui: &Ui, area: Rect) {
             Style::new(14.0, 700, th.accent_ink),
             None,
         );
-        hy += px(19.0);
+        hy += line_step(&ctx, Style::new(14.0, 700, th.accent_ink), 19.0);
     }
     if let Entry::Model(m) = e
         && let Some(i) = gearinfo::info(MODELS[m].id)
@@ -1156,7 +1371,7 @@ pub fn info_card(room: &mut RoomView, ui: &Ui, area: Rect) {
                 Style::new(13.0, 700, th.text),
                 None,
             );
-            y += px(18.0);
+            y += line_step(&ctx, Style::new(13.0, 700, th.text), 18.0);
         }
         y += px(10.0);
     }
@@ -1191,7 +1406,7 @@ pub fn info_card(room: &mut RoomView, ui: &Ui, area: Rect) {
                     Style::new(12.5, 600, th.text_2),
                     None,
                 );
-                *y += px(17.0);
+                *y += line_step(&ctx, Style::new(12.5, 600, th.text_2), 17.0);
             }
         }
         *y += px(10.0);
@@ -1216,8 +1431,7 @@ pub fn info_card(room: &mut RoomView, ui: &Ui, area: Rect) {
                     .filter_map(|kd| {
                         let line = i.control(kd.key)?;
                         let sweet = gearinfo::tip(d.id, kd.key)
-                            .filter(|t| !t.note.is_empty())
-                            .map(|t| format!(" (sweet spot: {})", t.note))
+                            .map(|t| sweet_words(kd, t.sweet, t.note))
                             .unwrap_or_default();
                         let added = if catalog::is_added(d.id, kd.key) {
                             " (added: not on the real one)"
@@ -1291,4 +1505,10 @@ pub fn info_handle(room: &mut RoomView, ev: &Event) {
     {
         room.info = None;
     }
+}
+
+/// A line's step: `fixed` points, or the text's height and a point when the text size makes that more (P54.15: the
+/// info card's lines ran into each other at 125%).
+fn line_step(ctx: &egui::Context, st: Style, fixed: f32) -> f32 {
+    px(fixed).max(text::line_height(ctx, st) + px(1.0))
 }

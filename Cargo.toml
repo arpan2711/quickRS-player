@@ -1,14 +1,14 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-# (a patched copy of a dependency, not ours: see [patch.crates-io])
+# (vendor: a patched copy of a dependency, not ours, see [patch.crates-io])
 exclude = ["vendor"]
 
 [workspace.package]
-version = "0.5.6"
+version = "0.6.0"
 edition = "2024"
 license = "MIT"
-rust-version = "1.90"
+rust-version = "1.95"
 
 [workspace.dependencies]
 qrs-formats = { path = "crates/qrs-formats" }
@@ -27,14 +27,14 @@ roxmltree = "0.21.1"
 zip = { version = "9.0.3", default-features = false, features = ["deflate"] }
 serde_norway = "0.9.42"
 lewton = "0.10.2"
-symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "flac", "wav", "pcm", "vorbis", "ogg"] }
+symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "flac", "wav", "pcm"] }
+# (Ogg Vorbis is lewton's alone: D11, D204)
 realfft = "3.5.0"
 rubato = "5.0.1"
 rtrb = "0.4.0"
 cpal = "0.18.2"
 crossbeam-channel = "0.5.17"
 parking_lot = "0.12.5"
-midir = "0.11.1"
 getrandom = "0.3.4"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 directories = "6.0.0"
@@ -50,10 +50,10 @@ windows-core = "0.62.2"
 # the updater (P20.1): a small blocking HTTPS client on rustls, and the release checksums
 ureq = { version = "3.4.2", default-features = false, features = ["rustls"] }
 sha2 = "0.11.1"
+ring = "0.17"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("nux"))'] }
 
 [workspace.lints.clippy]
 too_many_arguments = "allow"
@@ -67,7 +67,22 @@ lto = "thin"
 codegen-units = 1
 strip = true
 
+# the shared builds (tools/package.ps1, ../quickRS-public/package.ps1, tools/mac/bundle.sh): release with fat LTO,
+# smaller and slower to link; tools/dev-build.ps1 keeps the quicker release profile (P54.4, D212). Exes land in
+# target/dist (or <target-dir>/dist). Not panic = "abort": the scan and the take analysis catch_unwind.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+
 [profile.dev.package."*"]
+opt-level = 2
+
+# the DSP and analysis crates optimised in dev and test builds too: their tests run the board, the detectors and the
+# take analysis over seconds of audio, minutes at opt-level 0 (P54.3, D205). Debug assertions stay on.
+[profile.dev.package.qrs-audio]
+opt-level = 2
+
+[profile.dev.package.qrs-analysis]
 opt-level = 2
 
 # optimised like release but quick to rebuild (no LTO, incremental): for screenshot comparisons while working
@@ -81,3 +96,6 @@ incremental = true
 # quickRS loads only drivers a helper process loaded safely first. Remove when upstream has something like it.
 [patch.crates-io]
 asio-sys = { path = "vendor/asio-sys" }
+# nam-rs 0.4.0 with NeuralAmpModelerCore's fast tanh (the NAM plugin's default) for its libm tanh: a capture costs
+# about a quarter less CPU (P54.39f, D639). The only change is in src/wavenet/activation.rs.
+nam-rs = { path = "vendor/nam-rs" }

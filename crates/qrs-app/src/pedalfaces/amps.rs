@@ -1,5 +1,5 @@
 //! The amps' faces (PLAN.md P21.2): each drawn as the real unit it models, from the owner-approved mockups. The
-//! Gemini Reverb is a blackface combo (black panel, skirted numbered knobs, silver-turquoise grille), the Tweedle Dee a
+//! Gemini Twin is a blackface combo (black panel, skirted numbered knobs, silver-turquoise grille), the Tweedle Dee a
 //! tweed combo (chrome top plate, brown pointers), the Dartford 30 a copper-topped combo (cream chicken-heads, brown
 //! diamond grille), the Perspex 100 and Bletchley 800 Marshall-style heads (gold panel along the top, gold-capped
 //! knobs), the Petaluma Plate a chrome diamond-plate head, the Blue Line 300 a silver-panelled bass head. P41.2: the
@@ -1163,7 +1163,9 @@ impl Amp {
     }
 }
 
-/// The amps with a designed face (P37.2: the new bass heads use the generic one until theirs are drawn).
+/// The amps with a designed face (every amp has one now: `every_amp_has_a_designed_face`; the generic `legacy_*`
+/// face is the racks' and undrawn pedals' only, P54.3).
+#[cfg(test)]
 pub(super) fn designed(id: &str) -> bool {
     matches!(
         id,
@@ -2489,6 +2491,14 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
         d * 1.4
     };
     for &(it, c) in &its {
+        // (a label's room is the way to its nearest neighbour, not the average: knobs grouped beside sliders ran
+        // their names together, "MASTERPRESENCE", "BRIGHT" over "VOLUME"; P54.15)
+        let near = its
+            .iter()
+            .map(|o| (o.1.x - c.x).abs())
+            .filter(|&dx| dx > 1.0)
+            .fold(f32::INFINITY, f32::min);
+        let room = room.min(near * 0.9);
         match it {
             It::K(i) => {
                 let Some(&(_, kc, kd_)) = l.knobs.iter().find(|k| k.0 == i) else {
@@ -2571,7 +2581,7 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
                     Align2::CENTER_CENTER,
                     ls,
                     ink,
-                    room * 1.2,
+                    (room * 1.2).min(near),
                     dr.letters,
                 );
                 if hot.hover == Some(i) {
@@ -2663,7 +2673,7 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
                 Align2::CENTER_CENTER,
                 ls * 0.8,
                 ink,
-                room * 1.2,
+                (room * 1.2).min(near),
                 dr.letters,
             ),
             It::Fuse => lab(
@@ -2721,7 +2731,13 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
             }
             It::Geq(i0) => {
                 // the Mark's graphic EQ: a cap on each slot, the frequency under it, the centre line
-                for (k, tr) in geq_tracks(c, d, it.weight()).into_iter().enumerate() {
+                let tracks = geq_tracks(c, d, it.weight());
+                // (a frequency keeps to its slot's share: three track widths ran "2200" into "6600", P54.15)
+                let step = match tracks.as_slice() {
+                    [a, b, ..] => (b.center().x - a.center().x) * 0.85,
+                    _ => f32::INFINITY,
+                };
+                for (k, tr) in tracks.into_iter().enumerate() {
                     let i = i0 + k;
                     let Some(kd) = def.knobs.get(i) else {
                         continue;
@@ -2770,7 +2786,7 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
                             Align2::CENTER_CENTER,
                             ls * 0.8,
                             ink,
-                            tr.width() * 3.0,
+                            (tr.width() * 3.0).min(step),
                             dr.letters,
                         );
                     }

@@ -112,7 +112,7 @@ const DI: C = (
 
 const MIC_MODEL: C = (
     "mic_model",
-    "A named mic's voice in place of the generic type: a 57's bite, a 121 ribbon's warmth, a 421's fuller mids, an 87's      open top.",
+    "A named mic's voice in place of the generic type: a 57's bite, a 121 ribbon's warmth, a 421's fuller mids, an 87's open top.",
 );
 
 const CAB: &[C] = &[MIC, DISTANCE, MIC_TYPE, LOW_CUT, HIGH_CUT, MIC_MODEL];

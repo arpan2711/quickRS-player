@@ -94,30 +94,28 @@ fn rgb(c: [u8; 3]) -> Color {
     sk(c, 1.0)
 }
 
-/// The plate's finish: the theme's own material as a sheet of metal (Graphite's graphite, Midnight's blue, Daylight's
-/// light with an orange tint; owner request, 2026-11-03), its grooves and edges from that colour.
+// The plate's finish: the theme's own material as a sheet of metal (Graphite's graphite, Midnight's blue; owner
+// request, 2026-11-03), its grooves and edges from that colour. Daylight took Graphite's until P54.39a.
+
+/// Daylight's plate (P54.39a, D566): light brushed aluminium with dark print, so the cover isn't the darkest slab on a
+/// light page (round 3 M1).
+const DAYLIGHT: [u8; 3] = [214, 215, 218];
+
 #[derive(Clone, Copy, Hash)]
 struct Finish {
     mid: [u8; 3],
-    dark: bool,
 }
 
 impl Finish {
     fn of_theme() -> Finish {
         let th = qrs_ui::theme::t();
-        let c = [th.base.r(), th.base.g(), th.base.b()];
-        let mid = if th.dark {
-            shade(c, 0.10)
+        let c = if th.dark {
+            [th.base.r(), th.base.g(), th.base.b()]
         } else {
-            blend(c, [240, 168, 96], 0.22)
+            DAYLIGHT
         };
-        Finish { mid, dark: th.dark }
+        Finish { mid: shade(c, 0.10) }
     }
-}
-
-fn blend(a: [u8; 3], b: [u8; 3], k: f32) -> [u8; 3] {
-    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * k).round() as u8;
-    [f(a[0], b[0]), f(a[1], b[1]), f(a[2], b[2])]
 }
 
 /// The body: tolex, piping, the plate and its screws, the meter's fitting, bezel and dial with its scale. `w` x `h`
@@ -559,6 +557,7 @@ pub fn draw(p: &Painter, r: Rect, needle: f32, glow: f32, sub: &str, hot: bool, 
         );
     }
     // the dial's print: a few numbers and VU
+    crate::layoutcheck::art(p.ctx(), Rect::from_two_pos(m(4.0, 6.0), m(56.0, 30.0)));
     let ink = Color32::from_rgb(0x1a, 0x1a, 0x1a);
     let red = Color32::from_rgb(0xb0, 0x18, 0x0e);
     for (s, x, y, c) in [
@@ -595,15 +594,15 @@ pub fn draw(p: &Painter, r: Rect, needle: f32, glow: f32, sub: &str, hot: bool, 
     // what's wrong)
     let (l, rt) = (at(82.0, 0.0).x, at(UW - 15.0, 0.0).x);
     let (mid, room) = ((l + rt) / 2.0, (rt - l).max(10.0 * u));
-    let (ink, ink2) = if f.dark {
+    let (ink, ink2) = if qrs_ui::theme::is_dark() {
         (
             Color32::from_rgb(0xdc, 0xd9, 0xd2),
             Color32::from_rgb(0xc9, 0xc6, 0xbf),
         )
     } else {
         (
-            Color32::from_rgb(0x1f, 0x22, 0x26),
-            Color32::from_rgb(0x2a, 0x2e, 0x33),
+            Color32::from_rgb(0x2a, 0x2c, 0x31),
+            Color32::from_rgb(0x46, 0x4a, 0x51),
         )
     };
     // printed on the panel under the plastic
@@ -625,11 +624,7 @@ pub fn draw(p: &Painter, r: Rect, needle: f32, glow: f32, sub: &str, hot: bool, 
         EStroke::new(0.4 * u, ink2.gamma_multiply(0.6)),
     );
     let sub_c = if hot {
-        if f.dark {
-            Color32::from_rgb(0xff, 0x6a, 0x5a)
-        } else {
-            Color32::from_rgb(0x8a, 0x16, 0x0c)
-        }
+        Color32::from_rgb(0xff, 0x6a, 0x5a)
     } else {
         ink2
     };
@@ -676,14 +671,7 @@ mod tests {
     #[test]
     fn the_body_and_glass_draw_at_any_size() {
         for (w, h) in [(232, 56), (464, 120), (300, 60)] {
-            let b = body(
-                w,
-                h,
-                Finish {
-                    mid: [200, 200, 200],
-                    dark: false,
-                },
-            );
+            let b = body(w, h, Finish { mid: [200, 200, 200] });
             let g = glass(w, h);
             assert_eq!((b.w, b.h), (w as usize, h as usize));
             assert_eq!((g.w, g.h), (w as usize, h as usize));

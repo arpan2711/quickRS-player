@@ -5,8 +5,8 @@
 //! own fonts fill the gaps).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use crate::pyfont;
 use egui::text::{LayoutJob, TextFormat};
@@ -20,8 +20,9 @@ const MEDIUM: &[u8] = include_bytes!("../../../assets/fonts/Manrope-Medium.ttf")
 const SEMIBOLD: &[u8] = include_bytes!("../../../assets/fonts/Manrope-SemiBold.ttf");
 const BOLD: &[u8] = include_bytes!("../../../assets/fonts/Manrope-Bold.ttf");
 const EXTRABOLD: &[u8] = include_bytes!("../../../assets/fonts/Manrope-ExtraBold.ttf");
-/// Bravura (Steinberg, SIL OFL 1.1, assets/fonts/Bravura-OFL.txt): the SMuFL music symbols for the staff (D181).
-const BRAVURA: &[u8] = include_bytes!("../../../assets/fonts/Bravura.otf");
+/// Bravura (Steinberg, SIL OFL 1.1, assets/fonts/Bravura-OFL.txt): the SMuFL music symbols for the staff (D181), cut
+/// to the 38 glyphs staff.rs draws and renamed "quickRS Music", as "Bravura" is a Reserved Font Name (P54.4, D211).
+const BRAVURA: &[u8] = include_bytes!("../../../assets/fonts/quickRS-Music.otf");
 
 /// The music font (SMuFL code points; its em is four staff spaces), at `size` points.
 pub fn music(size: f32) -> FontId {
@@ -30,6 +31,8 @@ pub fn music(size: f32) -> FontId {
 
 /// Install Manrope as egui's fonts (call once at start). The proportional family is Manrope Medium.
 pub fn install(ctx: &egui::Context) {
+    MOVED.with_borrow_mut(|c| c.clear()); // (new fonts: every galley made again)
+    ATLAS.set(None);
     let mut defs = FontDefinitions::default();
     let fallbacks: Vec<String> = defs
         .families
@@ -84,6 +87,7 @@ pub fn install(ctx: &egui::Context) {
         list.extend(fallbacks.iter().cloned());
         defs.families.insert(FontFamily::Name("symbol".into()), list);
     }
+    #[allow(clippy::disallowed_methods)]
     ctx.set_fonts(defs);
 }
 
@@ -150,9 +154,75 @@ pub fn font(size: f32, weight: u16) -> FontId {
     FontId::new(size.max(1.0), family(weight))
 }
 
+/// The text size setting (Settings › Display, config.json `text_size`, a percent: 100 = the look as it was; P54.7,
+/// D241). It scales text only, not the layout around it.
+static TEXT_PCT: AtomicU32 = AtomicU32::new(100);
+/// Inside `fixed`: lettering that is part of a picture (pedal and amp faces, the tuner's dial, the note widget)
+/// keeps the size it was drawn for.
+static FIXED: AtomicU32 = AtomicU32::new(0);
+
+/// The text sizes Settings › Display offers, in percent.
+pub const TEXT_SIZES: [u32; 3] = [100, 112, 125];
+/// The smallest text in whole pixels (D241): 10, where the Python app's was 8 (at 1366 x 768 its 9 pt captions
+/// came out at 8 px). `fixed` lettering keeps 8.
+pub const FLOOR_PX: f64 = 10.0;
+
+/// Set the text size (a percent; snapped to one of `TEXT_SIZES`).
+pub fn set_text_size(pct: u32) {
+    let pct = nearest_size(pct);
+    if TEXT_PCT.swap(pct, Ordering::Relaxed) != pct {
+        crate::theme::invalidate();
+    }
+}
+
+/// The offered size nearest `pct`.
+fn nearest_size(pct: u32) -> u32 {
+    TEXT_SIZES
+        .iter()
+        .copied()
+        .min_by_key(|&p| p.abs_diff(pct))
+        .unwrap_or(100)
+}
+
+/// A font's whole pixels: `size` points at window scale `s`, times the text size `k`, at least `floor`. The text size
+/// is for reading: it applies in full up to 16 pt and fades out by 28 pt, so headlines and big numbers (already
+/// large, and set in boxes made for them) keep their size.
+fn font_pixels(size: f32, s: f64, k: f64, floor: f64) -> f64 {
+    let fade = ((28.0 - size as f64) / 12.0).clamp(0.0, 1.0);
+    let k = 1.0 + (k - 1.0) * fade;
+    (size as f64 * s * k).floor().max(floor)
+}
+
+pub fn text_size() -> u32 {
+    TEXT_PCT.load(Ordering::Relaxed)
+}
+
+/// Draw `f` with text at the sizes it asks for: no text size setting, the old 8 px floor (art's own lettering).
+pub fn fixed<R>(f: impl FnOnce() -> R) -> R {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            FIXED.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    FIXED.fetch_add(1, Ordering::Relaxed);
+    let _g = Guard;
+    f()
+}
+
+/// (text size, floor in pixels) for text drawn now.
+fn sizing() -> (f64, f64) {
+    if FIXED.load(Ordering::Relaxed) > 0 {
+        (1.0, 8.0)
+    } else {
+        (TEXT_PCT.load(Ordering::Relaxed) as f64 / 100.0, FLOOR_PX)
+    }
+}
+
 /// A font size as the Python app makes it: whole pixels, rounded down, at least 8 (`ui.Fonts.px`:
 /// `max(8, int(size * scale))`), as points at `ppp` (so egui draws exactly that many pixels). Text drawn at
-/// another scale than the window's (the note widget's window) rounds the same way at its own.
+/// another scale than the window's (the note widget's window) rounds the same way at its own. The text size setting
+/// multiplies it, and the floor is `FLOOR_PX` (D241), except in `fixed` lettering.
 pub fn quantize(size: f32, ppp: f32) -> f32 {
     let s = crate::units::scale();
     let s = if s > 0.0 && (s as f32 - ppp).abs() < 1e-4 {
@@ -160,7 +230,8 @@ pub fn quantize(size: f32, ppp: f32) -> f32 {
     } else {
         ppp as f64
     };
-    ((size as f64 * s).floor().max(8.0) / ppp as f64) as f32
+    let (k, floor) = sizing();
+    (font_pixels(size, s, k, floor) / ppp as f64) as f32
 }
 
 /// How a piece of text looks.
@@ -181,6 +252,12 @@ impl Style {
             color,
             track: 0.0,
         }
+    }
+
+    /// A chip's words (the player's mode chips and HUD pills, Settings' readouts): 12 px, extra bold. One style for
+    /// every chip (P54.13: there were three copies).
+    pub fn chip(color: Color32) -> Style {
+        Style::new(12.0, 800, color)
     }
 
     /// A small-caps heading: extra bold, letter-spaced.
@@ -256,24 +333,17 @@ static SYMBOL_FACE: OnceLock<pyfont::Face> = OnceLock::new();
 
 /// A line as pygame lays it out (cached; letter-spaced text glyph by glyph, as `ui.Fonts.render` with `track`).
 fn py_line(ctx: &egui::Context, text: &str, st: Style) -> Arc<pyfont::Line> {
-    type Key = (String, u16, i32, u32, bool);
-    static CACHE: Mutex<Option<HashMap<Key, Arc<pyfont::Line>>>> = Mutex::new(None);
     let px = font_px(st, ctx.pixels_per_point()) as i32;
     let symbol = symbol_line(ctx, text);
     let key = (
-        text.to_string(),
+        text_hash(text),
         snap_weight(st.weight),
         px,
         st.track.to_bits(),
         symbol,
     );
-    if let Some(l) = CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|c| c.get(&key))
-    {
-        return l.clone();
+    if let Some(l) = PY_LINES.with_borrow_mut(|c| c.get(&key, text)) {
+        return l;
     }
     let (f, bold) = match SYMBOL_FACE.get() {
         Some(sym) if symbol => (sym, st.weight >= 700),
@@ -305,13 +375,180 @@ fn py_line(ctx: &egui::Context, text: &str, st: Style) -> Arc<pyfont::Line> {
         f.layout(text, px, bold)
     };
     let line = Arc::new(line);
-    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let c = c.get_or_insert_with(HashMap::new);
-    if c.len() > 5000 {
-        c.clear();
-    }
-    c.insert(key, line.clone());
+    PY_LINES.with_borrow_mut(|c| c.put(key, text, line.clone()));
     line
+}
+
+// -- the text caches (P54.39f, D631) ----------------------------------------------------------------------------
+// Both caches are the app's own and authoritative: a hit costs a hash and no allocation or lock (per thread: drawing
+// is single-threaded, P54.13c). egui's galley cache can't be trusted to keep anything: every egui pass flushes the
+// galleys the previous pass didn't use, and the note widget's window is a second pass each frame.
+
+/// How many lines each cache keeps; past it the least recently used half goes (not all at once: a long song's
+/// lyric syllables could pass it, and then every line would be laid out again in one frame).
+const TEXT_CACHE: usize = 6000;
+
+fn text_hash(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
+}
+
+/// A cache keyed by the text's hash and its style; each entry keeps its text (a hash collision is a miss) and when
+/// it was last used.
+struct TextCache<K, V> {
+    map: HashMap<K, (Box<str>, V, u64)>,
+    tick: u64,
+    cap: usize,
+}
+
+impl<K: std::hash::Hash + Eq + Copy, V: Clone> TextCache<K, V> {
+    fn new(cap: usize) -> Self {
+        TextCache {
+            map: HashMap::new(),
+            tick: 0,
+            cap,
+        }
+    }
+
+    fn get(&mut self, key: &K, text: &str) -> Option<V> {
+        self.tick += 1;
+        let tick = self.tick;
+        let (t, v, used) = self.map.get_mut(key)?;
+        if &**t != text {
+            return None;
+        }
+        *used = tick;
+        Some(v.clone())
+    }
+
+    fn put(&mut self, key: K, text: &str, v: V) {
+        if self.map.len() >= self.cap {
+            // the least recently used half goes (the newest `cap / 2` uses stay)
+            let mut ticks: Vec<u64> = self.map.values().map(|e| e.2).collect();
+            let keep = self.cap / 2;
+            let cut = ticks.len() - keep;
+            let (_, &mut nth, _) = ticks.select_nth_unstable(cut);
+            self.map.retain(|_, e| e.2 >= nth);
+        }
+        self.tick += 1;
+        self.map.insert(key, (text.into(), v, self.tick));
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
+type LineKey = (u64, u16, i32, u32, bool);
+type MovedKey = (u64, u16, u32, u32, u32);
+
+thread_local! {
+    static PY_LINES: std::cell::RefCell<TextCache<LineKey, Arc<pyfont::Line>>> =
+        std::cell::RefCell::new(TextCache::new(TEXT_CACHE));
+    static MOVED: std::cell::RefCell<TextCache<MovedKey, Arc<Galley>>> =
+        std::cell::RefCell::new(TextCache::new(TEXT_CACHE));
+    /// egui's font atlas as the moved galleys were made against it.
+    static ATLAS: std::cell::Cell<Option<Atlas>> = const { std::cell::Cell::new(None) };
+}
+
+/// What `check_atlas` last saw of egui's font atlas.
+#[derive(Clone, Copy)]
+struct Atlas {
+    options: egui::epaint::text::TextOptions,
+    height: usize,
+    fill: f32,
+    /// The font changes (`FontChanges::count`) already acted on.
+    changes: u64,
+}
+
+/// Font changes asked of a context (`add_font`): how many, and the pass (viewport, pass number) of the last, kept in
+/// the context's memory. egui makes its fonts, and a new atlas, at the next pass's start (a nested viewport's counts).
+#[derive(Clone, Copy, Default)]
+struct FontChanges {
+    count: u64,
+    viewport: egui::ViewportId,
+    pass: u64,
+}
+
+fn font_changes_id() -> egui::Id {
+    egui::Id::new("qrs_ui::text::font_changes")
+}
+
+fn note_font_change(ctx: &egui::Context) {
+    let (viewport, pass) = (ctx.viewport_id(), ctx.cumulative_pass_nr());
+    ctx.data_mut(|d| {
+        let c = d.get_temp_mut_or_default::<FontChanges>(font_changes_id());
+        *c = FontChanges {
+            count: c.count + 1,
+            viewport,
+            pass,
+        };
+    });
+}
+
+/// Add a font to egui (`Context::add_font`) and tell the text caches: egui makes every font, and its atlas, again
+/// at the next pass, so the moved galleys have to be made again too. Every font added goes through here (D696).
+#[allow(clippy::disallowed_methods)]
+pub fn add_font(ctx: &egui::Context, font: egui::epaint::text::FontInsert) {
+    note_font_change(ctx);
+    ctx.add_font(font);
+}
+
+/// Make egui renew its fonts and font atlas at the next pass, as a font loaded late does (the self-test's stress: the
+/// text drawn after it must still ink, D697).
+pub fn renew_fonts(ctx: &egui::Context) {
+    add_font(
+        ctx,
+        egui::epaint::text::FontInsert::new(
+            "qrs-renew",
+            FontData::from_static(MEDIUM),
+            vec![egui::epaint::text::InsertFontFamily {
+                family: FontFamily::Name("qrs-renew".into()),
+                priority: egui::epaint::text::FontPriority::Lowest,
+            }],
+        ),
+    );
+}
+
+/// The moved galleys point into egui's font atlas, which egui makes again when its fonts change (`add_font`,
+/// `install`), its text options change, or the old one is 80% full (`Fonts::begin_pass`). Then every moved galley is
+/// made again: a kept one would point at texels the new atlas doesn't have, and its text would draw blank (0.6.0's
+/// Linux QA, D696). The atlas is as wide as the GPU allows (16384 texels on most), so its height says little: a new
+/// one is often as tall as the old one (32 rows) by the time it's looked at. So a rebuild is known from the font
+/// changes asked for (every font goes through `add_font` or `install`; clippy refuses egui's own), other options, and
+/// a lower height or fill (a full atlas made again).
+fn check_atlas(ctx: &egui::Context) {
+    let fc = ctx.data(|d| d.get_temp::<FontChanges>(font_changes_id()).unwrap_or_default());
+    let was = ATLAS.get();
+    // (a change asked for in this pass takes effect at the next one)
+    let same_pass = (fc.viewport, fc.pass) == (ctx.viewport_id(), ctx.cumulative_pass_nr());
+    let changed = !same_pass && was.is_some_and(|a| a.changes != fc.count);
+    let (options, height, fill) =
+        ctx.fonts(|f| (*f.options(), f.font_image_size()[1], f.font_atlas_fill_ratio()));
+    let rebuilt = match was {
+        None => true,
+        Some(a) => changed || a.options != options || height < a.height || fill < a.fill,
+    };
+    let changes = match was {
+        Some(a) if same_pass => a.changes,
+        _ => fc.count,
+    };
+    if rebuilt {
+        MOVED.with_borrow_mut(|c| c.clear());
+    }
+    ATLAS.set(Some(Atlas {
+        options,
+        height,
+        fill,
+        changes,
+    }));
 }
 
 fn tracked(text: &str, st: Style) -> bool {
@@ -338,9 +575,87 @@ pub fn line_height(ctx: &egui::Context, st: Style) -> f32 {
     (face(st.weight).metrics(font_px(st, ppp) as i32).2 as f64 / ppp as f64) as f32
 }
 
+/// Screenshot mode's layout checker wants to know what each "…" cut off (P54.13): `keep_cuts(true)` makes `fit`
+/// keep (shown, whole) pairs until `take_cuts`; nothing is kept otherwise.
+static KEEP_CUTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CUTS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+/// The cuts whose whole text shows in a tooltip on hover (`fit_tipped`; P54.35): a list's names, which the checker
+/// lets end in "…".
+static TIPPED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Start (or stop) keeping the texts `fit` cuts.
+pub fn keep_cuts(on: bool) {
+    KEEP_CUTS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The (shown, whole) texts `fit` cut since the last call.
+pub fn take_cuts() -> Vec<(String, String)> {
+    std::mem::take(&mut *CUTS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// The shown texts `fit_tipped` cut since the last call (their whole text is in a tooltip).
+pub fn take_tipped() -> Vec<String> {
+    std::mem::take(&mut *TIPPED.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// The first of `labels` (longest first: a name, then its short forms) that fits `max_w` whole, else the last one cut
+/// to fit (P54.35): a label loses whole words or takes its short form before it loses letters.
+pub fn first_fit(ctx: &egui::Context, labels: &[&str], st: Style, max_w: f32) -> String {
+    labels
+        .iter()
+        .find(|l| width(ctx, l, st) <= max_w + 1e-3)
+        .map_or_else(
+            || fit(ctx, labels.last().copied().unwrap_or(""), st, max_w),
+            |l| l.to_string(),
+        )
+}
+
+/// The largest size, from `st.size` down to `min_size` in half points, at which `text` fits `max_w` whole (P54.36,
+/// D544: a name gets smaller, within the readable floor, before it loses letters); None when it doesn't fit even at
+/// `min_size`.
+pub fn fit_size(ctx: &egui::Context, text: &str, st: Style, max_w: f32, min_size: f32) -> Option<f32> {
+    let mut size = st.size;
+    loop {
+        if width(ctx, text, Style { size, ..st }) <= max_w + 1e-3 {
+            return Some(size);
+        }
+        if size <= min_size {
+            return None;
+        }
+        size = (size - 0.5).max(min_size);
+    }
+}
+
+/// `fit` for a name in a list whose whole name shows in a tooltip when the row is hovered (P54.35, D541): the one
+/// kind of short text allowed to end in "…". The caller must show that tooltip.
+pub fn fit_tipped(ctx: &egui::Context, text: &str, st: Style, max_w: f32) -> String {
+    let out = fit(ctx, text, st, max_w);
+    if out != text && KEEP_CUTS.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut c = TIPPED.lock().unwrap_or_else(|e| e.into_inner());
+        if c.len() < 4096 && !c.contains(&out) {
+            c.push(out.clone());
+        }
+    }
+    out
+}
+
 /// Text cut to fit `max_w`, with an ellipsis (as `ui.blit_text`: letters come off until the text and "…" fit,
 /// then the "…" goes after the text without its trailing spaces).
 pub fn fit(ctx: &egui::Context, text: &str, st: Style, max_w: f32) -> String {
+    let out = fit_inner(ctx, text, st, max_w);
+    if out != text && KEEP_CUTS.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut c = CUTS.lock().unwrap_or_else(|e| e.into_inner());
+        if c.len() < 4096 && !c.iter().any(|(a, b)| *a == out && b == text) {
+            c.push((out.clone(), text.to_string()));
+        }
+    }
+    out
+}
+
+fn fit_inner(ctx: &egui::Context, text: &str, st: Style, max_w: f32) -> String {
+    // (a box made exactly as wide as its words, from snapped sums like `px(28) - px(8) - px(20)`, can come out a
+    // rounding error narrower than them: that's not a cut; P54.35)
+    let max_w = max_w + 1e-3;
     if width(ctx, text, st) <= max_w {
         return text.to_string();
     }
@@ -357,28 +672,29 @@ pub fn fit(ctx: &egui::Context, text: &str, st: Style, max_w: f32) -> String {
 }
 
 /// egui's galley of `text` with each glyph moved onto pygame's pixel (`line`'s origins and baseline), for a box whose
-/// left-top is the galley's position. Cached against egui's galley (a new one, after egui rebuilt its glyph atlas, is
-/// moved again).
+/// left-top is the galley's position. Cached (made again after egui makes a new glyph atlas: `check_atlas`).
 fn moved(ctx: &egui::Context, text: &str, st: Style, line: &pyfont::Line, ppp: f64) -> Arc<Galley> {
-    type Key = (String, u16, u32, u32, u32);
-    static CACHE: Mutex<Option<HashMap<Key, (Arc<Galley>, Arc<Galley>)>>> = Mutex::new(None);
-    let g = galley(ctx, text, Style { track: 0.0, ..st });
+    check_atlas(ctx);
     let key = (
-        text.to_string(),
+        text_hash(text),
         snap_weight(st.weight),
-        st.size.to_bits(),
+        quantize(st.size, ppp as f32).to_bits(),
         st.track.to_bits(),
         (ppp as f32).to_bits(),
     );
-    if let Some((orig, done)) = CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|c| c.get(&key))
-        && Arc::ptr_eq(orig, &g)
-    {
-        return done.clone();
+    if let Some(done) = MOVED.with_borrow_mut(|c| c.get(&key, text)) {
+        return done;
     }
+    // (laid out in the placeholder colour: the painter's colour fills it in, so one galley serves every colour)
+    let g = galley(
+        ctx,
+        text,
+        Style {
+            track: 0.0,
+            color: Color32::PLACEHOLDER,
+            ..st
+        },
+    );
     let mut out = (*g).clone();
     // each char's glyph origins in pygame's line (a cluster's glyphs on its first char)
     let mut at: HashMap<usize, std::collections::VecDeque<i32>> = HashMap::new();
@@ -415,13 +731,76 @@ fn moved(ctx: &egui::Context, text: &str, st: Style, line: &pyfont::Line, ppp: f
         r.union(p.row.visuals.mesh_bounds.translate(p.pos.to_vec2()))
     });
     let done = Arc::new(out);
-    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let c = c.get_or_insert_with(HashMap::new);
-    if c.len() > 5000 {
-        c.clear();
-    }
-    c.insert(key, (g, done.clone()));
+    MOVED.with_borrow_mut(|c| c.put(key, text, done.clone()));
     done
+}
+
+// -- the text audit (D697): what was drawn, and whether it inks -------------------------------------------------
+
+thread_local! {
+    /// While on (`audit`), every line `draw` paints this frame, with its galley.
+    /// (with the layout job its galley was made from, to lay it out afresh)
+    static AUDIT: std::cell::RefCell<Option<Vec<(String, LayoutJob, Arc<Galley>)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Start (or stop) noting every line drawn, for `take_audit` (the self-test and the release tests; off otherwise).
+pub fn audit(on: bool) {
+    AUDIT.set(on.then(Vec::new));
+}
+
+/// What `take_audit` found: the lines drawn since the last call, and those of them that draw blank.
+#[derive(Debug, Default)]
+pub struct Audit {
+    pub drawn: Vec<String>,
+    /// Lines that don't draw as themselves: a glyph whose texels in egui's font atlas have no ink, or aren't where
+    /// egui has that glyph now (a galley kept from an atlas egui has made again: blank, or other letters).
+    pub blank: Vec<String>,
+}
+
+/// The lines drawn since the last call and which of them draw blank, checked against egui's font atlas as it is now
+/// (call at the end of a frame, before the next one starts: egui makes a new atlas at a pass's start). Empty when
+/// the audit is off.
+pub fn take_audit(ctx: &egui::Context) -> Audit {
+    let lines = AUDIT.with_borrow_mut(|a| a.as_mut().map(std::mem::take).unwrap_or_default());
+    if lines.is_empty() {
+        return Audit::default();
+    }
+    // (each line laid out afresh first: egui's own layout puts its glyphs where its atlas has them now)
+    let fresh: Vec<Arc<Galley>> = lines
+        .iter()
+        .map(|(_, job, _)| ctx.fonts_mut(|f| f.layout_job(job.clone())))
+        .collect();
+    let img = ctx.fonts(|f| f.image());
+    let uvs = |g: &Galley| -> Vec<([u16; 2], [u16; 2])> {
+        g.rows
+            .iter()
+            .flat_map(|r| r.row.glyphs.iter())
+            .map(|gl| (gl.uv_rect.min, gl.uv_rect.max))
+            .collect()
+    };
+    let mut out = Audit::default();
+    for ((s, _, g), f) in lines.into_iter().zip(fresh) {
+        if !inked(&img, &g) || uvs(&g) != uvs(&f) {
+            out.blank.push(s.clone());
+        }
+        out.drawn.push(s);
+    }
+    out
+}
+
+/// Every visible glyph of `g` samples ink in the font atlas image `img` (a galley kept from an atlas egui has since
+/// made again points at empty texels: its text draws blank).
+fn inked(img: &egui::ColorImage, g: &Galley) -> bool {
+    let [w, h] = img.size;
+    g.rows.iter().flat_map(|r| r.row.glyphs.iter()).all(|gl| {
+        let (min, max) = (gl.uv_rect.min, gl.uv_rect.max);
+        gl.uv_rect.is_nothing()
+            || (max[0] as usize <= w
+                && max[1] as usize <= h
+                && (min[1]..max[1])
+                    .any(|y| (min[0]..max[0]).any(|x| img.pixels[y as usize * w + x as usize].a() > 0)))
+    })
 }
 
 /// Draw `s` in its pygame box, the box's left-top at (`left`, `top`) pixels.
@@ -429,6 +808,20 @@ fn line_at(p: &Painter, s: &str, st: Style, left: f64, top: f64, ppp: f64) {
     let ctx = p.ctx();
     let line = py_line(ctx, s, st);
     let g = moved(ctx, s, st, &line, ppp);
+    AUDIT.with_borrow_mut(|a| {
+        if let Some(a) = a
+            && a.len() < 20_000
+        {
+            // (the job `moved` lays the line out from)
+            let plain = Style {
+                track: 0.0,
+                color: Color32::PLACEHOLDER,
+                ..st
+            };
+            let job = job(s, plain, ctx.pixels_per_point(), symbol_line(ctx, s));
+            a.push((s.to_string(), job, g.clone()));
+        }
+    });
     p.galley(Pos2::new((left / ppp) as f32, (top / ppp) as f32), g, st.color);
 }
 
@@ -491,31 +884,63 @@ pub fn caps(
 /// Everything drawn or measured here goes through it, so a hint written once reads right on both.
 /// (QUICKRS_MAC_KEYS=1 shows the Mac's names elsewhere, for screenshots.)
 pub fn os_keys(text: &str) -> std::borrow::Cow<'_, str> {
-    static MAC: OnceLock<bool> = OnceLock::new();
-    let mac = *MAC.get_or_init(|| {
-        cfg!(target_os = "macos") || std::env::var("QUICKRS_MAC_KEYS").is_ok_and(|v| v == "1")
-    });
-    if !mac || !(text.contains("Ctrl") || text.contains("CTRL")) {
+    if !mac_keys_shown() || !(text.contains("Ctrl") || text.contains("CTRL")) {
         return std::borrow::Cow::Borrowed(text);
     }
     let glyph = SYMBOL_FACE.get().is_some_and(|f| f.has('\u{2318}'));
     std::borrow::Cow::Owned(mac_keys(text, glyph))
 }
 
-/// `os_keys` on a Mac: with the ⌘ glyph or without it.
+/// Key names are a Mac's (on a Mac, or QUICKRS_MAC_KEYS=1).
+pub fn mac_keys_shown() -> bool {
+    static MAC: OnceLock<bool> = OnceLock::new();
+    *MAC.get_or_init(|| {
+        cfg!(target_os = "macos") || std::env::var("QUICKRS_MAC_KEYS").is_ok_and(|v| v == "1")
+    })
+}
+
+/// A character the bundled Manrope or the system's symbol font has (so it draws as itself, not as a box).
+pub fn can_draw(c: char) -> bool {
+    face(500).has(c) || SYMBOL_FACE.get().is_some_and(|f| f.has(c))
+}
+
+/// A character the bundled Manrope has (a line without one is drawn in the symbol font).
+pub fn manrope_has(c: char) -> bool {
+    face(500).has(c)
+}
+
+/// How far a line's baseline is below its box's top (points), as `draw` places it: lines in different fonts (a
+/// Manrope word and a symbol-font glyph) drawn with their boxes' tops at `baseline - ascent` share a baseline.
+pub fn ascent(ctx: &egui::Context, text: &str, st: Style) -> f32 {
+    let text = &*os_keys(text);
+    (py_line(ctx, text, st).base as f64 / ctx.pixels_per_point() as f64) as f32
+}
+
+/// `os_keys` on a Mac: with the ⌘ glyph or without it. The glyph only in a keycap ("⌘", "⌘S", "⌘ D": at most four
+/// marks): a line with a character Manrope lacks is drawn whole in the symbol font, so a sentence with ⌘ in it came
+/// out in Apple Symbols' letters on the Mac (P54.42, D669); a sentence says "Cmd" instead.
 fn mac_keys(text: &str, glyph: bool) -> String {
-    // (small caps lines write it CTRL)
-    let mut t = text.to_string();
-    for (ctrl, cmd) in [("Ctrl", "Cmd"), ("CTRL", "CMD")] {
-        t = if glyph {
-            t.replace(&format!("{ctrl}+"), "\u{2318}")
-                .replace(&format!("{ctrl} "), "\u{2318}")
-                .replace(ctrl, "\u{2318}")
-        } else {
-            t.replace(ctrl, cmd)
-        };
+    let replace = |glyph: bool| {
+        // (small caps lines write it CTRL)
+        let mut t = text.to_string();
+        for (ctrl, cmd) in [("Ctrl", "Cmd"), ("CTRL", "CMD")] {
+            t = if glyph {
+                t.replace(&format!("{ctrl}+"), "\u{2318}")
+                    .replace(&format!("{ctrl} "), "\u{2318}")
+                    .replace(ctrl, "\u{2318}")
+            } else {
+                t.replace(ctrl, cmd)
+            };
+        }
+        t
+    };
+    if glyph {
+        let t = replace(true);
+        if t.chars().filter(|c| !c.is_whitespace()).count() <= 4 {
+            return t;
+        }
     }
-    t
+    replace(false)
 }
 
 /// Words wrapped into lines no wider than `max_w`.
@@ -537,6 +962,20 @@ pub fn wrap(ctx: &egui::Context, text: &str, st: Style, max_w: f32) -> Vec<Strin
     }
     if !cur.is_empty() {
         lines.push(cur);
+    }
+    lines
+}
+
+/// Words wrapped into at most `max_lines` lines (at least one); when some are left over, the last line ends in an
+/// ellipsis, so a cut sentence reads as cut (P53.5).
+pub fn wrap_max(ctx: &egui::Context, text: &str, st: Style, max_w: f32, max_lines: usize) -> Vec<String> {
+    let mut lines = wrap(ctx, text, st, max_w);
+    let n = max_lines.max(1);
+    if lines.len() > n {
+        let rest = lines[n..].join(" ");
+        lines.truncate(n);
+        let last = format!("{} {rest}", lines[n - 1]);
+        lines[n - 1] = fit(ctx, &last, st, max_w);
     }
     lines
 }
@@ -572,22 +1011,228 @@ pub fn draw_runs(p: &Painter, runs: &[(&str, Style)], pos: Pos2, anchor: Align2)
 mod tests {
     use super::*;
 
+    /// P54.7 (D241): the text size multiplies, the floor is 10 px (8 in `fixed` lettering), 100% is the old sizes.
+    #[test]
+    fn text_sizes_scale_and_have_a_floor() {
+        assert_eq!(nearest_size(115), 112);
+        assert_eq!(nearest_size(0), 100);
+        assert_eq!(nearest_size(500), 125);
+        // 1366 x 768 maximised (scale ~0.86): a 9 pt caption was 7 -> 8 px, now 10
+        assert_eq!(font_pixels(9.0, 0.86, 1.0, 8.0), 8.0);
+        assert_eq!(font_pixels(9.0, 0.86, 1.0, FLOOR_PX), 10.0);
+        // larger text: 13 pt at scale 1 is 13, 14 and 16 px
+        assert_eq!(font_pixels(13.0, 1.0, 1.0, FLOOR_PX), 13.0);
+        assert_eq!(font_pixels(13.0, 1.0, 1.12, FLOOR_PX), 14.0);
+        assert_eq!(font_pixels(13.0, 1.0, 1.25, FLOOR_PX), 16.0);
+        // a headline keeps its size; 22 pt grows by half as much
+        assert_eq!(font_pixels(40.0, 1.0, 1.25, FLOOR_PX), 40.0);
+        assert_eq!(font_pixels(22.0, 1.0, 1.25, FLOOR_PX), 24.0);
+    }
+
+    /// P54.39f (D631): the text cache finds by text and style without allocating, takes a hash collision for a miss,
+    /// and past its size drops the least recently used half, not everything.
+    #[test]
+    fn the_text_cache_keeps_the_recently_used() {
+        let mut c: TextCache<u64, u32> = TextCache::new(10);
+        for i in 0..10u64 {
+            c.put(i, &i.to_string(), i as u32);
+        }
+        // 0..5 used again: they are now the newest
+        for i in 0..5u64 {
+            assert_eq!(c.get(&i, &i.to_string()), Some(i as u32));
+        }
+        // a different text under the same key is a miss
+        assert_eq!(c.get(&3, "not three"), None);
+        c.put(10, "10", 10);
+        assert!(c.len() <= 6, "{}", c.len());
+        for i in 0..5u64 {
+            assert_eq!(c.get(&i, &i.to_string()), Some(i as u32), "{i} was used recently");
+        }
+        assert_eq!(c.get(&10, "10"), Some(10));
+        assert_eq!(c.get(&7, "7"), None);
+    }
+
+    /// The moved galleys are laid out once and kept across egui passes (egui's own cache drops them when a second
+    /// viewport's pass runs), and one galley serves every colour.
+    #[test]
+    fn moved_galleys_survive_passes_and_colours() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let mut seen: Vec<Arc<Galley>> = Vec::new();
+        for pass in 0..3 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let p = ui.painter();
+                let ppp = p.pixels_per_point() as f64;
+                let col = if pass == 1 { Color32::RED } else { Color32::WHITE };
+                let st = Style::new(14.0, 600, col);
+                let line = py_line(ui.ctx(), "Sultans of Swing", st);
+                seen.push(moved(ui.ctx(), "Sultans of Swing", st, &line, ppp));
+            });
+            out.textures_delta.clear();
+        }
+        assert!(Arc::ptr_eq(&seen[0], &seen[1]) && Arc::ptr_eq(&seen[1], &seen[2]));
+    }
+
+    /// 0.6.0's Linux QA (D696): a 1366 x 768 screen drew the player's text blank. The first frames ran at one scale,
+    /// the window then fitted itself to the screen (D693: another scale), and the player's pedal faces added their
+    /// lettering fonts (`ctx.add_font`), so egui made its font atlas again. The atlas is as wide as the GPU allows
+    /// (16384 texels), so a new one was as tall as the old one by the time it was looked at, and the cached galleys
+    /// kept pointing at texels the new atlas didn't have. Text drawn after a scale change and a font added must ink.
+    #[test]
+    fn text_still_draws_after_a_scale_change_and_a_font_added() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let words = [
+            "Father and Son",
+            "Cat Stevens",
+            "LEAD",
+            "12",
+            "SHAPES",
+            "bar 3 of 62",
+        ];
+        let draw_at = |ctx: &egui::Context, add: bool| -> Vec<Arc<Galley>> {
+            let mut got = Vec::new();
+            let input = egui::RawInput {
+                max_texture_side: Some(16384),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let p = ui.painter();
+                let ppp = p.pixels_per_point() as f64;
+                for w in words {
+                    let st = Style::new(13.0, 700, Color32::WHITE);
+                    let line = py_line(ui.ctx(), w, st);
+                    got.push(moved(ui.ctx(), w, st, &line, ppp));
+                }
+                if add {
+                    add_font(
+                        ui.ctx(),
+                        egui::epaint::text::FontInsert::new(
+                            "test-extra",
+                            FontData::from_static(BOLD),
+                            vec![egui::epaint::text::InsertFontFamily {
+                                family: FontFamily::Name("test-extra".into()),
+                                priority: egui::epaint::text::FontPriority::Highest,
+                            }],
+                        ),
+                    );
+                }
+            });
+            out.textures_delta.clear();
+            got
+        };
+        // the first frames at the first window's scale, then the fitted window's, then a font added and more frames
+        for (zoom, add) in [
+            (0.937, false),
+            (0.937, false),
+            (0.749, false),
+            (0.749, true),
+            (0.749, false),
+            (0.749, false),
+        ] {
+            ctx.set_zoom_factor(zoom);
+            // (the scale for this thread only: tests run side by side)
+            let gs = crate::units::with_scale(zoom as f64, || draw_at(&ctx, add));
+            for (g, w) in gs.iter().zip(words) {
+                assert!(
+                    inked(&ctx.fonts(|f| f.image()), g),
+                    "{w:?} at zoom {zoom} (font added this pass: {add}) draws blank"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_cut_wrap_ends_in_an_ellipsis() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let st = Style::new(13.0, 500, egui::Color32::WHITE);
+        let words =
+            "Your notes count this much earlier. 5 ms a step (Shift: 1 ms); Calibrate timing sets it.";
+        let all = wrap(&ctx, words, st, 180.0);
+        assert!(all.len() > 2);
+        let cut = wrap_max(&ctx, words, st, 180.0, 2);
+        assert_eq!(cut.len(), 2);
+        assert_eq!(cut[0], all[0]);
+        assert!(cut[1].ends_with('…'), "{cut:?}");
+        assert!(width(&ctx, &cut[1], st) <= 180.0);
+        assert_eq!(wrap_max(&ctx, words, st, 2000.0, 1), vec![words.to_string()]);
+        assert_eq!(wrap_max(&ctx, words, st, 180.0, 9), all);
+    }
+
+    /// P54.35: a box exactly as wide as its words (bar a rounding error) keeps them whole; a label takes its short
+    /// form before it loses letters; a list's name cut with "…" is known to the checker.
+    #[test]
+    fn whole_words_short_forms_and_tipped_names() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let st = Style::new(13.0, 800, egui::Color32::WHITE);
+        let w = width(&ctx, "Swap in", st);
+        assert_eq!(fit(&ctx, "Swap in", st, w - 1e-5), "Swap in");
+        assert!(fit(&ctx, "Swap in", st, w - 3.0).ends_with('…'));
+        let room = width(&ctx, "Captures", st) + 1.0;
+        assert_eq!(
+            first_fit(&ctx, &["NAM captures", "Captures"], st, room),
+            "Captures"
+        );
+        assert_eq!(
+            first_fit(&ctx, &["NAM captures", "Captures"], st, 999.0),
+            "NAM captures"
+        );
+        assert!(first_fit(&ctx, &["NAM captures", "Captures"], st, 20.0).ends_with('…'));
+        keep_cuts(true);
+        let _ = take_tipped();
+        let shown = fit_tipped(&ctx, "Bletchley lead", st, 60.0);
+        assert!(shown.ends_with('…'));
+        assert_eq!(take_tipped(), vec![shown]);
+        assert_eq!(fit_tipped(&ctx, "Glass", st, 999.0), "Glass");
+        assert!(take_tipped().is_empty(), "a name that fits is no cut");
+        keep_cuts(false);
+    }
+
+    #[test]
+    fn a_name_shrinks_to_its_room_within_the_floor() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let st = Style::new(34.0, 800, egui::Color32::WHITE);
+        assert_eq!(fit_size(&ctx, "A7sus4", st, 999.0, 20.0), Some(34.0));
+        let room = width(&ctx, "A7sus4", Style { size: 26.0, ..st }) + 0.5;
+        let s = fit_size(&ctx, "A7sus4", st, room, 20.0).expect("fits at 26");
+        assert!((26.0..34.0).contains(&s), "{s}");
+        assert!(width(&ctx, "A7sus4", Style { size: s, ..st }) <= room + 1e-3);
+        assert!(
+            width(&ctx, "A7sus4", Style { size: s + 0.5, ..st }) > room + 1e-3,
+            "the largest that fits: {s}"
+        );
+        assert_eq!(
+            fit_size(&ctx, "A7sus4", st, 10.0, 20.0),
+            None,
+            "never under the floor"
+        );
+    }
+
     #[test]
     fn a_macs_key_names() {
-        assert_eq!(mac_keys("Save  Ctrl S", true), "Save  \u{2318}S");
+        // keycaps take the glyph
+        assert_eq!(mac_keys("Ctrl", true), "\u{2318}");
+        assert_eq!(mac_keys("Ctrl S", true), "\u{2318}S");
+        assert_eq!(mac_keys("Ctrl+P", true), "\u{2318}P");
+        assert_eq!(mac_keys("CTRL Z", true), "\u{2318}Z");
+        // sentences say Cmd, so they stay in Manrope (P54.42)
+        assert_eq!(mac_keys("Save  Ctrl S", true), "Save  Cmd S");
         assert_eq!(
             mac_keys("press Ctrl+P (or Add to playlist)", true),
-            "press \u{2318}P (or Add to playlist)"
+            "press Cmd+P (or Add to playlist)"
         );
-        assert_eq!(mac_keys("Ctrl", true), "\u{2318}");
+        assert_eq!(mac_keys("Ctrl-drag over the tab", true), "Cmd-drag over the tab");
         assert_eq!(
-            mac_keys("Ctrl-drag over the tab", true),
-            "\u{2318}-drag over the tab"
+            mac_keys("where R's recordings and Ctrl R's takes are saved", true),
+            "where R's recordings and Cmd R's takes are saved"
         );
         assert_eq!(mac_keys("Ctrl S", false), "Cmd S");
         assert_eq!(
             mac_keys("EDITED  \u{b7}  CTRL Z UNDOES", true),
-            "EDITED  \u{b7}  \u{2318}Z UNDOES"
+            "EDITED  \u{b7}  CMD Z UNDOES"
         );
     }
 }

@@ -177,12 +177,18 @@ impl Pos {
 pub struct Neck {
     pub opens: Vec<i32>,
     pub labels: Vec<String>,
+    /// A flat tuning: notes named in flats ("Gb string", "Db"; P54.9, `model::prefers_flats`).
+    pub flats: bool,
+    /// The part's capo (P54.14): an open string sounds its fret, and no fret between it and the nut is played.
+    pub capo: i32,
 }
 
 impl Neck {
     pub fn new(arr: &Arrangement) -> Neck {
         let opens = arr.open_string_midi();
-        let names = arr.string_names();
+        // (spelled as one tuning, P53.3: Eb Ab Db Gb Bb Eb, not "F# string")
+        let names = qrs_formats::model::open_names(&opens);
+        let flats = qrs_formats::model::prefers_flats(&opens);
         let labels = (0..names.len())
             .map(|s| {
                 let same: Vec<usize> = (0..names.len()).filter(|&k| names[k] == names[s]).collect();
@@ -195,7 +201,12 @@ impl Neck {
                 }
             })
             .collect();
-        Neck { opens, labels }
+        Neck {
+            opens,
+            labels,
+            flats,
+            capo: arr.capo.max(0),
+        }
     }
 
     pub fn label(&self, string: i32) -> &str {
@@ -209,27 +220,36 @@ impl Neck {
         Pos {
             string,
             fret,
-            midi: open + fret,
+            midi: open + qrs_formats::model::sounding_fret(self.capo, fret),
         }
+    }
+
+    /// The chart fret where `midi` is on `string` (P54.14: the capo's fret is the open string under it), None off the
+    /// neck or behind the capo.
+    pub fn fret_on(&self, string: i32, midi: i32) -> Option<i32> {
+        let open = *self.opens.get(string.max(0) as usize)?;
+        let f = midi - open;
+        if !(0..=MAX_FRET).contains(&f) || (f > 0 && f < self.capo) || (f == 0 && self.capo > 0) {
+            return None;
+        }
+        Some(qrs_formats::model::chart_fret(self.capo, f))
     }
 
     /// Where `midi` was most likely played: on `prefer`'s string if it's there, else the place nearest the hand
     /// (`hand`: the fret the hand is around), a string near `prefer` breaking ties.
     pub fn place(&self, midi: i32, prefer: Option<i32>, hand: f64) -> Option<Pos> {
         if let Some(s) = prefer
-            && let Some(&open) = self.opens.get(s.max(0) as usize)
-            && (0..=MAX_FRET).contains(&(midi - open))
+            && let Some(fret) = self.fret_on(s, midi)
         {
-            return Some(self.pos(s, midi - open));
+            return Some(self.pos(s, fret));
         }
         let mut best: Option<(f64, Pos)> = None;
-        for (s, &open) in self.opens.iter().enumerate() {
-            let fret = midi - open;
-            if !(0..=MAX_FRET).contains(&fret) {
+        for s in 0..self.opens.len() {
+            let Some(fret) = self.fret_on(s as i32, midi) else {
                 continue;
-            }
+            };
             let reach = if fret == 0 {
-                hand.min(4.0)
+                (hand - self.capo as f64).clamp(0.0, 4.0)
             } else {
                 (fret as f64 - hand).abs()
             };
@@ -248,7 +268,11 @@ impl Neck {
         } else {
             format!("fret {}", p.fret)
         };
-        format!("{} ({} string, {fret})", note_name(p.midi), self.label(p.string))
+        format!(
+            "{} ({} string, {fret})",
+            qrs_formats::model::note_name_in(p.midi, self.flats),
+            self.label(p.string)
+        )
     }
 }
 
@@ -345,6 +369,8 @@ pub struct BarResult {
     pub index: usize,
     pub t0: f64,
     pub t1: f64,
+    /// Beat times in the bar, the first at t0 (empty: the chart has none); for "bar 21, beat 3" (P54.39b).
+    pub beats: Vec<f64>,
     pub hits: usize,
     pub wrong: usize,
     pub missed: usize,
@@ -679,7 +705,7 @@ fn chart_events(arr: &Arrangement) -> Vec<Ev> {
         }
         e.techs |= techs;
         for n in notes {
-            let midi = detect::note_midi(&opens, n);
+            let midi = detect::note_midi(&opens, arr.capo, n);
             let linked = last
                 .get(&n.string)
                 .is_some_and(|&(t0, link)| link && n.time - t0 < 2.0 && n.time > t0);
@@ -1105,6 +1131,7 @@ pub fn analyse(input: &TakeInput, progress: &dyn Fn(f32), cancel: &AtomicBool) -
                 index: k + 1,
                 t0: b.t0,
                 t1: b.t1,
+                beats: b.beats.clone(),
                 hits: 0,
                 wrong: 0,
                 missed: 0,
@@ -1120,6 +1147,7 @@ pub fn analyse(input: &TakeInput, progress: &dyn Fn(f32), cancel: &AtomicBool) -
             index: 1,
             t0: input.from,
             t1: input.to,
+            beats: Vec::new(),
             hits: 0,
             wrong: 0,
             missed: 0,
@@ -1143,6 +1171,7 @@ pub fn analyse(input: &TakeInput, progress: &dyn Fn(f32), cancel: &AtomicBool) -
     let mut used: HashSet<usize> = HashSet::new();
     let mut results: Vec<EventResult> = Vec::with_capacity(evs.len());
     for (i, e) in evs.iter().enumerate() {
+        ctx.same_pitch = false; // (set for one event's repeat below; never carried to the next)
         if i % 16 == 0 {
             if cancel.load(Ordering::Relaxed) {
                 return None;
@@ -1994,6 +2023,23 @@ fn names(neck: &Neck, v: &[Pos]) -> String {
     v.iter().map(|p| neck.describe(p)).collect::<Vec<_>>().join(" + ")
 }
 
+/// Where `t` is, as a tab reader counts it: "bar 21, beat 3" ("bar 21" without beats). Seconds meant nothing to
+/// anyone reading tab (P54.39b, round 3).
+fn place(r: &TakeReport, t: f64) -> String {
+    let Some(b) = r.bars.iter().rev().find(|b| b.t0 <= t + 0.02).or(r.bars.first()) else {
+        return String::new();
+    };
+    let n = b.number.max(0);
+    if b.beats.is_empty() {
+        format!("bar {n}")
+    } else {
+        format!(
+            "bar {n}, beat {}",
+            b.beats.partition_point(|&x| x <= t + 0.02).max(1)
+        )
+    }
+}
+
 /// The few problems most worth working on, in words, most important first (at most five).
 pub fn problems(r: &TakeReport) -> Vec<String> {
     let neck = &r.neck;
@@ -2017,12 +2063,17 @@ pub fn problems(r: &TakeReport) -> Vec<String> {
         } else {
             String::new()
         };
-        let at = format!("{} ({:.1} s)", capital(&list_bars(&bars)), e.t);
+        // (one: its bar and beat; the same mistake in several bars: the bars)
+        let at = if v.len() == 1 {
+            capital(&place(r, e.t))
+        } else {
+            capital(&list_bars(&bars))
+        };
         let text = if let Some(note) = e.note.as_ref().filter(|n| n.starts_with("bend")) {
             format!("{at}: the bend fell short, {note}{times}.")
         } else if e.played.is_empty() {
             format!(
-                "{at}: no clear note where the chart has {}{times} (muted or dead?).",
+                "{at}: no clear note where the chart has {}{times} (muted or dead? press just behind the fret).",
                 names(neck, &e.expected)
             )
         } else if e.kind == EventKind::Note {
@@ -2060,7 +2111,7 @@ pub fn problems(r: &TakeReport) -> Vec<String> {
                 .collect();
             for (x, m) in &swaps {
                 parts.push(format!(
-                    "had {} instead of {}",
+                    "you played {} instead of {}",
                     neck.describe(x),
                     neck.describe(m)
                 ));
@@ -2068,15 +2119,22 @@ pub fn problems(r: &TakeReport) -> Vec<String> {
                 extra.retain(|q| q != x);
             }
             if missing.is_empty() && extra.is_empty() && swaps.is_empty() {
-                parts.push(format!("didn't sound right ({})", names(neck, &e.played)));
+                parts.push(format!(
+                    "it didn't sound right; you played {}",
+                    names(neck, &e.played)
+                ));
             }
             if !missing.is_empty() {
-                parts.push(format!("was missing {}", names(neck, &missing)));
+                parts.push(format!("you left out {}", names(neck, &missing)));
             }
             if !extra.is_empty() {
-                parts.push(format!("had {} in it", names(neck, &extra)));
+                parts.push(format!(
+                    "you also played {}, which isn't in it",
+                    names(neck, &extra)
+                ));
             }
-            format!("{at}: {what} {}{times}.", parts.join(" and "))
+            // (who played what, said plainly: "the chord had Bb in it" read as the chart's chord having it; round 3)
+            format!("{at}, {what}{times}: {}.", parts.join("; "))
         };
         out.push((3.0 * v.len() as f64 + 0.5 - e.t * 1e-6, text)); // ties: earliest first
     }
@@ -2086,13 +2144,7 @@ pub fn problems(r: &TakeReport) -> Vec<String> {
         if b.missed >= 2 && (b.missed as f64 >= 0.3 * total as f64) {
             out.push((
                 2.0 * b.missed as f64,
-                format!(
-                    "Bar {} ({:.1} s): {} of {} notes missed.",
-                    b.number,
-                    b.t0.max(r.from),
-                    b.missed,
-                    total
-                ),
+                format!("Bar {}: {} of {} notes missed.", b.number, b.missed, total),
             ));
         }
     }
@@ -2109,9 +2161,8 @@ pub fn problems(r: &TakeReport) -> Vec<String> {
             1.5 * lone.len() as f64,
             if lone.len() == 1 {
                 format!(
-                    "{} ({:.1} s): you missed {}.",
-                    capital(&list_bars(&bars)),
-                    first.t,
+                    "{}: you missed {}.",
+                    capital(&place(r, first.t)),
                     names(neck, &first.expected)
                 )
             } else {
@@ -2197,7 +2248,7 @@ pub fn problems(r: &TakeReport) -> Vec<String> {
         out.push((
             1.2 * r.extras.len() as f64,
             format!(
-                "{} extra note{}{} (e.g. {} at {:.1} s).",
+                "{} extra note{} rang{} (e.g. {} in {}).",
                 r.extras.len(),
                 if r.extras.len() == 1 { "" } else { "s" },
                 if where_.is_empty() {
@@ -2206,7 +2257,7 @@ pub fn problems(r: &TakeReport) -> Vec<String> {
                     format!(", mostly in {}", list_bars(&where_))
                 },
                 names(neck, &e.played),
-                e.t
+                place(r, e.t)
             ),
         ));
     }
@@ -2220,6 +2271,134 @@ pub fn problems(r: &TakeReport) -> Vec<String> {
         });
     }
     v
+}
+
+/// One next step after a take, concrete and short (P54.9, the teacher's review: the problems say what went wrong,
+/// this says what to do about it), from the take's main trouble: where to loop and how slow, the click for timing,
+/// muting for extra notes, a little faster once it's clean. "" when nothing could be checked.
+pub fn next_step(r: &TakeReport) -> String {
+    next_plan(r).text
+}
+
+/// The next step as words and as what "Do it" sets (P54.13): the loop (song seconds), the speed, the click, note
+/// by note.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NextStep {
+    pub text: String,
+    /// The stretch to loop (start, end in song seconds).
+    pub stretch: Option<(f64, f64)>,
+    /// The speed to play it at (fraction of the song's).
+    pub speed: Option<f64>,
+    /// Turn the click on.
+    pub click: bool,
+    /// Turn note by note on.
+    pub nbn: bool,
+}
+
+impl NextStep {
+    /// Something "Do it" can set.
+    pub fn doable(&self) -> bool {
+        self.stretch.is_some() || self.speed.is_some() || self.click || self.nbn
+    }
+}
+
+/// The next step (see `next_step`) with what it would set.
+pub fn next_plan(r: &TakeReport) -> NextStep {
+    if r.checked() == 0 {
+        return NextStep::default();
+    }
+    let acc = r.accuracy();
+    let now = (r.speed * 100.0).round() as i64;
+    let whole = Some((r.from, r.to));
+    // a slower speed to loop at: further down the rougher it went (on the speed keys' 5% steps, 40% at the least)
+    let slower = {
+        let drop = if acc < 0.6 { 20 } else { 10 };
+        (((now - drop) as f64 / 5.0).round() as i64 * 5).clamp(40, now.max(40))
+    };
+    let tm = &r.timing;
+    let timing_off =
+        tm.n >= 3 && (matches!(tm.tendency, Tendency::Rushing | Tendency::Dragging) || tm.spread_ms > 45.0);
+    if acc >= 0.95 && !timing_off {
+        return if now < 100 {
+            let up = ((now + 5) / 5 * 5).min(100);
+            NextStep {
+                text: format!("Clean: play it again at {up}% (= speeds up)."),
+                stretch: whole,
+                speed: Some(up as f64 / 100.0),
+                ..Default::default()
+            }
+        } else {
+            NextStep {
+                text: "Clean: two more clean takes in a row, then move on.".to_string(),
+                ..Default::default()
+            }
+        };
+    }
+    // the worst stretch: the bar that lost the most, with its rough neighbours (three bars at most)
+    let lost = |b: &BarResult| b.wrong + b.missed;
+    let worst = r
+        .bars
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| lost(b) > 0)
+        .max_by(|a, b| lost(a.1).cmp(&lost(b.1)).then(b.0.cmp(&a.0)))
+        .map(|(i, _)| {
+            let rough = |k: usize| r.bars.get(k).is_some_and(|b| lost(b) > 0);
+            let lo = if i > 0 && rough(i - 1) { i - 1 } else { i };
+            let hi = if rough(i + 1) && i + 1 - lo < 3 { i + 1 } else { i };
+            (&r.bars[lo], &r.bars[hi])
+        });
+    let bars = worst.map(|(lo, hi)| {
+        let (a, b) = (lo.number.max(0), hi.number.max(0));
+        if a == b {
+            format!("bar {a}")
+        } else {
+            format!("bars {a}–{b}")
+        }
+    });
+    let stretch = worst.map(|(lo, hi)| (lo.t0, hi.t1)).or(whole);
+    let (wrong, missed) = (r.count(Status::Wrong), r.count(Status::Missed));
+    if acc >= 0.8 && timing_off {
+        let how = match tm.tendency {
+            Tendency::Dragging => "you're behind it: land each note with the click",
+            Tendency::Rushing => "you're ahead of it: wait for the click",
+            _ => "keep every note on the click",
+        };
+        return NextStep {
+            text: format!("Turn the click on (Shift M) and play it at {slower}%: {how}."),
+            stretch: whole,
+            speed: Some(slower as f64 / 100.0),
+            click: true,
+            ..Default::default()
+        };
+    }
+    if r.extras.len() >= 3 && r.extras.len() >= wrong + missed {
+        return NextStep {
+            text: "Mute the strings you aren't playing: rest spare fingers on them, the picking palm on the low ones."
+                .to_string(),
+            ..Default::default()
+        };
+    }
+    let at = bars.map_or(String::new(), |b| format!(" {b}"));
+    let speed = Some(slower as f64 / 100.0);
+    if wrong >= missed {
+        NextStep {
+            text: format!(
+                "Loop{at} at {slower}% and watch the frets; note by note (W) if the notes are new."
+            ),
+            stretch,
+            speed,
+            ..Default::default()
+        }
+    } else {
+        NextStep {
+            text: format!("Loop{at} at {slower}%: note by note (W) first, then let it run."),
+            stretch,
+            speed,
+            nbn: true,
+            ..Default::default()
+        }
+    }
 }
 
 // -- tabs as text ----------------------------------------------------------------------------------------------
@@ -2533,6 +2712,9 @@ impl TakeReport {
 /// Takes kept per stretch (the oldest go first).
 pub const KEEP_PER_STRETCH: usize = 10;
 
+/// All the takes together, across songs and stretches, are kept under this (the oldest go first; P54.4, D213).
+pub const TAKES_CAP_BYTES: u64 = 500 * 1024 * 1024;
+
 fn file_safe(s: &str) -> String {
     let t: String = s
         .chars()
@@ -2653,10 +2835,78 @@ pub fn save_take(
             let _ = std::fs::remove_file(dir.join(old.replace(".json", ".wav")));
         }
     }
+    prune_takes(takes_root, TAKES_CAP_BYTES, &path);
     Ok(path)
 }
 
-/// The takes saved for a song (their JSON files), newest first.
+/// Whether `stem` ends in a take's stamp ("-%Y%m%d-%H%M%S"), and the stamp.
+fn take_stamp(stem: &str) -> Option<&str> {
+    let n = stem.len();
+    let stamp = stem.get(n.checked_sub(15)?..)?;
+    let b = stamp.as_bytes();
+    let digits = |r: std::ops::Range<usize>| b[r].iter().all(u8::is_ascii_digit);
+    (stem.get(..n - 15)?.ends_with('-') && digits(0..8) && b[8] == b'-' && digits(9..15)).then_some(stamp)
+}
+
+/// Delete the oldest takes (a `<stem>.json` and its `<stem>.wav`, in `takes_root`'s song folders) until all of
+/// them together are under `cap` bytes; `keep` (the take just saved) never goes. Only files named like a take
+/// (`save_take`'s stamp at the end) are counted or touched, as the takes folder can be one the user chose.
+/// Returns how many takes went.
+pub fn prune_takes(takes_root: &std::path::Path, cap: u64, keep: &std::path::Path) -> usize {
+    let Ok(songs) = std::fs::read_dir(takes_root) else {
+        return 0;
+    };
+    // (stamp, json, wav, bytes of both)
+    let mut takes: Vec<(String, std::path::PathBuf, std::path::PathBuf, u64)> = Vec::new();
+    for song in songs
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+    {
+        let Ok(files) = std::fs::read_dir(&song) else {
+            continue;
+        };
+        for json in files.filter_map(|e| e.ok()).map(|e| e.path()) {
+            if json.extension().is_none_or(|x| x != "json") {
+                continue;
+            }
+            let Some(stamp) = json.file_stem().and_then(|s| s.to_str()).and_then(take_stamp) else {
+                continue;
+            };
+            let wav = json.with_extension("wav");
+            let size = |p: &std::path::Path| std::fs::metadata(p).map_or(0, |m| m.len());
+            let bytes = size(&json) + size(&wav);
+            takes.push((stamp.to_string(), json, wav, bytes));
+        }
+    }
+    let mut total: u64 = takes.iter().map(|t| t.3).sum();
+    if total <= cap {
+        return 0;
+    }
+    takes.sort();
+    let mut gone = 0;
+    for (_, json, wav, bytes) in takes {
+        if total <= cap {
+            break;
+        }
+        if json == keep {
+            continue;
+        }
+        if std::fs::remove_file(&json).is_ok() {
+            let _ = std::fs::remove_file(&wav);
+            total = total.saturating_sub(bytes);
+            gone += 1;
+            // a song folder left empty goes too (remove_dir only removes an empty one)
+            if let Some(dir) = json.parent() {
+                let _ = std::fs::remove_dir(dir);
+            }
+        }
+    }
+    gone
+}
+
+/// The takes saved for a song (their JSON files), newest first (the tests' check of the pruning).
+#[cfg(test)]
 pub fn saved_takes(takes_root: &std::path::Path, artist: &str, title: &str) -> Vec<std::path::PathBuf> {
     let (dir, _) = take_place(takes_root, artist, title, "", 0.0, 0.0, "");
     let mut v: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)

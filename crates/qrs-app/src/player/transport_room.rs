@@ -7,7 +7,7 @@
 //!   facet's normal, reflectance and the colour under it; additive at gain 6, the table at 8 % so the sign stays clean.
 //! - The Go stones: a polar grid (64 segments) on the radial table; the mix blend (an add can't show on white shell).
 //!   The forward key mirrors it.
-//! - The thumb: a polar grid (56 x 19) sampling `thumb_nm.png` (normal in RGB, reflectance in A); the mix blend on the
+//! - The thumb: a polar grid (56 x 19) sampling `thumb_nm.webp` (normal in RGB, reflectance in A); the mix blend on the
 //!   blurred room (its dish is satin).
 //! - The resin: a grid along the fill, columns every 8 points and at each beat cut, rows from the cross-section table;
 //!   no reflection in the cuts or past the lead. Additive at gain 2.5.
@@ -24,7 +24,7 @@ use egui::epaint::Vertex;
 use qrs_ui::hall::{self, Eye, Hall};
 
 const MANIFEST: &str = include_str!("../../../../assets/hall/manifest.json");
-const THUMB_NM: &[u8] = include_bytes!("../../../../assets/hall/thumb_nm.png");
+const THUMB_NM: &[u8] = include_bytes!("../../../../assets/hall/thumb_nm.webp");
 
 /// Gains: the gem's and the resin's room (additive); the gem's table facet's share.
 const GEM_GAIN: f32 = 6.0;
@@ -260,7 +260,7 @@ impl Room {
         let st = stone_surf(&rows(&man["go_stone"]["radial"]));
         let stone = [st.clone(), st.mirrored(2.0 * STONE_C)];
         let nm = image::load_from_memory(THUMB_NM)
-            .expect("thumb_nm.png")
+            .expect("thumb_nm.webp")
             .to_rgba8();
         let resin = rows(&man["resin"]["profile"])
             .iter()
@@ -290,6 +290,9 @@ impl Room {
         let eye = Eye::of(ctx);
         let pass = ctx.cumulative_pass_nr();
         let ppp = ctx.pixels_per_point();
+        // (on whole pixels: the thumb moves every frame while a song plays, and was shaded again each time; now
+        // once a pixel, P54.39f, D637)
+        let at = Pos2::new((at.x * ppp).round() / ppp, (at.y * ppp).round() / ppp);
         let key = qrs_ui::paint::key_of((
             &which,
             at.x.to_bits(),
@@ -585,7 +588,7 @@ mod tests {
 
     #[test]
     fn every_asset_loads_at_its_size() {
-        let nm = image::load_from_memory(THUMB_NM).expect("thumb_nm.png");
+        let nm = image::load_from_memory(THUMB_NM).expect("thumb_nm.webp");
         assert_eq!((nm.width(), nm.height()), (240, 240));
     }
 }

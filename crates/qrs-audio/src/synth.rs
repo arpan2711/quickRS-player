@@ -64,11 +64,12 @@ pub fn notes_of(arr: &qrs_formats::Arrangement) -> Vec<SynthNote> {
         }
     };
     let mut v: Vec<SynthNote> = Vec::new();
+    // (the synth plays frets from the nut: an open string under a capo at the capo's fret, P54.14)
     for n in &arr.notes {
         v.push(SynthNote {
             t: n.time,
             string: n.string,
-            fret: n.fret,
+            fret: arr.sounding_fret(n.fret),
             sus: n.sustain,
             tech: n.techniques,
             slide_to: slide(n),
@@ -81,7 +82,7 @@ pub fn notes_of(arr: &qrs_formats::Arrangement) -> Vec<SynthNote> {
             v.push(SynthNote {
                 t: n.time,
                 string: n.string,
-                fret: n.fret,
+                fret: arr.sounding_fret(n.fret),
                 sus: n.sustain.max(c.sustain),
                 tech: n.techniques | c.techniques,
                 slide_to: slide(n),

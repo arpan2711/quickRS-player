@@ -453,6 +453,71 @@ fn nothing_allocates_or_frees_on_the_audio_thread() {
     }
 }
 
+/// The capture blocks with real files behind them (P54.13; the test above runs them with nothing registered, so
+/// they only passed audio through): a NAM pedal, a NAM amp at another rate than the device's (resampled) and an IR
+/// cab, processed in small and big blocks with their knobs moved: no allocator call on the audio thread.
+#[test]
+fn captures_and_irs_run_without_allocating() {
+    let tiny = super::nam::tests::tiny_capture(r#", "sample_rate": 48000"#);
+    let tiny44 = super::nam::tests::tiny_capture(r#", "sample_rate": 44100"#);
+    nam::register_nam(9401, &tiny).unwrap();
+    nam::register_nam(9402, &tiny44).unwrap();
+    let ir: Vec<i16> = (0..30000)
+        .map(|i| ((20000.0 * (-(i as f32) / 300.0).exp()) as i16) * if i % 2 == 0 { 1 } else { -1 })
+        .collect();
+    let dir = std::env::temp_dir().join(format!("qrs-ir-alloc-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ir.wav");
+    crate::decode::write_wav_i16(&path, 44100, 1, &ir).unwrap();
+    nam::register_ir(9403, &std::fs::read(&path).unwrap()).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut pedal = Block::of("pedal_nam").unwrap();
+    pedal.asset = 9401;
+    let mut amp = Block::of("amp_nam").unwrap();
+    amp.asset = 9402;
+    let mut cab = Block::of("cab_ir").unwrap();
+    cab.asset = 9403;
+    let board = Board::new(vec![pedal, amp, cab]);
+    let mut p = BoardProcessor::new(&board, RATE);
+    let x = guitar(0.5);
+    let mut y = x.clone();
+    // (a block first, outside the count: anything a processor sizes on its very first call)
+    p.process(&mut y[..128]);
+    crate::alloc_count::watch();
+    let mut at = 128;
+    for (k, n) in [128usize, 64, 512, 256, 128, 1024, 32]
+        .iter()
+        .cycle()
+        .take(24)
+        .enumerate()
+    {
+        let end = (at + n).min(y.len());
+        if end <= at {
+            break;
+        }
+        if k % 5 == 4 {
+            for b in &board.blocks {
+                for (kn, kd) in b.def().knobs.iter().enumerate() {
+                    p.board(BoardCmd::Knob {
+                        uid: b.uid,
+                        knob: kn,
+                        value: if k % 2 == 0 { kd.hi } else { kd.lo },
+                    });
+                }
+            }
+        }
+        p.process(&mut y[at..end]);
+        at = end;
+    }
+    let calls = crate::alloc_count::calls();
+    assert_eq!(calls, 0, "{calls} allocator calls on the audio thread");
+    assert!(y.iter().all(|v| v.is_finite()));
+    assert!(y[128..at].iter().any(|v| v.abs() > 1e-4), "the captures played");
+    for id in [9401, 9402, 9403] {
+        nam::unregister(id);
+    }
+}
+
 // -- P21.5: the amps' back panel, drive diodes, tape heads ------------------------------------------------------------
 
 fn sine(f: f32, amp: f32, seconds: f32) -> Vec<f32> {
@@ -883,4 +948,19 @@ fn the_guitar_4x10_is_brighter_and_lighter_than_the_4x12() {
     eprintln!("4x10 {ten:?}\n4x12 {twelve:?}");
     assert!(ten[0] < twelve[0], "lows {} vs {}", ten[0], twelve[0]);
     assert!(ten[3] + ten[4] > twelve[3] + twelve[4], "upper mids");
+}
+
+/// P54.24 (round-2 review): no amp or cab is named with an effect's word ("Gemini Reverb" next to the reverb "'63
+/// Spring" read as a reverb).
+#[test]
+fn no_amp_or_cab_is_named_like_an_effect() {
+    for m in catalog::MODELS.iter() {
+        if !matches!(m.kind, Kind::Amp | Kind::Cab) {
+            continue;
+        }
+        let n = m.name.to_lowercase();
+        for w in ["reverb", "delay", "echo", "chorus", "fuzz", "drive"] {
+            assert!(!n.contains(w), "{} ({}) has \"{w}\" in its name", m.name, m.id);
+        }
+    }
 }

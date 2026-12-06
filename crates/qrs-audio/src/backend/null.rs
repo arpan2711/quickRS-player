@@ -72,12 +72,42 @@ impl Drop for NullStream {
     }
 }
 
+/// Test hook (P54.41's device stress, D649): while set, the null "devices" (`null:sine`, the stand-in; not plain
+/// `null`, the engine's silent fallback) behave as unplugged: they won't open, and running ones fail on their next
+/// block, as a real interface pulled out does. Cleared, they open again (plugged back in).
+static UNPLUGGED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_unplugged(on: bool) {
+    UNPLUGGED.store(on, Ordering::Release);
+}
+
+/// Whether `id` counts as unplugged now (see `set_unplugged`).
+fn unplugged(id: &DeviceId) -> bool {
+    id.id != "null" && UNPLUGGED.load(Ordering::Acquire)
+}
+
+fn refuse_unplugged(id: &DeviceId) -> Result<(), OpenError> {
+    if unplugged(id) {
+        Err(super::oerr(format!("{} is unplugged (test)", id.id)))
+    } else {
+        Ok(())
+    }
+}
+
 /// Screenshot mode's stand-in for the guitar interface, as the Python app's screenshot tool fakes it
 /// (`tools/screenshots.py` FakeEngine and FakeRing): a steady Eb3 three cents sharp on the first channel, under the
 /// name "Guitar Interface (ASIO)" with an interface's latencies. Listed only after `enable_stand_in` (quickrs --screenshots); its
 /// output side, like "null", is heard by no one.
 pub const STAND_IN: &str = "null:stand-in";
-pub const STAND_IN_NAME: &str = "Guitar Interface (ASIO)";
+/// (off Windows there is no ASIO: the stand-in is a plain interface on the system's audio, as a Mac's or Linux's
+/// screenshots should show; P54.42, D668)
+pub const STAND_IN_NAME: &str = if cfg!(windows) {
+    "Guitar Interface (ASIO)"
+} else {
+    "Guitar Interface"
+};
+/// The stand-in's mode, as `StreamInfo::mode` says it.
+const STAND_IN_MODE: &str = if cfg!(windows) { "ASIO" } else { "System" };
 static STAND_IN_LISTED: AtomicBool = AtomicBool::new(false);
 
 /// The stand-in's name: STAND_IN_NAME, or QUICKRS_SHOT_DEVICE (the shared screenshots show a Real Tone Cable).
@@ -137,20 +167,22 @@ fn info(id: &DeviceId, rate: u32, block: usize, mode: &str) -> StreamInfo {
     }
 }
 
-/// The stand-in's stream info: the Python screenshot tool's latencies (2.7 ms in, 5.3 ms out) and ASIO.
+/// The stand-in's stream info: the Python screenshot tool's latencies (2.7 ms in, 5.3 ms out) and ASIO (Windows).
 fn stand_in_info(mut i: StreamInfo, input: bool) -> StreamInfo {
     if i.device.id == STAND_IN {
         i.latency = if input { 0.0027 } else { 0.0053 };
-        i.mode = "ASIO".into();
+        i.mode = STAND_IN_MODE.into();
     }
     i
 }
 
 /// Run `tick(first_frame_ns)` every block period on a thread, on a real-time schedule (catching up when late).
+/// A stream on a device that can be unplugged (`unplug`: not plain `null`) fails and stops once `set_unplugged` is on.
 fn spawn(
     rate: u32,
     block: usize,
     stop: Arc<AtomicBool>,
+    unplug: Option<Failure>,
     mut tick: impl FnMut(u64) + Send + 'static,
 ) -> JoinHandle<()> {
     std::thread::Builder::new()
@@ -160,6 +192,12 @@ fn spawn(
             let start = now_ns() as f64;
             let mut k: u64 = 0;
             while !stop.load(Ordering::Acquire) {
+                if let Some(f) = &unplug
+                    && UNPLUGGED.load(Ordering::Acquire)
+                {
+                    f.fail("device unplugged (test)");
+                    return;
+                }
                 let due = start + k as f64 * period;
                 let now = now_ns() as f64;
                 if now < due {
@@ -174,6 +212,7 @@ fn spawn(
 }
 
 pub fn open_input(req: &InputRequest, make: MakeInput) -> Result<Box<dyn Stream>, OpenError> {
+    refuse_unplugged(&req.device)?;
     let rate = req.rate.unwrap_or(48000);
     let block = block_of(req.buffer);
     let info = stand_in_info(info(&req.device, rate, block, "None"), true);
@@ -191,7 +230,9 @@ pub fn open_input(req: &InputRequest, make: MakeInput) -> Result<Box<dyn Stream>
     };
     let mut buf = vec![0.0f32; block * 2];
     let period_ns = (block as f64 / rate as f64 * 1e9) as u64;
-    let thread = spawn(rate, block, stop.clone(), move |due| {
+    let failure = Failure::default();
+    let unplug = (req.device.id != "null").then(|| failure.clone());
+    let thread = spawn(rate, block, stop.clone(), unplug, move |due| {
         if sine {
             for f in buf.chunks_exact_mut(2) {
                 let s = sig.next();
@@ -210,25 +251,28 @@ pub fn open_input(req: &InputRequest, make: MakeInput) -> Result<Box<dyn Stream>
         info,
         stop,
         thread: Some(thread),
-        failure: Failure::default(),
+        failure,
     }))
 }
 
 pub fn open_output(req: &OutputRequest, make: MakeOutput) -> Result<Box<dyn Stream>, OpenError> {
+    refuse_unplugged(&req.device)?;
     let rate = req.rate.unwrap_or(48000);
     let block = block_of(req.buffer);
     let info = stand_in_info(info(&req.device, rate, block, "None"), false);
     let mut side = make(&info);
     let stop = Arc::new(AtomicBool::new(false));
     let mut buf = vec![0.0f32; block * 2];
-    let thread = spawn(rate, block, stop.clone(), move |due| {
+    let failure = Failure::default();
+    let unplug = (req.device.id != "null").then(|| failure.clone());
+    let thread = spawn(rate, block, stop.clone(), unplug, move |due| {
         side.process(&mut buf, 2, due)
     });
     Ok(Box::new(NullStream {
         info,
         stop,
         thread: Some(thread),
-        failure: Failure::default(),
+        failure,
     }))
 }
 
@@ -237,6 +281,8 @@ pub fn open_duplex(
     out: &OutputRequest,
     make: MakeDuplex,
 ) -> Result<Box<dyn Stream>, OpenError> {
+    refuse_unplugged(&inp.device)?;
+    refuse_unplugged(&out.device)?;
     let rate = out.rate.or(inp.rate).unwrap_or(48000);
     let block = block_of(out.buffer);
     let in_info = stand_in_info(info(&inp.device, rate, block, "None"), true);
@@ -256,7 +302,9 @@ pub fn open_duplex(
     let mut ibuf = vec![0.0f32; block * 2];
     let mut obuf = vec![0.0f32; block * 2];
     let period_ns = (block as f64 / rate as f64 * 1e9) as u64;
-    let thread = spawn(rate, block, stop.clone(), move |due| {
+    let failure = Failure::default();
+    let unplug = (inp.device.id != "null" || out.device.id != "null").then(|| failure.clone());
+    let thread = spawn(rate, block, stop.clone(), unplug, move |due| {
         if sine {
             for f in ibuf.chunks_exact_mut(2) {
                 let s = sig.next();
@@ -274,6 +322,6 @@ pub fn open_duplex(
         info: out_info,
         stop,
         thread: Some(thread),
-        failure: Failure::default(),
+        failure,
     }))
 }

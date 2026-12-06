@@ -1,14 +1,13 @@
-//! The REDUCE DELAY card, drawn in two places (P41.4, D174; the card is P35.4's, its highlight the owner's mockup C
-//! of 2026-10-29): Settings > Timing, and first on the song's Controls > Practise tab, so the fast output catches the
-//! eye and can be switched mid-song. One drawing and one action for both:
+//! The REDUCE DELAY card (P41.4; the card is P35.4's, its highlight the owner's mockup C of 2026-10-29): Settings >
+//! Timing. It was also first on the song's Controls > Practise tab (D174) until P54.5 (D208): one home now.
 //!
 //!     REDUCE DELAY                              [in 10.6 ms + out 10.6 ms  ·  WASAPI exclusive]
 //!     ( FAST  Low-latency output         (o ) )    Buffer
 //!     (       skips the mixer; other apps go quiet)  smaller is quicker; raise it if you hear crackles
 //!                                                   [Auto | 64 | 128 | 256 | 512]
 //!
-//! The Low-latency output switch sits on a glowing, tinted plate with a FAST badge (emerald in the dark themes,
-//! orange in Daylight). Too narrow for two columns (the Controls panel), the buffer goes under the plate and the
+//! The Low-latency output switch sits on a quiet sunken plate with a small grey TURBO tag (P54.13, D422; it was a
+//! glowing emerald / orange plate). Too narrow for two columns (a small window), the buffer goes under the plate and the
 //! latency chip under the heading if it doesn't fit beside it; nothing is cut short. Switching reopens the output
 //! (WASAPI exclusive or shared; ASIO is exclusive anyway, so the chip reads ASIO and the switch only matters for a
 //! WASAPI output); the engine keeps the song, its position and whether it's playing across the reopen
@@ -18,7 +17,7 @@ use eframe::egui;
 use egui::{Align2, Color32, Rect, Ui, pos2, vec2};
 use qrs_audio::backend::StreamInfo;
 use qrs_audio::devices::AudioPrefs;
-use qrs_ui::paint::{self, Fill};
+use qrs_ui::paint;
 use qrs_ui::text::{self, Style};
 use qrs_ui::theme::t;
 use qrs_ui::units::px;
@@ -39,7 +38,8 @@ pub const BUFFERS: [(&str, Option<u32>); 5] = [
 /// The switch's words (the same in both places).
 pub const LABEL: &str = "Low-latency output";
 pub const HINT: &str = "skips the mixer; other apps go quiet";
-pub const BADGE: &str = "FAST";
+/// Its badge (P54.23, D372: "turbo", the word the guitar setup's offer and the EXTRAS row use too; was FAST).
+pub const BADGE: &str = "TURBO";
 pub const HEADING: &str = "REDUCE DELAY";
 const BUFFER_HINT: &str = "smaller is quicker; raise it if you hear crackles";
 
@@ -156,20 +156,183 @@ pub fn latency_text(st: &AppState) -> String {
     }
 }
 
-/// Where the card sits: Settings' raised card, or a well in the Controls panel.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Frame {
-    Settings,
-    Panel,
+// -- turbo: the guitar setup's offer and the EXTRAS row (P54.23, D371-D372) -------------------------------------
+
+/// config.json: the guitar setup's turbo offer answered ("yes": tried it; "no": No thanks, never asked again).
+pub const OFFER_KEY: &str = "turbo_offer";
+
+/// What turbo trades, in plain words (the offer, the EXTRAS row's page).
+pub const TRADE: &str = "quickRS takes the sound device to itself: other apps go quiet while it plays, and on some \
+                         computers it can crackle (turn it off, or raise the Buffer).";
+
+/// One side of the sound's trip (the guitar coming in, the sound going out): its delay now, and whether it goes
+/// through Windows' sound mixer (WASAPI shared), which is what turbo takes out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Side {
+    pub ms: f64,
+    pub shared: bool,
 }
 
-/// The highlight's colour: emerald in the dark themes, orange in Daylight.
-pub fn highlight() -> Color32 {
-    if qrs_ui::theme::is_dark() {
-        Color32::from_rgb(52, 199, 123)
-    } else {
-        Color32::from_rgb(232, 112, 30)
+/// About what a side takes with the device to itself: two of a usual device's shortest periods (3 ms each). An
+/// estimate for the offer only; once it's on, the engine's own figures are shown.
+pub const TURBO_SIDE_MS: f64 = 6.0;
+
+/// Less saved than this isn't worth what turbo costs: no offer.
+pub const MIN_SAVING_MS: f64 = 4.0;
+
+/// (the delay now, about what it would be with turbo), in ms.
+pub fn estimate(sides: &[Side]) -> (f64, f64) {
+    let now = sides.iter().map(|s| s.ms).sum();
+    let turbo = sides
+        .iter()
+        .map(|s| if s.shared { s.ms.min(TURBO_SIDE_MS) } else { s.ms })
+        .sum();
+    (now, turbo)
+}
+
+/// What the guitar setup's summary offers about turbo.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Offer {
+    /// Nothing (not Windows, ASIO or nothing through the mixer, too little to gain, or No thanks said).
+    Hidden,
+    /// "Your delay is N ms. Turbo can bring it to about M ms …" with Try it / No thanks.
+    Ask { now_ms: f64, turbo_ms: f64 },
+    /// Tried here and running: the delay as it is now, with Turn it off.
+    On { now_ms: f64 },
+    /// Tried here, but the device wouldn't let go: quickRS stayed on the shared output.
+    Refused,
+}
+
+/// The offer for: this computer (`windows`), turbo switched on (`on`), the sound's two sides now, and the answer
+/// recorded (`answered`, `OFFER_KEY`).
+pub fn offer(windows: bool, on: bool, sides: &[Side], answered: Option<bool>) -> Offer {
+    if !windows || sides.is_empty() {
+        return Offer::Hidden;
     }
+    let (now, turbo) = estimate(sides);
+    match (on, answered) {
+        // (turned on here: what it is now, or that the device refused)
+        (true, Some(true)) if sides.iter().any(|s| s.shared) => Offer::Refused,
+        (true, Some(true)) => Offer::On { now_ms: now },
+        // (on from before, or set in Settings: nothing to offer)
+        (true, _) => Offer::Hidden,
+        (false, Some(false)) => Offer::Hidden,
+        (false, _) if now - turbo < MIN_SAVING_MS => Offer::Hidden,
+        (false, _) => Offer::Ask {
+            now_ms: now,
+            turbo_ms: turbo,
+        },
+    }
+}
+
+/// The offer's words: its line, what it trades, and its buttons (label, action after "setup:", primary). None:
+/// nothing shown.
+pub fn offer_words(o: Offer) -> Option<(String, &'static str, Vec<(&'static str, &'static str, bool)>)> {
+    match o {
+        Offer::Hidden => None,
+        Offer::Ask { now_ms, turbo_ms } => Some((
+            format!(
+                "Your sound comes back about {now_ms:.0} ms after you play. Turbo can bring it to about \
+                 {turbo_ms:.0} ms."
+            ),
+            TRADE,
+            vec![("Try it", "turbo_yes", false), ("No thanks", "turbo_no", false)],
+        )),
+        Offer::On { now_ms } => Some((
+            format!("Turbo is on: your sound comes back about {now_ms:.0} ms after you play."),
+            "Other apps go quiet while quickRS plays. Crackles? Turn it off here or in Settings > Timing.",
+            vec![("Turn it off", "turbo_off", false)],
+        )),
+        Offer::Refused => Some((
+            "Your sound device wouldn't give itself to quickRS, so it stays as it was.".into(),
+            "Nothing else changed. Settings > Timing has the switch if you want to try again later.",
+            vec![("Put it back", "turbo_off", false)],
+        )),
+    }
+}
+
+/// The answer recorded (None: never asked, or asked and not answered).
+pub fn answered(cfg: &qrs_library::Config) -> Option<bool> {
+    match cfg.get(OFFER_KEY).and_then(|v| v.as_str()) {
+        Some("yes") => Some(true),
+        Some("no") => Some(false),
+        _ => None,
+    }
+}
+
+/// The engine's two sides now (none without an engine or in silent mode).
+pub fn sides(st: &AppState) -> Vec<Side> {
+    let Some(audio) = &st.audio else {
+        return Vec::new();
+    };
+    if st.audio_mode == AudioMode::Silent {
+        return Vec::new();
+    }
+    let status = audio.engine.status();
+    let side = |i: &StreamInfo| Side {
+        ms: (i.block as f64 / i.rate.max(1) as f64 + i.latency) * 1000.0,
+        shared: i.mode == "WASAPI shared",
+    };
+    status
+        .input
+        .iter()
+        .chain(status.output.iter())
+        .map(side)
+        .collect()
+}
+
+/// Screenshots' made-up sides: a USB interface and speakers through Windows' mixer.
+pub const STAGED_SIDES: [Side; 2] = [
+    Side {
+        ms: 10.7,
+        shared: true,
+    },
+    Side {
+        ms: 21.3,
+        shared: true,
+    },
+];
+
+/// Turbo on or off (not a toggle: the offer's Try it and Turn it off), as `apply` does it.
+pub fn apply_on(st: &mut AppState, on: bool) -> Result<String, String> {
+    let now = st.audio.as_ref().map(|a| a.prefs().exclusive);
+    match now {
+        Some(n) if n == on => Ok(String::new()),
+        _ => apply(st, Act::Toggle),
+    }
+}
+
+/// A small outlined TURBO pill (the EXTRAS row, the guitar setup's offer), `h` tall at `at`, in the Timing card's
+/// tag style: a grey outline and grey ink (P54.39a, D569: one name and one look for low latency everywhere; the first
+/// run's was orange, round 3 M4). Returns its rect.
+pub fn turbo_pill(p: &egui::Painter, at: egui::Pos2, align: Align2, h: f32) -> Rect {
+    let ctx = p.ctx().clone();
+    let col = t().caption;
+    let mut st = Style::new(h * 0.62, 800, col);
+    st.track = 0.06;
+    let tw = text::width(&ctx, BADGE, st);
+    let size = vec2(tw + px(h * 0.9), px(h));
+    let min = egui::pos2(
+        match align.x() {
+            egui::Align::Min => at.x,
+            egui::Align::Center => at.x - size.x / 2.0,
+            egui::Align::Max => at.x - size.x,
+        },
+        match align.y() {
+            egui::Align::Min => at.y,
+            egui::Align::Center => at.y - size.y / 2.0,
+            egui::Align::Max => at.y - size.y,
+        },
+    );
+    let r = Rect::from_min_size(min, size);
+    p.rect_stroke(
+        r,
+        px(h / 2.0),
+        egui::Stroke::new(px(1.0).max(1.0), t().line),
+        egui::StrokeKind::Inside,
+    );
+    text::draw(p, BADGE, r.center(), Align2::CENTER_CENTER, st, None);
+    r
 }
 
 /// Where everything goes (worked out once, for drawing and for the tests).
@@ -188,7 +351,7 @@ pub struct Layout {
     pub buffer_title: egui::Pos2,
     pub buffer_hint: (egui::Pos2, f32),
     pub seg: Rect,
-    /// Buffer beside the plate (Settings) or under it (the panel).
+    /// Buffer beside the plate (a wide page) or under it (a narrow one).
     pub columns: bool,
 }
 
@@ -198,29 +361,22 @@ fn h_switch() -> f32 {
     px(sh + 8.0).max(px(40.0))
 }
 
-fn chip_style() -> Style {
-    Style::new(12.0, 700, t().text_2)
-}
-
 fn badge_style() -> Style {
-    Style::new(11.0, 800, Color32::from_rgb(6, 34, 20))
+    Style::new(11.0, 800, t().caption)
 }
 
-pub fn layout(ctx: &egui::Context, x0: f32, y0: f32, w: f32, frame: Frame, shown: &Shown) -> Layout {
-    let (pad, gap) = match frame {
-        Frame::Settings => (px(22.0), px(28.0)),
-        Frame::Panel => (px(12.0), px(12.0)),
-    };
+pub fn layout(ctx: &egui::Context, x0: f32, y0: f32, w: f32, shown: &Shown) -> Layout {
+    let (pad, gap) = (px(22.0), px(28.0));
     let hs = h_switch();
     let (x, wd) = (x0 + pad, w - 2.0 * pad);
     let colw2 = snap((wd - gap) / 2.0);
     // two columns while each has room for the plate's words (Settings at any usual size)
-    let columns = frame == Frame::Settings && colw2 >= px(300.0);
+    let columns = colw2 >= px(300.0);
     let heading = pos2(x, y0 + pad);
     let hst_caps = Style::caps(12.0, t().caption);
     // (as Settings' `heading`: 12 under the caps line, then 8)
     let mut yy = heading.y + text::line_height(ctx, hst_caps) + px(12.0) + px(8.0);
-    let tw = text::width(ctx, &shown.latency, chip_style()) + px(20.0);
+    let tw = text::width(ctx, &shown.latency, Style::chip(t().text_2)) + px(20.0);
     let head_w = text::width(ctx, HEADING, hst_caps);
     let chip = if columns {
         let lw = tw.min(snap(w / 2.0));
@@ -304,26 +460,15 @@ pub fn layout(ctx: &egui::Context, x0: f32, y0: f32, w: f32, frame: Frame, shown
     }
 }
 
-/// Draws the card with its top left at (`x`, `y`), `w` wide. `salt` keeps its ids apart from the other place's
-/// (Settings can be open over the song's panel). Returns the card's rect and what was clicked.
-pub fn draw(
-    ui: &Ui,
-    x: f32,
-    y: f32,
-    w: f32,
-    frame: Frame,
-    shown: &Shown,
-    salt: &'static str,
-) -> (Rect, Option<Act>) {
+/// Draws the card with its top left at (`x`, `y`), `w` wide. `salt` keeps its ids apart. Returns the card's rect and
+/// what was clicked.
+pub fn draw(ui: &Ui, x: f32, y: f32, w: f32, shown: &Shown, salt: &'static str) -> (Rect, Option<Act>) {
     let th = t();
     let p = ui.painter().clone();
     let ctx = ui.ctx().clone();
-    let l = layout(&ctx, x, y, w, frame, shown);
+    let l = layout(&ctx, x, y, w, shown);
     let mut act = None;
-    match frame {
-        Frame::Settings => paint::card(&p, l.card, 24.0, false),
-        Frame::Panel => paint::inset(&p, l.card, Some(18.0), 5.0, Fill::Base),
-    }
+    paint::card(&p, l.card, 24.0, false);
     text::caps(&p, HEADING, l.heading, 12.0, th.caption, Align2::LEFT_TOP, None);
     // the latency chip
     paint::display(&p, l.chip, Some(9.0), 3.0);
@@ -332,21 +477,18 @@ pub fn draw(
         &shown.latency,
         pos2(centre_x(l.chip), centre_y(l.chip)),
         Align2::CENTER_CENTER,
-        chip_style(),
+        Style::chip(t().text_2),
         Some(l.chip.width() - px(16.0)),
     );
-    // Low-latency output, highlighted: a glow, a tinted plate, a FAST badge before the label, the hint in the
-    // highlight's colour
-    let col = highlight();
-    paint::glow(&p, l.plate, col, 8.0, Some(0.45), Some(px(14.0)));
-    p.rect_filled(l.plate, px(14.0), th.base.lerp_to_gamma(col, 0.14));
+    // Low-latency output on a quiet plate like the rest of the page, FAST a small grey tag (P54.13, D422: the glowing
+    // green plate shouted over the page's own main key, Calibrate timing)
+    paint::inset(&p, l.plate, Some(14.0), 2.0, paint::Fill::Base);
     p.rect_stroke(
-        l.plate,
-        px(14.0),
-        egui::Stroke::new(1.5, col),
+        l.badge,
+        px(8.0),
+        egui::Stroke::new(1.0, th.line),
         egui::StrokeKind::Inside,
     );
-    p.rect_filled(l.badge, px(8.0), col);
     text::draw(
         &p,
         BADGE,
@@ -376,7 +518,7 @@ pub fn draw(
             line,
             pos2(row.min.x, top_cy + px(11.0) + i as f32 * line_h(&ctx, 12.0)),
             Align2::LEFT_CENTER,
-            Style::new(12.0, 500, col),
+            Style::new(12.0, 500, th.caption),
             Some(hint_max),
         );
     }
@@ -435,6 +577,74 @@ mod tests {
     use super::*;
     use egui::{Event, PointerButton, Pos2, RawInput, Shape};
 
+    /// P54.23 (D371): the guitar setup offers turbo only where it helps, says what it would save, and never asks
+    /// again after No thanks.
+    #[test]
+    fn turbo_is_offered_where_it_helps_and_only_until_answered() {
+        let shared = |ms| Side { ms, shared: true };
+        let asio = |ms| Side { ms, shared: false };
+        // a USB interface and speakers through Windows' mixer: 32 ms now, about 12 with turbo
+        let s = [shared(10.7), shared(21.3)];
+        let (now, turbo) = estimate(&s);
+        assert!((now - 32.0).abs() < 1e-9 && (turbo - 12.0).abs() < 1e-9);
+        assert_eq!(
+            offer(true, false, &s, None),
+            Offer::Ask {
+                now_ms: now,
+                turbo_ms: turbo
+            }
+        );
+        // not on a Mac, not with no engine, not through ASIO, not when little is saved, not after No thanks
+        assert_eq!(offer(false, false, &s, None), Offer::Hidden);
+        assert_eq!(offer(true, false, &[], None), Offer::Hidden);
+        assert_eq!(offer(true, false, &[asio(5.3), asio(5.3)], None), Offer::Hidden);
+        assert_eq!(
+            offer(true, false, &[shared(7.0), shared(7.0)], None),
+            Offer::Hidden
+        );
+        assert_eq!(offer(true, false, &s, Some(false)), Offer::Hidden);
+        // tried here: what it is now (the engine's own figures), or the device refused; on from before: nothing
+        let excl = [asio(5.8), asio(5.8)];
+        assert_eq!(offer(true, true, &excl, Some(true)), Offer::On { now_ms: 11.6 });
+        assert_eq!(offer(true, true, &s, Some(true)), Offer::Refused);
+        assert_eq!(offer(true, true, &excl, None), Offer::Hidden);
+        // turned off again after trying: offered again, as it was
+        assert!(matches!(offer(true, false, &s, Some(true)), Offer::Ask { .. }));
+        // one side through ASIO: only the shared side counts
+        let (n2, t2) = estimate(&[asio(5.0), shared(20.0)]);
+        assert!((n2 - 25.0).abs() < 1e-9 && (t2 - 11.0).abs() < 1e-9);
+        // the screenshots' figures make an offer
+        assert!(matches!(
+            offer(true, false, &STAGED_SIDES, None),
+            Offer::Ask { .. }
+        ));
+    }
+
+    #[test]
+    fn the_offer_says_what_it_saves_and_what_it_costs() {
+        let (line, trade, buttons) = offer_words(Offer::Ask {
+            now_ms: 32.0,
+            turbo_ms: 12.0,
+        })
+        .unwrap();
+        assert!(line.contains("32 ms") && line.contains("about 12 ms") && line.contains("Turbo"));
+        assert!(trade.contains("other apps go quiet") && trade.contains("crackle"));
+        let acts: Vec<&str> = buttons.iter().map(|b| b.1).collect();
+        assert_eq!(acts, ["turbo_yes", "turbo_no"]);
+        assert!(buttons.iter().all(|b| !b.2), "no amber key: it's optional");
+        let (on, _, b) = offer_words(Offer::On { now_ms: 11.6 }).unwrap();
+        assert!(on.contains("12 ms") && b[0].1 == "turbo_off");
+        assert_eq!(offer_words(Offer::Refused).unwrap().2[0].1, "turbo_off");
+        assert!(offer_words(Offer::Hidden).is_none());
+        let mut c = qrs_library::Config::default();
+        assert_eq!(answered(&c), None);
+        c.set(OFFER_KEY, "no");
+        assert_eq!(answered(&c), Some(false));
+        c.set(OFFER_KEY, "yes");
+        assert_eq!(answered(&c), Some(true));
+        assert_eq!(BADGE, "TURBO");
+    }
+
     fn shown(on: bool) -> Shown {
         Shown {
             on,
@@ -475,7 +685,7 @@ mod tests {
         }
 
         /// One frame: the layout, the texts and fills drawn, what was clicked.
-        fn frame(&mut self, frame: Frame, w: f32, s: &Shown, events: Vec<Event>) -> Drawn {
+        fn frame(&mut self, w: f32, s: &Shown, events: Vec<Event>) -> Drawn {
             self.time += 1.0 / 60.0;
             let input = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))),
@@ -485,7 +695,7 @@ mod tests {
             };
             let mut act = None;
             let mut out = self.ctx.run_ui(input, |ui| {
-                act = draw(ui, 40.0, 30.0, w, frame, s, "test").1;
+                act = draw(ui, 40.0, 30.0, w, s, "test").1;
             });
             out.textures_delta.clear();
             let (mut ts, mut fs) = (Vec::new(), Vec::new());
@@ -493,20 +703,20 @@ mod tests {
                 texts(&cs.shape, &mut ts);
                 fills(&cs.shape, &mut fs);
             }
-            (layout(&self.ctx, 40.0, 30.0, w, frame, s), ts, fs, act)
+            (layout(&self.ctx, 40.0, 30.0, w, s), ts, fs, act)
         }
 
         /// Press and let go at `at`: what the card asked for.
-        fn click(&mut self, frame: Frame, w: f32, s: &Shown, at: Pos2) -> Option<Act> {
+        fn click(&mut self, w: f32, s: &Shown, at: Pos2) -> Option<Act> {
             let b = |pressed| Event::PointerButton {
                 pos: at,
                 button: PointerButton::Primary,
                 pressed,
                 modifiers: Default::default(),
             };
-            self.frame(frame, w, s, vec![Event::PointerMoved(at)]);
-            self.frame(frame, w, s, vec![b(true)]);
-            self.frame(frame, w, s, vec![b(false)]).3
+            self.frame(w, s, vec![Event::PointerMoved(at)]);
+            self.frame(w, s, vec![b(true)]);
+            self.frame(w, s, vec![b(false)]).3
         }
     }
 
@@ -520,15 +730,15 @@ mod tests {
         parts.join(" ") == HINT
     }
 
-    /// P41.4: Settings' card and the Controls panel's draw the same thing: the same words, whole (nothing cut short
-    /// with an ellipsis), the FAST plate's tint and badge, the switch's state; the panel's stacks to fit.
+    /// P41.4: wide and narrow, the card draws the same thing: the same words, whole (nothing cut short with an
+    /// ellipsis), the TURBO tag, the switch's state; a narrow one stacks to fit.
     #[test]
-    fn both_places_draw_the_same_card() {
+    fn wide_and_narrow_draw_the_same_card() {
         let mut c = Card::new();
         for on in [false, true] {
             let s = shown(on);
-            let (ls, ts, fs, _) = c.frame(Frame::Settings, 1000.0, &s, vec![]);
-            let (lp, tp, fp, _) = c.frame(Frame::Panel, 400.0, &s, vec![]);
+            let (ls, ts, fs, _) = c.frame(1000.0, &s, vec![]);
+            let (lp, tp, fp, _) = c.frame(420.0, &s, vec![]);
             assert!(ls.columns && !lp.columns);
             for t_ in [&ts, &tp] {
                 assert!(
@@ -541,12 +751,7 @@ mod tests {
                 assert!(t_.iter().any(|x| x.contains("REDUCE")), "{t_:?}");
                 assert!(hint_whole(t_), "the hint whole: {t_:?}");
             }
-            let tint = t().base.lerp_to_gamma(highlight(), 0.14);
-            assert!(fs.contains(&tint) && fp.contains(&tint), "the FAST plate in both");
-            assert!(
-                fs.contains(&highlight()) && fp.contains(&highlight()),
-                "the FAST badge in both"
-            );
+            let _ = (&fs, &fp);
             for l in [&ls, &lp] {
                 assert!(
                     l.card.contains_rect(l.plate)
@@ -557,9 +762,9 @@ mod tests {
                 assert!(!l.plate.intersects(l.seg));
             }
         }
-        // narrower panels: the chip under the heading, the badge over the label, the hint wrapped; all whole
-        for w in [340.0, 300.0] {
-            let (l, t_, _, _) = c.frame(Frame::Panel, w, &shown(true), vec![]);
+        // narrower: the chip under the heading, the badge over the label, the hint wrapped; all whole
+        for w in [364.0, 324.0] {
+            let (l, t_, _, _) = c.frame(w, &shown(true), vec![]);
             assert!(l.chip.min.y > l.heading.y + 4.0, "the chip under the heading");
             assert!(
                 !t_.iter().any(|x| x.contains('\u{2026}')) && hint_whole(&t_),
@@ -570,38 +775,23 @@ mod tests {
         }
     }
 
-    /// P41.4: a click on the switch or a buffer asks for the same thing in both places, and the player's action
-    /// string and Settings' both come back to it (each then calls `apply`).
+    /// P41.4: a click on the switch or a buffer asks for the same thing wide and narrow, and the action string
+    /// comes back to it (Settings then calls `apply`).
     #[test]
-    fn a_click_asks_the_same_in_both_places() {
+    fn a_click_asks_the_same_wide_and_narrow() {
         let s = shown(false);
         let mut c = Card::new();
-        for (frame, w) in [(Frame::Settings, 1000.0), (Frame::Panel, 400.0)] {
-            let l = layout(&c.ctx, 40.0, 30.0, w, frame, &s);
-            assert_eq!(
-                c.click(frame, w, &s, l.row.center()),
-                Some(Act::Toggle),
-                "{frame:?}"
-            );
+        for w in [1000.0, 420.0] {
+            let l = layout(&c.ctx, 40.0, 30.0, w, &s);
+            assert_eq!(c.click(w, &s, l.row.center()), Some(Act::Toggle), "{w}");
             // the segmented's fourth option is 256
             let at = pos2(l.seg.min.x + l.seg.width() * 0.7, l.seg.center().y);
-            assert_eq!(
-                c.click(frame, w, &s, at),
-                Some(Act::Buffer(Some(256))),
-                "{frame:?}"
-            );
+            assert_eq!(c.click(w, &s, at), Some(Act::Buffer(Some(256))), "{w}");
         }
-        use crate::player::controls::{fastout_act, fastout_action};
         for a in [Act::Toggle, Act::Buffer(None), Act::Buffer(Some(64))] {
             assert_eq!(Act::parse(&a.action()), Some(a));
-            assert_eq!(fastout_act(&fastout_action(a)), Some(a));
         }
         assert_eq!(Act::parse("buffer:auto"), Some(Act::Buffer(None)));
-        assert_eq!(
-            fastout_act("exclusive"),
-            None,
-            "(Settings' own string, not the panel's)"
-        );
     }
 
     #[test]

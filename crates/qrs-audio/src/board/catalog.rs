@@ -862,7 +862,7 @@ pub static MODELS: &[ModelDef] = &[
     model!(
         "amp_clean",
         Amp,
-        "Gemini Reverb",
+        "Gemini Twin",
         "AMP",
         "Fender Twin Reverb",
         "Huge clean headroom, sparkly highs, scooped mids: the clean sound most songs use.",
@@ -1764,7 +1764,8 @@ pub static MODELS: &[ModelDef] = &[
         name: "NAM capture",
         short: "NAM",
         after: "a Neural Amp Modeler capture you load",
-        blurb: "A real amp (or pedal, or whole rig) captured with Neural Amp Modeler: load a .nam file or pick one on                 TONE3000.",
+        blurb: "A real amp (or pedal, or whole rig) captured with Neural Amp Modeler: load a .nam file or pick one on \
+                TONE3000.",
         colour: [52, 58, 66],
         face: Face::Rack,
         knobs: &[
@@ -1967,6 +1968,16 @@ pub fn ours() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn words_have_no_runs_of_spaces() {
+        // (a string continued without its backslash kept the next line's indent: "pick one on                 TONE3000")
+        for m in MODELS {
+            for w in [m.name, m.short, m.after, m.blurb] {
+                assert!(!w.contains("  "), "{}: {w:?}", m.id);
+            }
+        }
+    }
 
     #[test]
     fn the_catalogue_is_sound() {

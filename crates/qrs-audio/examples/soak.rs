@@ -33,6 +33,7 @@ fn main() {
         },
         dirs,
     );
+    audio.wait_ready(Duration::from_secs(60));
     let e = &audio.engine;
     e.settle(Duration::from_secs(3));
     e.set_monitor(false);

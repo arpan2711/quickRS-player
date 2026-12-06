@@ -59,6 +59,10 @@ pub struct TNote {
     pub vibrato: i16,
     pub sustain: f32,
     pub bends: Vec<(f32, f32)>,
+    /// The fretting finger (-1 none).
+    pub left_hand: i8,
+    /// The note's flags (bit 0: numbered).
+    pub flags: u32,
 }
 
 pub fn note(time: f32, string: i8, fret: i8, mask: u32) -> TNote {
@@ -75,6 +79,8 @@ pub fn note(time: f32, string: i8, fret: i8, mask: u32) -> TNote {
         vibrato: 0,
         sustain: 0.0,
         bends: Vec::new(),
+        left_hand: -1,
+        flags: 0,
     }
 }
 
@@ -98,6 +104,10 @@ pub struct SngSpec {
     pub chord_notes: Vec<TChordNotes>,
     /// (phrase id, start, end)
     pub phrase_iterations: Vec<(i32, f32, f32)>,
+    /// Each iteration's hero levels (missing ones are zeros).
+    pub hero: Vec<[i32; 3]>,
+    /// (level break, phrase ids): the linked difficulties.
+    pub linked: Vec<(i32, Vec<i32>)>,
     /// (name, number, start, end)
     pub sections: Vec<(String, i32, f32, f32)>,
     /// (difficulty, notes)
@@ -106,6 +116,8 @@ pub struct SngSpec {
     pub capo: i8,
     pub song_length: f32,
     pub vocals: usize,
+    /// (time, DNA id)
+    pub dna: Vec<(f32, i32)>,
 }
 
 struct W(Vec<u8>);
@@ -215,28 +227,37 @@ pub fn build_sng_plain(s: &SngSpec) -> Vec<u8> {
         o.zeros(32); // definition
     }
     o.u32(s.phrase_iterations.len() as u32);
-    for &(phrase_id, start, end) in &s.phrase_iterations {
+    for (k, &(phrase_id, start, end)) in s.phrase_iterations.iter().enumerate() {
         o.i32(phrase_id);
         o.f32(start);
         o.f32(end);
-        o.zeros(12);
+        for v in s.hero.get(k).copied().unwrap_or([0; 3]) {
+            o.i32(v);
+        }
     }
     o.u32(0); // phrase extra info
-    o.u32(1); // one linked difficulty
-    o.i32(-1);
-    o.u32(2);
-    o.i32(0);
-    o.i32(1);
+    o.u32(s.linked.len() as u32); // linked difficulties
+    for (level_break, phrases) in &s.linked {
+        o.i32(*level_break);
+        o.u32(phrases.len() as u32);
+        for &p in phrases {
+            o.i32(p);
+        }
+    }
     o.u32(0); // actions
-    o.u32(1); // one event
+    o.u32(2); // two events: the crowd's tempo and a cheer (P54.29)
     o.f32(1.0);
     o.cstr("e0", 256);
+    o.f32(6.0);
+    o.cstr("E13", 256);
     o.u32(1); // tones
     o.f32(0.0);
     o.i32(0);
-    o.u32(1); // DNAs
-    o.f32(0.0);
-    o.i32(1);
+    o.u32(s.dna.len() as u32); // DNAs
+    for &(t, id) in &s.dna {
+        o.f32(t);
+        o.i32(id);
+    }
     o.u32(s.sections.len() as u32);
     for (name, number, start, end) in &s.sections {
         o.cstr(name, 32);
@@ -260,7 +281,7 @@ pub fn build_sng_plain(s: &SngSpec) -> Vec<u8> {
         for n in notes {
             let max_bend = n.bends.iter().map(|b| b.1).fold(0.0f32, f32::max);
             o.u32(n.mask);
-            o.u32(0);
+            o.u32(n.flags);
             o.u32(0);
             o.f32(n.time);
             o.i8(n.string);
@@ -276,7 +297,7 @@ pub fn build_sng_plain(s: &SngSpec) -> Vec<u8> {
             }
             o.i8(n.slide_to);
             o.i8(n.slide_unpitch_to);
-            o.i8(-1);
+            o.i8(n.left_hand);
             o.i8(n.tap);
             o.i8(0);
             o.i8(-1);
@@ -339,8 +360,14 @@ pub fn demo_spec() -> SngSpec {
     cn.masks[2] = VIBRATO;
     cn.vibrato[2] = 80;
     let level1 = vec![
-        note(1.0, 0, 3, 0),
-        note(1.25, 0, 5, HAMMER_ON),
+        TNote {
+            flags: 1,
+            ..note(1.0, 0, 3, 0)
+        },
+        TNote {
+            left_hand: 3,
+            ..note(1.25, 0, 5, HAMMER_ON)
+        },
         TNote {
             chord_id: 0,
             chord_notes_id: 0,
@@ -372,6 +399,8 @@ pub fn demo_spec() -> SngSpec {
         ],
         chord_notes: vec![cn],
         phrase_iterations: vec![(0, 0.0, 1.0), (1, 1.0, 5.0), (2, 5.0, 6.5)],
+        hero: vec![[0, 0, 0], [0, 1, 1], [0, 0, 0]],
+        linked: vec![(-1, vec![0, 1])],
         sections: vec![("riff".into(), 1, 1.0, 5.0), ("noguitar".into(), 1, 5.0, 6.5)],
         levels: vec![
             (0, vec![note(1.0, 0, 3, 0), note(5.5, 3, 12, HARMONIC)]),
@@ -381,6 +410,7 @@ pub fn demo_spec() -> SngSpec {
         capo: -1,
         song_length: 6.5,
         vocals: 0,
+        dna: vec![(1.0, 2), (5.0, 0)],
     }
 }
 
@@ -421,6 +451,10 @@ pub fn demo_xml() -> String {
   </chordTemplates>
   <ebeats count="14">
 {beats}  </ebeats>
+  <events count="2">
+    <event time="1.000" code="e1" />
+    <event time="6.000" code="D3" />
+  </events>
   <sections count="2">
     <section name="riff" number="1" startTime="1.000" />
     <section name="noguitar" number="1" startTime="5.000" />
@@ -477,12 +511,25 @@ pub fn demo_manifest(name: &str, dlc: &str, path_bass: i32) -> Vec<u8> {
             "SongXml": format!("urn:application:xml:{dlc}_{lower}"),
             "Tuning": tuning, "CapoFret": 0, "SongLength": 6.5,
             "DynamicVisualDensity": [5.0, 2.0],
-            "ArrangementProperties": {"pathBass": path_bass, "bonusArr": 0}
+            "ArrangementProperties": {
+                "pathBass": path_bass, "pathLead": 1 - path_bass, "bonusArr": 0, "represent": 1,
+                "bends": 1 - path_bass, "palmMutes": 1 - path_bass, "bassPick": path_bass, "tapping": 0
+            }
         }}},
         "ModelName": "RSEnumerable_Song"
     }))
     .unwrap()
 }
+
+/// A small light show (P54.29): fog, beams, lasers.
+pub const DEMO_SHOWLIGHTS: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<showlights count="4">
+  <showlight time="0.000" note="26" />
+  <showlight time="0.000" note="50" />
+  <showlight time="2.000" note="67" />
+  <showlight time="5.000" note="42" />
+</showlights>
+"#;
 
 pub fn demo_psarc_files() -> Vec<(String, Vec<u8>)> {
     let sng = pack_test_sng(&demo_sng_plain());
@@ -506,6 +553,10 @@ pub fn demo_psarc_files() -> Vec<(String, Vec<u8>)> {
         (
             "manifests/songs_dlc_demo/demo_vocals.json".into(),
             serde_json::to_vec(&vocals).unwrap(),
+        ),
+        (
+            "songs/arr/demo_showlights.xml".into(),
+            DEMO_SHOWLIGHTS.as_bytes().to_vec(),
         ),
         ("audio/windows/111.wem".into(), wem_full),
         ("audio/windows/222.wem".into(), wem_preview),

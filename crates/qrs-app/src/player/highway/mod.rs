@@ -17,7 +17,7 @@ fn clock() -> f64 {
 }
 
 use eframe::egui;
-use egui::{Align2, CursorIcon, Pos2, Rect, Sense, Ui, Vec2, pos2, vec2};
+use egui::{Align2, CursorIcon, Pos2, Rect, Sense, Ui, Vec2, vec2};
 use qrs_analysis::Judgement;
 use qrs_analysis::chordname;
 use qrs_analysis::hwcamera::{self, CamOpts, CamPlan, RsCamera};
@@ -31,11 +31,13 @@ mod gfx;
 mod notes;
 mod scene;
 mod skin;
+mod stage;
 mod view;
 use qrs_ui::theme::t;
 use qrs_ui::units::px;
 use qrs_ui::widgets::interact;
-pub use skin::{Backdrop, GEM_SIZES, NoteColours};
+pub use skin::{Backdrop, GEM_SIZES, HW_SHADE, LOOK_STEPS, NoteColours, Tune, preview};
+pub use stage::{STAGE_KEYS, StageOpts};
 
 use super::{Chart, ipos, mid, mid_y, snap};
 use crate::library::txt;
@@ -48,6 +50,8 @@ pub const SPEED_DEFAULT: usize = 3;
 /// one (holds still, moves only in gaps; D32).
 pub const CAMERAS: [&str; 2] = ["RS", "Steady"];
 pub const CAMERA_DEFAULT: usize = 0;
+/// The most strings the highway draws as their own lanes (a 7-string chart; P53.4).
+pub const MAX_STRINGS: usize = 7;
 /// Note sizes: how much closer the camera comes than RS's (P37.6d, D143); `SIZE_DEFAULT` (1) is RS's.
 /// Config "hw_size" holds the percentage (100).
 pub const SIZES: [f32; 5] = [0.85, 1.0, 1.25, 1.5, 1.8];
@@ -127,8 +131,11 @@ struct HwNote {
     bend: f64,
     /// Its chord in `Cache::chords`.
     chord: Option<usize>,
-    /// The first note on its fret since the hand's window changed: its fret number shows on the floor.
+    /// Its fret number shows on the floor: where RS prints it (the chart's "numbered" flag, P54.10), or, for a chart
+    /// without the flag, the first note on its fret since the hand's window changed.
     num: bool,
+    /// The fretting finger the chart gives (-1 none): a small digit beside the gem (`hints`).
+    finger: i32,
 }
 
 /// A chord's frame (or an arpeggio's shape).
@@ -162,8 +169,9 @@ struct Cache {
     anchors: Vec<(f64, f64, i32, i32)>,
     /// (time, is a bar line).
     beats: Vec<(f64, bool)>,
-    /// Each scorer group's note time.
+    /// Each scorer group's note time, and the groups with a time in time order (for the streak).
     group_t: Vec<f64>,
+    group_order: Vec<usize>,
     /// Each chord's notes (indices in `notes`).
     chord_notes: Vec<Vec<usize>>,
     /// Each phrase's start and the strings it uses (a bit per string).
@@ -176,6 +184,10 @@ struct Cache {
     density: f32,
     /// The song's look (skin.rs): its note material, stages and heat.
     look: skin::Look,
+    /// The part's capo fret (0: none), drawn across the strings (P54.14).
+    capo: i32,
+    /// RS's stage data (P54.29): the light show, the crowd, tone changes, sections.
+    stage: stage::StageData,
 }
 
 pub struct Highway {
@@ -191,14 +203,28 @@ pub struct Highway {
     pub full: bool,
     /// Chord names as numbers in this key (the player's chord-names key); None: as charted.
     pub numerals: Option<Key>,
-    /// The background: Live, Still or Plain (config "hw_backdrop", the toolbar's eye key, D).
+    /// The background: Live, a still stage picture, Plain or Light (config "hw_backdrop", Settings › Display, D).
     pub backdrop: Backdrop,
     /// The note colours (P43.2, config "hw_colours") and the note boxes' size (P43.3, an index in `GEM_SIZES`,
     /// config "hw_gem").
     pub colours: NoteColours,
     pub gem: usize,
+    /// The quiet looks (P54.21, D353; config `hw_notes`, `hw_shade`, `hw_glow`): notes, background, glow.
+    pub tune: Tune,
+    /// RS's stage data shown (P54.29, D484; config `hw_rs_*`, all off by default).
+    pub stage: StageOpts,
     /// The streak readout (the player sets it each frame).
     pub hud: Hud,
+    /// The size key's card is open (the player's, P54.6), and where the toolbar drew the key this frame.
+    pub pop_open: bool,
+    pub size_key: Rect,
+    /// The toolbar's Lyrics key (P54.21, D357): None for a song without lyrics (no key), else the band shown or not.
+    pub lyrics_key: Option<bool>,
+    /// The highest the highway reaches on screen this frame (its far end with a chord's box and name over the top
+    /// string; a y in points): the lyric band stays above it.
+    pub sky: f32,
+    /// The highway's lanes on screen last frame, as a staircase of rects (`View::lanes`, P54.33).
+    pub lanes: Vec<Rect>,
     cache: Option<Cache>,
     /// When each scorer group was judged (for the burst / cross), cleared when its judgement goes (a seek back).
     judged: Vec<Option<(Judgement, f64)>>,
@@ -232,7 +258,14 @@ impl Highway {
             backdrop,
             colours: NoteColours::default(),
             gem: skin::GEM_DEFAULT,
+            tune: Tune::default(),
+            stage: StageOpts::default(),
             hud: Hud::default(),
+            pop_open: false,
+            size_key: Rect::NOTHING,
+            lyrics_key: None,
+            sky: 0.0,
+            lanes: Vec::new(),
             cache: None,
             judged: Vec::new(),
             tools_used: None,
@@ -254,9 +287,10 @@ impl Highway {
         std::mem::replace(&mut self.speed, n) != n
     }
 
-    /// One step livelier (+1) or steadier (-1); false at the end of the range.
+    /// One step livelier (+1) or steadier (-1); false at the end of the range. `CAMERAS` runs livelier to steadier
+    /// (RS's spring, then Steady), so livelier is a lower index.
     pub fn step_camera(&mut self, d: i32) -> bool {
-        let n = (self.camera as i32 + d).clamp(0, CAMERAS.len() as i32 - 1) as usize;
+        let n = (self.camera as i32 - d).clamp(0, CAMERAS.len() as i32 - 1) as usize;
         self.tools_used = Some(Instant::now());
         std::mem::replace(&mut self.camera, n) != n
     }
@@ -268,7 +302,7 @@ impl Highway {
         std::mem::replace(&mut self.size, n) != n
     }
 
-    /// The next background (Live, Still, Plain, Live...).
+    /// The next background (`Backdrop::ALL`'s order, round to Live).
     pub fn cycle_backdrop(&mut self) -> Backdrop {
         self.tools_used = Some(Instant::now());
         self.backdrop = self.backdrop.next();
@@ -332,11 +366,7 @@ impl Highway {
                     t: ch.time,
                     lo: fretted.clone().min().unwrap_or(0),
                     hi: fretted.max().unwrap_or(0),
-                    name: name_of(&if ch.name.trim().is_empty() {
-                        name_from_notes(ch, &opens)
-                    } else {
-                        ch.name.clone()
-                    }),
+                    name: name_of(&name_from_notes(ch, &opens, chart.arr.capo)),
                     repeat,
                     fingers: ch.fingers.clone(),
                     frets: ch.frets.clone(),
@@ -354,7 +384,12 @@ impl Highway {
                         t: s.start,
                         lo: fretted.clone().min().unwrap_or(0),
                         hi: fretted.max().unwrap_or(0),
-                        name: name_of(&s.name),
+                        name: name_of(&super::chord_label(
+                            &s.name,
+                            &shape_frets(&s.frets),
+                            &opens,
+                            chart.arr.capo,
+                        )),
                         repeat: false,
                         fingers: s.fingers.clone(),
                         frets: s.frets.clone(),
@@ -378,7 +413,8 @@ impl Highway {
                         .in_chord
                         .then(|| chords.partition_point(|c| c.t < g.t - 3e-3))
                         .filter(|&k| chords.get(k).is_some_and(|c| (c.t - g.t).abs() < 3e-3)),
-                    num: false,
+                    num: g.numbered && !g.in_chord,
+                    finger: g.finger,
                 })
                 .collect();
             notes.sort_by(|a, b| a.t.total_cmp(&b.t));
@@ -410,8 +446,9 @@ impl Highway {
                 chart.arr.phrases.clone()
             };
             let rs = RsCamera::new(&an, &phrases, chart.length);
-            // floor numbers: the first single note on each fret per anchor
-            {
+            // floor numbers: where the chart says (RS's "numbered" notes); else the first single note on each fret per
+            // anchor
+            if !notes.iter().any(|n| n.num) {
                 let mut ai = 0;
                 let mut seen: Vec<i32> = Vec::new();
                 for n in notes.iter_mut() {
@@ -438,7 +475,7 @@ impl Highway {
                 let mask = notes[i..]
                     .iter()
                     .take_while(|n| n.t < p1 - 1e-3)
-                    .fold(0u8, |m, n| m | (1 << n.string.clamp(0, 5)));
+                    .fold(0u8, |m, n| m | (1 << n.string.clamp(0, MAX_STRINGS as i32 - 1)));
                 phrase_masks.push((p0, mask));
             }
             let switch: Vec<f64> = an
@@ -458,6 +495,19 @@ impl Highway {
                     ((first + last) / 2.0).min(a.0)
                 })
                 .collect();
+            let group_t: Vec<f64> = chart.glyphs.iter().fold(Vec::new(), |mut v, g| {
+                if let Some(k) = g.group {
+                    if v.len() <= k {
+                        v.resize(k + 1, f64::NAN);
+                    }
+                    if v[k].is_nan() {
+                        v[k] = g.t;
+                    }
+                }
+                v
+            });
+            let mut group_order: Vec<usize> = (0..group_t.len()).filter(|&i| !group_t[i].is_nan()).collect();
+            group_order.sort_by(|a, b| group_t[*a].total_cmp(&group_t[*b]));
             self.cache = Some(Cache {
                 id: chart.id,
                 camera: self.camera,
@@ -474,30 +524,25 @@ impl Highway {
                 switch,
                 density: chart.arr.visual_density_at(chart.arr.mastery),
                 look: skin::Look::new(&chart.arr),
-                group_t: chart.glyphs.iter().fold(Vec::new(), |mut v, g| {
-                    if let Some(k) = g.group {
-                        if v.len() <= k {
-                            v.resize(k + 1, f64::NAN);
-                        }
-                        if v[k].is_nan() {
-                            v[k] = g.t;
-                        }
-                    }
-                    v
-                }),
+                capo: chart.arr.capo.max(0),
+                stage: stage::StageData::new(&chart.arr),
+                group_t,
+                group_order,
             });
         }
         self.cache.as_ref().expect("cached")
     }
 
-    /// The camera's planned moves in this part (for the toast).
-    pub fn moves(&mut self, chart: &Chart) -> usize {
-        self.cache(chart).plan.moves()
+    /// The camera's planned moves in this part (for the toast); None for RS's camera, a spring with no plan.
+    pub fn moves(&mut self, chart: &Chart) -> Option<usize> {
+        let steady = self.camera != 0;
+        let n = self.cache(chart).plan.moves();
+        steady.then_some(n)
     }
 
     /// Note when each group got its judgement, so the burst or cross plays once from that moment.
     fn track(&mut self, states: &[Option<Judgement>], now: f64) {
-        let group_t = self.cache.as_ref().map(|c| c.group_t.clone()).unwrap_or_default();
+        let group_t: &[f64] = self.cache.as_ref().map_or(&[], |c| &c.group_t);
         self.judged.resize(states.len(), None);
         // many at once is a load or a seek, not playing: those are dated by their notes' times (their effects are over,
         // or as far along as they'd be)
@@ -551,16 +596,7 @@ impl Highway {
             0
         } else {
             let c = self.cache.as_ref().expect("cached");
-            let mut order: Vec<usize> = (0..states.len().min(c.group_t.len()))
-                .filter(|&i| c.group_t[i] <= now && !c.group_t[i].is_nan())
-                .collect();
-            order.sort_by(|a, b| c.group_t[*a].total_cmp(&c.group_t[*b]));
-            order
-                .iter()
-                .rev()
-                .skip_while(|&&i| states[i].is_none())
-                .take_while(|&&i| states[i].is_some_and(|j| j != Judgement::Miss))
-                .count()
+            streak_at(&c.group_order, &c.group_t, states, now)
         };
         let t_clock = clock();
         let dt = self.last_frame.map_or(10.0, |l| (t_clock - l).clamp(0.0, 10.0)) as f32;
@@ -585,13 +621,15 @@ impl Highway {
         let backdrop = self.backdrop;
         let invert = self.invert;
         let speed = SPEEDS[self.speed] / SPEEDS[SPEED_DEFAULT];
-        let n_str = chart.n_strings.clamp(4, 6);
+        let n_str = chart.n_strings.clamp(4, MAX_STRINGS);
         let camera = self.camera;
         let zoom = SIZES[self.size.min(SIZES.len() - 1)];
         let tex = self.tex.take().expect("loaded");
-        let (colours, gem) = (
+        let (colours, gem, tune, stage_opts) = (
             self.colours,
             skin::GEM_SIZES[self.gem.min(skin::GEM_SIZES.len() - 1)],
+            self.tune,
+            self.stage,
         );
         let c = self.cache(chart);
         let p = ui.painter().with_clip_rect(well);
@@ -609,6 +647,8 @@ impl Highway {
         let c_secs = view::C_PER_DVD * c.density.max(0.3) as f64 / speed.max(0.1) as f64;
         let mut v = view::View::new(well, cam, zoom, now, c_secs, n_str, invert);
         v.keep_numbers(cam, zoom);
+        let sky = v.sky(cam, zoom);
+        let lanes = v.lanes(cam, zoom, 10);
         let glow = (0.35 + 0.45 * c.look.heat + 0.6 * pulse) * c.look.dim();
         scene::draw(
             &p,
@@ -622,12 +662,18 @@ impl Highway {
                 backdrop,
                 colours,
                 gem,
+                tune,
+                stage: stage_opts,
             },
         );
         self.tex = Some(tex);
+        self.sky = sky;
+        self.lanes = lanes;
         self.draw_hud(ui, well);
         let out = self.tools(ui, well);
-        ui.ctx().request_repaint();
+        // the stage's lights and sky move paused too: 30 frames a second then (playing, the player asks for every
+        // frame, D632)
+        crate::repaint::request_after(ui.ctx(), crate::repaint::LIVE);
         out
     }
 
@@ -709,9 +755,11 @@ impl Highway {
         );
     }
 
-    /// The highway's toolbar, floating at its top right like the tab's: note speed, note size (the camera's distance)
-    /// and the camera's temper as sunken pills (− amount +), then invert strings, chord names (as charted or numbers in the key), the background (an
-    /// eye: Live, Still, Plain) and full screen as round keys (the RS Highway key, back to the tab, is the player's). See-through at rest, solid while the pointer is on it or just after a change.
+    /// The highway's toolbar, floating at its top right like the tab's (calmer since P54.6, D221): the RS Highway key
+    /// (back to the tab), one quiet "Highway" key whose card (`sizepop`, the player draws it) holds note speed, note
+    /// size and the camera, and full screen. Low E at the bottom, chord names and the background are in Controls ›
+    /// View and Settings › Display (and on I, K, D). See-through at rest, solid while the pointer is on it or just
+    /// after a change.
     fn tools(&mut self, ui: &mut Ui, well: Rect) -> HwOut {
         let ctx = ui.ctx().clone();
         let th = t();
@@ -719,51 +767,46 @@ impl Highway {
             acts: Vec::new(),
             tip: None,
         };
-        let (key, gap, pad, div_gap) = (px(26.0), px(6.0), px(5.0), px(8.0));
-        const LABELS: [&str; 3] = ["Speed", "Size", "Camera"];
+        let (key, gap, pad) = (px(26.0), px(6.0), px(5.0));
         let rs_w = super::PlayerView::rs_highway_w(&ctx);
-        // (the pills' widths: Speed and Size hold a percentage, Camera its name; a narrow well drops the labels and
-        // narrows the pills, the tips still say what each sets)
-        let width = |labels: bool, pills: [f32; 3]| {
-            let label_w: f32 = if labels {
-                LABELS
-                    .iter()
-                    .map(|l| text::width(&ctx, l, Style::new(11.0, 600, th.caption)).ceil() + px(7.0))
-                    .sum()
-            } else {
-                0.0
-            };
-            snap(
-                2.0 * pad
-                    + rs_w
-                    + div_gap
-                    + label_w
-                    + pills.iter().sum::<f32>()
-                    + 2.0 * gap
-                    + 2.0 * div_gap
-                    + px(1.0)
-                    + 4.0 * (key + px(4.0)),
-            )
-        };
-        let roomy = [px(96.0), px(96.0), px(112.0)];
-        let (labels, pills) = if width(true, roomy) <= well.width() - px(32.0) {
-            (true, roomy)
+        // the Lyrics key, only in a song with lyrics (P54.21, D357)
+        let lyr_st = Style::new(12.0, 700, th.text);
+        let lyr_w = self.lyrics_key.map_or(0.0, |_| {
+            snap(text::width(&ctx, LYRICS_KEY, lyr_st).ceil() + 2.0 * px(9.0))
+        });
+        let lyr_gap = if self.lyrics_key.is_some() {
+            lyr_w + gap
         } else {
-            (false, [px(84.0), px(84.0), px(104.0)])
+            0.0
         };
-        let w = width(labels, pills);
+        let width_with = |label: Option<&str>| {
+            let kw = super::sizepop::key_w(&ctx, label);
+            (snap(2.0 * pad + rs_w + gap + kw + gap + lyr_gap + key), kw)
+        };
+        let (label, (w, kw)) = [Some(super::sizepop::HW_KEY), None]
+            .into_iter()
+            .map(|l| (l, width_with(l)))
+            .find(|(_, (w, _))| *w <= well.width() - px(32.0))
+            .unwrap_or_else(|| (None, width_with(None)));
         let h = snap(key + 2.0 * pad);
         let plate = Rect::from_min_size(ipos(well.max.x - px(16.0) - w, well.min.y + px(12.0)), vec2(w, h));
         let over = ctx
             .input(|i| i.pointer.hover_pos())
             .is_some_and(|h| plate.contains(h));
-        if over {
+        if over || self.pop_open {
             self.tools_used = Some(Instant::now());
         }
         let busy = self.tools_used.is_some_and(|t| t.elapsed().as_secs_f32() < 1.4);
         let solid = ctx.animate_bool_with_time(egui::Id::new("hw-tools"), over || busy, 0.2);
         let mut tu = ui.new_child(egui::UiBuilder::new().max_rect(plate));
-        tu.multiply_opacity(0.4 + 0.6 * solid);
+        // (at rest: see-through over the dark stage; a light theme's plate and dark inks need more of themselves to read)
+        // (and over the light highway, P54.29)
+        let rest = if qrs_ui::theme::is_dark() && !self.backdrop.is_light() {
+            0.4
+        } else {
+            0.85
+        };
+        tu.multiply_opacity(rest + (1.0 - rest) * solid);
         let p = tu.painter().clone();
         paint::floating(&p, plate, Some(12.0));
         let cy = mid_y(plate);
@@ -776,207 +819,127 @@ impl Highway {
             super::PlayerView::draw_rs_highway(&p, r, true, resp.hovered());
             if resp.hovered() {
                 ctx.set_cursor_icon(CursorIcon::PointingHand);
-                out.tip = Some(("Back to the tab".into(), "V".into(), tip_at(r), Align2::RIGHT_TOP));
+                out.tip = Some((
+                    "Tab or the RS-style highway".into(),
+                    "V".into(),
+                    tip_at(r),
+                    Align2::RIGHT_TOP,
+                ));
             }
             if resp.clicked() {
                 out.acts.push("view");
             }
-            x = r.max.x + div_gap;
+            x = r.max.x + gap;
         }
-        let steppers: [(&str, &str, String, [(&str, &'static str); 2], &'static str); 3] = [
-            (
-                LABELS[0],
-                "Note speed",
-                format!("{}%", self.speed_pct()),
-                [("Slower notes", "hw_slower"), ("Faster notes", "hw_faster")],
-                "hw_speed_reset",
-            ),
-            (
-                LABELS[1],
-                "Note size: the camera closer (bigger frets and notes, fewer frets in view) or further",
-                size_label(self.size),
-                [
-                    ("Smaller notes (camera further)", "hw_smaller"),
-                    ("Bigger notes (camera closer)", "hw_bigger"),
-                ],
-                "hw_size_reset",
-            ),
-            (
-                "Camera",
-                "Camera: Steady holds a view longest, Lively moves more to stay close",
-                CAMERAS[self.camera].to_string(),
-                [
-                    ("Steadier camera", "hw_steadier"),
-                    ("Livelier camera", "hw_livelier"),
-                ],
-                "hw_camera_reset",
-            ),
-        ];
-        for (i, (label, what, value, keys, reset)) in steppers.iter().enumerate() {
-            // what it sets: a plain label before the pill
-            let lab = if labels {
-                let lw = text::width(&ctx, label, Style::new(11.0, 600, th.caption)).ceil() + px(4.0);
-                let lab = Rect::from_min_size(ipos(x, cy - snap(key / 2.0)), vec2(lw, key));
-                txt(
-                    &p,
-                    label,
-                    ipos(lab.min.x, cy),
-                    11.0,
-                    th.caption,
-                    600,
-                    Align2::LEFT_CENTER,
-                    None,
-                );
-                lab.max.x + px(3.0)
-            } else {
-                x
-            };
-            let r = Rect::from_min_size(ipos(lab, cy - snap(key / 2.0)), vec2(pills[i], key));
-            paint::inset(&p, r, None, 3.0, Fill::Base);
-            // − and + at the pill's ends, the amount between (a click on it puts it back)
-            let minus = Rect::from_min_size(r.min, Vec2::splat(key));
-            let plus = Rect::from_min_size(ipos(r.max.x - key, r.min.y), Vec2::splat(key));
-            for (b, ic, (tip, act)) in [(minus, Icon::Minus, keys[0]), (plus, Icon::Plus, keys[1])] {
-                let resp = interact(&tu, b, ("hw-tool", act), Sense::click());
-                let ink = if resp.is_pointer_button_down_on() {
-                    th.accent
-                } else if resp.hovered() {
-                    ctx.set_cursor_icon(CursorIcon::PointingHand);
-                    p.circle_filled(mid(b), snap(key / 2.0 - px(3.0)), th.line);
-                    th.text
-                } else {
-                    th.caption
-                };
-                icons::icon(&p, ic, mid(b), 12.0, ink);
-                if resp.clicked() {
-                    out.acts.push(act);
-                }
-                if resp.hovered() {
-                    out.tip = Some((tip.to_string(), String::new(), tip_at(b), Align2::RIGHT_TOP));
-                }
-            }
-            let mid_r = Rect::from_min_max(pos2(minus.max.x, r.min.y), pos2(plus.min.x, r.max.y));
-            let resp = interact(&tu, mid_r, ("hw-tool-read", *label), Sense::click());
-            let ink = if resp.hovered() { th.text } else { th.accent_ink };
-            txt(&p, value, mid(mid_r), 12.0, ink, 800, Align2::CENTER_CENTER, None);
-            if resp.hovered() {
-                ctx.set_cursor_icon(CursorIcon::PointingHand);
-                let back = match i {
-                    0 => "click: 100%",
-                    1 => "click: 100% (RS's)",
-                    _ => "click: RS",
-                };
-                out.tip = Some((what.to_string(), back.into(), tip_at(mid_r), Align2::RIGHT_TOP));
+        // the size key: note speed, note size and the camera in its card
+        {
+            let r = Rect::from_min_size(ipos(x, cy - snap(key / 2.0)), vec2(kw, key));
+            let resp = super::sizepop::size_key(&tu, &p, r, "hw", label, self.pop_open);
+            self.size_key = r;
+            if resp.hovered() && !self.pop_open {
+                out.tip = Some((
+                    "Highway: note speed, note size, camera".into(),
+                    String::new(),
+                    tip_at(r),
+                    Align2::RIGHT_TOP,
+                ));
             }
             if resp.clicked() {
-                out.acts.push(reset);
+                out.acts.push("size_pop");
             }
-            x = r.max.x + if i + 1 < steppers.len() { gap } else { 0.0 };
+            x = r.max.x + gap;
         }
-        x = snap(x + div_gap);
-        p.rect_filled(
-            Rect::from_min_size(ipos(x, plate.min.y + px(8.0)), vec2(px(1.0), snap(h - px(16.0)))),
-            0.0,
-            th.line,
-        );
-        x = snap(x + px(1.0) + div_gap);
-        let toggles = [
-            (Icon::Invert, self.invert, "Invert strings", "I", "hw_invert"),
-            (
-                Icon::Music,
-                self.numerals.is_some(),
-                if self.numerals.is_some() {
-                    "Chord names: numbers in the song's key (click: as charted)"
-                } else {
-                    "Chord names as charted (click: numbers in the song's key)"
-                },
-                "K",
-                "chord_numerals",
-            ),
-            (
-                Icon::Eye,
-                self.backdrop != Backdrop::Live,
-                match self.backdrop {
-                    Backdrop::Live => "Background: Live (click: Still, one wallpaper)",
-                    Backdrop::Still => "Background: Still (click: Plain, dark)",
-                    Backdrop::Plain => "Background: Plain (click: Live)",
-                },
-                "D",
-                "hw_backdrop",
-            ),
-            (
-                if self.full { Icon::Shrink } else { Icon::Expand },
-                self.full,
-                if self.full {
-                    "Leave full screen"
-                } else {
-                    "Full screen"
-                },
-                if self.full { "F / Esc" } else { "F" },
-                "tab_full",
-            ),
-        ];
-        for (icon, on, label, keycap, act) in toggles {
-            let r = Rect::from_min_size(ipos(x, cy - snap(key / 2.0)), Vec2::splat(key));
-            let resp = interact(&tu, r, ("hw-tool", act), Sense::click());
+        // the lyric band over the stage on or off (Shift Y)
+        if let Some(on) = self.lyrics_key {
+            let r = Rect::from_min_size(ipos(x, cy - snap(key / 2.0)), vec2(lyr_w, key));
+            let resp = interact(&tu, r, ("hw-tool", "lyrics"), Sense::click());
             let depth = if resp.is_pointer_button_down_on() {
                 4.0
             } else {
                 3.0
             };
             paint::inset(&p, r, None, depth, Fill::Base);
-            if on {
-                paint::ring(&p, r, None, 1.5, th.accent, true);
-            }
-            let ink = if on {
-                th.accent_ink
-            } else if resp.hovered() {
-                th.text
-            } else {
-                th.caption
+            // (quiet: a recessed key, its word in the accent while the band shows)
+            let ink = match (on, resp.hovered()) {
+                (true, _) => th.accent_ink,
+                (false, true) => th.text,
+                (false, false) => th.caption,
             };
-            icons::icon(&p, icon, mid(r), 13.0, ink);
+            txt(
+                &p,
+                LYRICS_KEY,
+                mid(r),
+                12.0,
+                ink,
+                700,
+                Align2::CENTER_CENTER,
+                None,
+            );
             if resp.hovered() {
                 ctx.set_cursor_icon(CursorIcon::PointingHand);
-                out.tip = Some((label.into(), keycap.into(), tip_at(r), Align2::RIGHT_TOP));
+                let label = if on { "Hide the lyrics" } else { "Show the lyrics" };
+                out.tip = Some((label.into(), "Shift Y".into(), tip_at(r), Align2::RIGHT_TOP));
             }
             if resp.clicked() {
-                out.acts.push(act);
+                out.acts.push("hw_lyrics");
             }
-            x = snap(r.max.x + px(4.0));
+            x = r.max.x + gap;
+        }
+        // full screen
+        {
+            let r = Rect::from_min_size(ipos(x, cy - snap(key / 2.0)), Vec2::splat(key));
+            let resp = interact(&tu, r, ("hw-tool", "tab_full"), Sense::click());
+            let depth = if resp.is_pointer_button_down_on() {
+                4.0
+            } else {
+                3.0
+            };
+            paint::inset(&p, r, None, depth, Fill::Base);
+            let ink = if resp.hovered() { th.text } else { th.caption };
+            icons::icon(
+                &p,
+                if self.full { Icon::Shrink } else { Icon::Expand },
+                mid(r),
+                13.0,
+                ink,
+            );
+            if resp.hovered() {
+                ctx.set_cursor_icon(CursorIcon::PointingHand);
+                let (label, k) = if self.full {
+                    ("Leave full screen", "F / Esc")
+                } else {
+                    ("Full screen", "F")
+                };
+                out.tip = Some((label.into(), k.into(), tip_at(r), Align2::RIGHT_TOP));
+            }
+            if resp.clicked() {
+                out.acts.push("tab_full");
+            }
         }
         out
     }
 }
 
-/// A chord name as RS spells it: flats as sharps (Gb5 -> F♯5), ♯ for #.
+/// The toolbar's Lyrics key's word.
+const LYRICS_KEY: &str = "Lyrics";
+
+/// A chord name for the highway: ♯ for # (drawn by hand). Flats stay flats: the name already follows the tuning's
+/// spelling (D264; P54.39b, round 3: the highway turned Eb tuning's Gb6 back into F♯6).
 fn sharp_name(name: &str) -> String {
-    let mut out = String::new();
-    let cs: Vec<char> = name.chars().collect();
-    let mut i = 0;
-    while i < cs.len() {
-        let c = cs[i];
-        if c.is_ascii_uppercase() && cs.get(i + 1) == Some(&'b') && "ABCDEFG".contains(c) {
-            let (l, sharp) = match c {
-                'A' => ('G', true),
-                'B' => ('A', true),
-                'C' => ('B', false),
-                'D' => ('C', true),
-                'E' => ('D', true),
-                'F' => ('E', false),
-                _ => ('F', true),
-            };
-            out.push(l);
-            if sharp {
-                out.push('♯');
-            }
-            i += 2;
-            continue;
-        }
-        out.push(if c == '#' { '♯' } else { c });
-        i += 1;
-    }
-    out
+    name.replace('#', "♯")
+}
+
+/// Notes judged in a row up to `now`: the groups in time order (`order`, by `group_t`), from the latest judged one
+/// back to the last miss (groups not judged yet at the end are skipped: still coming).
+fn streak_at(order: &[usize], group_t: &[f64], states: &[Option<Judgement>], now: f64) -> usize {
+    let k = order.partition_point(|&i| group_t[i] <= now);
+    order[..k]
+        .iter()
+        .rev()
+        .filter(|&&i| i < states.len())
+        .skip_while(|&&i| states[i].is_none())
+        .take_while(|&&i| states[i].is_some_and(|j| j != Judgement::Miss))
+        .count()
 }
 
 /// The hand's window at time t (first fret, width).
@@ -1014,21 +977,23 @@ fn same_notes(a: &qrs_formats::model::Chord, b: &qrs_formats::model::Chord) -> b
     key(a) == key(b)
 }
 
-/// A chart chord with no name, named from its notes (P43.1: a CDLC's unnamed power chords left the highway without a
-/// label at each change); empty when they make no chord (one note, or its octaves).
-fn name_from_notes(c: &qrs_formats::model::Chord, opens: &[i32]) -> String {
-    let heard: Vec<chordname::HeardNote> = c
-        .notes
+/// A chart chord's name: its own, or with none (P43.1: a CDLC's unnamed power chords left the highway without a label
+/// at each change) or a root it doesn't play, named from its notes as the chord tile names it (P54.9,
+/// `chordname::shown_name`, in flats for a flat tuning; an open string under a capo sounds its fret, P54.14); empty
+/// when they make no chord (one note, or its octaves).
+fn name_from_notes(c: &qrs_formats::model::Chord, opens: &[i32], capo: i32) -> String {
+    super::chord_label(&c.name, &super::chord_frets(c), opens, capo)
+}
+
+/// A hand shape's held strings and frets for `chord_label` (an arpeggio's name goes through the one naming rule
+/// too, P54.39b: it was the chart's, raw).
+fn shape_frets(frets: &[i32]) -> Vec<(usize, i32)> {
+    frets
         .iter()
-        .filter_map(|n| {
-            let open = *opens.get(n.string as usize)?;
-            Some(chordname::HeardNote {
-                midi: open + n.fret,
-                strength: 1.0,
-            })
-        })
-        .collect();
-    chordname::name(&heard).map_or_else(String::new, |g| g.name())
+        .enumerate()
+        .filter(|(_, f)| **f >= 0)
+        .map(|(s, &f)| (s, f))
+        .collect()
 }
 
 /// Round the highway's corners (P47.2, owner: the tab's well is rounded, the highway was a hard rectangle): each
@@ -1101,6 +1066,61 @@ mod tests {
         }
     }
 
+    /// P53.4: the toolbar's + is livelier (RS's spring), − steadier (Steady), and the ends hold.
+    #[test]
+    fn the_camera_steps_the_way_its_keys_say() {
+        let mut h = Highway::new(false, SPEED_DEFAULT, CAMERA_DEFAULT, Backdrop::Live);
+        assert_eq!(CAMERAS[h.camera], "RS");
+        assert!(!h.step_camera(1), "RS is already the liveliest");
+        assert!(h.step_camera(-1));
+        assert_eq!(CAMERAS[h.camera], "Steady");
+        assert!(!h.step_camera(-1));
+        assert!(h.step_camera(1));
+        assert_eq!(CAMERAS[h.camera], "RS");
+    }
+
+    /// The streak counts back in time order from the latest judged group to the last miss, ignoring groups still
+    /// to come and groups not in `states`.
+    #[test]
+    fn the_streak_counts_back_to_the_last_miss() {
+        use Judgement::{Hit, Miss};
+        // groups 0..6 at times 4, 1, 2, 3, 5, 6 (time order 1 2 3 0 4 5)
+        let t: [f64; 6] = [4.0, 1.0, 2.0, 3.0, 5.0, 6.0];
+        let mut order: Vec<usize> = (0..t.len()).collect();
+        order.sort_by(|a, b| t[*a].total_cmp(&t[*b]));
+        let st = [Some(Hit), Some(Hit), Some(Miss), Some(Hit), None, None];
+        assert_eq!(streak_at(&order, &t, &st, 4.5), 2);
+        // group 4 is due (t 5) but not judged yet: skipped, the streak holds
+        assert_eq!(streak_at(&order, &t, &st, 5.5), 2);
+        assert_eq!(streak_at(&order, &t, &st, 0.5), 0);
+        // group 3 not in the states: left out (group 0 then the miss at 2)
+        assert_eq!(streak_at(&order, &t, &st[..3], 4.5), 1);
+    }
+
+    /// P54.39b (round 3, D578): one chord, one name. Pride and Joy's open stab in Eb tuning, charted "Ebm/F#": the
+    /// tab's name (`Chart::chord_names` and the chord tile go through `chord_label`), the highway's chord and arpeggio
+    /// labels and the Shapes tile's hand shape all read Gb6, in flats, and the highway keeps the flat.
+    #[test]
+    fn one_chord_has_one_name_on_every_screen() {
+        let opens = [39, 44, 49, 54, 58, 63];
+        let mut stab = chord(&[(3, 0), (4, 0), (5, 0)], false);
+        stab.name = "Ebm/F#".into();
+        let held = [-1, -1, -1, 0, 0, 0];
+        let tab = super::super::chord_label(&stab.name, &super::super::chord_frets(&stab), &opens, 0);
+        let highway = name_from_notes(&stab, &opens, 0);
+        let shape = super::super::chord_label("Ebm/F#", &shape_frets(&held), &opens, 0);
+        assert_eq!(
+            (tab.as_str(), highway.as_str(), shape.as_str()),
+            ("Gb6", "Gb6", "Gb6")
+        );
+        assert_eq!(sharp_name(&highway), "Gb6", "the highway keeps the flat");
+        assert_eq!(sharp_name("F#m7"), "F♯m7");
+        // a chart's sharp name in a flat tuning is spelled in flats everywhere too
+        let mut fifth = chord(&[(0, 5), (1, 5)], false);
+        fifth.name = "G#5".into();
+        assert_eq!(name_from_notes(&fifth, &opens, 0), "Ab5");
+    }
+
     /// P43.1 (a tester's All the Small Things): a run flagged as repeats that changes shape, C5 to G5 to F5.
     #[test]
     fn a_changed_shape_is_never_a_repeat_and_gets_a_name() {
@@ -1111,10 +1131,10 @@ mod tests {
         assert!(same_notes(&c5, &c5.clone()));
         assert!(!same_notes(&c5, &g5));
         assert!(!same_notes(&g5, &f5));
-        assert_eq!(name_from_notes(&c5, &opens), "C5");
-        assert_eq!(name_from_notes(&g5, &opens), "G5");
-        assert_eq!(name_from_notes(&f5, &opens), "F5");
-        assert_eq!(name_from_notes(&chord(&[(0, 3)], false), &opens), "");
+        assert_eq!(name_from_notes(&c5, &opens, 0), "C5");
+        assert_eq!(name_from_notes(&g5, &opens, 0), "G5");
+        assert_eq!(name_from_notes(&f5, &opens, 0), "F5");
+        assert_eq!(name_from_notes(&chord(&[(0, 3)], false), &opens, 0), "");
     }
 
     /// P43.2/P43.3: Vivid unless set otherwise, and the box size read as Settings writes it (text) or as a number.

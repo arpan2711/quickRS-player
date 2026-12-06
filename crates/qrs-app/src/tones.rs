@@ -1,8 +1,8 @@
 //! The guitar tone in config.json, in the Python app's keys (so both apps read the same file): `tone_v2` is the
 //! tone's name ("as is", "clean", "crunch", "lead", "custom"; quickRS adds "bass", "acoustic" and "board", which
-//! the Python app reads as "as is"), `tone_custom` the custom tone's knobs, `tone_presets` the saved tones by name
-//! and `tone_preset` the one last chosen (port of the tone half of rsplay/settingsview.py and engine.TONES). The
-//! pedalboard's own keys are in `pedalboard.rs` (D26).
+//! the Python app reads as "as is") and `tone_custom` the custom tone's knobs (port of the tone half of
+//! rsplay/settingsview.py and engine.TONES). The Python app's saved tones (`tone_presets`, `tone_preset`) stay in the
+//! file untouched (D557). The pedalboard's own keys are in `pedalboard.rs` (D26).
 
 use qrs_audio::tone::{KNOBS, Preset, ToneParams, ToneSpec};
 use qrs_library::Config;
@@ -106,42 +106,6 @@ pub fn store(cfg: &mut Config, spec: &ToneSpec) {
     }
 }
 
-/// The saved tones, by name (sorted).
-pub fn presets(cfg: &Config) -> Vec<(String, ToneParams)> {
-    let mut out: Vec<(String, ToneParams)> = cfg
-        .get("tone_presets")
-        .and_then(Value::as_object)
-        .map(|m| {
-            m.iter()
-                .map(|(k, v)| (k.clone(), ToneParams::from_json(v)))
-                .collect()
-        })
-        .unwrap_or_default();
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
-}
-
-pub fn save_preset(cfg: &mut Config, name: &str, p: &ToneParams) {
-    let mut m = cfg
-        .get("tone_presets")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    m.insert(name.into(), params_json(p));
-    cfg.set("tone_presets", Value::Object(m));
-    cfg.set("tone_preset", name);
-}
-
-pub fn delete_preset(cfg: &mut Config, name: &str) {
-    if let Some(mut m) = cfg.get("tone_presets").and_then(Value::as_object).cloned() {
-        m.remove(name);
-        cfg.set("tone_presets", Value::Object(m));
-    }
-    if cfg.str("tone_preset", "") == name {
-        cfg.remove("tone_preset");
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,10 +141,6 @@ mod tests {
         store(&mut c, &ToneSpec::Custom { params: p });
         assert_eq!(c.str("tone_v2", ""), "custom");
         assert_eq!(custom(&c).delay, 0.25);
-        save_preset(&mut c, "Warm", &p);
-        assert_eq!(presets(&c)[0].0, "Warm");
-        delete_preset(&mut c, "Warm");
-        assert!(presets(&c).is_empty() && c.get("tone_preset").is_none());
         assert_eq!(next("lead"), "custom");
         assert_eq!(next("custom"), "as is");
         assert_eq!(next("as is"), "board");

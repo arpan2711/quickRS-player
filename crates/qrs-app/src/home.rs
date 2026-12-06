@@ -1,7 +1,8 @@
 //! Home: the page the app opens on, the first page in the sidebar (port of rsplay/homeview.py). A Carry on card
 //! with the last song you played (Enter to play it again), your best runs of it and its last review (a click opens
-//! it), a row of recently played songs, and a Settings strip summarising every section of the settings (click one to
-//! open it). Laid out in the Python app's whole pixels, as the library (`px`, `snap`).
+//! it), a row of recently played songs, and at its foot a quiet Settings key with a warning line only when
+//! something stands in the way of playing (P54.6; it was a strip summing up every Settings page). Laid out in the
+//! Python app's whole pixels, as the library (`px`, `snap`).
 
 use std::collections::HashMap;
 
@@ -19,7 +20,7 @@ use qrs_ui::widgets::{ButtonStyle, button, button_width, interact};
 use crate::library::levels;
 use crate::library::{
     LibView, RANK_W, Req, View, caps, centerx, centery, draw_rank, draw_search, inflate, ipx, last_part,
-    line, line_w, page_rects, pick_random, random_seed, rank_tip, scale, snap, song_rank, trunc_px, txt,
+    page_rects, pick_random, random_seed, rank_tip, scale, snap, song_rank, trunc_px, txt,
 };
 use crate::player::history::{self, Gist};
 use crate::state::AppState;
@@ -110,16 +111,19 @@ pub struct HomeView {
     /// `Shelves` as of (the library's and the user data's versions, the day): working them out goes through every
     /// row (2-5 ms with ~3000), too much for every frame.
     shelves: Option<((u64, i32), Shelves)>,
-    /// The carry-on part's last review as of (its key, reviews.json's time).
-    review: Option<(String, Option<std::time::SystemTime>, Option<LastReview>)>,
+    /// The carry-on part's last review as of (its key, the reviews store's generation: `history::generation`).
+    review: Option<(String, u64, Option<LastReview>)>,
     /// The shelf's tab picked by hand: true for Good to start with (None: that one while little has been played).
     starters_tab: Option<bool>,
 }
 
 impl HomeView {
     fn shelves(&mut self, st: &AppState) -> Shelves {
+        // (the instrument too: Good to start with is a bass's songs on a bass, P53.2)
         let key = (
-            st.version.wrapping_mul(1_000_003) ^ st.userdata.version,
+            st.version.wrapping_mul(1_000_003)
+                ^ st.userdata.version
+                ^ ((st.instrument().is_bass() as u64) << 63),
             Local::now().num_days_from_ce(),
         );
         if let Some((k, s)) = &self.shelves
@@ -320,6 +324,14 @@ impl HomeView {
         if interact(ui, boxr, "home-search", Sense::click()).clicked() {
             lv.go(st, View::All);
         }
+        // songs waiting for RS's keys (P54.2): a quiet line by the heading, with Find my keys
+        let title_w = text::width(&st.ctx, "Home", Style::new(28.0, 800, th.text));
+        self.draw_keys_line(
+            ui,
+            st,
+            pos2(main.min.x + title_w + px(28.0), hy),
+            boxr.min.x - px(20.0),
+        );
         let Shelves {
             recent,
             shelf,
@@ -327,10 +339,10 @@ impl HomeView {
             starters,
         } = self.shelves(st);
         let strip = Rect::from_min_size(
-            pos2(main.min.x, main.max.y - px(72.0)),
-            vec2(main.width(), px(72.0)),
+            pos2(main.min.x, main.max.y - px(40.0)),
+            vec2(main.width(), px(40.0)),
         );
-        self.draw_settings_strip(ui, st, strip);
+        self.draw_settings_foot(ui, st, strip);
         let top = hy + px(26.0) + px(24.0);
         let room = strip.min.y - px(24.0) - top; // for the hero and the row of covers under it
         let hero_h = trunc_px((220.0 * s).max((300.0 * s).min(ipx(room) - 300.0 * s)));
@@ -357,9 +369,67 @@ impl HomeView {
             self.draw_whats_new(ui, st, low);
             return;
         }
+        // nothing to put on it (an empty library, or only songs waiting for keys): no shelf, its heading and
+        // Random key over nothing looked broken under the welcome card (P53.2)
+        if shelf.is_empty() && starters.is_empty() {
+            return;
+        }
         let songs = if start { &starters } else { &shelf };
         if let Some(pick) = self.draw_recent(ui, lv, st, low, songs, &tabs, start) {
             self.starters_tab = Some(pick);
+        }
+    }
+
+    /// "N songs need RS's keys" and a quiet Find my keys, from `at` (its left, centred on y) up to `right`; nothing
+    /// when no song waits for keys or there's no room.
+    fn draw_keys_line(&mut self, ui: &Ui, st: &mut AppState, at: egui::Pos2, right: f32) {
+        let waiting = st.songs.iter().filter(|s| s.needs_keys).count();
+        if waiting == 0 || st.keys.can_read_psarc() {
+            return;
+        }
+        let th = t();
+        let p = ui.painter().clone();
+        let looking = st.key_find.running();
+        let label = if looking { "Looking…" } else { "Find my keys" };
+        let bw = button_width(&st.ctx, "Find my keys", "", 13.0, false);
+        let bh = px(34.0);
+        let msg = match &st.key_find.note {
+            Some((m, false)) if !looking => m.clone(),
+            _ if waiting == 1 => "1 song needs RS's keys".to_string(),
+            _ => format!("{} need RS's keys", songs(waiting)),
+        };
+        let ms = Style::new(13.0, 600, th.caption);
+        let room = right - at.x - bw - px(12.0) - px(14.0);
+        if room < px(120.0) {
+            return;
+        }
+        p.circle_filled(pos2(at.x + px(4.0), at.y), px(4.0), th.miss);
+        let tr = text::draw(
+            &p,
+            &text::fit(&st.ctx, &msg, ms, room),
+            pos2(at.x + px(14.0), at.y),
+            Align2::LEFT_CENTER,
+            ms,
+            None,
+        );
+        let br = Rect::from_min_size(pos2(tr.max.x + px(12.0), at.y - bh / 2.0), vec2(bw, bh));
+        if button(
+            ui,
+            br,
+            "home-findkeys",
+            label,
+            "",
+            ButtonStyle {
+                size: 13.0,
+                r: Some(12.0),
+                plain: true,
+                enabled: !looking,
+                ..Default::default()
+            },
+        )
+        .clicked()
+        {
+            st.find_keys(None, false);
         }
     }
 
@@ -384,21 +454,53 @@ impl HomeView {
             Style::new(26.0, 800, th.text),
             Some(lw),
         );
-        let words = "A lot has changed: a new setup with a timing tool, bass mode, the amp room and more. Run the                      setup again to go through it? Your songs, scores and settings stay as they are.";
+        // (after Don't ask again: the notes, without Run setup; P54.39c, D597)
+        let setup = whatsnew::offers_setup(&st.config);
+        let from = whatsnew::notes_from(&st.config);
+        let since = from.as_ref().map(|f| format!(" since {f}")).unwrap_or_default();
+        let words = if setup {
+            format!(
+                "Here's what changed{since}. Run the setup again to go through it? Your songs, scores and settings stay as they are."
+            )
+        } else {
+            format!("Here's what changed{since}. Your songs, scores and settings stay as they are.")
+        };
         let wst = Style::new(14.0, 600, th.text_2);
         let mut ly = hr.max.y + px(10.0);
-        for l in text::wrap(&ctx, words, wst, lw).iter().take(4) {
+        let word_lines: Vec<String> = text::wrap(&ctx, &words, wst, lw).into_iter().take(4).collect();
+        let bh = px(44.0);
+        // this version's headline (`whatsnew::HEADLINES`): a sentence under the title, only where the card is tall
+        // enough for it, the words and the keys (a short window keeps the card as it was)
+        if let Some(h) = whatsnew::headline(&crate::update::Version::current()) {
+            let hst = Style::new(16.0, 700, th.text);
+            let lines = text::wrap(&ctx, h, hst, lw);
+            let need = lines.len() as f32 * (text::line_height(&ctx, hst) + px(2.0))
+                + px(8.0)
+                + word_lines.len() as f32 * (text::line_height(&ctx, wst) + px(2.0))
+                + px(12.0);
+            if lines.len() <= 3 && ly + need <= r.max.y - px(22.0) - bh {
+                for l in &lines {
+                    ly = text::draw(&p, l, pos2(x, ly), Align2::LEFT_TOP, hst, None).max.y + px(2.0);
+                }
+                ly += px(8.0);
+            }
+        }
+        for l in &word_lines {
             ly = text::draw(&p, l, pos2(x, ly), Align2::LEFT_TOP, wst, None).max.y + px(2.0);
         }
         // the keys: Run setup (the main one), Not now, Don't ask again
-        let bh = px(44.0);
         let by = (r.max.y - px(22.0) - bh).max(ly + px(12.0));
         let mut bx = x;
-        for (label, what, main) in [
-            ("Run setup", "setup", true),
-            ("Not now", "later", false),
-            ("Don't ask again", "never", false),
-        ] {
+        let keys: &[(&str, &str, bool)] = if setup {
+            &[
+                ("Run setup", "setup", true),
+                ("Not now", "later", false),
+                ("Don't ask again", "never", false),
+            ]
+        } else {
+            &[("Got it", "seen", true)]
+        };
+        for &(label, what, main) in keys {
             let bw = button_width(&ctx, label, "", 14.0, false);
             let br = Rect::from_min_size(pos2(bx, by), vec2(bw, bh));
             if button(
@@ -435,22 +537,38 @@ impl HomeView {
         caps(&p, "WHAT'S NEW", pos2(x2, y), 12.0, Align2::LEFT_TOP, None);
         let ist = Style::new(14.0, 600, th.text);
         let mut iy = y + px(26.0);
-        // (the NAM line only where NAM is built in: the shared build leaves it out, D80)
-        for item in whatsnew::WHATS_NEW
-            .into_iter()
-            .filter(|i| cfg!(feature = "nam") || !i.contains("Neural Amp Modeler"))
-        {
-            let lines = text::wrap(&ctx, item, ist, w2 - px(18.0));
-            if iy + lines.len() as f32 * px(20.0) > r.max.y - px(14.0) {
-                break;
+        // every version's lines since the one updated from, newest first, each under its number when there are
+        // several (P54.39c, D597; the NAM line only where NAM is built in, D80)
+        let notes = whatsnew::notes_since(from.as_ref(), &crate::update::Version::current());
+        let several = notes.len() > 1;
+        'all: for (v, items) in notes {
+            if several {
+                if iy + px(20.0) > r.max.y - px(14.0) {
+                    break;
+                }
+                caps(
+                    &p,
+                    &format!("VERSION {v}"),
+                    pos2(x2, iy),
+                    10.0,
+                    Align2::LEFT_TOP,
+                    None,
+                );
+                iy += px(18.0);
             }
-            p.circle_filled(pos2(x2 + px(4.0), iy + px(10.0)), px(3.0), th.accent);
-            for l in &lines {
-                iy = text::draw(&p, l, pos2(x2 + px(18.0), iy), Align2::LEFT_TOP, ist, None)
-                    .max
-                    .y;
+            for item in items {
+                let lines = text::wrap(&ctx, item, ist, w2 - px(18.0));
+                if iy + lines.len() as f32 * px(20.0) > r.max.y - px(14.0) {
+                    break 'all;
+                }
+                p.circle_filled(pos2(x2 + px(4.0), iy + px(10.0)), px(3.0), th.accent);
+                for l in &lines {
+                    iy = text::draw(&p, l, pos2(x2 + px(18.0), iy), Align2::LEFT_TOP, ist, None)
+                        .max
+                        .y;
+                }
+                iy += px(8.0);
             }
-            iy += px(8.0);
         }
     }
 
@@ -530,6 +648,11 @@ impl HomeView {
                 ),
                 800,
             ));
+        } else if let Some(slow) =
+            crate::player::progress::slow_best(&st.data.root.join("progress.json"), &ids)
+        {
+            // (no full-speed best: the best slow run, with its speed or its level, P54.13, D429; P54.28)
+            chips.push(("BEST", slow.text(), 800));
         }
         if let Some(t0) = st.userdata.last_played(&ids) {
             chips.push((
@@ -539,7 +662,43 @@ impl HomeView {
             ));
         }
         let mut cx = x;
-        for (label, value, weight) in chips {
+        // what stands in the way of playing takes the chips' place, by Play, in the warning's ink with a key that
+        // fixes it (P54.13, D428: it was the quietest line on Home, at its foot)
+        let warn = warning(st);
+        if let Some((msg, page)) = &warn {
+            let fw = button_width(&ctx, "Fix it", "", 13.0, false);
+            let ms = Style::new(14.0, 700, th.warn);
+            let room = (tw - fw - px(12.0) - px(18.0)).max(px(40.0));
+            let shown = text::fit(&ctx, msg, ms, room);
+            p.circle_filled(pos2(x + px(5.0), y + px(17.0)), px(4.5), th.warn);
+            text::draw(
+                &p,
+                &shown,
+                pos2(x + px(18.0), y + px(17.0)),
+                Align2::LEFT_CENTER,
+                ms,
+                None,
+            );
+            let sw = text::width(&ctx, &shown, ms);
+            let fr = Rect::from_min_size(pos2(x + px(18.0) + sw + px(12.0), y), vec2(fw, px(34.0)));
+            if button(
+                ui,
+                fr,
+                "home-fix",
+                "Fix it",
+                "",
+                ButtonStyle {
+                    size: 13.0,
+                    r: Some(11.0),
+                    ..Default::default()
+                },
+            )
+            .clicked()
+            {
+                self.reqs.push(Req::Settings(page));
+            }
+        }
+        for (label, value, weight) in chips.into_iter().filter(|_| warn.is_none()) {
             let lw = text::width(&ctx, label, Style::caps(10.0, th.caption).tracked(0.1));
             let chip = Rect::from_min_size(
                 pos2(cx, y),
@@ -574,7 +733,19 @@ impl HomeView {
         }
         y += px(34.0) + px(22.0);
         let label = format!("Play {}", arr.name);
-        let pw = (button_width(&ctx, &label, "Enter", 16.0, true) + px(16.0)).min(tw);
+        // (and "Play" alone when even the part's name doesn't fit)
+        let label = if button_width(&ctx, &label, "", 16.0, true) + px(16.0) <= tw {
+            label
+        } else {
+            "Play".to_string()
+        };
+        // (narrow, the key cap goes before the words are cut: "Play Le…" at 980 wide with larger text, P54.13)
+        let play_key = if button_width(&ctx, &label, "Enter", 16.0, true) + px(16.0) <= tw {
+            "Enter"
+        } else {
+            ""
+        };
+        let pw = (button_width(&ctx, &label, play_key, 16.0, true) + px(16.0)).min(tw);
         let play = Rect::from_min_size(pos2(x, y), vec2(pw, px(52.0)));
         let kw = button_width(&ctx, "Pick a part", "P", 15.0, false) + px(12.0);
         let pick = Rect::from_min_size(pos2(play.max.x + px(14.0), y), vec2(kw, px(52.0)));
@@ -583,7 +754,7 @@ impl HomeView {
             play,
             "home-play",
             &label,
-            "Enter",
+            play_key,
             ButtonStyle {
                 primary: true,
                 icon: Some(Icon::Play),
@@ -611,34 +782,48 @@ impl HomeView {
             )
             .clicked()
         {
-            lv.go(st, View::All);
-            lv.open_picker(st, g);
+            lv.open_picker(st, g); // (over Home, as P and a click on a cover: P53.2)
         }
     }
 
-    /// The newest saved run of a song's part (reviews.json, P29.3): when, its accuracy, its review's gist. Read again
-    /// only when the song, the part or the file changes.
+    /// The newest saved run of a song's part (reviews.json, P29.3): when, its accuracy, its review's gist. From the
+    /// reviews store in memory, read on a thread at start (P54.39c, D591: it was parsed here, on the UI thread, which
+    /// held Home up by a second with a big file); asked again only when the song, the part or the store changes.
+    /// Nothing while the store is still being read (a repaint is asked for).
     fn last_review(&mut self, st: &AppState, ids: &[String], part: &str) -> Option<LastReview> {
         let path = st.data.root.join("reviews.json");
         let key = format!("{}|{part}", ids.join(","));
-        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-        if let Some((k, m, r)) = &self.review
+        let Some(stamp) = history::generation(&path) else {
+            st.ctx
+                .request_repaint_after(std::time::Duration::from_millis(100));
+            return self.review.as_ref().and_then(|r| r.2.clone());
+        };
+        if let Some((k, g, r)) = &self.review
             && *k == key
-            && *m == mtime
+            && *g == stamp
         {
             return r.clone();
         }
-        let r = mtime.and_then(|_| {
-            ids.iter()
-                .filter_map(|id| history::load(&path, &format!("{id}|{part}")).into_iter().next())
-                .max_by(|a, b| a.at.total_cmp(&b.at))
-                .map(|run| LastReview {
-                    at: run.at,
-                    acc: run.acc,
-                    gist: run.gist,
-                })
-        });
-        self.review = Some((key, mtime, r.clone()));
+        let mut newest: Option<LastReview> = None;
+        for id in ids {
+            match history::peek_newest(&path, &format!("{id}|{part}")) {
+                None => {
+                    // (being written this moment: next frame)
+                    st.ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                    return self.review.as_ref().and_then(|r| r.2.clone());
+                }
+                Some(Some(run)) if newest.as_ref().is_none_or(|n| run.at > n.at) => {
+                    newest = Some(LastReview {
+                        at: run.at,
+                        acc: run.acc,
+                        gist: run.gist,
+                    })
+                }
+                Some(_) => {}
+            }
+        }
+        let r = newest;
+        self.review = Some((key, stamp, r.clone()));
         r
     }
 
@@ -852,7 +1037,13 @@ impl HomeView {
         } else {
             (format!("New to {noun}? Start with easy songs"), View::Level(0))
         };
-        let new_label = new_label.as_str();
+        // no songs at all: the main key adds a folder of them (P54.7), not easy songs there aren't
+        let empty = st.songs.is_empty() && !st.scanning();
+        let new_label = if empty {
+            "Add a folder of songs…"
+        } else {
+            new_label.as_str()
+        };
         let bh = px(52.0);
         let by = r.max.y - px(30.0) - bh;
         let nw = button_width(&st.ctx, new_label, "", 16.0, false);
@@ -875,7 +1066,11 @@ impl HomeView {
         )
         .clicked()
         {
-            lv.go(st, new_view);
+            if empty {
+                self.reqs.push(Req::AddFolder);
+            } else {
+                lv.go(st, new_view);
+            }
         }
         let b = Rect::from_min_size(pos2(nb.max.x + px(14.0), by), vec2(lw, bh));
         if button(
@@ -1045,6 +1240,11 @@ impl HomeView {
                 }
             }
             let ty = frame.max.y + lift + px(10.0);
+            // (the artist and best lines step by their text's height when the text size makes it more than the
+            // 19 / 17 they were set at: at 125% the title ran into the artist, P54.15)
+            let ay = ty + px(19.0).max(text::line_height(ui.ctx(), Style::new(14.0, 800, th.text)) + px(1.0));
+            let by =
+                ay + px(17.0).max(text::line_height(ui.ctx(), Style::new(12.0, 500, th.caption)) + px(1.0));
             let tw = trunc_px(cw) - px(8.0);
             let rank = song_rank(&st.userdata, &st.ids(g));
             let tr = txt(
@@ -1067,7 +1267,7 @@ impl HomeView {
             txt(
                 &p,
                 &e.artist,
-                pos2(x + px(4.0), ty + px(19.0)),
+                pos2(x + px(4.0), ay),
                 12.0,
                 th.caption,
                 500,
@@ -1090,7 +1290,7 @@ impl HomeView {
             txt(
                 &p,
                 &btxt,
-                pos2(x + px(4.0), ty + px(36.0)),
+                pos2(x + px(4.0), by),
                 12.0,
                 if best.is_some() { th.text_2 } else { th.caption },
                 700,
@@ -1107,188 +1307,77 @@ impl HomeView {
         tab_hit
     }
 
-    /// The strip's one-line summary of a Settings page (by its id; the classic look's old ids too).
-    fn summary(&self, st: &AppState, page: &str) -> String {
-        let cfg = &st.config;
-        if page == "timing" {
-            // (P35.8, P37.6b: the delay and the low-latency output, the two that change how it feels; P37.6a: named for
-            // the instrument, D132)
-            let exclusive = st.audio.as_ref().map(|a| a.prefs().exclusive).unwrap_or(false);
-            return format!(
-                "{} delay {}  ·  low-latency output {}",
-                st.instrument().noun_cap(),
-                crate::settings::delay_label(cfg.f64("input_offset", 0.0)),
-                if exclusive { "on" } else { "off" }
-            );
-        }
-        let all = self.summaries(st);
-        let i = match page {
-            "sound" | "audio" => 0,
-            "tone" => 1,
-            "display" => 2,
-            "practice" => 3,
-            _ => 4,
-        };
-        all[i].clone()
-    }
-
-    fn summaries(&self, st: &AppState) -> Vec<String> {
-        let cfg = &st.config;
-        let audio = match &st.audio {
-            Some(a) => {
-                let s = a.engine.status();
-                let inp = s
-                    .input
-                    .as_ref()
-                    .map(|i| i.device_name.clone())
-                    .unwrap_or_else(|| "no input".into());
-                let out = s
-                    .output
-                    .as_ref()
-                    .map(|o| o.device_name.clone())
-                    .unwrap_or_default();
-                format!("{inp}  →  {out}")
-            }
-            None => "audio engine off".into(),
-        };
-        let tone = match &st.audio {
-            Some(a) => {
-                let label = match a.engine.tone() {
-                    qrs_audio::tone::ToneSpec::AsIs => "As is".to_string(),
-                    qrs_audio::tone::ToneSpec::Preset { preset } => preset.label().to_string(),
-                    qrs_audio::tone::ToneSpec::Custom { .. } => "Custom".to_string(),
-                    qrs_audio::tone::ToneSpec::Board { .. } => "Rig".to_string(),
-                };
-                if a.engine.monitor() {
-                    label
-                } else {
-                    format!("{label}  ·  not hearing your {}", st.instrument().noun())
-                }
-            }
-            None => "–".into(),
-        };
-        let display = format!(
-            "Note tile: {}  ·  string colours {}",
-            if cfg.str("note_view", "piano") == "guitar" {
-                "guitar"
-            } else {
-                "piano"
+    /// Home's foot (P54.6, D223; it was a strip summing up five Settings pages, from the Python app's homeview): a
+    /// quiet Settings key (F2). (What stands in the way of playing is in the hero since P54.13, D428.)
+    fn draw_settings_foot(&mut self, ui: &Ui, st: &AppState, r: Rect) {
+        let cy = centery(r);
+        let bw = button_width(&st.ctx, "Settings", "F2", 14.0, true);
+        let bh = px(38.0);
+        let br = Rect::from_min_size(pos2(r.min.x, cy - bh / 2.0), vec2(bw, bh));
+        if button(
+            ui,
+            br,
+            "home-settings",
+            "Settings",
+            "F2",
+            ButtonStyle {
+                size: 14.0,
+                r: Some(12.0),
+                plain: true,
+                icon: Some(Icon::Gear),
+                ..Default::default()
             },
-            if cfg.bool("string_colors", false) {
-                "on"
-            } else {
-                "off"
-            }
-        );
-        let practice = format!(
-            "Level-up {}  ·  song sync {:+.0} ms",
-            if cfg.bool("auto_level", true) { "on" } else { "off" },
-            cfg.f64("av_offset", 0.0) * 1000.0
-        );
-        let n = st.dirs.len();
-        let library = format!(
-            "{}  ·  {n} folder{}",
-            songs(st.groups.len()),
-            if n == 1 { "" } else { "s" }
-        );
-        vec![audio, tone, display, practice, library]
-    }
-
-    /// Every section of the settings in one raised strip, each with a one-line summary; click one to open it.
-    fn draw_settings_strip(&mut self, ui: &Ui, st: &AppState, r: Rect) {
-        let p = ui.painter().clone();
-        let th = t();
-        paint::raised(&p, r, Some(22.0), 6.0, Fill::Base, 0.0);
-        let rcy = centery(r);
-        // "Settings F2" opens the settings as F2 does
-        let head = Rect::from_min_max(
-            pos2(r.min.x + px(10.0), r.min.y + px(10.0)),
-            pos2(r.min.x + px(138.0), r.max.y - px(10.0)),
-        );
-        let hresp = interact(ui, head, "home-set-head", Sense::click());
-        if hresp.hovered() {
-            paint::raised(&p, head, Some(14.0), 3.0, Fill::Base, 0.0);
-            st.ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if hresp.clicked() {
+        )
+        .clicked()
+        {
             self.reqs.push(Req::Settings("sound"));
         }
-        let tr = txt(
-            &p,
-            "Settings",
-            pos2(r.min.x + px(22.0), rcy),
-            15.0,
-            th.text,
-            800,
-            Align2::LEFT_CENTER,
-            None,
-        );
-        keycap(
-            &p,
-            "F2",
-            pos2(tr.max.x + px(8.0), rcy),
-            Align2::LEFT_CENTER,
-            11.0,
-            CapOn::Material,
-        );
-        let x0 = r.min.x + px(142.0);
-        // the Settings pages but Tone (the amp room's: its button is at the sidebar's foot), About and Neural Amp
-        // Modeler (a special feature, P37.15)
-        let cells: Vec<&(&str, &str, &str)> = crate::settings::sections()
-            .iter()
-            .filter(|(k, ..)| !matches!(*k, "tone" | "about" | "nam"))
-            .collect();
-        // each cell's width in pixels, not whole: the cells start at int(x0 + i * w) and are int(w) wide
-        let w = (ipx(r.max.x - px(10.0)) - ipx(x0)) / cells.len() as f64;
-        for (i, (key, label, _)) in cells.into_iter().enumerate() {
-            let sum = self.summary(st, key);
-
-            let cell = Rect::from_min_size(
-                pos2(trunc_px(ipx(x0) + i as f64 * w), r.min.y + px(10.0)),
-                vec2(trunc_px(w), r.height() - px(20.0)),
-            );
-            let resp = interact(ui, cell, ("home-set", *key), Sense::click());
-            if resp.hovered() {
-                paint::raised(&p, cell, Some(14.0), 3.0, Fill::Base, 0.0);
-                st.ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-            } else if i > 0 {
-                line(
-                    &p,
-                    pos2(cell.min.x, cell.min.y + px(10.0)),
-                    pos2(cell.min.x, cell.max.y - px(10.0)),
-                    line_w(),
-                    th.line,
-                );
-            }
-            let title = if *key == "tone" {
-                "TONE".to_string()
-            } else {
-                label.to_uppercase()
-            };
-            let ccy = centery(cell);
-            caps(
-                &p,
-                &title,
-                pos2(cell.min.x + px(14.0), ccy - px(1.0)),
-                10.0,
-                Align2::LEFT_BOTTOM,
-                Some(cell.width() - px(24.0)),
-            );
-            txt(
-                &p,
-                &sum,
-                pos2(cell.min.x + px(14.0), ccy + px(1.0)),
-                13.0,
-                th.text_2,
-                700,
-                Align2::LEFT_TOP,
-                Some(cell.width() - px(24.0)),
-            );
-            if resp.clicked() {
-                self.reqs.push(Req::Settings(key));
-            }
-        }
     }
+}
+
+/// Screenshot mode's Home-with-a-warning shot (`00x_home_warning`): the warning as with no input.
+static SHOT_WARNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "shots")]
+pub fn shot_warning(on: bool) {
+    SHOT_WARNING.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What stands in the way of playing, for Home's hero, and the Settings page that fixes it: no audio engine, no
+/// input or output (or one that failed), no song folder. None when all is well (songs waiting for keys have their own
+/// line by the heading).
+fn warning(st: &AppState) -> Option<(String, &'static str)> {
+    let noun = st.instrument().noun();
+    if SHOT_WARNING.load(std::sync::atomic::Ordering::Relaxed) {
+        return Some((format!("No {noun} input: pick one in Settings › Sound"), "sound"));
+    }
+    let Some(a) = &st.audio else {
+        return Some((
+            "Sound is off: quickRS started without its audio engine".into(),
+            "sound",
+        ));
+    };
+    let s = a.engine.status();
+    let audio = if let Some(e) = &s.input_error {
+        Some(format!("No {noun} input: {e}"))
+    } else if s.input.is_none() {
+        Some(format!("No {noun} input: pick one in Settings \u{203a} Sound"))
+    } else if let Some(e) = &s.output_error {
+        Some(format!("No sound out: {e}"))
+    } else if s.silent_output {
+        Some("No sound out: pick an output in Settings \u{203a} Sound".into())
+    } else {
+        None
+    };
+    if let Some(m) = audio {
+        return Some((m, "sound"));
+    }
+    st.dirs.is_empty().then(|| {
+        (
+            "No song folders yet: add one in Settings \u{203a} Library".into(),
+            "library",
+        )
+    })
 }
 
 /// 1588 -> "1,588"
@@ -1299,8 +1388,7 @@ fn random_tool(ui: &Ui, ctx: &egui::Context, left: egui::Pos2) -> egui::Response
     let th = t();
     let p = ui.painter();
     let lw = text::width(ctx, "Random", Style::new(14.0, 700, th.text_2));
-    let kw =
-        qrs_ui::keys::keycap_width(ctx, "Ctrl", 11.0) + qrs_ui::keys::keycap_width(ctx, "R", 11.0) + px(3.0);
+    let kw = qrs_ui::keys::keycap_width(ctx, "Ctrl R", 11.0);
     let w = px(12.0) + px(18.0) + px(8.0) + lw + px(8.0) + kw + px(12.0);
     let r = Rect::from_min_size(pos2(left.x, left.y - px(17.0)), vec2(w, px(34.0)));
     let resp = interact(ui, r, "home-random", Sense::click());
@@ -1328,20 +1416,10 @@ fn random_tool(ui: &Ui, ctx: &egui::Context, left: egui::Pos2) -> egui::Response
         Align2::LEFT_CENTER,
         None,
     );
-    let kx = keycap(
-        p,
-        "Ctrl",
-        pos2(tr.max.x + px(8.0), cy),
-        Align2::LEFT_CENTER,
-        11.0,
-        CapOn::Material,
-    )
-    .max
-    .x;
     keycap(
         p,
-        "R",
-        pos2(kx + px(3.0), cy),
+        "Ctrl R",
+        pos2(tr.max.x + px(8.0), cy),
         Align2::LEFT_CENTER,
         11.0,
         CapOn::Material,
@@ -1365,4 +1443,23 @@ pub fn group_digits(n: usize) -> String {
         out.push(ch);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui;
+
+    /// P54.6 (D223): Home's foot warns only when something stands in the way, and says which page fixes it.
+    #[test]
+    fn the_foot_warns_only_when_something_is_in_the_way() {
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("qrs-home-warn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let st = crate::state::AppState::for_test(&ctx, dir.clone(), Default::default());
+        // (no audio engine in a test: that comes first; its line opens Sound)
+        let (msg, page) = super::warning(&st).expect("no engine");
+        assert!(msg.starts_with("Sound is off"), "{msg}");
+        assert_eq!(page, "sound");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

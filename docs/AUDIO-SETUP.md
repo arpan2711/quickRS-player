@@ -7,20 +7,20 @@ picked and lets you choose something else.
 
 * [The guided setup](#the-guided-setup)
 * [Inputs](#inputs)
-* [ASIO and WASAPI](#asio-and-wasapi)
+* [ASIO, WASAPI and Turbo](#asio-wasapi-and-turbo)
 * [Calibrating your input](#calibrating-your-input)
 * [Hearing your guitar](#hearing-your-guitar)
-* [The pedalboard](#the-pedalboard)
+* [The rig in a song](#the-rig-in-a-song)
 * [The amp room](#the-amp-room)
+* [NAM captures](#nam-captures)
 * [Timing](#timing)
 
 
 ### The guided setup
 
-*Set up your guitar*, in Settings > *Sound*, walks you
-through everything on this page in a couple of minutes. It's also the *Your
-guitar* page of the [first-time setup](INSTALL.md#the-first-start). Coming
-from 0.1.0, run it once: calibration and the scoring are new since then.
+*Set up my guitar again*, in Settings > *Sound*, walks you through everything
+on this page in a couple of minutes. It's also the *Your guitar* page of the
+[first-time setup](INSTALL.md#the-first-start).
 
 Every step has *Back*, *Skip* and *Next* (or `Backspace`, `S` and `Enter`).
 `Esc` leaves.
@@ -29,25 +29,35 @@ Every step has *Back*, *Skip* and *Next* (or `Backspace`, `S` and `Enter`).
    the best input it finds; pick yours if it chose wrong. On an interface,
    pick the channel the guitar is on, or leave it on *Automatic* and play a
    few clear notes.
-2. **Pick where you hear it**: speakers or headphones.
-3. **Is it working?** Play and watch the meter. It says, in words, whether
+2. **Pick where you hear it**: speakers or headphones. Left on *Automatic*,
+   the output follows your guitar's interface.
+3. **What's plugged in?** *Guitar straight in* (a guitar cable into an
+   interface, or a Real Tone Cable: quickRS gives it its tone), *Amp
+   modeller or processed* (heard as it comes in), or *Microphone*; and
+   whether it's a guitar or a bass. *Automatic* guesses from the device's
+   name.
+4. **Is it working?** Play and watch the meter. It says, in words, whether
    nothing is coming in, it's very quiet, it's a good level, a little hot, or
    clipping, and what to turn. If it clips, turn the gain knob on your
    interface down until its light stays off on your hardest strum.
-4. **What's plugged in?** *Guitar straight in* (a guitar cable into an
-   interface, or a Real Tone Cable: the pedalboard gives it its tone), *Amp
-   modeller or processed* (heard as it comes in), or *Microphone*.
-   *Automatic* guesses from the device's name.
 5. **Calibrate.** See [below](#calibrating-your-input). About 10 seconds.
 6. **Your input settings.** What calibration recommends: the trim and the
    pluck sensitivity, as sliders, with meters that move as you play. Leave
    them, or move them and press *Back to recommended* to undo.
 7. **Check the notes.** Play the open strings one at a time; each lights up
-   when quickRS hears it (in E standard; in another tuning the note you play
-   still shows).
-8. **All set.** A summary of what was set. If your hits show as late or
-   early in a song later, *Practice settings* takes you to
-   [Guitar timing](#timing).
+   when quickRS hears it. With a song open it asks for that song's tuning (and
+   capo); otherwise pick E standard, Eb, D or Drop D.
+8. **Timing.** Play a few bars along with a short tune on a tab, and quickRS
+   sets your delay from how you played. An *Advanced* fold has a click
+   measurement and the screen's timing.
+9. **All set.** A summary of what was set. If you pressed *Next* past
+   calibration or the timing step it says so ("Done, with 2 parts left to
+   do") and offers them again. On Windows, when it would bring your sound
+   back noticeably sooner, it also offers [Turbo](#asio-wasapi-and-turbo):
+   *Try it* or *No thanks*.
+
+With a Real Tone Cable the setup says *Found your Real Tone Cable* and starts
+at step 4: there's nothing to pick.
 
 Everything is saved for that input. Plug in another and set it up the same
 way.
@@ -55,63 +65,69 @@ way.
 
 ### Inputs
 
-**Real Tone Cable.** Plug it in. quickRS picks it the way Rocksmith does. Its
-signal is a dry guitar, so you hear it through quickRS's tones or the
-pedalboard.
+**Real Tone Cable.** Plug it in. quickRS picks it the way RS does. Its
+signal is a dry guitar, so you hear it through quickRS's tones.
 
 **An audio interface** (Focusrite, Behringer, and so on). Plug the guitar into
 an instrument (Hi-Z or INST) input. quickRS finds which channel the guitar is
-on from the first clear notes you play; *INPUT CHANNEL* in Settings > *Sound*
+on from the first clear notes you play; *Channel* in Settings > *Sound*
 sets it by hand.
 
 **An amp modeller or multi-effects over USB.** It works like an interface.
-Set *This input is* to *Amp* so quickRS plays your sound as it is and doesn't
-put its own amp on top. The pedalboard tile steps aside for these.
+Set *This input is* to *Amp / modeller* so quickRS plays your sound as it is
+and doesn't put its own amp on top.
 
 **A microphone**, for an acoustic guitar or an amp in the room. Set *This
 input is* to *Mic*: it's heard as it is, and plucks count over the room's
 noise. Calibrate it (below); the room's noise matters more than with a cable.
 
-If you already set up Rocksmith with RS_ASIO, *Start on my Rocksmith setup*
-picks the same devices.
+If you already set up RS with RS_ASIO, *Start on my RS setup* picks the same
+devices.
 
 Plugging in and out while quickRS is open is fine: the song keeps time, and a
 new guitar input is offered to you.
 
 On a Mac the first use of an input brings up macOS's microphone question. See
-[INSTALL](INSTALL.md#macos).
+[INSTALL](INSTALL.md#macos). On Linux, pick your interface in your desktop's
+sound settings and leave quickRS on *System default input*. See
+[INSTALL](INSTALL.md#linux).
 
 
-### ASIO and WASAPI
+### ASIO, WASAPI and Turbo
 
-These are two Windows ways of talking to a sound device. You usually don't
-need to choose.
+These are Windows ways of talking to a sound device. You usually don't need
+to choose: the device lists say which is which (*ASIO: lowest delay*,
+*Windows shared*).
 
-* **WASAPI** works with every device. In shared mode (the default) other
-  programs can play sound at the same time. *Low-latency output* (the
-  highlighted row) uses exclusive mode: less delay, but other programs go
-  quiet while quickRS plays.
 * **ASIO** is the interface maker's own driver, and usually the lowest
-  latency. quickRS picks it when your interface has one. It is listed in
-  Settings > *Sound* as *ASIO driver*.
+  delay. quickRS picks it when your interface has one.
+* **WASAPI** ("Windows shared") works with every device, and other programs
+  can play sound at the same time.
+* **Turbo** is the *Low-latency output* switch (Settings > *Timing* > *REDUCE
+  DELAY*, with a TURBO badge; also in a song's Controls > *Sound* > *TIMING*).
+  It takes the output device for quickRS alone: what you play comes back
+  sooner, but other programs go quiet while quickRS plays. It's off unless
+  you turn it on. Crackles with it on? Turn it off again.
 
-*Buffer* sets the block size. Smaller is less delay; if you hear crackles,
-make it bigger.
+*Buffer*, in the same card, sets the block size. Smaller is less delay; if you
+hear crackles, make it bigger. Settings > *Sound* counts audio glitches (sound
+that wasn't made in time) since quickRS started, so you can see whether a
+change helped.
 
-Since 0.5.6 quickRS tries each ASIO driver in a separate helper before using
-it, so a driver that crashes can't take quickRS with it. A driver that
-crashed is left out until quickRS restarts, and Settings > *Sound* > *All
-devices* names it; the interface usually still works through WASAPI.
+quickRS tries each ASIO driver in a separate helper before using it, so a
+driver that crashes can't take quickRS with it. A driver that crashed is left
+out until quickRS restarts, and Settings > *Sound* > *All devices* names it;
+the interface usually still works as *Windows shared*.
 
-On macOS quickRS uses Core Audio, which needs none of this; ASIO and
-*Low-latency output* don't apply there.
+On macOS quickRS uses Core Audio, and on Linux your desktop's sound system
+(PipeWire or PulseAudio); ASIO and Turbo don't apply there.
 
 
 ### Calibrating your input
 
 Each input keeps its own level settings. Calibrate once per input, and again
 after you change the interface's gain or the guitar. It works the way
-Rocksmith's does: quickRS listens to your loudest playing and sets the level
+RS's does: quickRS listens to your loudest playing and sets the level
 from it, so nothing clips and soft notes still count.
 
 It's step 5 of the [guided setup](#the-guided-setup), or on its own:
@@ -127,7 +143,7 @@ Settings > *Sound* > *INPUT LEVEL* > *Check level*.
 
 It then recommends:
 
-* **Trim**: the level the pedalboard and tones are voiced for.
+* **Trim**: the level quickRS's amps and tones are voiced for.
 * **Pluck sensitivity**: how loud a pluck has to be to count. It's set under
   your soft playing and above your room's noise and hum, so plucks count and
   hum doesn't.
@@ -141,8 +157,8 @@ If the interface clipped, or the input is very quiet, it says so and asks you
 to change the gain on the interface and calibrate again. It can add up to
 24 dB, no more.
 
-*This input is* tells quickRS what it's hearing: *Dry guitar* (the pedalboard
-and tones apply), *Amp* (heard as it is) or *Mic* (heard as it is, plucks
+*This input is* tells quickRS what it's hearing: *Dry guitar* (quickRS's tones
+apply), *Amp / modeller* (heard as it is) or *Mic* (heard as it is, plucks
 counted over the room's noise). *Auto* guesses from the device's name.
 
 ![Input level, labelled](../screenshots/input-level-labelled.png)
@@ -150,55 +166,107 @@ counted over the room's noise). *Auto* guesses from the device's name.
 
 ### Hearing your guitar
 
-`M` turns your guitar on and off in the output. `T` steps through the tones
-(As is, Clean, Crunch, Lead, and your own); Settings > *Raw guitar tone* has
-them all, plus Bass, Acoustic and the Pedalboard.
+`M` turns your guitar on and off in the output. `T` steps through the tones.
+Settings > *Tone* picks what you hear in songs: the song's own tone, Clean,
+Crunch, Lead, one of your saved sounds, or *As is* (your amp or modeller's
+own sound, nothing added). *Edit in the amp room* takes you there to change
+it.
 
-`9` `0` set the song's volume, `7` `8` your guitar's.
+`9` `0` set the song's volume, `7` `8` your guitar's (the two knobs at the
+bottom right of the player).
 
 
-### The pedalboard
+### The rig in a song
 
-The pedalboard (its tile in the console, and a big view from the tile's expand
-key) is a chain of pedals, amp, cab and effects: 54 models in 10 kinds, each
-drawn after the kind of unit it models. A Rocksmith song brings its own rig,
-with its amps and pedals matched to the models, and changes tone where the
-chart does. There are presets, and you can save your own.
+The *Rig* tile, at the top of the player's tiles, shows what your guitar is
+playing through: a chain of pedals, amp, cab and effects, each drawn after
+the kind of unit it models. An RS song brings its own rig, with its amps and
+pedals matched to quickRS's models, and changes tone where the chart does.
 
-Double-click a block for its editor: the unit large with its values, tips and
-the sweet spot, starting points, *Save as my default*, A/B and undo. Delays
-can follow the song's tempo. Amps have a *Back panel* (sag, bias, power
-tubes, rectifier, power master) and drives an *Inside* (clipping diodes).
+`Shift+T` lists the sounds you saved in the amp room; pick one to play the
+song through it instead. The tile's expand key opens the rig large.
 
-`Shift+T` lists your sounds saved in the amp room, on the Pedalboard tile;
-pick one to play the song through it. *Back* puts the song's tone back.
-
-![The pedalboard, labelled](../screenshots/pedalboard-labelled.png)
+![The rig in a song, labelled](../screenshots/pedalboard-labelled.png)
 
 
 ### The amp room
 
-The *AMP ROOM* button at the foot of the sidebar (or `A` on Home) opens a page
-where you play through your rig with no song. The rig is your own board, the
-same one the pedalboard calls *MINE* in a song.
+The *Amp Room* button at the foot of the sidebar (or `A` on Home) opens a page
+where you play through your rig with no song, and build sounds of your own.
+It's one screen:
 
-* The *Rig* tab (`G`): the rig on a stage, the selected unit's knobs and its
-  editor, a gear shelf, the input meter, a noise gate, a tuner, scenes on
-  `1`-`4` and the master level.
-* The *Sounds* tab (`L`): your saved sounds, starting rigs, and every song's
-  own tone, searchable. Each one is heard as you select it; `Esc` puts yours
-  back.
-* *Save* (`Ctrl+S`) and *Save as* (`Ctrl+Shift+S`): a name, tags, a colour
-  and a favourite slot.
-* `R` records what you hear, as in a song (see
+* **Across the top**: where the sound comes from (*My sound*, *Blank*, and
+  the *Song tone* when you came from a song), the sound's name with arrows to
+  step through your sounds, *Undo* and *Redo* (`Ctrl+Z` / `Ctrl+Y`; hover
+  either and it names the step), *COMPARE* (*Now* or *Saved*: hear your last
+  save without losing your changes), *Save as...*, *Save* (`Ctrl+S`),
+  *Tutorial*, and the record key (`R`, as in a song: see
   [PLAYING](PLAYING.md#recording)).
+* **CHAIN**: your gear in order, as you'd lay it on the floor. Click a unit
+  to see its knobs, drag it to move it, press `+` to add one. *SCENES*, at
+  the right, are four versions of the same chain (`1`-`4`).
+* **The knobs**: *Whole sound* gives six controls for the sound as a whole
+  (Drive, Bass, Middle, Treble, Effects mix, Level) and goal keys such as
+  *More crunch*. Or the unit you clicked, large, with *Face*, *Back panel*
+  (an amp's tubes, sag and bias), *Info* (what it's inspired by, its sweet
+  spot, what each knob does) and *Starting points*; under it *On*,
+  *Defaults*, *Swap* and *Remove*. An amp has a *MODELLED | NAM* switch:
+  quickRS's own model, or a [capture](#nam-captures) of the real thing.
+* **The browser**, at the right: *Sounds* (starters to begin from, your own,
+  and every song's tone; search by name, tag or gear; four favourite slots)
+  and *Gear* (every amp, cab, pedal and capture). While you're adding a unit
+  a line across it says where it will go; `Esc` cancels.
+* **Along the bottom**: your input with its meter and *Calibrate...*, a noise
+  gate with *Learn noise*, a tuner, how songs use this rig (*IN SONGS*) and
+  the output level.
+
+**The tutorial.** *Tutorial* offers *Build your first sound*: eight small
+steps (play something, load a starting sound, turn it up, undo, add a delay,
+set its mix, save it, use it in songs), each one passed by doing it, with the
+rest of the room dimmed. *Quick tour* is five cards that just show you
+around. Neither starts by itself.
 
 Leaving the room puts your tone and monitoring back as they were.
+
+![The amp room: the sound at the top, the chain, the knobs, and one browser for sounds and gear](../screenshots/amp-room.png)
+
+![Build your first sound: each step is passed by doing it](../screenshots/amp-room-tutorial.png)
+
+
+### NAM captures
+
+A NAM capture is a recording of how a real amp or pedal behaves (a Neural Amp
+Modeler file, `.nam`); a cab IR (`.wav`) does the same for a speaker cabinet.
+They're optional: quickRS's own amps play every song without them. Anything
+NAM in quickRS wears a violet *NAM* badge.
+
+Settings (`F2`) > *Tone* > *NAM captures* sets them up (it's also on the
+first-time setup's *EXTRAS* card):
+
+* **Get them on TONE3000.** It's free, but the first time quickRS asks for a
+  key from your own TONE3000 account: sign in on tone3000.com, open
+  *Settings* > *API Keys*, create one, copy the publishable key (it starts
+  `t3k_pub_`) and paste it where quickRS asks. After that, each pick opens
+  TONE3000's page in your browser and the capture downloads into quickRS by
+  itself. quickRS suggests captures for the gear your songs use.
+* **Or use your own files**: *Add files...* or *Add a folder...* (many at
+  once), drop them on the window, or copy them into the captures folder and
+  press *Look for new files*. No account needed.
+* **In songs**, a song's tone uses a matching capture where you have one,
+  keeps quickRS's own model beside it to flip back to (*MODELLED | NAM*), and
+  never goes silent if a capture is missing.
+
+If a capture sounds too clean or too dirty, set *Interface reference level*
+there (raise it if too clean, lower it if too dirty), after
+[calibrating](#calibrating-your-input). Crackles with captures on: each one
+takes a good share of a processor core, so try a bigger *Buffer* or switch
+one amp back to *MODELLED*.
 
 
 ### Timing
 
 If the notes on screen don't line up with what you hear, use `,` and `.` to
-move them (10 ms steps). If all your hits show as late or early, use `Ctrl+,`
+move them (5 ms steps). If all your hits show as late or early, use `Ctrl+,`
 and `Ctrl+.` to shift when your playing counts. Both are in Settings >
-*Practice* too.
+*Timing* too, with *Calibrate timing...*, which sets them for you: play a few
+bars along with a tab and quickRS works out your delay.

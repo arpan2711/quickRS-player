@@ -1,8 +1,6 @@
-//! Solid keys: ivory (or the accent, for the main action) with a glossy face, a visible lower edge and a tight
-//! contact shadow; keys cut from a material; key caps engraved into a key; ivory thumbs; cut-gem round keys;
-//! the jewel lamp (new in quickRS: note by note's switch). In the round 3 look the ivory and accent keys are flat
-//! tiles (`make_tile`) and the transport's back and forward keys are Go stones (`make_stone`); both new, the owner's.
-//! Port of rsplay/neu.py (`_make_key`, `_make_mat_key`, `_make_engraved`, `keycap`, `_make_thumb`, `thumb`,
+//! Solid keys: a key's face (the quiet well, or the glass plate for the main action), keys cut from a material, key
+//! caps engraved into a key, graphite thumbs, cut-gem round keys, the jewel lamp (new in quickRS: note by note's
+//! switch). Port of rsplay/neu.py (`_make_mat_key`, `_make_engraved`, `keycap`, `thumb`,
 //! `_make_gem`, `gem_key`, `_label`). The numpy recipes are run the same way (f32 masks); what the Python app
 //! draws with pygame (the gems' facets, shadows and glow, the thumbs' smoothscale) goes through
 //! crate::raster::pg, pygame's own routines.
@@ -10,48 +8,11 @@
 use egui::{Align, Align2, Color32, Painter, Pos2, Rect};
 
 use crate::material::{Mat, sheet64};
-use crate::paint::{PxRect, Store, blit, ck, inset_px, ipx, key_of, pt, pxr, radius_px, sc, texture};
+use crate::paint::{PxRect, Store, blit, inset_px, ipx, key_of, pt, pxr, radius_px, sc, texture};
 use crate::raster::pg::{self, Surf};
 use crate::raster::{Image, Layers, Mask, rgbf};
 use crate::text::{self, Style};
-use crate::theme::{
-    self, DANGER_ON_IVORY, IVORY_BOT, IVORY_EDGE, IVORY_INK, IVORY_KBD, IVORY_MID, IVORY_TOP, t,
-};
-
-struct KeyPalette {
-    top: Color32,
-    mid: Color32,
-    bot: Color32,
-    edge: Color32,
-    gloss: f32,
-    top_line: f32,
-    shade: [f32; 3],
-}
-
-fn key_palette(accent: bool) -> KeyPalette {
-    let th = t();
-    if accent {
-        KeyPalette {
-            top: th.accent_hi,
-            mid: th.accent,
-            bot: th.accent_lo,
-            edge: th.accent_edge,
-            gloss: 0.45,
-            top_line: 0.7,
-            shade: [90.0, 50.0, 0.0],
-        }
-    } else {
-        KeyPalette {
-            top: IVORY_TOP,
-            mid: IVORY_MID,
-            bot: IVORY_BOT,
-            edge: IVORY_EDGE,
-            gloss: 0.8,
-            top_line: 0.95,
-            shade: [120.0, 95.0, 55.0],
-        }
-    }
-}
+use crate::theme::{self, IVORY_KBD, t};
 
 /// The key's two shadows (or the one of a pressed key).
 fn key_shadows(l: &mut Layers, shape: &Mask, pressed: bool, s: f64) {
@@ -88,271 +49,6 @@ fn key_margin(s: f64) -> i32 {
     pxr(10.0, s)
 }
 
-fn make_key(w: usize, h: usize, rr: i32, accent: bool, pressed: bool, s: f64) -> Image {
-    let k = key_palette(accent);
-    let m = key_margin(s);
-    let (cw, ch) = (w + 2 * m as usize, h + 2 * m as usize);
-    let shape = Mask::rrect(w as f32, h as f32, rr as f32, m as f32, m as f32, cw, ch);
-    let mut l = Layers::new(cw, ch);
-    key_shadows(&mut l, &shape, pressed, s);
-    let (top, mid, bot) = (rgbf(k.top), rgbf(k.mid), rgbf(k.bot));
-    let mut face = Vec::with_capacity(cw * ch);
-    let (gx, gy) = ((1.2 * w as f64).max(1.0) as f32, (0.7 * h as f64).max(1.0) as f32);
-    let cx = (m as f64 + w as f64 / 2.0) as f32;
-    for y in 0..ch {
-        let ys = (y as f32 - m as f32) / (h.max(1)) as f32;
-        let tt = ys.clamp(0.0, 1.0);
-        let row: [f32; 3] = if tt < 0.55 {
-            std::array::from_fn(|i| top[i] + (mid[i] - top[i]) * (tt / 0.55))
-        } else {
-            std::array::from_fn(|i| mid[i] + (bot[i] - mid[i]) * ((tt - 0.55) / 0.45))
-        };
-        let yr = (y as f32 - m as f32) / gy;
-        let low = ((ys - 0.5) / 0.5).clamp(0.0, 1.0) * 0.16;
-        for x in 0..cw {
-            let xs = (x as f32 - cx) / gx;
-            let gl = (1.0 - xs.hypot(yr) / 0.55).clamp(0.0, 1.0) * k.gloss;
-            let mut c: [f32; 3] = std::array::from_fn(|i| row[i] * (1.0 - gl) + 255.0 * gl);
-            for i in 0..3 {
-                c[i] = c[i] * (1.0 - low) + k.shade[i] * low;
-            }
-            face.push(c);
-        }
-    }
-    l.over_img(&face, &shape);
-    l.over([255.0; 3], &shape.minus(&shape.shift(0, 1)).scale(k.top_line));
-    let ed = pxr(if pressed { 1.0 } else { 3.0 }, s).max(1);
-    l.over_c(k.edge, &shape.minus(&shape.shift(0, -ed)));
-    l.image(None)
-}
-
-/// Corner radius (points) of a flat key at most, in the round 3 look.
-const TILE_R: f32 = 7.0;
-
-/// Smooth value noise in one dimension, -1..1.
-fn vnoise(t: f32) -> f32 {
-    let hash = |i: f32| -> f32 {
-        let x = ((i as f64) * 12.9898 + 78.233).sin() * 43758.5453;
-        (x - x.floor()) as f32 * 2.0 - 1.0
-    };
-    let (i, f) = (t.floor(), t - t.floor());
-    let k = f * f * (3.0 - 2.0 * f);
-    hash(i) + (hash(i + 1.0) - hash(i)) * k
-}
-
-fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
-    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-/// A key as a flat tile (round 3, the owner's): tight corners, a face lit a little from the upper left with a broad
-/// satin sheen across its top (no gloss spot), a polish line along the top and a thin edge along the bottom, a tight
-/// contact shadow. Ivory has its grain: fine lines along the key, wavering, a few darker fibres, faint yellowing.
-fn make_tile(w: usize, h: usize, rr: i32, accent: bool, pressed: bool, s: f64) -> Image {
-    let k = key_palette(accent);
-    let th = t();
-    let m = key_margin(s);
-    let (cw, ch) = (w + 2 * m as usize, h + 2 * m as usize);
-    let shape = Mask::rrect(w as f32, h as f32, rr as f32, m as f32, m as f32, cw, ch);
-    let mut l = Layers::new(cw, ch);
-    let a = th.keysh_a;
-    if !pressed {
-        l.over_c(
-            th.key_sh,
-            &shape
-                .blur((pxr(1.8, s) as f32).max(0.7))
-                .shift(0, pxr(2.0, s).max(1))
-                .scale(a * 0.45),
-        );
-    }
-    l.over_c(
-        th.key_sh,
-        &shape.blur(0.6).shift(0, pxr(1.0, s).max(1)).scale(a * 0.9),
-    );
-    let (top, mid, bot) = (rgbf(k.top), rgbf(k.mid), rgbf(k.bot));
-    let yellow = [236.0f32, 222.0, 186.0];
-    let unit = (s as f32).max(0.5);
-    let mut face = Vec::with_capacity(cw * ch);
-    for y in 0..ch {
-        let ys = ((y as f32 - m as f32) / h.max(1) as f32).clamp(0.0, 1.0);
-        for x in 0..cw {
-            let xs = ((x as f32 - m as f32) / w.max(1) as f32).clamp(0.0, 1.0);
-            // lit a little from the upper left: lighter there, warmer toward the lower right
-            let tt = (0.62 * ys + 0.38 * xs).clamp(0.0, 1.0);
-            let base: [f32; 3] = if tt < 0.6 {
-                std::array::from_fn(|i| top[i] + (mid[i] - top[i]) * (0.25 + tt / 0.6 * 0.75))
-            } else {
-                std::array::from_fn(|i| mid[i] + (bot[i] - mid[i]) * ((tt - 0.6) / 0.4) * 0.45)
-            };
-            let mut c = base;
-            if !accent {
-                // the grain, in screen pixels (so it's as fine on a big key as a small one)
-                let (gx, gy) = (x as f32 / unit, y as f32 / unit);
-                let wy = gy + 0.9 * (gx * 0.019 + 1.3).sin() + 0.5 * (gx * 0.006 + gy * 0.09).sin();
-                let line = 0.65 * vnoise(wy * 1.1) + 0.35 * vnoise(wy * 0.37 + 11.0);
-                let fibre = smoothstep(0.55, 0.9, vnoise(wy * 0.21 + 5.0))
-                    * (0.5 + 0.5 * vnoise(gx * 0.04 + wy * 0.3));
-                let g = 1.0 + 0.016 * line - 0.03 * fibre;
-                let age = 0.06 * (0.5 + 0.5 * vnoise(gx * 0.012 + gy * 0.05 + 3.0));
-                for i in 0..3 {
-                    c[i] = (c[i] * (1.0 - age) + yellow[i] * age) * g;
-                }
-            }
-            // a broad satin sheen across the top third, strongest toward the light
-            let sheen = (-((ys - 0.24) / 0.2).powi(2)).exp() * (0.75 + 0.25 * (1.0 - xs));
-            let sk = if accent { 0.16 } else { 0.11 } * sheen;
-            face.push(std::array::from_fn(|i| {
-                (c[i] * (1.0 - sk) + 255.0 * sk).min(255.0)
-            }));
-        }
-    }
-    l.over_img(&face, &shape);
-    l.over(
-        [255.0; 3],
-        &shape.minus(&shape.shift(0, 1)).scale(k.top_line * 0.6),
-    );
-    l.over([255.0; 3], &shape.minus(&shape.shift(1, 0)).scale(0.22));
-    let ed = pxr(if pressed { 1.0 } else { 1.6 }, s).max(1);
-    l.over_c(k.edge, &shape.minus(&shape.shift(0, -ed)).scale(0.85));
-    l.over_c(k.edge, &shape.minus(&shape.shift(-1, 0)).scale(0.25));
-    l.image(None)
-}
-
-/// A white clamshell Go stone (hamaguri) `d` px across, seen from above on the panel, lit from the upper left as everything else is: a
-/// lens-shaped body (shaded by its curve), a soft broad sheen and a smaller brighter one where the light reflects,
-/// light glowing through the rim on the far side, the shell's fine growth lines, and its
-/// shadow on the panel (a soft one and a tight contact one; only the contact one when pressed). Drawn 3x and
-/// shrunk. Returns (surface, margin).
-fn make_stone(d: i32, pressed: bool) -> (Image, i32) {
-    let th = t();
-    let m = ((d as f64 * 0.22).ceil() as i32).max(5);
-    let n = (d + 2 * m) as usize;
-    let ss = 3usize;
-    let nn = n * ss;
-    let c = nn as f32 / 2.0;
-    let rad = (d as f32 / 2.0 - 0.25) * ss as f32;
-    let norm = |x: f32, y: f32, z: f32| {
-        let l = (x * x + y * y + z * z).sqrt();
-        (x / l, y / l, z / l)
-    };
-    let lt = norm(-0.42, -0.58, 0.70);
-    let hv = norm(lt.0, lt.1, lt.2 + 1.0);
-    // the body a soft white, so the glint can show brighter than it
-    let body = [245.0f32, 244.0, 239.0];
-    let (amb, dif) = (0.68f32, 0.30f32);
-    // a broad satin sheen and a crisp glint (strength, exponent)
-    let ((s1, e1), (s2, e2)) = ((0.22f32, 28.0f32), (0.85f32, 900.0f32));
-    // light through the rim, and its tint
-    let (sss, sss_tint) = (0.10f32, [255.0f32, 252.0, 240.0]);
-    // the shell's growth lines are arcs about a point far off the stone
-    let fx = c + 2.8 * rad * (-150f32).to_radians().cos();
-    let fy = c + 2.8 * rad * (-150f32).to_radians().sin();
-    let mut col = vec![[0f32; 3]; n * n];
-    let mut cov = vec![0f32; n * n];
-    for y in 0..nn {
-        for x in 0..nn {
-            let (dx, dy) = (x as f32 + 0.5 - c, y as f32 + 0.5 - c);
-            let rr = (dx * dx + dy * dy).sqrt();
-            let a = (rad - rr + 0.5).clamp(0.0, 1.0);
-            if a <= 0.0 {
-                continue;
-            }
-            let (u, v) = (dx / rad, dy / rad);
-            let r = (u * u + v * v).sqrt().min(1.0);
-            // a lens, not a ball: nearly flat across the middle, curving away fast toward the rim
-            let tilt = 1.19 * r.powf(1.7);
-            let (su, sv) = if r > 1e-6 { (u / r, v / r) } else { (0.0, 0.0) };
-            let nv = (tilt.sin() * su, tilt.sin() * sv, tilt.cos());
-            let ndl = (nv.0 * lt.0 + nv.1 * lt.1 + nv.2 * lt.2).max(0.0);
-            let ndh = (nv.0 * hv.0 + nv.1 * hv.1 + nv.2 * hv.2).max(0.0);
-            // the growth lines: thin, varying in spacing, clearer in some bands than others, a faint warmth in a few
-            let mut cc = body;
-            let fd = ((x as f32 - fx).powi(2) + (y as f32 - fy).powi(2)).sqrt() / rad;
-            let period = 0.055 * (1.0 + 0.25 * (fd * 2.3).sin());
-            let ph = fd / period + 0.35 * vnoise(fd * 7.0);
-            let line = smoothstep(0.6, 1.0, 0.5 + 0.5 * (ph * std::f32::consts::TAU).sin());
-            let band = 0.3 + 0.7 * (0.5 + 0.5 * (fd * 5.1 + 1.7).sin());
-            let warm = 0.5 + 0.5 * (fd * 3.3 + 0.4).sin();
-            for (i, ci) in cc.iter_mut().enumerate() {
-                let tint = [1.0, 0.99, 0.965][i];
-                *ci *= (1.0 - 0.045 * line * band) * (1.0 - (1.0 - tint) * 0.6 * warm);
-            }
-            // shaded by its curve; the lower rim also sees the dark panel
-            let shade = amb + dif * ndl - 0.07 * smoothstep(0.35, 1.0, r) * v.max(0.0);
-            // light through the rim on the side away from the light
-            let rim = smoothstep(0.78, 0.96, r) * (1.0 - smoothstep(0.96, 1.0, r));
-            let back = rim * (0.6 * u + 0.8 * v).max(0.0) * sss;
-            let spec = s1 * ndh.powf(e1) + s2 * ndh.powf(e2);
-            let edge = 1.0 - 0.16 * smoothstep(0.93, 1.0, r);
-            let i = (y / ss) * n + x / ss;
-            for ch in 0..3 {
-                let v = (cc[ch] * shade + sss_tint[ch] * back) * edge + 255.0 * spec;
-                col[i][ch] += v.min(255.0) * a;
-            }
-            cov[i] += a;
-        }
-    }
-    let k2 = (ss * ss) as f32;
-    let face: Vec<[f32; 3]> = col
-        .iter()
-        .zip(&cov)
-        .map(|(cl, &cv)| {
-            if cv > 0.0 {
-                std::array::from_fn(|i| cl[i] / cv)
-            } else {
-                [0.0; 3]
-            }
-        })
-        .collect();
-    let alpha = Mask {
-        w: n,
-        h: n,
-        v: cov.iter().map(|&cv| cv / k2).collect(),
-    };
-    let disc = Mask::disc(n, n, n as f32 / 2.0, n as f32 / 2.0, d as f32 / 2.0);
-    let df = d as f32;
-    let mut l = Layers::new(n, n);
-    let a = th.keysh_a;
-    if !pressed {
-        l.over_c(
-            th.key_sh,
-            &disc
-                .blur((0.1 * df).max(1.0))
-                .shift((0.04 * df) as i32, (0.12 * df).round() as i32)
-                .scale(a * 0.6),
-        );
-    }
-    l.over_c(
-        th.key_sh,
-        &disc
-            .blur((0.03 * df).max(0.6))
-            .shift(0, ((0.035 * df).round() as i32).max(1))
-            .scale(a * 0.95),
-    );
-    l.over_img(&face, &alpha);
-    (l.image(None), m)
-}
-
-/// A Go stone round key's body at rect (no icon): `min(w, h)` across, centred.
-pub(crate) fn stone_px(p: &Painter, pr: PxRect, pressed: bool) {
-    let d = pr.w.min(pr.h);
-    if d < 6 {
-        return;
-    }
-    let key = key_of(("stone", d, pressed, theme::generation()));
-    let m = ((d as f64 * 0.22).ceil() as i32).max(5);
-    let (tex, size) = texture(p.ctx(), Store::Small, key, || make_stone(d, pressed).0);
-    let (cx, cy) = (pr.x + pr.w / 2, pr.y + pr.h / 2);
-    blit(
-        p,
-        tex,
-        size,
-        (cx - d / 2 - m) as f32,
-        (cy - d / 2 - m) as f32,
-        Color32::WHITE,
-    );
-}
-
 /// A key's body (no label) at rect: ivory, or the accent when it's the main action.
 pub fn key_face(p: &Painter, rect: Rect, r: Option<f32>, accent: bool, pressed: bool) {
     key_face_px(
@@ -367,48 +63,16 @@ pub fn key_face(p: &Painter, rect: Rect, r: Option<f32>, accent: bool, pressed: 
 /// `key_face` on a rect in whole pixels.
 pub(crate) fn key_face_px(p: &Painter, pr: PxRect, r: Option<f64>, accent: bool, pressed: bool) {
     let ppp = p.pixels_per_point();
-    let s = sc(ppp);
     if pr.w < 2 || pr.h < 2 {
         return;
     }
-    // the dark themes: the main action (accent) a glass plate with the room in it (P34.5; a square key is a disc),
-    // any other key the quiet well (P37.3, D110)
-    if crate::quiet::on() && !accent {
-        crate::quiet::key_px(p, pr, r, crate::quiet::State::of(pressed, pressed));
-        return;
-    }
-    if crate::glass::on() {
-        crate::glass::key(p, pr.to_rect(ppp), crate::glass::State::of(false, pressed));
-        return;
-    }
-    let rr = radius_px(pr.w, pr.h, r, ppp);
-    // round 3: a flat tile, its corners tighter unless it's a round key
-    let tile = !theme::classic();
-    let rr = if tile && (r.is_some() || pr.w != pr.h) {
-        rr.min(pxr(TILE_R, s))
+    // the main action (accent) a glass plate with the room in it (P34.5; a square key is a disc), any other key the
+    // quiet well (P37.3, D110)
+    if accent {
+        crate::glass::primary(p, pr.to_rect(ppp), crate::glass::State::of(false, pressed));
     } else {
-        rr
-    };
-    let key = key_of((
-        tile,
-        "key",
-        pr.w,
-        pr.h,
-        rr,
-        accent,
-        pressed,
-        theme::generation(),
-        ck(t().accent),
-    ));
-    let m = key_margin(s);
-    let (tex, size) = texture(p.ctx(), Store::Small, key, || {
-        if tile {
-            make_tile(pr.w as usize, pr.h as usize, rr, accent, pressed, s)
-        } else {
-            make_key(pr.w as usize, pr.h as usize, rr, accent, pressed, s)
-        }
-    });
-    blit(p, tex, size, (pr.x - m) as f32, (pr.y - m) as f32, Color32::WHITE);
+        crate::quiet::key_px(p, pr, r, crate::quiet::State::of(pressed, pressed));
+    }
 }
 
 fn make_mat_key(w: usize, h: usize, rr: i32, mat: Mat, pressed: bool, seed: u32, s: f64) -> Image {
@@ -553,15 +217,6 @@ fn make_engraved(w: usize, h: usize, rr: i32, kind: CapOn) -> Image {
     l.image(None)
 }
 
-/// A text's width and height in whole pixels, as pygame's surface for it has them.
-fn text_px(ctx: &egui::Context, label: &str, st: Style) -> (i32, i32) {
-    let ppp = ctx.pixels_per_point();
-    (
-        (text::width(ctx, label, st) * ppp).round() as i32,
-        (text::line_height(ctx, st) * ppp).round() as i32,
-    )
-}
-
 /// A rect `w` x `h` (pixels) placed by pygame's `setattr(rect, anchor, (x, y))` (x, y whole pixels).
 pub(crate) fn anchored(anchor: Align2, x: i32, y: i32, w: i32, h: i32) -> PxRect {
     let rx = match anchor.x() {
@@ -577,64 +232,327 @@ pub(crate) fn anchored(anchor: Align2, x: i32, y: i32, w: i32, h: i32) -> PxRect
     PxRect { x: rx, y: ry, w, h }
 }
 
-/// A shortcut hint: the key's name on a small cap (`neu.keycap`: the text's box plus `px(12)` by `px(2)`, placed
-/// by its anchor at `int(pos)`, the label centred on it). Returns its rect.
+/// A key's name as its cap shows it (P54.19, D320): Shift, Enter and Backspace as their keyboard glyphs (⇧ ↵ ⌫), Tab
+/// the word (⇥ on a Mac), long names short (Del, Esc, PgUp, PgDn), on a Mac ⌘ and ⌥ for Ctrl and Alt; a glyph the
+/// fonts lack (`has`) stays a word. Everything else as written.
+pub fn cap_name(key: &str, mac: bool, has: impl Fn(char) -> bool) -> String {
+    let glyph = |c: char, word: &str| if has(c) { c.to_string() } else { word.to_string() };
+    match key {
+        "Shift" | "SHIFT" | "\u{21e7}" => glyph('\u{21e7}', "Shift"),
+        "Enter" | "Return" | "ENTER" | "\u{21b5}" => glyph('\u{21b5}', "Enter"),
+        "Backspace" | "\u{232b}" => glyph('\u{232b}', "Bksp"),
+        "Tab" | "TAB" if mac => glyph('\u{21e5}', "Tab"),
+        "TAB" => "Tab".into(),
+        "Delete" => "Del".into(),
+        "Escape" => "Esc".into(),
+        "PageUp" => "PgUp".into(),
+        "PageDown" => "PgDn".into(),
+        "Left" | "ArrowLeft" => "\u{2190}".into(),
+        "Right" | "ArrowRight" => "\u{2192}".into(),
+        "Up" | "ArrowUp" => "\u{2191}".into(),
+        "Down" | "ArrowDown" => "\u{2193}".into(),
+        "Ctrl" | "CTRL" | "Cmd" if mac => glyph('\u{2318}', "Cmd"),
+        "Alt" | "ALT" | "Option" if mac => glyph('\u{2325}', "Opt"),
+        k => k.into(),
+    }
+}
+
+/// A modifier key's name (as written, before [`cap_name`]).
+fn is_modifier(k: &str) -> bool {
+    matches!(
+        k,
+        "Ctrl"
+            | "CTRL"
+            | "Cmd"
+            | "Shift"
+            | "SHIFT"
+            | "\u{21e7}"
+            | "Alt"
+            | "ALT"
+            | "Option"
+            | "\u{2318}"
+            | "\u{2325}"
+    )
+}
+
+/// The room between a word and the key cap after it in a toast or a key's flash (P54.20, D343: the cap sat on the
+/// word's last letter).
+pub const WORD_CAP_GAP: f32 = 8.0;
+
+/// Whether a toast's tail names a key ("V", "Ctrl S", "F2", "Shift ↑"): such a tail is drawn as a key cap after the
+/// words, a gap between (P54.20, D343), not as accent text run on from them. Lower-case words, numbers and sentences
+/// ("1 s", "off", "  ·  in Presets") are text.
+pub fn is_key_label(tail: &str) -> bool {
+    let toks: Vec<&str> = tail.split_whitespace().collect();
+    let Some((last, mods)) = toks.split_last() else {
+        return false;
+    };
+    let key = |k: &str| {
+        let mut cs = k.chars();
+        match (cs.next(), cs.next()) {
+            (Some(c), None) => {
+                c.is_ascii_uppercase() || matches!(c, '=' | '[' | ']' | '\\' | '←' | '→' | '↑' | '↓' | '−')
+            }
+            _ => {
+                matches!(
+                    k,
+                    "Space"
+                        | "Esc"
+                        | "Tab"
+                        | "Enter"
+                        | "Home"
+                        | "End"
+                        | "PgUp"
+                        | "PgDn"
+                        | "Del"
+                        | "Backspace"
+                ) || k
+                    .strip_prefix('F')
+                    .and_then(|n| n.parse::<u8>().ok())
+                    .is_some_and(|n| (1..=12).contains(&n))
+            }
+        }
+    };
+    mods.iter().all(|m| is_modifier(m)) && (key(last) || (mods.is_empty() && is_modifier(last)))
+}
+
+/// A shortcut's caps: each a chord's keys, as its cap shows them (P54.19, D320). One cap is keys pressed together;
+/// keys written side by side are alternatives, a cap each ("7 8", "PgUp PgDn", "← →"), and the modifiers written
+/// before them go with each ("Shift ← →" is ⇧← or ⇧→; "Ctrl , ." is Ctrl+, or Ctrl+.). A token with pluses
+/// ("Ctrl+S", "Shift+Enter", "Ctrl++" the plus key) is one chord. Modifiers alone ("Shift") are one cap.
+pub fn cap_chords(label: &str, mac: bool, has: impl Fn(char) -> bool) -> Vec<Vec<String>> {
+    let name = |k: &str| cap_name(k, mac, &has);
+    let mut out: Vec<Vec<String>> = Vec::new();
+    let mut mods: Vec<&str> = Vec::new();
+    let mut keyed = false;
+    for tok in label.split_whitespace() {
+        if tok.chars().count() > 1 && tok.contains('+') {
+            let (head, plus) = match tok.strip_suffix("++") {
+                Some(h) => (h, true),
+                None => (tok, false),
+            };
+            let mut chord: Vec<String> = mods.iter().map(|m| name(m)).collect();
+            chord.extend(head.split('+').filter(|k| !k.is_empty()).map(name));
+            if plus {
+                chord.push("+".into());
+            }
+            out.push(chord);
+            keyed = true;
+        } else if is_modifier(tok) && !keyed {
+            mods.push(tok);
+        } else {
+            let mut chord: Vec<String> = mods.iter().map(|m| name(m)).collect();
+            chord.push(name(tok));
+            out.push(chord);
+            keyed = true;
+        }
+    }
+    if !keyed && !mods.is_empty() {
+        out.push(mods.iter().map(|m| name(m)).collect());
+    }
+    out
+}
+
+/// Every key name a shortcut's caps show, in order (see [`cap_chords`]).
+pub fn cap_keys(label: &str, mac: bool, has: impl Fn(char) -> bool) -> Vec<String> {
+    cap_chords(label, mac, has).into_iter().flatten().collect()
+}
+
+/// The text size of a cap's lettering for a cap of `size`.
+fn cap_text(size: f32) -> f32 {
+    size
+}
+
+/// A key name's style on a cap: a glyph from the symbol font (⌫ ⇥ ⌘ ⌥, thin and small beside Manrope) a third
+/// larger, Manrope's arrows and ↵ (small beside its capitals) a fifth larger.
+fn part_style(st: Style, k: &str) -> Style {
+    let grow = if k.chars().any(|c| !text::manrope_has(c)) {
+        1.35
+    } else if matches!(k, "\u{2190}" | "\u{2192}" | "\u{2191}" | "\u{2193}" | "\u{21b5}") {
+        1.2
+    } else {
+        1.0
+    };
+    Style {
+        size: st.size * grow,
+        ..st
+    }
+}
+
+const SHIFT: char = '\u{21e7}';
+const SHIFT_STR: &str = "\u{21e7}";
+
+/// The drawn ⇧ for lettering in `st`: (width, height, stroke) in pixels. The symbol fonts' ⇧ is thin and small beside
+/// Manrope at 10-12 px, so the cap draws its own: a hollow arrow as tall as a capital, the stroke a ninth of the em.
+fn shift_glyph(ctx: &egui::Context, st: Style) -> (i32, i32, f32) {
+    let em = (text::quantize(st.size, ctx.pixels_per_point()) * ctx.pixels_per_point()).round();
+    let h = (em * 0.74).round() as i32;
+    let w = (em * 0.74).round() as i32 | 1;
+    (w, h, (em / 9.0).max(1.0))
+}
+
+/// Draw the ⇧ with its left at `x` px and its foot on the baseline `base` (points).
+fn draw_shift(p: &Painter, x: i32, base: f32, st: Style) {
+    let ppp = p.pixels_per_point();
+    let (w, h, sw) = shift_glyph(p.ctx(), st);
+    let (w, h) = (w as f32, h as f32);
+    let x0 = x as f32 + 0.5;
+    let foot = (base * ppp).round() - 0.5;
+    let top = foot - h + 0.5;
+    let mid = top + h * 0.5;
+    let stem = w * 0.22;
+    let cx = x0 + (w - 1.0) / 2.0;
+    let pts: Vec<Pos2> = [
+        (cx, top),
+        (x0 + w - 1.0, mid),
+        (cx + stem, mid),
+        (cx + stem, foot),
+        (cx - stem, foot),
+        (cx - stem, mid),
+        (x0, mid),
+    ]
+    .iter()
+    .map(|&(a, b)| Pos2::new(a / ppp, b / ppp))
+    .collect();
+    p.add(egui::Shape::closed_line(
+        pts,
+        egui::Stroke::new(sw / ppp, st.color),
+    ));
+}
+
+/// A cap's layout in whole pixels: each key's name and width, the cap's width; `h` is every cap's height.
+struct Cap {
+    keys: Vec<(String, i32)>,
+    w: i32,
+}
+
+/// A shortcut's caps in whole pixels, their height, the gap between keys on a cap and between caps.
+struct CapLayout {
+    caps: Vec<Cap>,
+    h: i32,
+    gap: i32,
+}
+
+impl CapLayout {
+    fn w(&self) -> i32 {
+        self.caps.iter().map(|c| c.w).sum::<i32>() + self.gap * (self.caps.len() as i32 - 1).max(0)
+    }
+}
+
+fn cap_layout(ctx: &egui::Context, label: &str, size: f32) -> CapLayout {
+    let ppp = ctx.pixels_per_point();
+    let s = sc(ppp);
+    let st = Style::new(cap_text(size), 700, Color32::WHITE);
+    // (keys on a cap at least 3 px apart: at 2 the "Alt" and "0" of "Alt 0" ran together at 980 wide, D573)
+    let (pad, gap) = (pxr(4.0, s), pxr(3.0, s).max(3));
+    let h = (text::line_height(ctx, st) * ppp).round() as i32;
+    // (⇧ is drawn, not set: always there)
+    let caps = cap_chords(label, text::mac_keys_shown(), |c| c == SHIFT || text::can_draw(c))
+        .into_iter()
+        .map(|chord| {
+            let keys: Vec<(String, i32)> = chord
+                .into_iter()
+                .map(|k| {
+                    let w = if k == SHIFT_STR {
+                        shift_glyph(ctx, st).0
+                    } else {
+                        (text::width(ctx, &k, part_style(st, &k)) * ppp).round() as i32
+                    };
+                    (k, w)
+                })
+                .collect();
+            let inner: i32 = keys.iter().map(|k| k.1).sum::<i32>() + gap * (keys.len() as i32 - 1).max(0);
+            // a one-letter cap is square
+            Cap {
+                w: (inner + 2 * pad).max(h),
+                keys,
+            }
+        })
+        .collect();
+    CapLayout { caps, h, gap }
+}
+
+/// A shortcut hint: a small cap for each chord, its keys together on it ("Ctrl ⇧ S", not a cap for each key;
+/// alternatives such as "PgUp PgDn" a cap each, 3 px apart; P54.19, D320), the names as [`cap_name`] has them, on one
+/// baseline (a symbol-font glyph sits on the words' line), placed by its anchor at `pos`. A cap is the lettering's
+/// line high (`size`, at least the text floor), 4 px each side, keys 3 px apart, at least square. Returns the caps'
+/// rect.
 pub fn keycap(p: &Painter, label: &str, pos: Pos2, anchor: Align2, size: f32, on: CapOn) -> Rect {
     // on a glass key (the dark themes): a thin outline in the key's ink, the name in it (P34.5)
-    let glass = crate::glass::on() && matches!(on, CapOn::Ivory | CapOn::Accent);
+    let glass = matches!(on, CapOn::Ivory | CapOn::Accent);
     let ink = if glass {
         crate::glass::ink(on == CapOn::Accent).gamma_multiply(0.85)
     } else {
         on.ink()
     };
-    let st = Style::new(size, 700, ink);
+    let st = Style::new(cap_text(size), 700, ink);
     let ctx = p.ctx();
     let ppp = p.pixels_per_point();
     let s = sc(ppp);
-    let (tw, th) = text_px(ctx, label, st);
-    let r = anchored(
-        anchor,
-        ipx(pos.x, ppp),
-        ipx(pos.y, ppp),
-        tw + pxr(12.0, s),
-        th + pxr(2.0, s),
-    );
-    if glass {
-        crate::glass::cap(p, r.to_rect(ppp), ink);
-    } else if on == CapOn::Material {
-        inset_px(p, r, Some(6.0), 2.0, crate::paint::Fill::Base);
-    } else {
-        let rr = pxr(6.0, s).min(r.h / 2);
-        let key = key_of(("engraved", r.w, r.h, rr, on));
-        let (tex, sz) = texture(ctx, Store::Small, key, || {
-            make_engraved(r.w.max(1) as usize, r.h.max(1) as usize, rr, on)
-        });
-        blit(p, tex, sz, r.x as f32, r.y as f32, Color32::WHITE);
+    let lay = cap_layout(ctx, label, size);
+    let all = anchored(anchor, ipx(pos.x, ppp), ipx(pos.y, ppp), lay.w(), lay.h);
+    let mut cx = all.x;
+    for cap in &lay.caps {
+        let r = PxRect {
+            x: cx,
+            y: all.y,
+            w: cap.w,
+            h: lay.h,
+        };
+        cx += cap.w + lay.gap;
+        let rr = pxr(4.0, s).min(r.h / 2);
+        if glass {
+            // (glass::cap's outline, with the caps' 4 px corners: a full pill crowds the lettering on a cap this low)
+            p.rect_stroke(
+                r.to_rect(ppp).shrink(0.5),
+                rr as f32 / ppp,
+                egui::Stroke::new(1.0, ink.gamma_multiply(0.55)),
+                egui::StrokeKind::Inside,
+            );
+        } else if on == CapOn::Material {
+            inset_px(p, r, Some(4.0), 1.5, crate::paint::Fill::Base);
+        } else {
+            let key = key_of(("engraved", r.w, r.h, rr, on));
+            let (tex, sz) = texture(ctx, Store::Small, key, || {
+                make_engraved(r.w.max(1) as usize, r.h.max(1) as usize, rr, on)
+            });
+            blit(p, tex, sz, r.x as f32, r.y as f32, Color32::WHITE);
+        }
+        // the words' baseline, from Manrope's line (the box is its height)
+        let base = r.y as f32 / ppp + text::ascent(ctx, "S", st);
+        let inner: i32 =
+            cap.keys.iter().map(|k| k.1).sum::<i32>() + lay.gap * (cap.keys.len() as i32 - 1).max(0);
+        let mut x = r.x + (r.w - inner) / 2;
+        for (k, w) in &cap.keys {
+            if k == SHIFT_STR {
+                draw_shift(p, x, base, st);
+            } else {
+                let kst = part_style(st, k);
+                let top = base - text::ascent(ctx, k, kst);
+                text::draw(p, k, Pos2::new(pt(x, ppp), top), Align2::LEFT_TOP, kst, None);
+            }
+            x += w + lay.gap;
+        }
     }
-    let c = Pos2::new(pt(r.x + r.w / 2, ppp), pt(r.y + r.h / 2, ppp));
-    text::draw(p, label, c, Align2::CENTER_CENTER, st, None);
-    r.to_rect(ppp)
+    all.to_rect(ppp)
 }
 
-/// `keycap_width`: the text's width plus `px(12)` (0 for no key).
+/// [`keycap`]'s width (0 for no key).
 pub fn keycap_width(ctx: &egui::Context, label: &str, size: f32) -> f32 {
-    if label.is_empty() {
+    if label.trim().is_empty() {
         return 0.0;
     }
-    let ppp = ctx.pixels_per_point();
-    let (tw, _) = text_px(ctx, label, Style::new(size, 700, Color32::WHITE));
-    (tw + pxr(12.0, sc(ppp))) as f32 / ppp
+    cap_layout(ctx, label, size).w() as f32 / ctx.pixels_per_point()
 }
 
-fn make_thumb(d: usize, s: f64) -> Image {
-    let th = t();
-    make_thumb_with(
-        d,
-        s,
-        (rgbf(th.thumb_top), rgbf(th.thumb_bot)),
-        ([255.0; 3], 0.95),
-        ([110.0, 90.0, 50.0], 0.25),
-    )
+/// A shortcut's keys ("Ctrl S", "PgUp PgDn"): since P54.19 the same as [`keycap`] (kept for its callers).
+pub fn keycaps(p: &Painter, keys: &str, pos: Pos2, anchor: Align2, size: f32, on: CapOn) -> Rect {
+    keycap(p, keys, pos, anchor, size, on)
+}
+
+/// [`keycaps`]' width.
+pub fn keycaps_width(ctx: &egui::Context, keys: &str, size: f32) -> f32 {
+    keycap_width(ctx, keys, size)
 }
 
 /// A thumb's sprite: its face from `top` to `bot`, a gloss of `gloss` (colour, strength) up-left, a rim of `rim`
@@ -698,32 +616,11 @@ fn make_thumb_with(
     Surf::from_image(&l.image(None)).smoothscale(out, out).image()
 }
 
-/// A thumb (a switch's or slider's; ivory, graphite on the dark themes) `d` points across (`int(d * s)` pixels, at least 6) centred on
-/// `int(center)`. Returns its rect.
+/// A thumb (a switch's or slider's; graphite, P37.3, D111) `d` points across (`int(d * s)` pixels, at least 6)
+/// centred on `int(center)`. Returns its rect.
 pub fn thumb(p: &Painter, center: Pos2, d: f32) -> Rect {
     let ppp = p.pixels_per_point();
-    if crate::quiet::on() {
-        // the dark themes: graphite, not ivory (P37.3, D111)
-        return quiet_thumb_px(p, ipx(center.x, ppp), ipx(center.y, ppp), ipx(d, ppp)).to_rect(ppp);
-    }
-    thumb_px(p, ipx(center.x, ppp), ipx(center.y, ppp), ipx(d, ppp)).to_rect(ppp)
-}
-
-/// `neu.thumb` with the centre and diameter in whole pixels.
-pub(crate) fn thumb_px(p: &Painter, cx: i32, cy: i32, d: i32) -> PxRect {
-    let s = sc(p.pixels_per_point());
-    let d = d.max(6);
-    let m = pxr(6.0, s);
-    let key = key_of(("thumb", d, theme::generation()));
-    let (tex, size) = texture(p.ctx(), Store::Small, key, || make_thumb(d as usize, s));
-    let r = PxRect {
-        x: cx - d / 2,
-        y: cy - d / 2,
-        w: d,
-        h: d,
-    };
-    blit(p, tex, size, (r.x - m) as f32, (r.y - m) as f32, Color32::WHITE);
-    r
+    quiet_thumb_px(p, ipx(center.x, ppp), ipx(center.y, ppp), ipx(d, ppp)).to_rect(ppp)
 }
 
 /// The quiet look's thumb (P37.3, D111; the dark themes' switches and sliders): a graphite disc `d` pixels across,
@@ -1094,26 +991,10 @@ pub fn jewel_lamp(p: &Painter, center: Pos2, d: f32, lit: f32, hot: bool) -> Rec
     rect
 }
 
-/// The ink of a label on a key from `key_face`: ivory's dark ink (or text on the accent), or on the dark themes'
-/// the quiet key's text colour (or the glass key's amber on the main action).
+/// The ink of a label on a key from `key_face`: the quiet key's text colour, or the glass key's amber on the main
+/// action.
 pub fn key_ink(accent: bool) -> Color32 {
-    match (crate::glass::on(), accent) {
-        (true, false) => t().text,
-        (true, true) => crate::glass::ink(true),
-        (false, true) => t().on_accent,
-        (false, false) => IVORY_INK,
-    }
-}
-
-/// Text colours on keys.
-pub fn ink_on_ivory(danger: bool, accent: bool) -> Color32 {
-    if danger {
-        DANGER_ON_IVORY
-    } else if accent {
-        t().accent_on_ivory
-    } else {
-        IVORY_INK
-    }
+    if accent { crate::glass::ink(true) } else { t().text }
 }
 
 /// A label on a key; on a dark material with a soft shadow under it (`neu._label`: the black text at `shadow`
@@ -1155,8 +1036,160 @@ pub fn label(
 mod tests {
     use super::*;
 
+    /// P54.20 (D343): a toast's tail that names a key is drawn as a cap; words and numbers stay text.
+    #[test]
+    fn toast_tails_that_are_keys() {
+        for k in [
+            "V",
+            "S",
+            "Ctrl S",
+            "F2",
+            "Shift ↑",
+            "Esc",
+            "Shift T",
+            "Ctrl Shift Z",
+            "[",
+        ] {
+            assert!(is_key_label(k), "{k}");
+        }
+        for t_ in [
+            "",
+            "1 s",
+            "off",
+            "s",
+            "+1 semitone",
+            "  ·  in Presets",
+            "90%",
+            "bars 12-16",
+            "5",
+            "Saved",
+        ] {
+            assert!(!is_key_label(t_), "{t_:?}");
+        }
+    }
+
+    /// P54.19 (D320): key names to the caps' glyphs, words where a font lacks the glyph, a Mac's Cmd and Option.
+    #[test]
+    fn key_names_to_glyphs() {
+        let all = |_: char| true;
+        let none = |_: char| false;
+        let win = |l: &str| cap_keys(l, false, all);
+        assert_eq!(win("Shift"), ["\u{21e7}"]);
+        assert_eq!(win("Enter"), ["\u{21b5}"]);
+        assert_eq!(win("Tab"), ["Tab"]);
+        assert_eq!(cap_keys("Tab", true, all), ["\u{21e5}"]);
+        assert_eq!(win("Backspace"), ["\u{232b}"]);
+        assert_eq!(win("Delete"), ["Del"]);
+        assert_eq!(win("Esc"), ["Esc"]);
+        assert_eq!(win("Space"), ["Space"]);
+        assert_eq!(win("PgUp PgDn"), ["PgUp", "PgDn"]);
+        assert_eq!(win("F11"), ["F11"]);
+        assert_eq!(win("Ctrl"), ["Ctrl"]);
+        assert_eq!(
+            win("Alt \u{2190} \u{2192}"),
+            ["Alt", "\u{2190}", "Alt", "\u{2192}"]
+        );
+        // no glyph in the fonts: the word
+        assert_eq!(
+            cap_keys("Shift Tab Backspace", true, none),
+            ["Shift", "Tab", "Shift", "Bksp"]
+        );
+        // a Mac
+        assert_eq!(cap_keys("Ctrl Alt S", true, all), ["\u{2318}", "\u{2325}", "S"]);
+        assert_eq!(cap_keys("Ctrl Alt S", true, none), ["Cmd", "Opt", "S"]);
+    }
+
+    /// Chords written with spaces or pluses, the plus key itself kept.
+    #[test]
+    fn chords_parse() {
+        let k = |l: &str| cap_keys(l, false, |_| true);
+        assert_eq!(k("Ctrl S"), ["Ctrl", "S"]);
+        assert_eq!(k("Ctrl+S"), ["Ctrl", "S"]);
+        assert_eq!(k("Ctrl+="), ["Ctrl", "="]);
+        assert_eq!(k("Ctrl+,"), ["Ctrl", ","]);
+        assert_eq!(k("Ctrl++"), ["Ctrl", "+"]);
+        assert_eq!(k("+"), ["+"]);
+        assert_eq!(k("Shift+Enter"), ["\u{21e7}", "\u{21b5}"]);
+        assert_eq!(
+            k("  Ctrl   \u{2191} \u{2193} "),
+            ["Ctrl", "\u{2191}", "Ctrl", "\u{2193}"]
+        );
+        assert!(k("").is_empty());
+        // a cap per chord: keys side by side are alternatives, the modifiers before them go with each
+        let c = |l: &str| cap_chords(l, false, |_| true);
+        assert_eq!(c("Ctrl Shift S"), [vec!["Ctrl", "\u{21e7}", "S"]]);
+        assert_eq!(c("PgUp PgDn"), [vec!["PgUp"], vec!["PgDn"]]);
+        assert_eq!(c("7 8"), [vec!["7"], vec!["8"]]);
+        assert_eq!(c("[ ]"), [vec!["["], vec!["]"]]);
+        assert_eq!(
+            c("Shift \u{2190} \u{2192}"),
+            [vec!["\u{21e7}", "\u{2190}"], vec!["\u{21e7}", "\u{2192}"]]
+        );
+        assert_eq!(c("Ctrl , ."), [vec!["Ctrl", ","], vec!["Ctrl", "."]]);
+        assert_eq!(c("Ctrl+S"), [vec!["Ctrl", "S"]]);
+        assert_eq!(c("Shift"), [vec!["\u{21e7}"]]);
+        assert_eq!(c("1\u{2013}6"), [vec!["1\u{2013}6"]]);
+    }
+
+    /// The caps take less room than before P54.19 (a cap per key, the name at `size` plus 12 px, 3 px apart), and
+    /// are lower (the line's height, not plus 2 px); the bundled and system fonts have every glyph a cap uses.
+    #[test]
+    fn caps_are_smaller_than_before() {
+        let ctx = egui::Context::default();
+        text::install(&ctx);
+        let ppp = ctx.pixels_per_point();
+        let s = sc(ppp);
+        let old_one = |k: &str| {
+            (text::width(&ctx, k, Style::new(11.0, 700, Color32::WHITE)) * ppp).round() as i32 + pxr(12.0, s)
+        };
+        let old = |l: &str| {
+            let ks: Vec<&str> = l.split(' ').collect();
+            (ks.iter().map(|k| old_one(k)).sum::<i32>() + pxr(3.0, s) * (ks.len() as i32 - 1)) as f32 / ppp
+        };
+        for l in [
+            "S",
+            "Esc",
+            "Space",
+            "Enter",
+            "Ctrl S",
+            "Shift T",
+            "Ctrl \u{2191}",
+            "PgUp PgDn",
+            "Shift Enter",
+            "F1",
+        ] {
+            let new = keycaps_width(&ctx, l, 11.0);
+            eprintln!("{l:>12}: {:>5.1} -> {:>5.1}", old(l), new);
+            assert!(new < old(l), "{l}: {new} vs {}", old(l));
+        }
+        assert_eq!(keycap_width(&ctx, "", 11.0), 0.0);
+        let old_h = text::line_height(&ctx, Style::new(11.0, 700, Color32::WHITE)) + pxr(2.0, s) as f32 / ppp;
+        assert!((cap_layout(&ctx, "S", 11.0).h as f32 / ppp) < old_h);
+        // alternatives: a cap each, as wide as the caps alone and the gap
+        let two = keycap_width(&ctx, "7 8", 11.0);
+        let gap = pxr(3.0, s) as f32 / ppp;
+        assert_eq!(
+            two,
+            keycap_width(&ctx, "7", 11.0) + keycap_width(&ctx, "8", 11.0) + gap
+        );
+        // every name a cap shows draws as itself (the glyphs fall back to words without them)
+        for l in [
+            "Shift",
+            "Enter",
+            "Tab",
+            "Backspace",
+            "\u{2190} \u{2192} \u{2191} \u{2193}",
+            "\u{2212}",
+        ] {
+            for k in cap_keys(l, false, text::can_draw) {
+                assert!(k.chars().all(text::can_draw), "{k}");
+            }
+        }
+    }
+
     /// The parts pygame draws are compared with the Python app's own surfaces: QRS_NEU_DUMPS=<dir> of raw dumps
-    /// (u32 w, u32 h, RGBA) of rsplay.neu's `_make_gem` and `_make_thumb` at scale 36/35 (skipped without it).
+    /// (u32 w, u32 h, RGBA) of rsplay.neu's `_make_gem`, `_make_mat_key` and `_make_engraved` at scale 36/35
+    /// (skipped without it).
     #[test]
     fn neu_parity_keys() {
         let Ok(dir) = std::env::var("QRS_NEU_DUMPS") else {
@@ -1178,13 +1211,6 @@ mod tests {
                             bad.push(e);
                         }
                     }
-                }
-            }
-            for d in [20, 24, 26, 27, 28] {
-                let name = format!("{}_thumb_{d}", th.key());
-                n += 1;
-                if let Some(e) = crate::raster::tests_cmp(&dir, &name, &make_thumb(d, s)) {
-                    bad.push(e);
                 }
             }
             for (w, h, rr, mat, mname, pressed, seed) in [
@@ -1211,20 +1237,6 @@ mod tests {
                 let name = format!("{}_engr_{kname}_{w}_{h}", th.key());
                 n += 1;
                 if let Some(e) = crate::raster::tests_cmp(&dir, &name, &make_engraved(w, h, rr, kind)) {
-                    bad.push(e);
-                }
-            }
-            for (w, h, rr, accent, pressed) in [
-                (122, 45, 14, false, false),
-                (144, 45, 14, true, false),
-                (58, 58, 29, false, true),
-                (60, 33, 10, false, false),
-            ] {
-                let name = format!("{}_key_{w}_{h}_{rr}_{}_{}", th.key(), accent as u8, pressed as u8);
-                n += 1;
-                if let Some(e) =
-                    crate::raster::tests_cmp(&dir, &name, &make_key(w, h, rr, accent, pressed, s))
-                {
                     bad.push(e);
                 }
             }

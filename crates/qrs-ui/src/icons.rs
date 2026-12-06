@@ -53,12 +53,14 @@ pub enum Icon {
     Highway,
     /// Invert the strings: an arrow up beside an arrow down.
     Invert,
-    /// The highway's background (Live, Still, Plain): an eye.
+    /// The highway's background (Live, the stage pictures, Plain, Light): an eye.
     Eye,
     /// A random pick (new in quickRS, P37.10): two arrows crossing, as a music player's shuffle.
     Shuffle,
     /// Standard notation on the tab page (P44.1): a staff's five lines with a note on them.
     Staff,
+    /// Every keyboard shortcut (P54.13): a keyboard's outline with two rows of keys and a space bar.
+    Keyboard,
 }
 
 impl Icon {
@@ -103,6 +105,7 @@ impl Icon {
             "invert" => Icon::Invert,
             "eye" => Icon::Eye,
             "shuffle" => Icon::Shuffle,
+            "keyboard" => Icon::Keyboard,
             _ => return None,
         })
     }
@@ -211,6 +214,14 @@ pub fn icon_image(icon: Icon, size: u32, color: Color32) -> crate::raster::Image
         Icon::Search => {
             p.circle(11.0, 11.0, 7.0, iu(2.0));
             p.stroke(&[(16.7, 16.7), (21.0, 21.0)], 2.0);
+        }
+        Icon::Keyboard => {
+            p.rect(2.0, 6.0, 20.0, 13.0, iu(2.0), iu(2.5));
+            for x in [6.0, 9.5, 13.0, 16.5] {
+                p.rect(x - 0.9, 9.0, 2.2, 2.2, 0, 0);
+                p.rect(x + 0.9, 12.2, 2.2, 2.2, 0, 0);
+            }
+            p.stroke(&[(8.0, 16.4), (16.0, 16.4)], 1.9);
         }
         Icon::Staff => {
             for y in [5.0, 9.0, 13.0, 17.0, 21.0] {
@@ -416,9 +427,10 @@ pub fn icon_image(icon: Icon, size: u32, color: Color32) -> crate::raster::Image
     p.s.smoothscale(size, size).image()
 }
 
-/// The icon's size in pixels: `max(6, px(size))`.
+/// The icon's size in pixels: `max(6, px(size))`, and never over 1024 (an infinite or huge size, e.g. from a division
+/// by a `px` that rounded to 0, made an icon of i32::MAX pixels square and aborted the app: 0.6.0's Linux QA).
 fn icon_px(size: f32, s: f64) -> i32 {
-    pxr(size, s).max(6)
+    pxr(size, s).clamp(6, 1024)
 }
 
 /// Draw a cached icon with its centre at (cx, cy) whole pixels, as `surf.get_rect(center=...)` places it.
@@ -467,6 +479,18 @@ pub fn ink_icon(p: &Painter, ic: Icon, center: Pos2, size: f32, color: Color32, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An infinite or huge size makes a bounded icon, not one of i32::MAX pixels (0.6.0's Linux QA's abort).
+    #[test]
+    fn icon_size_is_bounded() {
+        assert_eq!(icon_px(f32::INFINITY, 1.0), 1024);
+        assert_eq!(icon_px(f32::NAN, 1.0), 6);
+        assert_eq!(icon_px(1.0e9, 1.5), 1024);
+        assert_eq!(icon_px(22.0, 1.0), 22);
+        assert_eq!(icon_px(2.0, 1.0), 6);
+        let img = icon_image(Icon::Music, icon_px(f32::INFINITY, 1.0) as u32, Color32::WHITE);
+        assert_eq!((img.w, img.h), (1024, 1024));
+    }
 
     const ALL: [(Icon, &str); 30] = [
         (Icon::Play, "play"),

@@ -11,6 +11,7 @@ pub mod feedpak;
 pub mod game_names;
 pub mod glob;
 pub mod keys;
+pub mod ladder;
 pub mod lyrics;
 pub mod model;
 pub mod package;
@@ -19,7 +20,7 @@ pub mod rhythm;
 pub mod rig;
 pub mod sng;
 pub mod song_audio;
-pub mod songinfo;
+pub mod stage;
 pub mod wem;
 pub mod xml;
 
@@ -28,5 +29,6 @@ pub mod testutil;
 
 pub use error::{Error, Result};
 pub use keys::{Keys, keys_from_text, keys_to_json, load_keys};
+pub use ladder::{Ladder, LadderLevel, LadderPhrase};
 pub use model::{Arrangement, Chord, Note, Techs};
 pub use package::{ArrangementInfo, Format, Package, load_arrangement};

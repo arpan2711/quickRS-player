@@ -3,10 +3,12 @@
 //!     SONG FOLDERS     every folder searched, where it came from, Remove; Add folder... (the system's picker) and
 //!                      Rescan; "Search RS's dlc folder" (off: feedpaks only)
 //!     SONG LIST        expand & preview; which copy plays when a song is there as both a psarc and a feedpak
-//!     RS KEYS   whether keys were found and where it looked; the two keys typed or pasted, or a keys file
-//!                      loaded, saved as keys.json (songs needing them are read again straight away)
-//!     RECORDINGS       where R's recordings of what you hear and Ctrl R's song takes go: each folder with Change,
-//!                      Open and Default (config.json `recordings_dir`, `takes_dir`; P23.9)
+//!     RS KEYS   whether keys were found and where it looked; Find my keys (the RS tools installed here, D198),
+//!                      the keys typed or pasted, or a keys file loaded, saved as keys.json (songs needing them are
+//!                      read again straight away)
+//!     › CONVERT        folded (P54.31): psarc songs to feedpaks (`convert.rs`)
+//!     › RECORDINGS     folded (P54.5): where R's recordings of what you hear and Ctrl R's song takes go: each
+//!                      folder with Change, Open and Default (config.json `recordings_dir`, `takes_dir`; P23.9)
 //!
 //! A folder dropped on the window is still added too.
 
@@ -77,7 +79,7 @@ impl SettingsView {
         );
         // the keys, folded to one line once they're found (P35.5): open, the whole card
         let found = matches!(st.key_state, KeyState::Found { .. });
-        let bottom = if found && !qrs_ui::theme::classic() {
+        let bottom = if found {
             let from = match &st.key_state {
                 KeyState::Found { path: Some(p), .. } => format!(
                     "read from {}",
@@ -106,10 +108,24 @@ impl SettingsView {
         } else {
             self.draw_keys(ui, st, keys)
         };
-        let rec = Rect::from_min_size(
-            pos2(body.min.x, bottom + px(24.0)),
-            vec2(body.width(), body.height()),
+        // the converter, folded (P54.31: psarc songs to feedpaks; open while it runs)
+        let bottom = self.draw_convert_fold(ui, st, body.min.x, bottom + px(24.0), body);
+        // the recordings folders, folded (P54.5: set once, if ever)
+        let y = bottom + px(24.0);
+        let w = snap(body.width().min(760.0));
+        let (h, open) = self.fold(
+            ui,
+            body.min.x,
+            y,
+            w,
+            "recordings",
+            "Recordings folders",
+            "where R's recordings and Ctrl R's takes are saved",
         );
+        if !open {
+            return y + h;
+        }
+        let rec = Rect::from_min_size(pos2(body.min.x, y + h + px(12.0)), body.size());
         self.draw_rec_folders(ui, st, rec)
     }
 
@@ -276,7 +292,7 @@ impl SettingsView {
                     self.say(format!("{what} go to {}", dir.display()));
                 } else if crate::dialogs::unavailable() {
                     self.say(format!(
-                        "No file picker on this desktop: set it by hand in config.json ({key}), or install                          xdg-desktop-portal-gtk"
+                        "No file picker on this desktop: set it by hand in config.json ({key}), or install xdg-desktop-portal-gtk"
                     ));
                 }
             }
@@ -302,10 +318,7 @@ impl SettingsView {
         let ctx = ui.ctx().clone();
         let pad = px(22.0);
         let hh = Self::h_heading(&ctx);
-        let dlc = self
-            .dlc_found
-            .get_or_insert_with(qrs_library::config::rs_dlc_dirs)
-            .clone();
+        let dlc = self.dlc_found.get_or_insert_with(rs_dlc_dirs).clone();
         let row_h = px(46.0);
         let rows = st.dirs.len().max(1) as f32;
         let wd_all = snap(body.width().min(760.0));
@@ -528,6 +541,8 @@ impl SettingsView {
                     + px(46.0)
                     + px(10.0)
                     + l12
+                    + px(8.0)
+                    + l13
                     + pad,
             ),
         );
@@ -730,14 +745,70 @@ impl SettingsView {
                 ..Default::default()
             },
         );
-        if let Some((msg, ok)) = &self.key_note {
+        // Find my keys: a quiet key (the RS tools installed here: RSMods, the Toolkit, CFSM; D198)
+        let looking = st.key_find.running();
+        let flabel = if looking { "Looking…" } else { "Find my keys" };
+        let fw = widgets::button_width(&ctx, "Find my keys", "", 14.0, false);
+        let find = Rect::from_min_size(pos2(load.max.x + px(12.0), y), vec2(fw, px(46.0)));
+        self.button(
+            ui,
+            find,
+            flabel,
+            "",
+            "findkeys",
+            ButtonStyle {
+                size: 14.0,
+                r: Some(14.0),
+                plain: true,
+                enabled: !looking,
+                ..Default::default()
+            },
+        );
+        // (where it's looking and what it has found so far, P54.39d)
+        let note = if let Some(l) = st.key_find.looking() {
+            Some((l, true))
+        } else {
+            self.key_note.clone().or_else(|| st.key_find.note.clone())
+        };
+        // nothing found and no tool here: where to get one, when it fits beside (P54.13)
+        let no_tool = !looking
+            && !matches!(st.key_state, keyfile::KeyState::Found { .. })
+            && note.as_ref().is_some_and(|(m, ok)| !ok && m.contains("RSMods"));
+        let gw = widgets::button_width(&ctx, "Get RSMods…", "", 14.0, false);
+        if no_tool && find.max.x + px(12.0) + gw <= x + wd {
+            let g = Rect::from_min_size(pos2(find.max.x + px(12.0), y), vec2(gw, px(46.0)));
+            self.button(
+                ui,
+                g,
+                "Get RSMods…",
+                "",
+                "rsmods",
+                ButtonStyle {
+                    size: 14.0,
+                    r: Some(14.0),
+                    plain: true,
+                    ..Default::default()
+                },
+            );
+        }
+        if let Some((msg, ok)) = note {
             text::draw(
                 &p,
-                msg,
-                pos2(load.max.x + px(16.0), centre_y(load)),
-                Align2::LEFT_CENTER,
-                Style::new(13.0, 700, if *ok { th.hit } else { th.miss }),
-                Some(x + wd - load.max.x - px(16.0)),
+                &msg,
+                pos2(x, load.max.y + px(8.0)),
+                Align2::LEFT_TOP,
+                Style::new(
+                    13.0,
+                    700,
+                    if looking {
+                        th.text_2
+                    } else if ok {
+                        th.hit
+                    } else {
+                        th.miss
+                    },
+                ),
+                Some(wd),
             );
         }
         card.max.y
@@ -790,11 +861,20 @@ impl SettingsView {
             }
             return;
         };
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        // not a keys file (a tool's dll or exe, say): looked through for the keys (D198)
+        let Ok(text) = std::fs::read_to_string(&path).map(|t| t.trim_start_matches('\u{feff}').to_string())
+        else {
+            self.find_keys(st, Some(vec![path]));
+            return;
+        };
+        if !text.trim_start().starts_with('{') && !text.contains("psarc_key") {
+            self.find_keys(st, Some(vec![path]));
+            return;
+        }
         match qrs_formats::keys_from_text(&text, &name) {
             Ok(k) => match (k.psarc, k.sng) {
                 (Some(a), Some(b)) => self.write_keys(st, a, b, k.sng_mac),
@@ -802,6 +882,13 @@ impl SettingsView {
             },
             Err(e) => self.key_note = Some((e.to_string(), false)),
         }
+    }
+
+    /// Find my keys: look for them in the RS tools installed here (or in `files`), off the UI thread; the state saves
+    /// what's found and the card says where (`st.key_find.note`).
+    pub(super) fn find_keys(&mut self, st: &mut AppState, files: Option<Vec<PathBuf>>) {
+        self.key_note = None;
+        st.find_keys(files, false);
     }
 
     fn write_keys(
@@ -844,4 +931,14 @@ fn looked_in(files: &[PathBuf]) -> String {
         0..=2 => dirs.join("; "),
         n => format!("{}; {} and {} more", dirs[0], dirs[1], n - 2),
     }
+}
+
+/// RS's dlc folders on this computer; in screenshots, QUICKRS_SHOT_RS_DLC stands in for them (the first run's songs
+/// picture shows the switch on, as a new user with RS has it, on a PC without RS in Steam; P54.39d).
+fn rs_dlc_dirs() -> Vec<std::path::PathBuf> {
+    #[cfg(feature = "shots")]
+    if let Some(d) = std::env::var_os("QUICKRS_SHOT_RS_DLC") {
+        return vec![d.into()];
+    }
+    qrs_library::config::rs_dlc_dirs()
 }

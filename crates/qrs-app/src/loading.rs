@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use eframe::egui;
 use egui::{Align2, Painter, Rect, pos2, vec2};
-use qrs_audio::decode::{SongBuffer, decode, to_song_buffer};
+use qrs_audio::decode::{SongBuffer, decode_song};
 use qrs_audio::stems::StemSet;
 use qrs_formats::lyrics::Line;
 use qrs_formats::{Arrangement, Keys, Package};
@@ -32,12 +32,15 @@ pub struct Loaded {
     pub audio_error: String,
     /// The song's key from all its parts (P49.1: one key signature per song, `keyguess::parts_key`), at sounding pitch.
     pub key: Option<qrs_analysis::keyguess::Key>,
+    /// The part's difficulty ladder, phrase by phrase (P54.28); None for a chart with one level.
+    pub ladder: Option<qrs_formats::Ladder>,
 }
 
 pub struct Loading {
     pub title: String,
     pub started: Instant,
     rx: Receiver<Result<Loaded, String>>,
+    #[cfg_attr(not(feature = "shots"), allow(dead_code))]
     /// Screenshot mode's stand-in: the sender kept so it never finishes.
     stub: Option<std::sync::mpsc::Sender<Result<Loaded, String>>>,
 }
@@ -54,16 +57,40 @@ impl Loading {
                 let res = (|| -> Result<Loaded, String> {
                     let sk = (!entry.song_key.is_empty()).then_some(entry.song_key.as_str());
                     let mut pkg = Package::open(&entry.path, &keys, sk).map_err(|e| e.to_string())?;
-                    let arr = pkg.load(Some(&part_key), 1.0).map_err(|e| e.to_string())?;
-                    // the song's key from every part (a part that won't load is left out)
-                    let others: Vec<Arrangement> = pkg
+                    let (arr, ladder) = pkg.load_ladder(Some(&part_key), 1.0).map_err(|e| e.to_string())?;
+                    // the song's key from every part (a part that won't load is left out), the other parts read from
+                    // a second copy of the package on another thread while this one decodes the audio (D636)
+                    let others: Vec<_> = pkg
                         .arrangements
-                        .clone()
                         .iter()
                         .filter(|i| i.key != part_key)
-                        .filter_map(|i| pkg.load_info(i, 1.0).ok())
+                        .cloned()
                         .collect();
-                    let key = qrs_analysis::keyguess::parts_key(std::iter::once(&arr).chain(others.iter()));
+                    let (path, sk2, keys2) = (entry.path.clone(), sk.map(str::to_string), keys.clone());
+                    let guess = std::thread::Builder::new()
+                        .name("qrs-song-key".into())
+                        .spawn(move || -> Vec<Arrangement> {
+                            if others.is_empty() {
+                                return Vec::new();
+                            }
+                            let Ok(mut pkg) = Package::open(&path, &keys2, sk2.as_deref()) else {
+                                return Vec::new();
+                            };
+                            others.iter().filter_map(|i| pkg.load_info(i, 1.0).ok()).collect()
+                        })
+                        .ok();
+                    // the song's tone boards made and measured (their loudness: a few board renders, ~150 ms that froze
+                    // the player's first frame) on another thread too, so the player's own `SongRig::new` finds them
+                    // measured (D634)
+                    let mut tones = Arrangement::default();
+                    (tones.rig, tones.artist, tones.title) =
+                        (arr.rig.clone(), arr.artist.clone(), arr.title.clone());
+                    let rig = std::thread::Builder::new()
+                        .name("qrs-song-rig".into())
+                        .spawn(move || {
+                            crate::pedalboard::SongRig::new(&tones, "", "", &Default::default());
+                        })
+                        .ok();
                     // lyrics are a nice-to-have: never block the song on them
                     let lyrics = pkg.load_lyrics().unwrap_or_default();
                     let mut audio_error = String::new();
@@ -82,10 +109,7 @@ impl Loading {
                         None => None,
                         Some(_) if stems.is_some() => stems.as_ref().map(|s| s.mix(&s.default_mix())),
                         Some(rate) => match qrs_formats::song_audio::song_audio(&mut pkg, false) {
-                            Ok(Some(enc)) => match decode(&enc)
-                                .map_err(|e| e.to_string())
-                                .and_then(|pcm| to_song_buffer(pcm, rate).map_err(|e| e.to_string()))
-                            {
+                            Ok(Some(enc)) => match decode_song(&enc, rate).map_err(|e| e.to_string()) {
                                 Ok(b) => Some(b),
                                 Err(e) => {
                                     audio_error = e;
@@ -102,6 +126,11 @@ impl Loading {
                             }
                         },
                     };
+                    let others = guess.and_then(|h| h.join().ok()).unwrap_or_default();
+                    if let Some(h) = rig {
+                        let _ = h.join();
+                    }
+                    let key = qrs_analysis::keyguess::parts_key(std::iter::once(&arr).chain(others.iter()));
                     Ok(Loaded {
                         g,
                         entry,
@@ -112,6 +141,7 @@ impl Loading {
                         stems,
                         audio_error,
                         key,
+                        ladder,
                     })
                 })();
                 let _ = tx.send(res);
@@ -125,6 +155,7 @@ impl Loading {
         }
     }
 
+    #[cfg(feature = "shots")]
     /// A loading card that never finishes (screenshot mode).
     pub fn stub(title: &str) -> Loading {
         let (tx, rx) = channel();
@@ -136,6 +167,7 @@ impl Loading {
         }
     }
 
+    #[cfg(feature = "shots")]
     pub fn is_stub(&self) -> bool {
         self.stub.is_some()
     }
