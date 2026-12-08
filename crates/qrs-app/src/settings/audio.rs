@@ -46,6 +46,9 @@ fn kind_note(r: &RankedInput) -> String {
         InputKind::RealToneCable => "Real Tone Cable",
         InputKind::Interface if r.device.id.backend == Backend::Asio => "",
         InputKind::Interface => "interface",
+        InputKind::Microphone if r.device.id.id == "default-in" => {
+            return "follows the system: a microphone".into();
+        }
         InputKind::Microphone => "microphone",
         InputKind::SystemDefault => return "follows the system".into(),
         InputKind::Virtual => "virtual",
@@ -133,6 +136,20 @@ pub(super) fn input_rows(audio: &Audio, prefs: &AudioPrefs) -> (Vec<Row>, Option
         current = Some(rows.len() - 1);
     }
     (rows, current)
+}
+
+/// The input card's heading names what's being listened to, not what was chosen: a chosen device that isn't
+/// connected has another standing in (the line under the heading names the missing one), and Automatic waiting for
+/// the guitar's interface listens to nothing. None keeps the choice's own name.
+fn input_heading(choice: &Choice, in_use: Option<String>, waiting: bool, noun: &str) -> Option<String> {
+    match (choice, in_use) {
+        (Choice::Off, _) => None,
+        (Choice::Auto, Some(d)) => Some(format!("Automatic: {d}")),
+        (Choice::Auto, None) if waiting => Some(format!("Automatic: waiting for your {noun}")),
+        (Choice::Auto, None) => None,
+        (Choice::Device(_), Some(d)) => Some(d),
+        (Choice::Device(_), None) => Some("No input".into()),
+    }
 }
 
 /// Automatic (the guitar's interface when it has an output, D232; else the system's default output, followed when
@@ -785,6 +802,12 @@ impl SettingsView {
             + pad;
         let card_h = in_h.max(out_h);
         let inst = st.instrument();
+        // (not before the devices are listed: there's no route to name yet)
+        let in_use = audio.ready().then(|| audio.plan()).and_then(|plan| {
+            let waiting = !plan.notes.is_empty();
+            let device = plan.input.map(|i| i.device.label());
+            input_heading(&prefs.input, device, waiting, inst.noun())
+        });
         let (in_title, in_note) = (
             inst.say("GUITAR INPUT"),
             format!("what your {} plugs into", inst.noun()),
@@ -823,6 +846,10 @@ impl SettingsView {
                 Some(r) if r.choice == Choice::Auto && !r.note.is_empty() => format!("Automatic: {}", r.note),
                 Some(r) => r.label.clone(),
                 None => "Automatic".into(),
+            };
+            let label = match &in_use {
+                Some(heading) if kind == "input" => heading.clone(),
+                _ => label,
             };
             let blabel = if open { "Close" } else { "Change\u{2026}" };
             let bw = widgets::button_width(&ctx, blabel, "", 14.0, false).max(px(104.0));
@@ -1641,6 +1668,33 @@ impl SettingsView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_input_heading_names_what_is_listened_to() {
+        let cable = Choice::Device(DevicePref {
+            backend: Backend::System,
+            id: "plughw:CARD=Adapter,DEV=0".into(),
+            name: "Cable".into(),
+        });
+        let mic = || Some("Mic".to_string());
+        assert_eq!(
+            input_heading(&cable, mic(), true, "guitar").as_deref(),
+            Some("Mic")
+        );
+        assert_eq!(
+            input_heading(&cable, None, true, "guitar").as_deref(),
+            Some("No input")
+        );
+        assert_eq!(
+            input_heading(&Choice::Auto, None, true, "bass").as_deref(),
+            Some("Automatic: waiting for your bass")
+        );
+        assert_eq!(
+            input_heading(&Choice::Auto, mic(), false, "guitar").as_deref(),
+            Some("Automatic: Mic")
+        );
+        assert_eq!(input_heading(&Choice::Off, None, false, "guitar"), None);
+    }
 
     #[test]
     fn a_chosen_device_s_status_leaves_its_name_out() {

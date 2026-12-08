@@ -203,6 +203,8 @@ pub fn follow_input(st: &mut AppState, seen: &mut Option<(String, String)>) -> O
                 .as_ref()
                 .and_then(|a| a.plan().input)
                 .is_some_and(|i| matches!(i.kind, InputKind::RealToneCable | InputKind::Interface));
+            let old = crate::calibrate::old_ids(&st.config, &id, &input.device_name);
+            crate::calibrate::carry_over(&mut st.config, &id, &old);
             let want = tone_for_input(&st.config, &id, &input.device_name, guitar, &tone);
             let changed = want != tone;
             if changed {

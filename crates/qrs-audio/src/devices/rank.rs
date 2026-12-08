@@ -167,6 +167,11 @@ pub fn rank_inputs(devices: &[DeviceInfo], rs: Option<&RsSetup>) -> Vec<RankedIn
             let (score, kind, reason): (i32, InputKind, String) = match d.id.backend {
                 Backend::Null => (-100, InputKind::Test, "test device".into()),
                 // the "System default" entry; macOS lists its real devices under System too, ranked by name below
+                Backend::System if d.id.id == "default-in" && d.hardware.microphone => (
+                    100,
+                    InputKind::Microphone,
+                    "the system's default input, a microphone".into(),
+                ),
                 Backend::System if d.id.id == "default-in" => {
                     (100, InputKind::SystemDefault, "the system's default input".into())
                 }
@@ -213,13 +218,17 @@ pub fn rank_inputs(devices: &[DeviceInfo], rs: Option<&RsSetup>) -> Vec<RankedIn
                 }
             };
             // Linux (P28.3): a card taken directly is busy whenever the desktop's sound server is using it (for
-            // the song's sound, say), so the system default comes first and the cards after it, in their order
-            let score =
-                if cfg!(target_os = "linux") && d.id.backend == Backend::System && d.id.id != "default-in" {
-                    score.min(1000) / 20
-                } else {
-                    score
-                };
+            // the song's sound, say), so the system default comes first and the cards after it, in their order. The
+            // Real Tone Cable is the exception: it's only there for the guitar, so it's picked as on Windows
+            let behind_default = cfg!(target_os = "linux")
+                && d.id.backend == Backend::System
+                && d.id.id != "default-in"
+                && kind != InputKind::RealToneCable;
+            let score = if behind_default {
+                score.min(1000) / 20
+            } else {
+                score
+            };
             RankedInput {
                 device: d.clone(),
                 score: score + d.is_default_input as i32,
@@ -282,6 +291,7 @@ mod tests {
                 instance_paths: vec![path.into()],
                 adapter_name: adapter.into(),
                 bus,
+                microphone: false,
             },
         }
     }
@@ -322,6 +332,33 @@ mod tests {
                 "HDA Intel PCH, ALC897 Analog (direct)"
             ]
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn linux_picks_a_real_tone_cable_over_the_system_default() {
+        let mut default = dev(
+            Backend::System,
+            "System default input",
+            "",
+            Bus::Unknown,
+            None,
+            "",
+        );
+        default.id.id = "default-in".into();
+        default.hardware.microphone = true;
+        let mut cable = dev(
+            Backend::System,
+            "Rocksmith USB Guitar Adapter, USB Audio (direct)",
+            "",
+            Bus::Unknown,
+            None,
+            "",
+        );
+        cable.id.id = "plughw:CARD=Adapter,DEV=0".into();
+        let ranked = rank_inputs(&[default, cable], None);
+        assert_eq!(ranked[0].kind, InputKind::RealToneCable);
+        assert_eq!(ranked[1].kind, InputKind::Microphone);
     }
 
     /// The devices on the owner's PC (2026-10-14), plus a Real Tone Cable.
