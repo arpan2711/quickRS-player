@@ -9,6 +9,7 @@
 #[cfg(all(windows, feature = "asio"))]
 pub mod asio;
 pub mod cpal_host;
+pub mod linux;
 pub mod null;
 pub mod system;
 #[cfg(windows)]
@@ -73,6 +74,9 @@ pub struct Hardware {
     /// The adapter's own name (e.g. "Rocksmith Guitar Adapter"), when different from the endpoint name.
     pub adapter_name: String,
     pub bus: Bus,
+    /// Linux: the system default input is a microphone (the other backends say it by name and bus).
+    #[serde(default)]
+    pub microphone: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

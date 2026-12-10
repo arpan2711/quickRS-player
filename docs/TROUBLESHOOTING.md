@@ -249,9 +249,12 @@ The Linux version is new, and sound is the part most likely to need work.
 
 * In your desktop's sound settings, pick your interface as the input (and
   your speakers or headphones as the output). In quickRS, Settings (`F2`) >
-  *Sound* should be on *System default input*.
+  *Sound* should be on *Automatic* or *System default input*.
 * An entry ending *(direct)* takes the hardware for quickRS alone. If it says
-  the device is busy, another program has it: go back to the system default.
+  the device is busy, another program has it: close that program, or go back
+  to the system default. *Automatic* takes a Real Tone Cable this way.
+* If the system's default input is a microphone, hearing it through the
+  speakers is off, so it doesn't feed back: `M` turns it on.
 * To try a smaller buffer on PipeWire while you play (until the next
   restart): `pw-metadata -n settings 0 clock.force-quantum 128` in a terminal;
   `... clock.force-quantum 0` undoes it.

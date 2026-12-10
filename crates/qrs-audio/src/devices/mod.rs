@@ -112,7 +112,7 @@ pub struct Plan {
     pub route: Route,
     pub input: Option<RankedInput>,
     pub output: Option<DeviceInfo>,
-    /// Plain-language notes ("Line (NUX Audio) isn't connected, using …").
+    /// Plain-language notes ("Not connected: Line (NUX Audio) (using … until it's back)").
     pub notes: Vec<String>,
     /// The channel came from the user or the RS setup (not auto-detected).
     pub channel_fixed: bool,
@@ -159,11 +159,11 @@ pub fn plan(prefs: &AudioPrefs, devices: &[DeviceInfo], rs: Option<&RsSetup>) ->
                 let alt = best_auto();
                 notes.push(match &alt {
                     Some(a) => format!(
-                        "{} isn't connected; using {} until it is",
+                        "Not connected: {} (using {} until it's back)",
                         p.name,
                         a.device.label()
                     ),
-                    None => format!("{} isn't connected", p.name),
+                    None => format!("Not connected: {}", p.name),
                 });
                 alt
             }
@@ -337,7 +337,7 @@ fn hold_for_guitar(prev: Option<&RankedInput>, waiting: &mut Option<RankedInput>
         p.input = None;
         p.channel_fixed = false;
         p.notes.push(format!(
-            "{} isn't connected: waiting for it (or pick another input)",
+            "Not connected: waiting for {} (or pick another input)",
             w.device.label()
         ));
     }
@@ -527,6 +527,10 @@ fn manager(engine: Arc<Engine>, state: Arc<Mutex<State>>, rx: Receiver<Msg>, eve
     let mut pending_since: Option<Instant> = None;
     let mut last_poll = Instant::now();
     let mut asio_names = backend::asio_driver_names();
+    // Linux has no notifications either: the sound cards and the default input are looked at now and then
+    let linux_snapshot = || cfg!(target_os = "linux").then(backend::linux::snapshot);
+    let mut linux_seen = linux_snapshot();
+    let mut linux_polled = Instant::now();
     let mut channel_votes: (i32, u32) = (i32::MIN, 0);
     // the first listing and route (`Audio::start`): the lock isn't held while the devices are listed
     let dirs = state.lock().library_dirs.clone();
@@ -586,6 +590,14 @@ fn manager(engine: Arc<Engine>, state: Arc<Mutex<State>>, rx: Receiver<Msg>, eve
             let names = backend::asio_driver_names();
             if names != asio_names {
                 asio_names = names;
+                pending_since = Some(Instant::now());
+            }
+        }
+        if linux_polled.elapsed() > Duration::from_secs(2) {
+            linux_polled = Instant::now();
+            let now = linux_snapshot();
+            if now != linux_seen {
+                linux_seen = now;
                 pending_since = Some(Instant::now());
             }
         }
@@ -753,7 +765,7 @@ mod tests {
             ..Default::default()
         };
         let p = plan(&prefs, &owner(), None);
-        assert!(p.notes[0].contains("isn't connected"));
+        assert!(p.notes[0].starts_with("Not connected"));
         assert!(p.route.input.is_some());
     }
 

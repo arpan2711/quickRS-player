@@ -222,6 +222,38 @@ pub fn load(cfg: &Config, id: &str) -> InputCal {
     }
 }
 
+/// Linux: 0.6.0 knew a card taken directly by its number, quickRS now by its name. What was saved for the input
+/// under `old` (its calibration and tone) is copied to `id`, unless `id` has its own. The old entry stays.
+pub fn carry_over(cfg: &mut Config, id: &str, old: &[String]) {
+    for key in ["input_cal", "tone_by_input"] {
+        let Some(mut all) = cfg.get(key).and_then(Value::as_object).cloned() else {
+            continue;
+        };
+        if all.contains_key(id) {
+            continue;
+        }
+        if let Some(v) = old.iter().find_map(|o| all.get(o)).cloned() {
+            all.insert(id.to_string(), v);
+            cfg.set(key, Value::Object(all));
+        }
+    }
+}
+
+/// The ids `carry_over` looks under for the input `id` called `name`: the saved choice's, when it's this device
+/// (right even if the cards were numbered differently since), then the card's number as it is now.
+pub fn old_ids(cfg: &Config, id: &str, name: &str) -> Vec<String> {
+    let Some(card) = id.strip_prefix("System:").filter(|c| c.starts_with("plughw:")) else {
+        return Vec::new();
+    };
+    let chosen = cfg.get("audio").and_then(|a| a.get("input"));
+    let field = |k: &str| chosen.and_then(|c| c.get(k)).and_then(Value::as_str);
+    let saved = field("id")
+        .filter(|_| field("name") == Some(format!("{name} (direct)").as_str()))
+        .map(|i| format!("System:{i}"));
+    let numbered = qrs_audio::backend::linux::numbered_card(card).map(|n| format!("System:{n}"));
+    saved.into_iter().chain(numbered).collect()
+}
+
 pub fn save(cfg: &mut Config, id: &str, c: &InputCal) {
     if id.is_empty() {
         return;
@@ -971,6 +1003,29 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cards_saved_settings_follow_it_to_its_name() {
+        let mut cfg = Config::default();
+        let (old, new) = ("System:plughw:CARD=2,DEV=0", "System:plughw:CARD=Adapter,DEV=0");
+        let name = "Rocksmith USB Guitar Adapter, USB Audio";
+        cfg.set(
+            "audio",
+            json!({"input": {"id": "plughw:CARD=2,DEV=0", "name": format!("{name} (direct)")}}),
+        );
+        cfg.set("tone_by_input", json!({old: "board"}));
+        cfg.set("input_cal", json!({old: {"trim_db": -2.5, "kind": "dry"}}));
+        let ids = old_ids(&cfg, new, name);
+        assert_eq!(ids.first().map(String::as_str), Some(old));
+        carry_over(&mut cfg, new, &ids);
+        assert_eq!(load(&cfg, new), load(&cfg, old));
+        assert_eq!(cfg.get("tone_by_input").unwrap()[new], "board");
+        // what the new id has of its own is left alone, and another device takes nothing
+        cfg.set("tone_by_input", json!({old: "board", new: "as is"}));
+        carry_over(&mut cfg, new, &ids);
+        assert_eq!(cfg.get("tone_by_input").unwrap()[new], "as is");
+        assert!(old_ids(&cfg, "System:default-in", name).is_empty());
+    }
 
     #[test]
     fn a_quiet_interface_is_trimmed_up_to_the_boards_level() {

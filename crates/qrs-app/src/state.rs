@@ -190,7 +190,8 @@ impl AppState {
             let a = Audio::start(prefs, setup_dirs);
             a.engine.set_song_gain(config.f64("volume", 0.8) as f32);
             a.engine.set_guitar_gain(config.f64("guitar_volume", 0.8) as f32);
-            a.engine.set_monitor(config.bool("monitor", true));
+            // (off until the input is known, `input_profile`: it may be a microphone)
+            a.engine.set_monitor(false);
             a.engine.set_tone(crate::tones::current(&config));
             a
         });
