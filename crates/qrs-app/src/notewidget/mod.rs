@@ -20,6 +20,7 @@
 //! card switches it on or off (config "note_widget").
 
 use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -642,6 +643,10 @@ pub struct NoteWidget {
     opacity: u8,
     /// Screenshot mode: the room the shot gives the widget (its points at size 1).
     stage_room: Option<f32>,
+    /// What the window's own pass leaves for the main window's next one: clicks, a new place, a new size to save.
+    acts: Vec<Act>,
+    save_pos: Option<Pos2>,
+    save_zoom: bool,
 }
 
 impl Default for NoteWidget {
@@ -710,8 +715,29 @@ impl Default for NoteWidget {
             told_lock: None,
             opacity: 100,
             stage_room: None,
+            acts: Vec::new(),
+            save_pos: None,
+            save_zoom: false,
         }
     }
+}
+
+/// The widget, shared by the main window and its own window's pass.
+pub fn lock(shared: &Mutex<NoteWidget>) -> MutexGuard<'_, NoteWidget> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Takes the main window's screenshots out of one of the widget's passes. eframe gives a finished one to whichever
+/// window's pass comes next, and the main window waits for its own (the frosted backdrop behind Settings stayed
+/// unopened when the widget's pass swallowed it).
+pub fn hold_screenshots(held: &mut Vec<egui::Event>, events: &mut Vec<egui::Event>) {
+    events.retain(|e| match e {
+        egui::Event::Screenshot { viewport_id, .. } if *viewport_id == ViewportId::ROOT => {
+            held.push(e.clone());
+            false
+        }
+        _ => true,
+    });
 }
 
 fn pos_file(st: &AppState) -> std::path::PathBuf {
@@ -719,16 +745,54 @@ fn pos_file(st: &AppState) -> std::path::PathBuf {
 }
 
 impl NoteWidget {
-    /// Every frame: listen (20 times a second) and show the window while it's on. `song` is the part open in the
-    /// player (whose tuning the necks take), the chart time at its now-line and whether it's playing; `key` the
-    /// song's key as the player has it.
+    /// Every main frame: take what the window was clicked for, listen (20 times a second) and show the window while
+    /// it's on. `song` is the part open in the player (whose tuning the necks take), the chart time at its now-line
+    /// and whether it's playing; `key` the song's key as the player has it.
+    ///
+    /// The window is drawn in its own pass, when the system asks for it (a deferred viewport), not inside the main
+    /// window's frame: drawn inside it, a hidden widget on Wayland held the whole app, up to a second a frame or for
+    /// good (no buffer comes back for a window that isn't shown).
+    ///
+    /// Only the frame that opens it draws it inside (an immediate viewport): a new window has buffers to spare, it's
+    /// mapped before the main window as ever (not taking the focus), and it has its own size. A deferred one's first
+    /// pass could be handed egui's 10,000-point stand-in (after a change of scale): too big a background for the GPU.
     pub fn ui(
-        &mut self,
+        shared: &Arc<Mutex<NoteWidget>>,
         ctx: &egui::Context,
         st: &mut AppState,
         song: Option<(&Arrangement, f64, bool)>,
         key: Option<Key>,
     ) {
+        let id = ViewportId::from_hash_of("quickrs-note-widget");
+        // (the lock is let go before the window is shown: egui may run its pass right there)
+        let Some(builder) = lock(shared).update(ctx, st, song, key) else {
+            return;
+        };
+        let open = ctx.input(|i| {
+            let info = i.raw.viewports.get(&id);
+            info.is_some_and(|v| v.native_pixels_per_point.is_some())
+        });
+        if open {
+            let widget = Arc::clone(shared);
+            ctx.show_viewport_deferred(id, builder, move |ui, _class| lock(&widget).window(ui));
+            // Drawn as often as the main window, as before; a hidden one is left alone by the system. (The least delay
+            // there is: egui draws a request for "now" twice.)
+            ctx.request_repaint_after_for(Duration::from_nanos(1), id);
+        } else {
+            ctx.show_viewport_immediate(id, builder, |ui, _class| lock(shared).window(ui));
+            ctx.request_repaint();
+        }
+    }
+
+    /// The main window's side of `ui`: the window to show, or None while it's off or closed.
+    fn update(
+        &mut self,
+        ctx: &egui::Context,
+        st: &mut AppState,
+        song: Option<(&Arrangement, f64, bool)>,
+        key: Option<Key>,
+    ) -> Option<ViewportBuilder> {
+        self.apply(st);
         let arr = song.map(|s| s.0);
         let on = enabled(&st.config);
         if on && !self.was_on {
@@ -736,7 +800,7 @@ impl NoteWidget {
         }
         self.was_on = on;
         if !on || self.closed {
-            return;
+            return None;
         }
         self.read_config(&st.config);
         if !self.read {
@@ -792,241 +856,265 @@ impl NoteWidget {
         if let Some(p) = self.pos {
             builder = builder.with_position(pos2(p.x / z, p.y / z));
         }
-        let mut save_pos = None;
-        let mut acts: Vec<Act> = Vec::new();
-        let mut save_zoom = false;
         self.fast = match &st.audio {
             Some(a) if cfg!(windows) && st.audio_mode != AudioMode::Silent => Some(a.prefs().exclusive),
             _ => None,
         };
-        let id = ViewportId::from_hash_of("quickrs-note-widget");
         if self.styled != Some(self.opacity) && style_window(self.opacity) {
             self.styled = Some(self.opacity); // (once the window exists; again when the opacity changes)
         }
+        Some(builder)
+    }
+
+    /// The window's own pass.
+    fn window(&mut self, ui: &mut egui::Ui) {
+        // (black behind its rounded corners: a pass of its own is cleared with the main window's colour)
+        ui.painter()
+            .rect_filled(ui.ctx().content_rect(), 0.0, Color32::BLACK);
+        let lay = self.layout();
+        let [w, h] = self.size(&lay);
         let ctls = self.ctls(&lay);
-        ctx.show_viewport_immediate(id, builder, |ui, _class| {
-            let wctx = ui.ctx().clone();
-            if self.told_lock != Some(self.lock) {
-                self.told_lock = Some(self.lock);
-                wctx.send_viewport_cmd(ViewportCommand::MousePassthrough(self.lock));
-            }
-            // where the window is, in the system's points (egui's points times the zoom)
-            let z = wctx.zoom_factor();
-            let place = || {
-                wctx.input(|i| i.viewport().outer_rect)
-                    .map(|r| pos2(r.min.x * z, r.min.y * z))
-            };
-            // opened, or grown: the screen's room noted (strips fold to it next frame), and slid left or up if it
-            // would now run off its screen (the builder moves it next frame)
-            if self.fitted != Some([w, h])
-                && let Some(at) = place()
-            {
-                self.fitted = Some([w, h]);
-                if let Some(work) = work_area(at, wctx.pixels_per_point() / z) {
-                    let room = (work.height() - 2.0 * EDGE, work.width() - 2.0 * EDGE);
-                    if self.zoom_drag.is_none() {
-                        self.room = Some(room);
-                    }
-                    let p = fit_on(at, vec2(w, h), work);
-                    if p != at {
-                        save_pos = Some(p);
-                    }
+        let mut save_pos = None;
+        let mut acts: Vec<Act> = Vec::new();
+        let mut save_zoom = false;
+        let wctx = ui.ctx().clone();
+        if self.told_lock != Some(self.lock) {
+            self.told_lock = Some(self.lock);
+            wctx.send_viewport_cmd(ViewportCommand::MousePassthrough(self.lock));
+        }
+        // where the window is, in the system's points (egui's points times the zoom)
+        let z = wctx.zoom_factor();
+        let place = || {
+            wctx.input(|i| i.viewport().outer_rect)
+                .map(|r| pos2(r.min.x * z, r.min.y * z))
+        };
+        // opened, or grown: the screen's room noted (strips fold to it next frame), and slid left or up if it
+        // would now run off its screen (the builder moves it next frame)
+        if self.fitted != Some([w, h])
+            && let Some(at) = place()
+        {
+            self.fitted = Some([w, h]);
+            if let Some(work) = work_area(at, wctx.pixels_per_point() / z) {
+                let room = (work.height() - 2.0 * EDGE, work.width() - 2.0 * EDGE);
+                if self.zoom_drag.is_none() {
+                    self.room = Some(room);
+                }
+                let p = fit_on(at, vec2(w, h), work);
+                if p != at {
+                    save_pos = Some(p);
                 }
             }
-            let area = wctx.content_rect();
-            let v = Rect::from_min_size(Pos2::ZERO, vec2(lay.w, lay.h));
-            let u = area.width() / v.width();
-            let screen =
-                |r: Rect| Rect::from_min_max(area.min + r.min.to_vec2() * u, area.min + r.max.to_vec2() * u);
-            let hover = wctx.input(|i| i.pointer.hover_pos());
-            let over = |r: Rect| hover.is_some_and(|h| screen(r).contains(h));
-            self.grip_hot = self.zoom_drag.is_some() || over(grip(&lay));
-            self.hot = ctls
-                .iter()
-                .find(|c| c.live && !matches!(c.zone, Zone::Board(..)) && over(c.rect))
-                .map(|c| c.zone);
-            self.draw(ui, area, &lay, &ctls);
-            let resp = ui.interact(area, egui::Id::new("note-widget-drag"), Sense::click_and_drag());
-            // (made after the window's own, so they're on top of it)
-            // the grip: drag it to make the whole widget bigger or smaller (its top left stays put)
-            let g = ui.interact(
-                screen(grip(&lay)),
-                egui::Id::new("note-widget-grip"),
-                Sense::drag(),
-            );
-            if g.hovered() || g.dragged() {
-                wctx.set_cursor_icon(CursorIcon::ResizeNwSe);
-            }
-            if g.dragged() {
-                let d = g.drag_delta();
-                let zz = self.zoom_drag.unwrap_or(self.zoom);
-                let zz =
-                    (zz * (1.0 + (d.x / area.width() + d.y / area.height()) / 2.0)).clamp(ZOOM.0, ZOOM.1);
-                self.zoom_drag = Some(zz);
-                self.zoom = (zz * 50.0).round() / 50.0; // (in 2% steps: the background is drawn again at each)
-            }
-            if g.drag_stopped() {
-                self.zoom_drag = None;
-                self.fitted = None; // (fitted on the screen at the new size)
-                save_zoom = true;
-            }
-            let wheel = wctx.input(|i| i.smooth_scroll_delta);
-            let now = Instant::now();
-            for c in &ctls {
-                let id = egui::Id::new(("note-widget-ctl", format!("{:?}", c.zone)));
-                match c.zone {
-                    Zone::Board(part, _) => {
-                        let r = ui.interact(screen(c.rect), id, Sense::click_and_drag());
-                        // a fret's width on this neck (12 in view)
-                        let fw = (c.rect.width() - NUT_W - 3.0) / neck::SPAN * u;
-                        if r.dragged() {
-                            self.dragging = true;
-                            self.win_mut(part).pan(-r.drag_delta().x / fw, now);
-                        }
-                        if r.drag_stopped() {
-                            self.dragging = false;
-                            self.win_mut(part).settle();
-                        }
-                        if r.hovered() {
-                            wctx.set_cursor_icon(if r.dragged() {
-                                CursorIcon::Grabbing
-                            } else {
-                                CursorIcon::Grab
-                            });
-                            let d = wheel.y + wheel.x;
-                            if d.abs() > 0.1 {
-                                self.win_mut(part).pan(-d / fw, now);
-                            }
+        }
+        let area = wctx.content_rect();
+        let v = Rect::from_min_size(Pos2::ZERO, vec2(lay.w, lay.h));
+        let u = area.width() / v.width();
+        let screen =
+            |r: Rect| Rect::from_min_max(area.min + r.min.to_vec2() * u, area.min + r.max.to_vec2() * u);
+        let hover = wctx.input(|i| i.pointer.hover_pos());
+        let over = |r: Rect| hover.is_some_and(|h| screen(r).contains(h));
+        self.grip_hot = self.zoom_drag.is_some() || over(grip(&lay));
+        self.hot = ctls
+            .iter()
+            .find(|c| c.live && !matches!(c.zone, Zone::Board(..)) && over(c.rect))
+            .map(|c| c.zone);
+        self.draw(ui, area, &lay, &ctls);
+        let resp = ui.interact(area, egui::Id::new("note-widget-drag"), Sense::click_and_drag());
+        // (made after the window's own, so they're on top of it)
+        // the grip: drag it to make the whole widget bigger or smaller (its top left stays put)
+        let g = ui.interact(
+            screen(grip(&lay)),
+            egui::Id::new("note-widget-grip"),
+            Sense::drag(),
+        );
+        if g.hovered() || g.dragged() {
+            wctx.set_cursor_icon(CursorIcon::ResizeNwSe);
+        }
+        if g.dragged() {
+            let d = g.drag_delta();
+            let zz = self.zoom_drag.unwrap_or(self.zoom);
+            let zz = (zz * (1.0 + (d.x / area.width() + d.y / area.height()) / 2.0)).clamp(ZOOM.0, ZOOM.1);
+            self.zoom_drag = Some(zz);
+            self.zoom = (zz * 50.0).round() / 50.0; // (in 2% steps: the background is drawn again at each)
+        }
+        if g.drag_stopped() {
+            self.zoom_drag = None;
+            self.fitted = None; // (fitted on the screen at the new size)
+            save_zoom = true;
+        }
+        let wheel = wctx.input(|i| i.smooth_scroll_delta);
+        let now = Instant::now();
+        for c in &ctls {
+            let id = egui::Id::new(("note-widget-ctl", format!("{:?}", c.zone)));
+            match c.zone {
+                Zone::Board(part, _) => {
+                    let r = ui.interact(screen(c.rect), id, Sense::click_and_drag());
+                    // a fret's width on this neck (12 in view)
+                    let fw = (c.rect.width() - NUT_W - 3.0) / neck::SPAN * u;
+                    if r.dragged() {
+                        self.dragging = true;
+                        self.win_mut(part).pan(-r.drag_delta().x / fw, now);
+                    }
+                    if r.drag_stopped() {
+                        self.dragging = false;
+                        self.win_mut(part).settle();
+                    }
+                    if r.hovered() {
+                        wctx.set_cursor_icon(if r.dragged() {
+                            CursorIcon::Grabbing
+                        } else {
+                            CursorIcon::Grab
+                        });
+                        let d = wheel.y + wheel.x;
+                        if d.abs() > 0.1 {
+                            self.win_mut(part).pan(-d / fw, now);
                         }
                     }
-                    _ if !c.live => {}
-                    Zone::KeyMenu => {
-                        let r = ui.interact(screen(c.rect), id, Sense::click());
-                        if r.hovered() {
-                            wctx.set_cursor_icon(CursorIcon::PointingHand);
+                }
+                _ if !c.live => {}
+                Zone::KeyMenu => {
+                    let r = ui.interact(screen(c.rect), id, Sense::click());
+                    if r.hovered() {
+                        wctx.set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    let pick = self.key_pick;
+                    let guess = self.key.key;
+                    egui::Popup::menu(&r).show(|ui| {
+                        let label = match guess {
+                            Some(key) => format!("Auto: follow my playing ({})", chords::key_name(key)),
+                            None => "Auto: follow my playing".into(),
+                        };
+                        if ui.selectable_label(pick.is_none(), label).clicked() {
+                            acts.push(Act::Key(None));
+                            ui.close();
                         }
-                        let pick = self.key_pick;
-                        let guess = self.key.key;
-                        egui::Popup::menu(&r).show(|ui| {
-                            let label = match guess {
-                                Some(key) => format!("Auto: follow my playing ({})", chords::key_name(key)),
-                                None => "Auto: follow my playing".into(),
-                            };
-                            if ui.selectable_label(pick.is_none(), label).clicked() {
-                                acts.push(Act::Key(None));
-                                ui.close();
-                            }
-                            ui.separator();
-                            egui::Grid::new("note-widget-keys").show(ui, |ui| {
-                                for t in [0u8, 7, 2, 9, 4, 11, 6, 1, 8, 3, 10, 5] {
-                                    for key in [(t, Mode::Major), ((t + 9) % 12, Mode::Minor)] {
-                                        if ui
-                                            .selectable_label(pick == Some(key), chords::key_name(key))
-                                            .clicked()
-                                        {
-                                            acts.push(Act::Key(Some(key)));
-                                            ui.close();
-                                        }
+                        ui.separator();
+                        egui::Grid::new("note-widget-keys").show(ui, |ui| {
+                            for t in [0u8, 7, 2, 9, 4, 11, 6, 1, 8, 3, 10, 5] {
+                                for key in [(t, Mode::Major), ((t + 9) % 12, Mode::Minor)] {
+                                    if ui
+                                        .selectable_label(pick == Some(key), chords::key_name(key))
+                                        .clicked()
+                                    {
+                                        acts.push(Act::Key(Some(key)));
+                                        ui.close();
                                     }
-                                    ui.end_row();
                                 }
-                            });
+                                ui.end_row();
+                            }
                         });
+                    });
+                    r.on_hover_text(&c.tip);
+                }
+                _ => {
+                    let r = ui.interact(screen(c.rect), id, Sense::click());
+                    if r.clicked() {
+                        acts.push(Act::Zone(c.zone));
+                    }
+                    if r.hovered() {
+                        wctx.set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if !c.tip.is_empty() {
                         r.on_hover_text(&c.tip);
                     }
-                    _ => {
-                        let r = ui.interact(screen(c.rect), id, Sense::click());
-                        if r.clicked() {
-                            acts.push(Act::Zone(c.zone));
-                        }
-                        if r.hovered() {
-                            wctx.set_cursor_icon(CursorIcon::PointingHand);
-                        }
-                        if !c.tip.is_empty() {
-                            r.on_hover_text(&c.tip);
-                        }
-                    }
                 }
             }
-            if resp.drag_started() {
-                wctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+        if resp.drag_started() {
+            wctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+        let in_header = |p: Option<Pos2>| {
+            p.is_some_and(|p| {
+                header_rect(lay.w).contains(pos2((p.x - area.min.x) / u, (p.y - area.min.y) / u))
+            })
+        };
+        if resp.double_clicked() && in_header(resp.interact_pointer_pos()) {
+            acts.push(Act::View(self.view.next()));
+        }
+        if resp.hovered() {
+            wctx.set_cursor_icon(CursorIcon::Grab);
+        }
+        if self.hint && wctx.input(|i| i.pointer.any_pressed()) && hover.is_some() {
+            self.hint = false; // (the hint goes at the first click on the widget)
+        }
+        if resp.drag_stopped() || wctx.input(|i| i.pointer.primary_released()) {
+            save_pos = place();
+        }
+        let (view, zoom, opacity, together) = (self.view, self.zoom, self.opacity, self.together);
+        resp.context_menu(|ui| {
+            for v in View::ALL {
+                if ui.radio(view == v, v.name()).clicked() {
+                    acts.push(Act::View(v));
+                    ui.close();
+                }
             }
-            let in_header = |p: Option<Pos2>| {
-                p.is_some_and(|p| {
-                    header_rect(lay.w).contains(pos2((p.x - area.min.x) / u, (p.y - area.min.y) / u))
-                })
-            };
-            if resp.double_clicked() && in_header(resp.interact_pointer_pos()) {
-                acts.push(Act::View(self.view.next()));
-            }
-            if resp.hovered() {
-                wctx.set_cursor_icon(CursorIcon::Grab);
-            }
-            if self.hint && wctx.input(|i| i.pointer.any_pressed()) && hover.is_some() {
-                self.hint = false; // (the hint goes at the first click on the widget)
-            }
-            if resp.drag_stopped() || wctx.input(|i| i.pointer.primary_released()) {
-                save_pos = place();
-            }
-            let (view, zoom, opacity, together) = (self.view, self.zoom, self.opacity, self.together);
-            resp.context_menu(|ui| {
-                for v in View::ALL {
-                    if ui.radio(view == v, v.name()).clicked() {
-                        acts.push(Act::View(v));
+            ui.separator();
+            ui.menu_button("Size", |ui| {
+                for (name, s) in SIZES {
+                    if ui.radio((zoom - s).abs() < 0.01, name).clicked() {
+                        acts.push(Act::Size(s));
                         ui.close();
                     }
                 }
-                ui.separator();
-                ui.menu_button("Size", |ui| {
-                    for (name, s) in SIZES {
-                        if ui.radio((zoom - s).abs() < 0.01, name).clicked() {
-                            acts.push(Act::Size(s));
-                            ui.close();
-                        }
+                ui.label("(or drag the corner)");
+            });
+            ui.menu_button("Opacity", |ui| {
+                for pct in OPACITY {
+                    if ui.radio(opacity == pct, format!("{pct}%")).clicked() {
+                        acts.push(Act::Opacity(pct));
+                        ui.close();
                     }
-                    ui.label("(or drag the corner)");
-                });
-                ui.menu_button("Opacity", |ui| {
-                    for pct in OPACITY {
-                        if ui.radio(opacity == pct, format!("{pct}%")).clicked() {
-                            acts.push(Act::Opacity(pct));
-                            ui.close();
-                        }
-                    }
-                });
-                if ui.radio(together, "Necks move together").clicked() {
-                    acts.push(Act::Together);
-                    ui.close();
-                }
-                if ui
-                    .button("Lock: clicks go through (Ctrl+Shift+W or Settings › Display unlocks)")
-                    .clicked()
-                {
-                    acts.push(Act::Lock);
-                    ui.close();
-                }
-                ui.separator();
-                if ui.button("Forget the key and the trails (start again)").clicked() {
-                    acts.push(Act::Forget);
-                    ui.close();
-                }
-                if ui.button("Close").clicked() {
-                    acts.push(Act::Close);
-                    ui.close();
                 }
             });
-            if wctx.input(|i| i.viewport().close_requested()) {
+            if ui.radio(together, "Necks move together").clicked() {
+                acts.push(Act::Together);
+                ui.close();
+            }
+            if ui
+                .button("Lock: clicks go through (Ctrl+Shift+W or Settings › Display unlocks)")
+                .clicked()
+            {
+                acts.push(Act::Lock);
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Forget the key and the trails (start again)").clicked() {
+                acts.push(Act::Forget);
+                ui.close();
+            }
+            if ui.button("Close").clicked() {
                 acts.push(Act::Close);
+                ui.close();
             }
         });
-        if save_zoom {
+        if wctx.input(|i| i.viewport().close_requested()) {
+            acts.push(Act::Close);
+        }
+        // the main window's turn: something to save or do, or the window's size to change
+        let moved = save_pos.is_some_and(|p| Some(p) != self.pos);
+        let next = self.layout();
+        let resized = self.size(&next) != [w, h];
+        if !acts.is_empty() || save_zoom || moved || resized || self.zoom_drag.is_some() {
+            ui.ctx().request_repaint_of(ViewportId::ROOT);
+        }
+        self.acts.append(&mut acts);
+        self.save_pos = save_pos.or(self.save_pos);
+        self.save_zoom |= save_zoom;
+    }
+
+    /// What the window's passes left to do.
+    fn apply(&mut self, st: &mut AppState) {
+        if std::mem::take(&mut self.save_zoom) {
             st.config.set("note_widget_size", self.zoom as f64);
             st.save_config();
         }
-        for a in acts {
-            self.act(a, st, &lay);
+        let acts = std::mem::take(&mut self.acts);
+        if !acts.is_empty() {
+            let lay = self.layout();
+            for a in acts {
+                self.act(a, st, &lay);
+            }
         }
-        if let Some(p) = save_pos
+        if let Some(p) = self.save_pos.take()
             && Some(p) != self.pos
         {
             self.pos = Some(p);
@@ -2758,6 +2846,21 @@ fn background(live: (bool, bool), lay: &Layout, four: bool, k: f32) -> egui::Col
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_main_windows_screenshots_are_held_for_it() {
+        let shot = |viewport_id| egui::Event::Screenshot {
+            viewport_id,
+            user_data: Default::default(),
+            image: Default::default(),
+        };
+        let other = ViewportId::from_hash_of("another window");
+        let mut events = vec![shot(ViewportId::ROOT), egui::Event::Copy, shot(other)];
+        let mut held = Vec::new();
+        hold_screenshots(&mut held, &mut events);
+        assert_eq!(held, vec![shot(ViewportId::ROOT)]);
+        assert_eq!(events, vec![egui::Event::Copy, shot(other)]);
+    }
 
     /// P53.1: the song's key is the player's (from all its parts) when it has one, else the part's own.
     #[test]

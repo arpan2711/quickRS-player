@@ -621,7 +621,7 @@ impl QuickRs {
         // take it for text over Home's, P54.15)
         let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("notewidget-shot"));
         let own = ui.new_child(egui::UiBuilder::new().layer_id(layer).max_rect(ui.max_rect()));
-        self.notewidget.preview(
+        crate::notewidget::lock(&self.notewidget).preview(
             &own,
             egui::Rect::from_min_size(at, egui::vec2(272.0, 196.0)),
             crate::notewidget::Stage::from_name(stage),

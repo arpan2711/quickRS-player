@@ -235,7 +235,9 @@ pub struct QuickRs {
     devstatus: DevStatus,
     /// The guitar input last seen and its tone (each input keeps its own tone, D26).
     board_input: Option<(String, String)>,
-    notewidget: NoteWidget,
+    notewidget: std::sync::Arc<std::sync::Mutex<NoteWidget>>,
+    /// The main window's screenshots that arrived in one of the note widget's passes, for its own next one.
+    held_shots: Vec<egui::Event>,
     #[cfg(feature = "shots")]
     shot_applied: Option<usize>,
     /// Screenshot mode: the pointer's button is held down (a pressed control's shot).
@@ -404,7 +406,8 @@ impl QuickRs {
             awake: Default::default(),
             lag_jumps_logged: (0, std::time::Instant::now()),
             board_input: None,
-            notewidget: NoteWidget::default(),
+            notewidget: Default::default(),
+            held_shots: Vec::new(),
             #[cfg(feature = "shots")]
             shot_applied: None,
             #[cfg(feature = "shots")]
@@ -1186,6 +1189,15 @@ impl eframe::App for QuickRs {
     /// Screenshot mode: the real mouse and keyboard don't reach the app (a shot shows only what it stages, like the
     /// Python tool's off-screen window); the shots of something under the pointer get a pointer there.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // (the rest is the main window's only: the note widget's own passes come through here too)
+        if raw_input.viewport_id != egui::ViewportId::ROOT {
+            crate::notewidget::hold_screenshots(&mut self.held_shots, &mut raw_input.events);
+            if !self.held_shots.is_empty() {
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+            return;
+        }
+        raw_input.events.append(&mut self.held_shots);
         #[cfg(feature = "shots")]
         if let Some(d) = &mut self.driver {
             d.input(ctx, raw_input);
@@ -1595,7 +1607,7 @@ impl eframe::App for QuickRs {
                 .as_ref()
                 .map(|p| (&p.chart.arr, p.now(), p.transport.playing()));
             let key = self.player.as_ref().and_then(|p| p.chart.key);
-            self.notewidget.ui(&ctx, &mut self.state, song, key);
+            NoteWidget::ui(&self.notewidget, &ctx, &mut self.state, song, key);
         }
         #[cfg(feature = "shots")]
         self.notewidget_shot(ui, rect);
