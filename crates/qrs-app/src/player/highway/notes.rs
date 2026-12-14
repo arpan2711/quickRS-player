@@ -512,7 +512,7 @@ fn note(pen: &Pen, c: &Cache, n: &HwNote, marks: &[Option<(Judgement, f32)>], ou
         return;
     }
     let x = slot(n.fret);
-    // the stem down to a teal plate on the floor, and the fret number there on the first note per fret per anchor
+    // the stem down to a teal plate on the floor (gone 0.25 s before the hit)
     let sf = a * smooth((u - 0.25) / 0.1);
     if sf > 0.0 {
         let col = alpha(scale(pen.pal.face_mid[s], 1.15), sf);
@@ -534,16 +534,6 @@ fn note(pen: &Pen, c: &Cache, n: &HwNote, marks: &[Option<(Judgement, f32)>], ou
             ],
             alpha(rgb(60, 140, 160), 0.5 * sf),
         );
-        if n.num {
-            pen.text(
-                &crate::player::shown_fret(c.capo, n.fret).to_string(),
-                v3(x, FLOOR + 0.05, z),
-                1.9,
-                Align2::CENTER_BOTTOM,
-                800,
-                alpha(rgb(240, 170, 40), sf),
-            );
-        }
     }
     let at = v3(x, y, z);
     let r = roll(u);
@@ -556,6 +546,19 @@ fn note(pen: &Pen, c: &Cache, n: &HwNote, marks: &[Option<(Judgement, f32)>], ou
     if n.bend > 0.0 {
         chevrons(pen, at, r, n.bend.round().max(1.0) as usize, s, a);
         out.bends.push((at, n.bend, a));
+    }
+    // the fret number on the first note per fret per anchor hangs just below the floor (matching chords and
+    // landing onto the neck's fret numbers at the strike line) so bottom-string gems (e.g. low E / A when
+    // inverted) never hide it, and stays visible all the way to the strike line
+    if n.num {
+        pen.text(
+            &crate::player::shown_fret(c.capo, n.fret).to_string(),
+            v3(x, FLOOR - 0.05, z),
+            1.35,
+            Align2::CENTER_TOP,
+            800,
+            alpha(rgb(240, 170, 40), a),
+        );
     }
 }
 
@@ -1628,5 +1631,84 @@ mod tests {
         assert!(count_shapes(&|pen| gem_accent(pen, at, std::f32::consts::FRAC_PI_2, a)) > 0);
         assert!(count_shapes(&|pen| chevrons(pen, at, std::f32::consts::FRAC_PI_2, 2, 0, a)) > 0);
         assert!(count_shapes(&|pen| bend_label(pen, at, 2.0, a)) > 0);
+    }
+
+    /// A single note's fret number stays visible all the way to the strike line, even after its stem/plate fade
+    /// out at 0.25 s.
+    #[test]
+    fn single_note_fret_number_stays_visible_near_strike_line() {
+        use super::super::skin::Look;
+        use super::super::stage::StageData;
+        use super::super::view::View;
+        use qrs_analysis::hwcamera::{CamOpts, CamPlan, RsCamera};
+        use qrs_formats::Arrangement;
+
+        let arr = Arrangement::default();
+        let cache = Cache {
+            id: 0,
+            camera: 0,
+            numerals: None,
+            plan: CamPlan::new(&[], 10.0, &CamOpts::default()),
+            rs: RsCamera::new(&[], &[], 10.0),
+            notes: Vec::new(),
+            chords: Vec::new(),
+            arps: Vec::new(),
+            anchors: Vec::new(),
+            beats: Vec::new(),
+            group_t: Vec::new(),
+            group_order: Vec::new(),
+            chord_notes: Vec::new(),
+            phrase_masks: Vec::new(),
+            switch: Vec::new(),
+            density: 1.3,
+            look: Look::new(&arr),
+            capo: 0,
+            stage: StageData::new(&arr),
+        };
+        let well = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        // Inverted view (low E at bottom, y = 0), 0.05 s from the strike line (past the 0.25 s stem fade-out).
+        let v = View::new(well, (5.0, 14.0), 1.0, 1.0, 0.49, 6, true);
+        let n = HwNote {
+            t: 1.05,
+            string: 0,
+            fret: 7,
+            sus: 0.0,
+            group: None,
+            tech: Techs::NONE,
+            slide_to: 0,
+            bend: 0.0,
+            chord: None,
+            num: true,
+            finger: -1,
+        };
+        let ctx = egui::Context::default();
+        qrs_ui::text::install(&ctx);
+        ctx.begin_pass(Default::default());
+        let p = ctx.layer_painter(egui::LayerId::background());
+        let pen = Pen {
+            p: &p,
+            v: &v,
+            pal: &GAME,
+            gems: None,
+            gem: 1.0,
+            glow: 1.0,
+            gem_k: 1.0,
+            ink: false,
+            floor: &DARK_FLOOR,
+        };
+        let mut out = Out::default();
+        note(&pen, &cache, &n, &[], &mut out);
+        let mut pass = ctx.end_pass();
+        pass.textures_delta.clear();
+        let text_top_y = pass.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "7" => Some(t.pos.y),
+            _ => None,
+        });
+        let gem_bot_y = v.pt(v3(slot(7), v.sy(0) - GEM_H / 2.0, v.z(n.t))).unwrap().y;
+        let text_top_y = text_top_y.expect("fret number should still draw 0.05 s before the strike line");
+        assert!(
+            text_top_y > gem_bot_y,
+            "fret number ({text_top_y}) should sit below the bottom-string gem ({gem_bot_y})"
+        );
     }
 }
