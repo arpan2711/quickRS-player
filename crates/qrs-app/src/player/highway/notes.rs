@@ -292,17 +292,19 @@ fn gem(pen: &Pen, at: V3, roll: f32, s: usize, a: f32, lit: f32, size: f32) {
 }
 
 /// The technique marks on a gem's face (02 §5), drawn in screen space over its front face.
-fn icons(pen: &Pen, at: V3, tech: Techs, s: usize, a: f32) {
+fn icons(pen: &Pen, at: V3, roll: f32, tech: Techs, s: usize, a: f32) {
     let v = pen.v;
     let Some(c) = v.pt(v3(at.x, at.y, at.z - GEM_D / 2.0)) else {
         return;
     };
     let k = v.scale(at) * pen.gem;
     let (w, h) = (GEM_W * k, GEM_H * k);
-    // (from 3.5 px: at 5 the marks only showed in the last moment before the strings at 1440 x 900, P37.6d)
-    if h < 3.5 {
+    if a <= 0.0 || h <= 0.0 {
         return;
     }
+    // Scale minimum stroke floors down below 3.5 px so marks stay crisp right from spawn at the far end
+    // without swallowing tiny distant gems, while staying unchanged once closer.
+    let min_k = (h / 3.5).clamp(0.45, 1.0);
     let p = pen.p;
     let white = alpha(Color32::WHITE, a);
     if has(tech, Techs::HAMMER_ON) {
@@ -331,24 +333,29 @@ fn icons(pen: &Pen, at: V3, tech: Techs, s: usize, a: f32) {
     }
     if has(tech, Techs::PALM_MUTE) {
         // a flat X across the face, dark-edged with a pale core (in the string's rim colour alone it vanished into
-        // the gem: the technique shots, P37.6d); the fret-hand mute's is taller and white
+        // the gem: the technique shots, P37.6d); rolled with the gem face so it fits cleanly right from spawn.
+        // The fret-hand mute's is taller and white.
         let (dx, dy) = (w * 0.42, h * 0.42);
+        let (sn, cs) = roll.sin_cos();
+        let rot = |x: f32, y: f32| vec2(x * cs - y * sn, -(x * sn + y * cs));
+        let (a0, a1) = (c + rot(-dx, dy), c + rot(dx, -dy));
+        let (b0, b1) = (c + rot(-dx, -dy), c + rot(dx, dy));
         for st in [
-            Stroke::new((h * 0.24).max(1.8), alpha(rgb(16, 12, 20), 0.75 * a)),
+            Stroke::new((h * 0.24).max(1.8 * min_k), alpha(rgb(16, 12, 20), 0.75 * a)),
             Stroke::new(
-                (h * 0.11).max(1.0),
+                (h * 0.11).max(1.0 * min_k),
                 alpha(mix(pen.pal.str_game[s], Color32::WHITE, 0.75), a),
             ),
         ] {
-            p.line_segment([c + vec2(-dx, -dy), c + vec2(dx, dy)], st);
-            p.line_segment([c + vec2(-dx, dy), c + vec2(dx, -dy)], st);
+            p.line_segment([a0, a1], st);
+            p.line_segment([b0, b1], st);
         }
     }
     if has(tech, Techs::FRET_HAND_MUTE) {
         let d = h * 0.6;
         for st in [
-            Stroke::new((h * 0.3).max(2.0), alpha(pen.pal.str_game[s], a)),
-            Stroke::new((h * 0.17).max(1.2), white),
+            Stroke::new((h * 0.3).max(2.0 * min_k), alpha(pen.pal.str_game[s], a)),
+            Stroke::new((h * 0.17).max(1.2 * min_k), white),
         ] {
             p.line_segment([c + vec2(-d, -d), c + vec2(d, d)], st);
             p.line_segment([c + vec2(-d, d), c + vec2(d, -d)], st);
@@ -363,17 +370,17 @@ fn icons(pen: &Pen, at: V3, tech: Techs, s: usize, a: f32) {
                 0.7
             };
         p.circle_filled(c, r, alpha(rgb(20, 16, 24), 0.6 * a));
-        p.circle_stroke(c, r, Stroke::new((h * 0.12).max(1.0), white));
+        p.circle_stroke(c, r, Stroke::new((h * 0.12).max(1.0 * min_k), white));
         p.circle_stroke(
             c,
             r * 0.6,
-            Stroke::new((h * 0.08).max(1.0), alpha(pen.pal.rim[s], a)),
+            Stroke::new((h * 0.08).max(1.0 * min_k), alpha(pen.pal.rim[s], a)),
         );
         p.circle_filled(c, r * 0.25, alpha(rgb(10, 8, 12), a));
     }
     if has(tech, Techs::TAP) {
         let hw = w * 0.45;
-        let st = Stroke::new((h * 0.22).max(1.5), white);
+        let st = Stroke::new((h * 0.22).max(1.5 * min_k), white);
         p.line_segment([c + vec2(-hw, -h * 0.9), c + vec2(0.0, h * 0.4)], st);
         p.line_segment([c + vec2(hw, -h * 0.9), c + vec2(0.0, h * 0.4)], st);
     }
@@ -385,9 +392,9 @@ fn icons(pen: &Pen, at: V3, tech: Techs, s: usize, a: f32) {
         };
         // a bar under the gem (slap: the thumb) or over it (pop), dark-edged so it reads on any string (it was a
         // thin white sliver, P37.6d)
-        let bar = egui::Rect::from_center_size(c + vec2(0.0, y), vec2(w * 0.7, (h * 0.26).max(2.0)));
+        let bar = egui::Rect::from_center_size(c + vec2(0.0, y), vec2(w * 0.7, (h * 0.26).max(2.0 * min_k)));
         p.rect_filled(
-            bar.expand((h * 0.08).max(1.0)),
+            bar.expand((h * 0.08).max(1.0 * min_k)),
             2.0,
             alpha(rgb(16, 12, 20), 0.7 * a),
         );
@@ -400,9 +407,11 @@ fn icons(pen: &Pen, at: V3, tech: Techs, s: usize, a: f32) {
 fn accent(pen: &Pen, at: V3, roll: f32, hw: f32, hh: f32, a: f32) {
     let v = pen.v;
     let k = v.scale(at);
-    if GEM_H * pen.gem * k < 3.5 {
+    let h = GEM_H * pen.gem * k;
+    if a <= 0.0 || h <= 0.0 {
         return;
     }
+    let min_k = (h / 3.5).clamp(0.45, 1.0);
     let (sn, cs) = roll.sin_cos();
     let Some(q) = [(-hw, hh), (hw, hh), (hw, -hh), (-hw, -hh)]
         .iter()
@@ -411,7 +420,7 @@ fn accent(pen: &Pen, at: V3, roll: f32, hw: f32, hh: f32, a: f32) {
     else {
         return;
     };
-    let w = (0.16 * k).max(1.5);
+    let w = (0.16 * k).max(1.5 * min_k);
     pen.p.add(egui::Shape::closed_line(
         q.clone(),
         Stroke::new(w * 1.9, alpha(rgb(10, 10, 14), 0.7 * a)),
@@ -434,21 +443,23 @@ fn gem_accent(pen: &Pen, at: V3, roll: f32, a: f32) {
 #[allow(clippy::too_many_arguments)]
 fn open_marks(pen: &Pen, l: f32, r: f32, y: f32, z: f32, tech: Techs, s: usize, a: f32) {
     let mid = (l + r) / 2.0;
-    icons(pen, v3(mid, y, z + GEM_D / 2.0), tech, s, a);
+    icons(pen, v3(mid, y, z + GEM_D / 2.0), 0.0, tech, s, a);
     if has(tech, Techs::ACCENT) {
         accent(pen, v3(mid, y, z - 0.01), 0.0, (r - l) / 2.0 + 0.15, 0.4, a);
     }
 }
 
 /// Bend chevrons stacked just above a gem, one per half step (02 §4).
-fn chevrons(pen: &Pen, at: V3, n: usize, s: usize, a: f32) {
+fn chevrons(pen: &Pen, at: V3, roll: f32, n: usize, s: usize, a: f32) {
     let v = pen.v;
     let k = v.scale(at) * pen.gem;
     let (hw, ch) = (GEM_W * 0.36 * k, GEM_H * 0.32 * k);
-    if ch < 1.5 {
+    if a <= 0.0 || ch <= 0.0 {
         return;
     }
-    let Some(top) = v.pt(v3(at.x, at.y + GEM_H * pen.gem / 2.0, at.z - GEM_D / 2.0)) else {
+    let (sn, cs) = roll.sin_cos();
+    let top_h = (GEM_W * sn.abs() + GEM_H * cs.abs()) * pen.gem / 2.0;
+    let Some(top) = v.pt(v3(at.x, at.y + top_h, at.z - GEM_D / 2.0)) else {
         return;
     };
     for i in 0..n.min(4) {
@@ -535,14 +546,15 @@ fn note(pen: &Pen, c: &Cache, n: &HwNote, marks: &[Option<(Judgement, f32)>], ou
         }
     }
     let at = v3(x, y, z);
-    gem(pen, at, roll(u), s, a, 0.0, 1.0);
+    let r = roll(u);
+    gem(pen, at, r, s, a, 0.0, 1.0);
     if has(n.tech, Techs::ACCENT) {
-        gem_accent(pen, at, roll(u), a);
+        gem_accent(pen, at, r, a);
     }
     finger_label(pen, at, n.finger, a);
-    icons(pen, at, n.tech, s, a);
+    icons(pen, at, r, n.tech, s, a);
     if n.bend > 0.0 {
-        chevrons(pen, at, n.bend.round().max(1.0) as usize, s, a);
+        chevrons(pen, at, r, n.bend.round().max(1.0) as usize, s, a);
         out.bends.push((at, n.bend, a));
     }
 }
@@ -559,7 +571,7 @@ fn bend_text(bend: f64) -> String {
 }
 
 /// A bend's amount beside its chevrons (P43.3, a tester: bends were hard to see), white on a dark edge like the
-/// chevrons; too small to read in the distance, it waits until nearer (P53.4).
+/// chevrons; drawn as soon as the note spawns (matching `Pen::text`'s 4 px minimum).
 fn bend_label(pen: &Pen, at: V3, bend: f64, a: f32) {
     let v = pen.v;
     let x = at.x + GEM_W * 0.5 * pen.gem + 0.15;
@@ -567,7 +579,7 @@ fn bend_label(pen: &Pen, at: V3, bend: f64, a: f32) {
     let at = v3(x, y, at.z);
     let Some(pt) = v.pt(at) else { return };
     let size = 1.6 * pen.gem * v.scale(at);
-    if size < 13.0 || a <= 0.0 {
+    if size < 4.0 || a <= 0.0 {
         return;
     }
     let txt = bend_text(bend);
@@ -1037,9 +1049,9 @@ fn chord(pen: &Pen, c: &Cache, k: usize, marks: &[Option<(Judgement, f32)>], out
                 if has(n.tech, Techs::ACCENT) {
                     gem_accent(pen, at, 0.0, a);
                 }
-                icons(pen, at, n.tech, s, a);
+                icons(pen, at, 0.0, n.tech, s, a);
                 if n.bend > 0.0 {
-                    chevrons(pen, at, n.bend.round().max(1.0) as usize, s, a);
+                    chevrons(pen, at, 0.0, n.bend.round().max(1.0) as usize, s, a);
                     if label.is_none_or(|(p, _)| at.y > p.y) {
                         label = Some((at, n.bend));
                     }
@@ -1559,5 +1571,62 @@ mod tests {
         assert_eq!(bend_text(3.0), "1½");
         assert_eq!(bend_text(4.0), "2");
         assert_eq!(bend_text(0.1), "¼");
+    }
+
+    /// Note type marks (palm mute, hammer-on, accent, bends, etc.) draw right at the far spawn end without waiting
+    /// for the gem to reach a minimum screen height.
+    #[test]
+    fn note_marks_draw_immediately_at_spawn_distance() {
+        use super::super::view::View;
+        let well = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(960.0, 540.0));
+        let v = View::new(well, (5.0, 14.0), 1.0, 0.0, 0.49, 6, false);
+        // Just inside the far fade so a > 0, where the gem is still tiny (< 3.5 px tall).
+        let z = v.far() - 0.1 * v.d;
+        let at = v3(slot(5), v.sy(0), z);
+        let a = v.fade(z);
+        assert!(a > 0.0);
+        assert!(GEM_H * v.scale(at) < 3.5, "test must exercise the far spawn size");
+
+        let ctx = egui::Context::default();
+        qrs_ui::text::install(&ctx);
+        let count_shapes = |draw: &dyn Fn(&Pen)| -> usize {
+            ctx.begin_pass(Default::default());
+            let p = ctx.layer_painter(egui::LayerId::background());
+            let pen = Pen {
+                p: &p,
+                v: &v,
+                pal: &GAME,
+                gems: None,
+                gem: 1.0,
+                glow: 1.0,
+                gem_k: 1.0,
+                ink: false,
+                floor: &DARK_FLOOR,
+            };
+            draw(&pen);
+            let mut out = ctx.end_pass();
+            out.textures_delta.clear();
+            out.shapes.len()
+        };
+
+        for tech in [
+            Techs::PALM_MUTE,
+            Techs::FRET_HAND_MUTE,
+            Techs::HAMMER_ON,
+            Techs::PULL_OFF,
+            Techs::HARMONIC,
+            Techs::PINCH_HARMONIC,
+            Techs::TAP,
+            Techs::SLAP,
+            Techs::POP,
+        ] {
+            assert!(
+                count_shapes(&|pen| icons(pen, at, std::f32::consts::FRAC_PI_2, tech, 0, a)) > 0,
+                "tech {tech:?} should draw at spawn distance"
+            );
+        }
+        assert!(count_shapes(&|pen| gem_accent(pen, at, std::f32::consts::FRAC_PI_2, a)) > 0);
+        assert!(count_shapes(&|pen| chevrons(pen, at, std::f32::consts::FRAC_PI_2, 2, 0, a)) > 0);
+        assert!(count_shapes(&|pen| bend_label(pen, at, 2.0, a)) > 0);
     }
 }
