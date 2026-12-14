@@ -31,6 +31,10 @@ const BOX_TOP: f32 = 1.2;
 const BOX_BOT: f32 = 0.7;
 const BOX_EDGE: Color32 = rgb(90, 230, 210);
 const BOX_GLASS: Color32 = rgb(10, 20, 30);
+const MUTE_EDGE: Color32 = rgb(146, 154, 166);
+const MUTE_EDGE_INK: Color32 = rgb(92, 100, 114);
+const MUTE_GLASS: Color32 = rgb(24, 28, 34);
+const MUTE_GLASS_INK: Color32 = rgb(110, 118, 130);
 
 /// The chord box's edge: RS's teal, deepened on a light stage (P54.29).
 fn box_edge(pen: &Pen) -> Color32 {
@@ -39,6 +43,11 @@ fn box_edge(pen: &Pen) -> Color32 {
     } else {
         BOX_EDGE
     }
+}
+
+/// A fret-hand mute chord's muted slate edge (no bright teal glare).
+fn mute_edge(pen: &Pen) -> Color32 {
+    if pen.ink { MUTE_EDGE_INK } else { MUTE_EDGE }
 }
 const GOLD: Color32 = rgb(230, 170, 40);
 /// Chord box fade over its last 15 game units; names clamped 5 units out (00 C1; `View::units`).
@@ -1002,6 +1011,47 @@ fn box_edges(pen: &Pen, l: f32, r: f32, b: f32, t: f32, z: f32, a: f32, depth: f
     }
 }
 
+/// A fret-hand mute chord's understated frame: no bright glowing outer bar or 3D walls, just a quiet muted
+/// perimeter, a clear bottom strum bar so the beat reads cleanly, and a subtle X across empty repeat frames.
+#[allow(clippy::too_many_arguments)]
+fn muted_box_edges(pen: &Pen, l: f32, r: f32, b: f32, t: f32, z: f32, a: f32, with_x: bool) {
+    let edge = mute_edge(pen);
+    let side = alpha(edge, 0.45 * a);
+    let strum = alpha(edge, 0.8 * a);
+    // thin muted top and side edges (no bright outer bar or additive glow)
+    for (p0, p1) in [
+        (v3(l, t, z), v3(r, t, z)),
+        (v3(l, t, z), v3(l, b, z)),
+        (v3(r, t, z), v3(r, b, z)),
+    ] {
+        pen.line(p0, p1, 0.055, 0.02, side, side, 0.8);
+    }
+    // bottom strum bar so the strum timing plane stays clear
+    pen.line(v3(l, b, z), v3(r, b, z), 0.11, 0.02, strum, strum, 1.0);
+    if with_x {
+        let (px, py) = ((r - l) * 0.12, (t - b) * 0.12);
+        let xcol = alpha(edge, 0.65 * a);
+        pen.line(
+            v3(l + px, t - py, z),
+            v3(r - px, b + py, z),
+            0.07,
+            0.02,
+            xcol,
+            xcol,
+            1.0,
+        );
+        pen.line(
+            v3(l + px, b + py, z),
+            v3(r - px, t - py, z),
+            0.07,
+            0.02,
+            xcol,
+            xcol,
+            1.0,
+        );
+    }
+}
+
 /// A chord on its way in (03): the glass box over the window at its depth, its gems and open bars inside, gold fret
 /// digits on its bottom edge, its name at its upper left (clamped near the line while held). Repeats: a half-height
 /// empty box.
@@ -1029,10 +1079,16 @@ fn chord(pen: &Pen, c: &Cache, k: usize, marks: &[Option<(Judgement, f32)>], out
     }
     let t = if ch.repeat { bot + (top - bot) * 0.5 } else { top };
     let depth = 0.15 * fret_w(chord_span(c, ch).1 as f32);
-    pen.poly(
-        &[v3(l, t, z), v3(r, t, z), v3(r, bot, z), v3(l, bot, z)],
-        alpha(BOX_GLASS, 0.45 * a),
-    );
+    let glass = if ch.fret_mute {
+        if pen.ink {
+            alpha(MUTE_GLASS_INK, 0.16 * a)
+        } else {
+            alpha(MUTE_GLASS, 0.38 * a)
+        }
+    } else {
+        alpha(BOX_GLASS, 0.45 * a)
+    };
+    pen.poly(&[v3(l, t, z), v3(r, t, z), v3(r, bot, z), v3(l, bot, z)], glass);
     if !ch.repeat {
         // (P46.1: bends inside chords had no chevrons; the amount is written once, by the top bent note)
         let mut label: Option<(V3, f64)> = None;
@@ -1062,7 +1118,11 @@ fn chord(pen: &Pen, c: &Cache, k: usize, marks: &[Option<(Judgement, f32)>], out
             out.bends.push((at, b, a));
         }
     }
-    box_edges(pen, l, r, bot, t, z, a, depth);
+    if ch.fret_mute {
+        muted_box_edges(pen, l, r, bot, t, z, a, ch.repeat || c.chord_notes[k].is_empty());
+    } else {
+        box_edges(pen, l, r, bot, t, z, a, depth);
+    }
     if !ch.repeat {
         let mut fr: Vec<i32> = ch.frets.iter().copied().filter(|&f| f > 0).collect();
         fr.sort_unstable();
@@ -1300,9 +1360,16 @@ fn held(pen: &Pen, c: &Cache, marks: &[Option<(Judgement, f32)>], out: &mut Out)
             let a = ((end - now) / 0.08).clamp(0.0, 1.0) as f32;
             pen.poly(
                 &[v3(l, top, 0.0), v3(r, top, 0.0), v3(r, bot, 0.0), v3(l, bot, 0.0)],
-                alpha(BOX_GLASS, 0.15 * a),
+                alpha(if ch.fret_mute { MUTE_GLASS } else { BOX_GLASS }, 0.15 * a),
             );
-            let e = alpha(box_edge(pen), 0.5 * a);
+            let e = alpha(
+                if ch.fret_mute {
+                    mute_edge(pen)
+                } else {
+                    box_edge(pen)
+                },
+                if ch.fret_mute { 0.35 } else { 0.5 } * a,
+            );
             for (p0, p1) in [
                 (v3(l, top, 0.0), v3(r, top, 0.0)),
                 (v3(l, bot, 0.0), v3(r, bot, 0.0)),
@@ -1733,6 +1800,100 @@ mod tests {
         assert!(
             text_top_y > gem_bot_y,
             "fret number ({text_top_y}) should sit below the bottom-string gem ({gem_bot_y})"
+        );
+    }
+
+    /// Fret-hand muted chord frames use muted slate edges with no bright teal outer glow, and repeat muted frames
+    /// include a strum bar and X cue.
+    #[test]
+    fn fret_mute_chord_frame_is_muted_without_bright_teal_outer_bar() {
+        use super::super::skin::Look;
+        use super::super::stage::StageData;
+        use super::super::view::View;
+        use qrs_analysis::hwcamera::{CamOpts, CamPlan, RsCamera};
+        use qrs_formats::Arrangement;
+
+        let arr = Arrangement::default();
+        let make_cache = |fret_mute: bool, repeat: bool| Cache {
+            id: 0,
+            camera: 0,
+            numerals: None,
+            plan: CamPlan::new(&[], 10.0, &CamOpts::default()),
+            rs: RsCamera::new(&[], &[], 10.0),
+            notes: Vec::new(),
+            chords: vec![HwChord {
+                t: 1.5,
+                lo: 5,
+                hi: 7,
+                name: String::new(),
+                repeat,
+                fret_mute,
+                fingers: vec![-1; 6],
+                frets: vec![5, 7, 7, -1, -1, -1],
+                hold_end: 2.0,
+            }],
+            arps: Vec::new(),
+            anchors: vec![(0.0, 10.0, 5, 4)],
+            beats: Vec::new(),
+            group_t: Vec::new(),
+            group_order: Vec::new(),
+            chord_notes: vec![Vec::new()],
+            phrase_masks: Vec::new(),
+            switch: vec![f64::MIN],
+            density: 1.3,
+            look: Look::new(&arr),
+            capo: 0,
+            stage: StageData::new(&arr),
+        };
+        let render = |fret_mute: bool, repeat: bool| {
+            let cache = make_cache(fret_mute, repeat);
+            let well = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(1280.0, 720.0));
+            let v = View::new(well, (5.0, 14.0), 1.0, 1.0, 0.49, 6, false);
+            let ctx = egui::Context::default();
+            qrs_ui::text::install(&ctx);
+            ctx.begin_pass(Default::default());
+            let p = ctx.layer_painter(egui::LayerId::background());
+            let pen = Pen {
+                p: &p,
+                v: &v,
+                pal: &GAME,
+                gems: None,
+                gem: 1.0,
+                glow: 1.0,
+                gem_k: 1.0,
+                ink: false,
+                floor: &DARK_FLOOR,
+            };
+            let mut out = Out::default();
+            chord(&pen, &cache, 0, &[], &mut out);
+            let mut pass = ctx.end_pass();
+            pass.textures_delta.clear();
+            pass.shapes
+        };
+
+        let normal_shapes = render(false, true);
+        let mute_shapes = render(true, true);
+        // Normal chord uses 17 line meshes (5 depth + 4 glow + 4 outer + 4 inner) plus glass;
+        // muted repeat chord uses 6 line meshes (3 sides + 1 bottom strum bar + 2 X diagonals) plus glass.
+        let count_meshes = |shapes: &[egui::epaint::ClippedShape]| {
+            shapes
+                .iter()
+                .filter(|s| matches!(s.shape, egui::Shape::Mesh(_)))
+                .count()
+        };
+        assert_eq!(count_meshes(&normal_shapes), 17);
+        assert_eq!(count_meshes(&mute_shapes), 6);
+        // No additive glow (premultiplied alpha == 0 with non-zero RGB) in the muted frame.
+        let has_additive_glow = mute_shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Mesh(m) => m
+                .vertices
+                .iter()
+                .any(|v| v.color.a() == 0 && (v.color.r() > 0 || v.color.g() > 0 || v.color.b() > 0)),
+            _ => false,
+        });
+        assert!(
+            !has_additive_glow,
+            "muted chord frame should have no bright outer glow"
         );
     }
 }

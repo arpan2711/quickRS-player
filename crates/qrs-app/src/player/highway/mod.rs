@@ -145,6 +145,8 @@ struct HwChord {
     name: String,
     /// The same chord again in the same hand shape: RS draws it as an empty frame.
     repeat: bool,
+    /// All notes in this chord are fret-hand muted (a dead-string scratch strum).
+    fret_mute: bool,
     /// Fingers and frets per string (-1 none).
     fingers: Vec<i32>,
     frets: Vec<i32>,
@@ -361,12 +363,15 @@ impl Highway {
                             && shape_at(ch.time).is_some_and(|s| pv.time >= s.start - 1e-3)
                     }
                 };
+                let fret_mute = ch.techniques.has(Techs::FRET_HAND_MUTE)
+                    || (!ch.notes.is_empty() && ch.notes.iter().all(|n| n.has(Techs::FRET_HAND_MUTE)));
                 chords.push(HwChord {
                     t: ch.time,
                     lo: fretted.clone().min().unwrap_or(0),
                     hi: fretted.max().unwrap_or(0),
                     name: name_of(&name_from_notes(ch, &opens, chart.arr.capo)),
                     repeat,
+                    fret_mute,
                     fingers: ch.fingers.clone(),
                     frets: ch.frets.clone(),
                     hold_end: shape_at(ch.time).map_or(ch.time, |s| s.end),
@@ -390,6 +395,7 @@ impl Highway {
                             chart.arr.capo,
                         )),
                         repeat: false,
+                        fret_mute: false,
                         fingers: s.fingers.clone(),
                         frets: s.frets.clone(),
                         hold_end: s.end,
