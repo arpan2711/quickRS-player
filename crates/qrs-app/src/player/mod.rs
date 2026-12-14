@@ -234,6 +234,7 @@ pub struct Glyph {
     /// The fretting finger the chart gives (1 index .. 4 pinky, 0 thumb; -1 none: chord notes, most charts).
     pub finger: i32,
     /// RS shows its fret number on the highway (the chart's "numbered" flag).
+    #[allow(dead_code)]
     pub numbered: bool,
 }
 

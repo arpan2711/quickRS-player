@@ -131,8 +131,7 @@ struct HwNote {
     bend: f64,
     /// Its chord in `Cache::chords`.
     chord: Option<usize>,
-    /// Its fret number shows on the floor: where RS prints it (the chart's "numbered" flag, P54.10), or, for a chart
-    /// without the flag, the first note on its fret since the hand's window changed.
+    /// Its fret number shows on the floor: every fretted single note that isn't a repeat of the previous note.
     num: bool,
     /// The fretting finger the chart gives (-1 none): a small digit beside the gem (`hints`).
     finger: i32,
@@ -413,7 +412,7 @@ impl Highway {
                         .in_chord
                         .then(|| chords.partition_point(|c| c.t < g.t - 3e-3))
                         .filter(|&k| chords.get(k).is_some_and(|c| (c.t - g.t).abs() < 3e-3)),
-                    num: g.numbered && !g.in_chord,
+                    num: false,
                     finger: g.finger,
                 })
                 .collect();
@@ -446,22 +445,7 @@ impl Highway {
                 chart.arr.phrases.clone()
             };
             let rs = RsCamera::new(&an, &phrases, chart.length);
-            // floor numbers: where the chart says (RS's "numbered" notes); else the first single note on each fret per
-            // anchor
-            if !notes.iter().any(|n| n.num) {
-                let mut ai = 0;
-                let mut seen: Vec<i32> = Vec::new();
-                for n in notes.iter_mut() {
-                    while ai + 1 < an.len() && an[ai + 1].0 <= n.t + 1e-3 {
-                        ai += 1;
-                        seen.clear();
-                    }
-                    if n.chord.is_none() && n.fret > 0 && !seen.contains(&n.fret) {
-                        seen.push(n.fret);
-                        n.num = true;
-                    }
-                }
-            }
+            assign_floor_numbers(&mut notes);
             let mut chord_notes = vec![Vec::new(); chords.len()];
             for (i, n) in notes.iter().enumerate() {
                 if let Some(k) = n.chord {
@@ -967,6 +951,33 @@ impl Cache {
     }
 }
 
+/// Assign floor fret numbers to single fretted notes: every note shows its fret number unless it repeats the
+/// previous note (same string and fret within 2 s, with no other note or chord in between). Simultaneous single
+/// notes on the same fret only print one number so they don't overdraw each other.
+fn assign_floor_numbers(notes: &mut [HwNote]) {
+    let mut prev: Option<(i32, i32, f64)> = None;
+    let mut last_shown: Option<(i32, f64)> = None;
+    for n in notes.iter_mut() {
+        n.num = false;
+        if n.chord.is_some() {
+            prev = None;
+            continue;
+        }
+        if n.fret <= 0 {
+            prev = Some((n.string, 0, n.t));
+            continue;
+        }
+        let same_as_prev =
+            prev.is_some_and(|(ps, pf, pt)| ps == n.string && pf == n.fret && (n.t - pt) <= 2.0);
+        let dup_at_same_t = last_shown.is_some_and(|(lf, lt)| lf == n.fret && (n.t - lt).abs() < 3e-3);
+        if !same_as_prev && !dup_at_same_t {
+            n.num = true;
+            last_shown = Some((n.fret, n.t));
+        }
+        prev = Some((n.string, n.fret, n.t));
+    }
+}
+
 /// The same strings and frets as the chord before (P43.1): only then is a chart's "repeat" flag drawn as one.
 fn same_notes(a: &qrs_formats::model::Chord, b: &qrs_formats::model::Chord) -> bool {
     let key = |c: &qrs_formats::model::Chord| {
@@ -1152,5 +1163,46 @@ mod tests {
         assert_eq!(gem_from(&cfg), 2);
         cfg.set("hw_gem", 100);
         assert_eq!(gem_from(&cfg), 0);
+    }
+
+    #[test]
+    fn floor_numbers_show_on_every_non_repeated_single_note() {
+        let mk = |t: f64, string: i32, fret: i32, chord: Option<usize>| HwNote {
+            t,
+            string,
+            fret,
+            sus: 0.0,
+            group: None,
+            tech: Techs::NONE,
+            slide_to: 0,
+            bend: 0.0,
+            chord,
+            num: false,
+            finger: -1,
+        };
+        let mut notes = vec![
+            mk(1.0, 0, 5, None),     // first note: shown
+            mk(1.25, 0, 5, None),    // repeat same string & fret: hidden
+            mk(1.5, 0, 5, None),     // repeat again: hidden
+            mk(1.75, 0, 7, None),    // different fret: shown
+            mk(2.0, 1, 7, None),     // same fret, different string: shown
+            mk(2.25, 1, 0, None),    // open string: no floor number, resets previous note
+            mk(2.5, 1, 7, None),     // back to 7 after open: shown
+            mk(2.75, 0, 3, Some(0)), // chord note: no single-note number, resets previous note
+            mk(3.0, 1, 7, None),     // after chord: shown
+            mk(6.0, 1, 7, None),     // same note after > 2 s rest: shown
+            mk(7.0, 0, 9, None),     // simultaneous double-stop same fret: first shown
+            mk(7.0, 1, 9, None),     // simultaneous same fret: skip duplicate overdraw
+            mk(8.0, 0, 5, None),     // simultaneous different frets: both shown
+            mk(8.0, 1, 7, None),
+        ];
+        assign_floor_numbers(&mut notes);
+        let shown: Vec<bool> = notes.iter().map(|n| n.num).collect();
+        assert_eq!(
+            shown,
+            vec![
+                true, false, false, true, true, false, true, false, true, true, true, false, true, true,
+            ]
+        );
     }
 }
