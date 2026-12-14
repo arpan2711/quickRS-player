@@ -266,20 +266,17 @@ fn gem(pen: &Pen, at: V3, roll: f32, s: usize, a: f32, lit: f32, size: f32) {
         [ml, mr, f[2], f[3]],
         [alpha(cm, a), alpha(cm, a), alpha(cb, a), alpha(cb, a)],
     );
-    // the pale inset outline
-    let px = v.scale(at) * GEM_H * size;
-    if px > 6.0 {
-        let ins = 0.065 * size;
-        let o = [
-            corner(-hw + ins, hh - ins, -hd - 0.01),
-            corner(hw - ins, hh - ins, -hd - 0.01),
-            corner(hw - ins, -hh + ins, -hd - 0.01),
-            corner(-hw + ins, -hh + ins, -hd - 0.01),
-        ];
-        let rim = alpha(lit_c(pen.pal.rim[s], 1.0), a);
-        for k in 0..4 {
-            pen.line(o[k], o[(k + 1) % 4], 0.08 * size, 0.01, rim, rim, 0.8);
-        }
+    // the pale inset outline (always drawn from spawn; `Pen::line` fades sub-pixel widths smoothly so it never pops in)
+    let ins = 0.065 * size;
+    let o = [
+        corner(-hw + ins, hh - ins, -hd - 0.01),
+        corner(hw - ins, hh - ins, -hd - 0.01),
+        corner(hw - ins, -hh + ins, -hd - 0.01),
+        corner(-hw + ins, -hh + ins, -hd - 0.01),
+    ];
+    let rim = alpha(lit_c(pen.pal.rim[s], 1.0), a);
+    for k in 0..4 {
+        pen.line(o[k], o[(k + 1) % 4], 0.08 * size, 0.01, rim, rim, 0.8);
     }
     // a soft halo of the string colour (more when lit)
     if let Some(sf) = f.iter().map(|q| v.pt(*q)).collect::<Option<Vec<_>>>() {
@@ -1631,6 +1628,33 @@ mod tests {
         assert!(count_shapes(&|pen| gem_accent(pen, at, std::f32::consts::FRAC_PI_2, a)) > 0);
         assert!(count_shapes(&|pen| chevrons(pen, at, std::f32::consts::FRAC_PI_2, 2, 0, a)) > 0);
         assert!(count_shapes(&|pen| bend_label(pen, at, 2.0, a)) > 0);
+        // The Vivid gem's pale inset border also draws from spawn (2 gradient quads + 4 rim line meshes = >= 6 meshes).
+        let gem_meshes = {
+            ctx.begin_pass(Default::default());
+            let p = ctx.layer_painter(egui::LayerId::background());
+            let pen = Pen {
+                p: &p,
+                v: &v,
+                pal: &GAME,
+                gems: None,
+                gem: 1.0,
+                glow: 1.0,
+                gem_k: 1.0,
+                ink: false,
+                floor: &DARK_FLOOR,
+            };
+            gem(&pen, at, std::f32::consts::FRAC_PI_2, 0, a, 0.0, 1.0);
+            let mut out = ctx.end_pass();
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .filter(|s| matches!(s.shape, egui::Shape::Mesh(_)))
+                .count()
+        };
+        assert!(
+            gem_meshes >= 6,
+            "gem should draw its inset border at spawn ({gem_meshes} meshes)"
+        );
     }
 
     /// A single note's fret number stays visible all the way to the strike line, even after its stem/plate fade
