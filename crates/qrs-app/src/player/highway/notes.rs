@@ -1052,6 +1052,15 @@ fn muted_box_edges(pen: &Pen, l: f32, r: f32, b: f32, t: f32, z: f32, a: f32, wi
     }
 }
 
+/// Whether a chord note's sustain changes during the hold (slide to another fret, bend, vibrato, or tremolo).
+/// Static held chords skip individual sustain ribbons behind the chord box so long holds don't clutter the highway.
+fn chord_tail_moves(n: &HwNote) -> bool {
+    (n.slide_to > 0 && n.slide_to != n.fret)
+        || n.bend > 0.0
+        || has(n.tech, Techs::VIBRATO)
+        || has(n.tech, Techs::TREMOLO)
+}
+
 /// A chord on its way in (03): the glass box over the window at its depth, its gems and open bars inside, gold fret
 /// digits on its bottom edge, its name at its upper left (clamped near the line while held). Repeats: a half-height
 /// empty box.
@@ -1061,10 +1070,10 @@ fn chord(pen: &Pen, c: &Cache, k: usize, marks: &[Option<(Judgement, f32)>], out
     let z = v.z(ch.t);
     let (l, r) = box_x(c, ch);
     let (bot, top) = (v.sy_bottom() - BOX_BOT, v.top() + BOX_TOP);
-    // sustains first (they run back from the box)
+    // sustains first (they run back from the box): only when the hold moves (slide, bend, vibrato, tremolo)
     for &i in &c.chord_notes[k] {
         let n = &c.notes[i];
-        if n.sus > 0.05 && !ch.repeat {
+        if n.sus > 0.05 && !ch.repeat && chord_tail_moves(n) {
             let held = mark(n, marks).is_some_and(|(j, _)| j != Judgement::Miss);
             tail(pen, c, n, held);
         }
@@ -1894,6 +1903,119 @@ mod tests {
         assert!(
             !has_additive_glow,
             "muted chord frame should have no bright outer glow"
+        );
+    }
+
+    /// Static held chords skip sustain ribbons behind the chord box, while chords whose sustain moves (slide, bend,
+    /// vibrato, tremolo) still draw their sustain tails.
+    #[test]
+    fn static_held_chord_skips_sustain_tails_while_moving_chord_keeps_them() {
+        use super::super::skin::Look;
+        use super::super::stage::StageData;
+        use super::super::view::View;
+        use qrs_analysis::hwcamera::{CamOpts, CamPlan, RsCamera};
+        use qrs_formats::Arrangement;
+
+        let arr = Arrangement::default();
+        let make_note = |string: i32, fret: i32, sus: f64, slide_to: i32, bend: f64, tech: Techs| HwNote {
+            t: 1.5,
+            string,
+            fret,
+            sus,
+            group: None,
+            tech,
+            slide_to,
+            bend,
+            chord: Some(0),
+            num: false,
+            finger: -1,
+        };
+        assert!(!chord_tail_moves(&make_note(0, 5, 3.0, 0, 0.0, Techs::NONE)));
+        assert!(!chord_tail_moves(&make_note(0, 5, 3.0, 5, 0.0, Techs::NONE)));
+        assert!(chord_tail_moves(&make_note(0, 5, 3.0, 7, 0.0, Techs::NONE)));
+        assert!(chord_tail_moves(&make_note(0, 5, 3.0, 0, 1.0, Techs::BEND)));
+        assert!(chord_tail_moves(&make_note(0, 5, 3.0, 0, 0.0, Techs::VIBRATO)));
+        assert!(chord_tail_moves(&make_note(0, 5, 3.0, 0, 0.0, Techs::TREMOLO)));
+
+        let render_meshes = |notes: Vec<HwNote>| {
+            let idxs: Vec<usize> = (0..notes.len()).collect();
+            let cache = Cache {
+                id: 0,
+                camera: 0,
+                numerals: None,
+                plan: CamPlan::new(&[], 10.0, &CamOpts::default()),
+                rs: RsCamera::new(&[], &[], 10.0),
+                notes,
+                chords: vec![HwChord {
+                    t: 1.5,
+                    lo: 5,
+                    hi: 7,
+                    name: String::new(),
+                    repeat: false,
+                    fret_mute: false,
+                    fingers: vec![-1; 6],
+                    frets: vec![5, 7, -1, -1, -1, -1],
+                    hold_end: 4.5,
+                }],
+                arps: Vec::new(),
+                anchors: vec![(0.0, 10.0, 5, 4)],
+                beats: Vec::new(),
+                group_t: Vec::new(),
+                group_order: Vec::new(),
+                chord_notes: vec![idxs],
+                phrase_masks: Vec::new(),
+                switch: vec![f64::MIN],
+                density: 1.3,
+                look: Look::new(&arr),
+                capo: 0,
+                stage: StageData::new(&arr),
+            };
+            let well = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(1280.0, 720.0));
+            let v = View::new(well, (5.0, 14.0), 1.0, 1.0, 0.49, 6, false);
+            let ctx = egui::Context::default();
+            qrs_ui::text::install(&ctx);
+            ctx.begin_pass(Default::default());
+            let p = ctx.layer_painter(egui::LayerId::background());
+            let pen = Pen {
+                p: &p,
+                v: &v,
+                pal: &GAME,
+                gems: None,
+                gem: 1.0,
+                glow: 1.0,
+                gem_k: 1.0,
+                ink: false,
+                floor: &DARK_FLOOR,
+            };
+            let mut out = Out::default();
+            chord(&pen, &cache, 0, &[], &mut out);
+            let mut pass = ctx.end_pass();
+            pass.textures_delta.clear();
+            pass.shapes
+                .iter()
+                .filter(|s| matches!(s.shape, egui::Shape::Mesh(_)))
+                .count()
+        };
+
+        let no_sus = render_meshes(vec![
+            make_note(0, 5, 0.0, 0, 0.0, Techs::NONE),
+            make_note(1, 7, 0.0, 0, 0.0, Techs::NONE),
+        ]);
+        let static_sus = render_meshes(vec![
+            make_note(0, 5, 3.0, 0, 0.0, Techs::NONE),
+            make_note(1, 7, 3.0, 0, 0.0, Techs::NONE),
+        ]);
+        let slide_sus = render_meshes(vec![
+            make_note(0, 5, 3.0, 7, 0.0, Techs::SLIDE),
+            make_note(1, 7, 3.0, 9, 0.0, Techs::SLIDE),
+        ]);
+        assert_eq!(
+            static_sus, no_sus,
+            "static held chord should not draw sustain tails"
+        );
+        assert!(
+            slide_sus > no_sus,
+            "sliding chord should still draw sustain tails"
         );
     }
 }
