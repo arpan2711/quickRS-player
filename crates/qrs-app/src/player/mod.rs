@@ -89,6 +89,8 @@ pub const LOOP_LEAD_IN: f64 = 1.5;
 /// A jump to a section (the sections list, PgUp / PgDn) lands this long before it.
 pub const SECTION_LEAD_IN: f64 = 1.0;
 pub const COUNTDOWN: f32 = 3.0;
+/// The results card's delay offer's row (pt): two lines of words beside its button.
+const OFFER_H: f32 = 64.0;
 pub const SPEEDS: [f64; 24] = [
     0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95, 1.0, 1.05, 1.1, 1.15,
     1.2, 1.25, 1.3, 1.4, 1.5,
@@ -770,6 +772,13 @@ pub struct PlayerView {
     /// The scorer's own states last frame (not `states`, which a take's "your tab" paints over): what continuous
     /// mode's game compares with to find the notes judged since.
     judged_was: Vec<Option<Judgement>>,
+    /// The notes credited since the last run was kept, timed (`timing_cal::Sample`), and the `input_offset` they were
+    /// played with: the delay learned from playing.
+    timing_sample: crate::timing_cal::Sample,
+    timing_io: f64,
+    /// The delay playing says to set, once the kept runs agree (`timing_cal::learned_offer`): the results card and
+    /// the take card offer it.
+    pub(super) learned: Option<crate::timing_cal::Learned>,
     /// Ear mode (H, P13.1): the tab's notes hidden until you find them.
     pub ear: bool,
     /// For each of `chart.glyphs`: shown in ear mode (played right, or found in a lesson).
@@ -1153,6 +1162,9 @@ impl PlayerView {
             scorer,
             states: Vec::new(),
             judged_was: Vec::new(),
+            timing_sample: Default::default(),
+            timing_io: 0.0,
+            learned: None,
             ear: false,
             revealed,
             #[cfg(feature = "lessons")]
@@ -3397,6 +3409,7 @@ impl PlayerView {
         } else if ended_now {
             self.recorded = true;
             self.dd_flush(); // (the last phrase's pass)
+            self.keep_timing(st);
             self.record_completion(st);
             self.dd_save();
             if self.loop_a.zip(self.loop_b).is_none() {
@@ -3475,6 +3488,7 @@ impl PlayerView {
             self.scorer.groups.iter().map(|g| g.state).collect(),
         );
         self.states.clone_from(&self.judged_was);
+        self.time_notes(st, &before);
         self.arcade_notes(&before);
         self.reveal_played();
         #[cfg(feature = "lessons")]
@@ -4632,6 +4646,58 @@ impl PlayerView {
                 .then(|| pos2(self.review_rect.max.x - px(10.0), self.review_rect.center().y)),
             _ => None,
         }
+    }
+
+    /// Time the notes the scorer credited this frame (each pluck - its note): a song played at 1.0x, outside note by
+    /// note. A change of the delay keeps what was timed with the old one as a run first.
+    fn time_notes(&mut self, st: &mut AppState, before: &[Option<Judgement>]) {
+        if !self.transport.playing() || self.nbn || (self.speed() - 1.0).abs() > 1e-6 {
+            return;
+        }
+        if !self.timing_sample.is_empty() && (self.input_offset - self.timing_io).abs() > 1e-6 {
+            self.keep_timing(st);
+        }
+        for (gi, g) in self.scorer.groups.iter().enumerate() {
+            let was = before.get(gi).copied().flatten();
+            if was.is_none()
+                && let Some(j) = g.state
+                && j != Judgement::Miss
+                && !g.legato
+                && !g.muted
+            {
+                if self.timing_sample.is_empty() {
+                    self.timing_io = self.input_offset;
+                }
+                self.timing_sample.push(g.dt, g.midis.len() > 1);
+            }
+        }
+    }
+
+    /// Keep what was timed since the last as a run of this song (`timing_cal::add_run`, if it can say anything) and
+    /// see whether the kept runs now agree on a delay.
+    pub(crate) fn keep_timing(&mut self, st: &mut AppState) {
+        let sample = std::mem::take(&mut self.timing_sample);
+        let Some(run) = crate::timing_cal::run_timing(&sample, &self.sid, self.timing_io) else {
+            return;
+        };
+        let route = crate::settings::timing_route(st);
+        if route.is_empty() {
+            return;
+        }
+        let runs = crate::timing_cal::add_run(&mut st.config, &route, run);
+        st.save_config();
+        self.learned = crate::timing_cal::learned_offer(
+            &runs,
+            self.input_offset,
+            crate::timing_cal::learned_limit(&route),
+        );
+    }
+
+    /// The learned delay, while it still differs from the one in use.
+    pub(super) fn learned_now(&self) -> Option<&crate::timing_cal::Learned> {
+        self.learned
+            .as_ref()
+            .filter(|l| (l.target - self.input_offset).abs() >= crate::timing_cal::OFFER_MIN)
     }
 
     /// A line in practice.jsonl for the time played since the last one (`acc`: a whole run's accuracy).
@@ -7311,6 +7377,10 @@ impl PlayerView {
         // its costliest part slower, a clean slow one goes faster; a row of its own over the keys, Play again
         // beside Review on Space
         let advice = self.run_advice();
+        // (P36.6, the review's P2.4) playing says the delay is off: this song's runs, or once other songs are kept,
+        // runs from two songs or more (`timing_cal::learned_offer`; this run is one of them once the song ends). In
+        // the card, above its buttons: under it, it was cut off and missed
+        let offer = self.learned_now().cloned();
         let (w, h) = (snap(area.width()), snap(area.height()));
         let pw = pixels(to_px(620.0).min(ipx(w) - to_px(40.0)).trunc() as f32);
         let (px_, py_) = (px(34.0), px(30.0));
@@ -7330,6 +7400,11 @@ impl PlayerView {
                 + px(54.0)
                 + if advice.is_some() {
                     px(54.0) + px(14.0)
+                } else {
+                    0.0
+                }
+                + if offer.is_some() {
+                    px(OFFER_H) + px(14.0)
                 } else {
                     0.0
                 }
@@ -7739,6 +7814,60 @@ impl PlayerView {
             }
             y = snap(bx.max.y + px(20.0));
         }
+        if let Some(l) = &offer {
+            let target = l.target;
+            let label = format!(
+                "Set {} delay to {}",
+                st.instrument().noun(),
+                crate::settings::delay_label(target)
+            );
+            let row = Rect::from_min_size(pos2(lx, y), vec2(snap(rx - lx), px(OFFER_H)));
+            paint::well(&p, row, 17.0);
+            let bw = widgets::button_width(&ctx, &label, "", 14.0, false);
+            let bt = Rect::from_min_size(
+                pos2(row.max.x - px(12.0) - bw, row.center().y - px(20.0)),
+                vec2(bw, px(40.0)),
+            );
+            let st_w = Style::new(14.0, 700, th.text);
+            let lines = text::wrap_max(
+                &ctx,
+                &crate::timing_cal::learned_words(l, self.input_offset),
+                st_w,
+                bt.min.x - px(16.0) - row.min.x - px(18.0),
+                2,
+            );
+            let lh = text::line_height(&ctx, st_w);
+            let mut ty = row.center().y - lh * lines.len() as f32 / 2.0;
+            for line in &lines {
+                text::draw(
+                    &p,
+                    line,
+                    pos2(row.min.x + px(18.0), ty),
+                    Align2::LEFT_TOP,
+                    st_w,
+                    None,
+                );
+                ty += lh;
+            }
+            if widgets::button(
+                ui,
+                bt,
+                "summary-timing-offer",
+                &label,
+                "",
+                ButtonStyle {
+                    accent: true,
+                    size: 14.0,
+                    r: Some(14.0),
+                    ..Default::default()
+                },
+            )
+            .clicked()
+            {
+                self.acts.push(format!("gtime_set:{target}"));
+            }
+            y = snap(y + px(OFFER_H) + px(14.0));
+        }
         if let Some((label, act)) = &advice {
             let nx = Rect::from_min_size(pos2(lx, y), vec2(snap(rx - lx), px(54.0)));
             if button(
@@ -7825,62 +7954,6 @@ impl PlayerView {
         .clicked()
         {
             self.acts.push("library".into());
-        }
-        // (P36.6, the review's P2.4) the hits sat one way all run: offer the delay that centres them
-        let dts: Vec<f64> = self
-            .scorer
-            .groups
-            .iter()
-            .filter(|g| g.state.is_some_and(|j| j != Judgement::Miss))
-            .map(|g| g.dt)
-            .collect();
-        if let Some(v) = crate::timing_cal::offer(&dts) {
-            let target = crate::timing_cal::ms_round(self.input_offset + v);
-            let words = format!(
-                "Your notes sat {:.0} ms {} all run.",
-                (v * 1000.0).abs(),
-                if v < 0.0 { "late" } else { "early" }
-            );
-            let label = format!(
-                "Set {} delay to {}",
-                st.instrument().noun(),
-                crate::settings::delay_label(target)
-            );
-            let bw = widgets::button_width(&ctx, &label, "", 13.0, false);
-            let plate = Rect::from_min_size(
-                pos2(panel.min.x, panel.max.y + px(14.0)),
-                vec2(panel.width(), px(52.0)),
-            );
-            if plate.max.y <= area.max.y {
-                paint::floating(&p, plate, Some(18.0));
-                text::draw(
-                    &p,
-                    &words,
-                    pos2(plate.min.x + px(20.0), mid_y(plate)),
-                    Align2::LEFT_CENTER,
-                    Style::new(13.0, 700, th.text),
-                    Some(plate.width() - bw - px(50.0)),
-                );
-                if widgets::button(
-                    ui,
-                    Rect::from_min_size(
-                        pos2(plate.max.x - px(14.0) - bw, plate.min.y + px(9.0)),
-                        vec2(bw, px(34.0)),
-                    ),
-                    "summary-timing-offer",
-                    &label,
-                    "",
-                    ButtonStyle {
-                        size: 13.0,
-                        r: Some(11.0),
-                        ..Default::default()
-                    },
-                )
-                .clicked()
-                {
-                    self.acts.push(format!("gtime_set:{target}"));
-                }
-            }
         }
         if close_hover {
             draw_tip(

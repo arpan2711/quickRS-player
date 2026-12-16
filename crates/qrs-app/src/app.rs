@@ -816,6 +816,7 @@ impl QuickRs {
             p.coach_close(&mut self.state);
             #[cfg(not(feature = "lessons"))]
             let riff: Option<(String, String)> = None;
+            p.keep_timing(&mut self.state); // (what was played since the last run kept: the delay learned)
             p.close();
             if let Some((lesson, riff)) = riff {
                 // a lesson's riff: back on the Lessons page, with that riff selected
@@ -1618,6 +1619,7 @@ impl eframe::App for QuickRs {
     fn on_exit(&mut self) {
         let _ = crate::recording::stop(&mut self.state); // (a recording running: saved)
         if let Some(p) = &mut self.player {
+            p.keep_timing(&mut self.state); // (the delay learned from what was played)
             p.log_practice(None); // (the time played, into practice.jsonl)
         }
         #[cfg(feature = "lessons")]
