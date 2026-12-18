@@ -29,6 +29,7 @@ pub fn keys(page: &str) -> &'static [&'static str] {
             "display_offset",
             "countdown",
             crate::timing_cal::AUTO_KEY,
+            crate::timing_cal::WAIT_KEY,
         ],
         "tone" => &["tone_v2", "tone_custom", "tone_preset"],
         "display" => &[
@@ -183,6 +184,7 @@ fn default_of(key: &str) -> Option<Value> {
         "note_widget_heat" => json!(crate::notewidget::HEAT_DEFAULT),
         "input_offset" | "av_offset" | "display_offset" => json!(0.0),
         crate::timing_cal::AUTO_KEY => json!(true),
+        crate::timing_cal::WAIT_KEY => json!(false),
         "nam_input_dbu" => json!(qrs_audio::board::nam::INPUT_DBU),
         "tone_v2" => json!("as is"),
         "knobs" => json!("amp"),

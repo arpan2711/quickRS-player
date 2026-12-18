@@ -108,6 +108,9 @@ pub const FIRST_SONG_MIN: f64 = 0.030;
 pub const SONGS_TO_AGREE: usize = 2;
 /// config.json: whether playing sets the delay by itself (Auto calibrate; default on). Set off by a delay set by hand.
 pub const AUTO_KEY: &str = "timing_auto";
+/// config.json: an Undo of what Auto calibrate set is in force: one song alone no longer sets the delay (it would set
+/// the same again at once); two songs must agree. Cleared when Auto calibrate next sets it.
+pub const WAIT_KEY: &str = "timing_wait";
 /// The most `input_offset` playing may offer (s): more is more likely a chart out of sync, or a bad pass, than the
 /// guitar; a slow output (`slow_output`) may go to `GUITAR_RANGE`.
 pub const TAKE_MAX: f64 = 0.120;
@@ -285,11 +288,11 @@ pub enum TimingNote {
 
 /// After a song: what Auto calibrate does with the kept runs (`io` the delay in use, `limit` the route's). None with
 /// it off (a delay set by hand: nothing is said or set), or when there's nothing to say.
-pub fn decide(runs: &[RunTiming], io: f64, limit: f64, auto: bool) -> Option<TimingNote> {
+pub fn decide(runs: &[RunTiming], io: f64, limit: f64, auto: bool, wait: bool) -> Option<TimingNote> {
     if !auto {
         return None;
     }
-    if let Some(l) = learned_offer(runs, io, limit) {
+    if let Some(l) = learned_offer(runs, io, limit).filter(|l| !wait || l.songs >= SONGS_TO_AGREE) {
         return Some(TimingNote::Set {
             old: io,
             new: l.target,
@@ -315,6 +318,11 @@ pub fn calibrated_words(l: &Learned, io: f64) -> String {
 /// Forget the kept runs (an Undo: learning starts again from the next song).
 pub fn clear_runs(cfg: &mut qrs_library::Config) {
     cfg.set(RUNS_KEY, Value::Null);
+}
+
+/// Whether an Undo is in force (`WAIT_KEY`).
+pub fn waiting(cfg: &qrs_library::Config) -> bool {
+    cfg.bool(WAIT_KEY, false)
 }
 
 /// config.json `timing_runs`: the route they were played on and the runs, oldest first. Another route starts afresh.
@@ -534,7 +542,7 @@ mod tests {
     fn auto_calibrate_sets_says_learning_or_stays_quiet() {
         // a first song 34 ms late: set at once, with words for the results card
         let late = vec![run("bib", 0.0, 40, 0.034, 0, 0.0)];
-        match decide(&late, 0.0, TAKE_MAX, true) {
+        match decide(&late, 0.0, TAKE_MAX, true, false) {
             Some(TimingNote::Set {
                 old,
                 new,
@@ -548,18 +556,31 @@ mod tests {
         }
         // a first song a little off: learning, 1 of 2
         let small = vec![run("bib", 0.0, 40, -0.020, 0, 0.0)];
-        assert_eq!(decide(&small, 0.0, TAKE_MAX, true), Some(TimingNote::Learning(1)));
+        assert_eq!(
+            decide(&small, 0.0, TAKE_MAX, true, false),
+            Some(TimingNote::Learning(1))
+        );
         // two songs on time: nothing to say
         let fine = vec![
             run("a", 0.0, 40, 0.002, 0, 0.0),
             run("b", 0.0, 40, -0.003, 0, 0.0),
         ];
-        assert_eq!(decide(&fine, 0.0, TAKE_MAX, true), None);
+        assert_eq!(decide(&fine, 0.0, TAKE_MAX, true, false), None);
         // set by hand (Auto calibrate off): nothing set or said, however far off
-        assert_eq!(decide(&late, 0.0, TAKE_MAX, false), None);
+        assert_eq!(decide(&late, 0.0, TAKE_MAX, false, false), None);
+        // after an Undo, one song alone doesn't set it again; two songs that agree do
+        assert_eq!(
+            decide(&late, 0.0, TAKE_MAX, true, true),
+            Some(TimingNote::Learning(1))
+        );
+        let two = vec![late[0].clone(), run("tnt", 0.0, 40, 0.036, 0, 0.0)];
+        assert!(matches!(
+            decide(&two, 0.0, TAKE_MAX, true, true),
+            Some(TimingNote::Set { .. })
+        ));
         // a chord-heavy first song with no strum gap known yet can't say anything
         let chords = vec![run("c", 0.0, 5, 0.0, 80, -0.060)];
-        assert_eq!(decide(&chords, 0.0, TAKE_MAX, true), None);
+        assert_eq!(decide(&chords, 0.0, TAKE_MAX, true, false), None);
         // an Undo forgets the runs
         let mut cfg = qrs_library::Config::default();
         let route = route_of("in", "out", "System");

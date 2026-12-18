@@ -2809,8 +2809,10 @@ impl PlayerView {
                     *undone = undo;
                     self.set_input_offset(st, if undo { old } else { new });
                     if undo {
-                        crate::timing_cal::clear_runs(&mut st.config); // (learning starts again)
+                        // (learning starts again, and one song alone won't set the same again at once)
+                        crate::timing_cal::clear_runs(&mut st.config);
                     }
+                    st.config.set(crate::timing_cal::WAIT_KEY, undo);
                     st.save_config();
                     self.say(
                         format!(
@@ -4730,9 +4732,11 @@ impl PlayerView {
                 self.input_offset,
                 crate::timing_cal::learned_limit(&route),
                 crate::timing_cal::auto_on(&st.config),
+                crate::timing_cal::waiting(&st.config),
             );
             if let Some(crate::timing_cal::TimingNote::Set { new, .. }) = &self.timing_note {
                 self.set_input_offset(st, *new);
+                st.config.set(crate::timing_cal::WAIT_KEY, false);
             }
         }
         st.save_config();
