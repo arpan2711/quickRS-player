@@ -42,6 +42,7 @@ mod namintro;
 pub mod nav;
 mod pages;
 pub mod reset;
+mod screen_sync;
 mod setup;
 mod timing;
 mod tone;
@@ -157,6 +158,10 @@ struct TileDrag {
 
 pub struct SettingsView {
     pub section: &'static str,
+    /// Timing's Screen tool: its click playing (`screen_sync::Sync`; stopped on another page or when Settings
+    /// closes), and the picture's shift on its slider (ms, - earlier; None: from the saved `display_offset`).
+    screen_sync: Option<screen_sync::Sync>,
+    screen_pick: Option<f64>,
     /// Tone's other tones open under the main row (its "▾" key, P54.39a, D568).
     tone_others: bool,
     /// The next `switch_row`'s hint in this colour (a highlighted row: Low-latency output), then cleared.
@@ -258,6 +263,8 @@ fn page_header(ui: &Ui, section: &str, body: Rect) -> f32 {
 impl SettingsView {
     pub fn new(section: &str) -> SettingsView {
         let mut v = SettingsView {
+            screen_sync: None,
+            screen_pick: None,
             tone_others: false,
             hint_color: None,
             song_open: false,
@@ -312,6 +319,8 @@ impl SettingsView {
     /// Show another section.
     pub fn show(&mut self, section: &str) {
         self.setup = None;
+        self.screen_sync = None; // (the Screen tool's click stops)
+        self.screen_pick = None;
         self.scroll_to = None;
         // the guided guitar setup on the Audio page (the first-run prompt's Set up); "setup_<step>": a screenshot
         // of that step, made up as it would be
@@ -649,6 +658,10 @@ impl SettingsView {
                     }
                     self.changed(st, player);
                 }
+            }
+            "screen" => self.screen_act(st, player, arg),
+            "setscreen" => {
+                self.screen_pick = Some(screen_sync::pick_of(arg.parse().unwrap_or(0.5)));
             }
             "tauto" => {
                 // (Guitar timing's Auto calibrate: the switch, or "Let quickRS auto-calibrate")

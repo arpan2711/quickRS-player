@@ -6,8 +6,10 @@
 //!                        shown as the delay (-input_offset, D132; Ctrl+, shorter / Ctrl+. longer; Bass on a bass):
 //!                        set by hand, it turns Auto calibrate off. Below 0 (you play ahead of the chart) a red line
 //!                        says so. The click test that measured it went with the calibration plan of 2026-12-17.
-//!     REDUCE DELAY       low-latency output (Windows' exclusive mode), the buffer, and the latency chip
-//!     › Screen           folded: SCREEN `display_offset`, the picture only (P36.1)
+//!     Screen | REDUCE DELAY   side by side (one under the other when narrow): Screen lines the picture up with
+//!                        the sound (`screen_sync.rs`: a light flashes with a click, a slider moves it, Use this keeps
+//!                        it as `display_offset`, the picture only, P36.1); REDUCE DELAY is low-latency output
+//!                        (Windows' exclusive mode; the switch on Windows only), the buffer, and the latency chip
 //!     › Chart sync       `av_offset` (, / .), folded: only for a chart whose notes run ahead of its own music
 //!
 //! Level up after a clean loop, once on the Practice page, is the song's Controls panel's alone (P35.1); so is the
@@ -97,7 +99,7 @@ impl SettingsView {
         );
         let mut y = caption_lines(
             &p,
-            "If the notes feel late, or your notes all score early or late: start at the top.",
+            "Where to go when timing feels off.",
             body.min.x,
             body.min.y + px(34.0),
             body.width(),
@@ -105,31 +107,19 @@ impl SettingsView {
             2,
         ) + px(16.0);
         y = self.draw_guitar_timing(ui, st, body, y) + gap;
-        y = self.draw_reduce_delay(ui, st, body, y) + gap;
-        // the screen's timing, by hand, folded (P54.5; the count-in is the song's Controls' since then, D208)
-        let dv = st.config.f64("display_offset", 0.0);
-        let (h, open) = self.fold(
-            ui,
-            body.min.x,
-            y,
-            body.width(),
-            "offsets",
-            "Screen (the picture against the sound)",
-            &format!(
-                "only if the notes look ahead of or behind what you hear  \u{b7}  {}",
-                ms_label(dv)
-            ),
-        );
-        if dv.abs() >= 0.0005 {
-            Self::changed_dot(&p, pos2(body.max.x - px(18.0), y + snap(h / 2.0)));
-        }
-        y += h;
-        if open {
-            let w = body.width().min(px(560.0));
-            let r = Rect::from_min_size(pos2(body.min.x, y + px(14.0)), vec2(w, body.height()));
-            y = self.draw_screen_card(ui, st, r).unwrap_or(y) + gap;
+        // Screen and Reduce delay side by side (the Screen tool the wider), one under the other when narrow
+        let rw = snap((body.width() * 0.4).max(px(380.0)));
+        if body.width() - rw - gap >= px(460.0) {
+            let (bottom, card) = self.draw_reduce_delay(ui, st, body.max.x - rw, y, rw);
+            let left = Rect::from_min_size(pos2(body.min.x, y), vec2(body.width() - rw - gap, card));
+            y = self.draw_screen_card(ui, st, left).max(bottom) + gap;
         } else {
-            y += px(12.0);
+            y = self.draw_screen_card(
+                ui,
+                st,
+                Rect::from_min_size(pos2(body.min.x, y), vec2(body.width(), 0.0)),
+            ) + gap;
+            y = self.draw_reduce_delay(ui, st, body.min.x, y, body.width()).0 + gap;
         }
         // Chart sync, folded: the chart against its own music (not your setup)
         let av = st.config.f64("av_offset", 0.0);
@@ -352,76 +342,175 @@ impl SettingsView {
         card.max.y
     }
 
-    /// SCREEN: `display_offset` (P36.1), the left of a pair with the delay: Earlier / the value / Later (5 ms a
-    /// step); it moves only the picture, never the scoring. Returns its card's bottom.
-    pub(super) fn draw_screen_card(&mut self, ui: &mut Ui, st: &mut AppState, rect: Rect) -> Option<f32> {
+    /// Screen (`screen_sync.rs`): line the picture up with the sound. A light flashes with a click (Start / Stop), a
+    /// slider moves the flash earlier or later, Use this keeps it as `display_offset`; a TV's Game Mode tip under it.
+    /// `rect`: where it goes, its height the least it takes (to match the card beside it). Returns its bottom.
+    pub(super) fn draw_screen_card(&mut self, ui: &mut Ui, st: &mut AppState, rect: Rect) -> f32 {
+        use super::screen_sync as ss;
         let th = t();
         let p = ui.painter().clone();
         let ctx = ui.ctx().clone();
         let pad = px(22.0);
-        let hh = Self::h_heading(&ctx);
-        let v = st.config.f64("display_offset", 0.0);
+        let saved = st.config.f64("display_offset", 0.0);
+        let pick = self.screen_pick.unwrap_or(-saved * 1000.0);
+        let running = self.screen_sync.is_some();
+        let (x, wd) = (rect.min.x + pad, rect.width() - 2.0 * pad);
+        let sst = Style::new(13.0, 500, th.text_2);
+        let cst = Style::new(12.0, 500, th.caption);
+        let intro = text::wrap(&ctx, ss::INTRO, sst, wd);
+        let tip = text::wrap(&ctx, ss::TV_TIP, cst, wd);
+        let light = px(96.0);
+        let slider_h = line_h(&ctx, 15.0) + px(16.0) + px(12.0) + px(14.0);
+        let right_h = px(40.0) + px(14.0) + slider_h + px(4.0) + line_h(&ctx, 12.0);
+        let body_h = line_h(&ctx, 20.0)
+            + px(8.0)
+            + intro.len() as f32 * line_h(&ctx, 13.0)
+            + px(16.0)
+            + light.max(right_h)
+            + px(16.0)
+            + px(40.0)
+            + px(14.0)
+            + tip.len() as f32 * line_h(&ctx, 12.0);
         let card = Rect::from_min_size(
             rect.min,
-            vec2(
-                rect.width(),
-                2.0 * pad + hh + px(18.0) + px(46.0) + px(14.0) + line_h(&ctx, 12.0),
-            ),
+            vec2(rect.width(), (2.0 * pad + body_h).max(rect.height())),
         );
         paint::card(&p, card, 24.0, false);
-        let (x, wd) = (card.min.x + pad, card.width() - 2.0 * pad);
-        let mut y = self.heading(&p, "SCREEN", x, card.min.y + pad, None, "", "");
-        if v.abs() >= 0.0005 {
-            let r = text::caps(
-                &p,
-                "SCREEN",
-                pos2(x, card.min.y + pad),
-                12.0,
-                th.caption,
-                Align2::LEFT_TOP,
-                None,
-            );
-            Self::changed_dot(&p, pos2(r.max.x + px(10.0), centre_y(r)));
+        let mut y = card.min.y + pad;
+        let tr = text::draw(
+            &p,
+            "Screen",
+            pos2(x, y),
+            Align2::LEFT_TOP,
+            Style::new(20.0, 800, th.text),
+            None,
+        );
+        if saved.abs() >= 0.0005 {
+            Self::changed_dot(&p, pos2(tr.max.x + px(12.0), centre_y(tr)));
         }
+        y = tr.max.y + px(8.0);
+        for line in &intro {
+            y = text::draw(&p, line, pos2(x, y), Align2::LEFT_TOP, sst, None)
+                .max
+                .y;
+        }
+        y += px(16.0);
+        // the light: lit with each click (shifted by the slider) while the click plays
+        let lit = self.screen_sync.as_ref().is_some_and(|s| s.lit(pick));
+        let c = pos2(x + light / 2.0, y + light.max(right_h) / 2.0);
+        p.circle_filled(c, light / 2.0, th.base);
+        p.circle_stroke(c, light / 2.0, egui::Stroke::new(px(2.0), th.line));
+        p.circle_filled(c, light / 2.0 - px(14.0), if lit { th.accent } else { th.unlit });
+        if running {
+            ctx.request_repaint();
+        }
+        let rx = x + light + px(24.0);
+        let rwd = (x + wd - rx).max(px(160.0));
+        let label = if running { "Stop" } else { "Start" };
+        let bw = widgets::button_width(&ctx, label, "", 15.0, false).max(px(120.0));
+        self.button(
+            ui,
+            Rect::from_min_size(pos2(rx, y), vec2(bw, px(40.0))),
+            label,
+            "",
+            "screen:toggle",
+            ButtonStyle {
+                size: 15.0,
+                r: Some(14.0),
+                primary: !running,
+                ..Default::default()
+            },
+        );
+        let sy = y + px(40.0) + px(14.0);
+        let used = self.slider_row(
+            ui,
+            rx,
+            sy,
+            rwd,
+            "Picture",
+            &ss::pick_words(pick),
+            ss::u_of(pick),
+            "screen",
+            "",
+        );
+        let ly = sy + used + px(4.0);
+        text::draw(&p, "Earlier", pos2(rx, ly), Align2::LEFT_TOP, cst, None);
+        text::draw(&p, "Later", pos2(rx + rwd, ly), Align2::RIGHT_TOP, cst, None);
+        y += light.max(right_h) + px(16.0);
+        p.hline(x..=x + wd, y - px(8.0), (1.0, th.divider));
+        let changed = (pick + saved * 1000.0).abs() >= 0.5;
+        let ulabel = "Use this";
+        let uw = widgets::button_width(&ctx, ulabel, "", 14.0, false).max(px(110.0));
+        self.button(
+            ui,
+            Rect::from_min_size(pos2(x, y), vec2(uw, px(40.0))),
+            ulabel,
+            "",
+            "screen:use",
+            ButtonStyle {
+                size: 14.0,
+                r: Some(12.0),
+                accent: changed,
+                ..Default::default()
+            },
+        );
         text::draw(
             &p,
-            "if the notes look ahead of or behind what you hear",
-            pos2(x, y - px(4.0)),
-            Align2::LEFT_TOP,
-            Style::new(12.0, 500, th.caption),
-            Some(wd),
+            &ss::saved_words(saved),
+            pos2(x + uw + px(14.0), y + px(20.0)),
+            Align2::LEFT_CENTER,
+            Style::new(13.0, 500, th.text_2),
+            Some(wd - uw - px(14.0)),
         );
-        y += px(18.0);
-        let h = self.stepper(
-            ui,
-            x,
-            y,
-            wd,
-            ("Earlier", "", "ms:display_offset:-5"),
-            &ms_label(v),
-            ("Later", "", "ms:display_offset:5"),
-        );
-        caption_lines(
-            &p,
-            "Only the picture: + draws the notes further on, for a screen that lags.",
-            x,
-            y + h + px(14.0),
-            wd,
-            12.0,
-            1,
-        );
-        Some(card.max.y)
+        y += px(40.0) + px(14.0);
+        for line in &tip {
+            y = text::draw(&p, line, pos2(x, y), Align2::LEFT_TOP, cst, None)
+                .max
+                .y;
+        }
+        card.max.y
+    }
+
+    /// The Screen tool's keys: Start / Stop, Use this.
+    pub(super) fn screen_act(
+        &mut self,
+        st: &mut AppState,
+        player: Option<&mut crate::player::PlayerView>,
+        arg: &str,
+    ) {
+        match arg {
+            "toggle" if self.screen_sync.is_some() => self.screen_sync = None,
+            "toggle" => match (&st.audio, st.audio_mode) {
+                (Some(a), m) if m != crate::state::AudioMode::Silent => {
+                    self.screen_sync = Some(super::screen_sync::Sync::start(a.engine.clone()));
+                }
+                _ => self.say("No sound device: the Screen tool needs the click"),
+            },
+            "use" => {
+                let pick = self
+                    .screen_pick
+                    .unwrap_or(-st.config.f64("display_offset", 0.0) * 1000.0);
+                st.config.set("display_offset", -pick / 1000.0);
+                self.say(format!(
+                    "Screen: picture {}",
+                    super::screen_sync::pick_words(pick)
+                ));
+                self.changed(st, player);
+            }
+            _ => {}
+        }
     }
 
     /// REDUCE DELAY: Low-latency output (highlighted: a TURBO badge, a tinted plate), the buffer, the latency chip
     /// (`fastout.rs`, P41.4). Returns the card's bottom.
-    fn draw_reduce_delay(&mut self, ui: &mut Ui, st: &mut AppState, body: Rect, y: f32) -> f32 {
+    /// Returns the card's bottom and height.
+    fn draw_reduce_delay(&mut self, ui: &mut Ui, st: &mut AppState, x: f32, y: f32, w: f32) -> (f32, f32) {
         let shown = fastout::Shown::of(st);
-        let (card, act) = fastout::draw(ui, body.min.x, y, body.width(), &shown, "set");
+        let (card, act) = fastout::draw(ui, x, y, w, &shown, "set");
         if let Some(a) = act {
             self.acts.push(a.action());
         }
-        card.max.y
+        (card.max.y, card.height())
     }
 }
 
@@ -446,6 +535,94 @@ mod tests {
         assert_eq!(guitar_status(false, -0.034, 3), ("Set by hand", Status::ByHand));
         assert!(!LEARNS.to_lowercase().contains("tune"));
         assert!(BELOW_ZERO.starts_with("Below 0 ms"));
+    }
+
+    fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+            egui::Shape::Text(t) if !t.galley.job.text.trim().is_empty() => {
+                out.push(t.galley.job.text.clone())
+            }
+            _ => {}
+        }
+    }
+
+    /// The page drawn headless, `w` wide: the texts it shows.
+    fn page(st: &mut AppState, ctx: &egui::Context, w: f32) -> Vec<String> {
+        let mut v = SettingsView::new("timing");
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(w, 3000.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let body = Rect::from_min_size(pos2(20.0, 20.0), vec2(w - 40.0, 2900.0));
+            v.draw_timing(ui, st, body);
+        });
+        out.textures_delta.clear();
+        let mut ts = Vec::new();
+        for cs in &out.shapes {
+            texts(&cs.shape, &mut ts);
+        }
+        ts
+    }
+
+    /// The calibration plan of 2026-12-17: Guitar timing on top (no click test), Screen's line-up tool beside
+    /// Reduce delay, wide or narrow; the red line below 0 ms and the by-hand note only when they apply.
+    #[test]
+    fn the_page_shows_guitar_timing_and_the_screen_tool() {
+        let ctx = egui::Context::default();
+        text::install(&ctx);
+        let dir = std::env::temp_dir().join(format!("qrs-timing-page-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut st = AppState::for_test(&ctx, dir.clone(), Default::default());
+        for w in [1400.0, 820.0] {
+            let ts = page(&mut st, &ctx, w);
+            for want in [
+                "Guitar timing",
+                "Calibrating as you play",
+                LEARNS,
+                "Auto calibrate from my playing",
+                "Guitar latency",
+                "0 ms",
+                "Screen",
+                "Start",
+                "Use this",
+                "Picture",
+                "in step with the sound",
+                fastout::HEADING,
+            ] {
+                assert!(ts.iter().any(|t| t.contains(want)), "{want} at {w}: {ts:?}");
+            }
+            for gone in [
+                "Calibrate timing",
+                "CALIBRATE TIMING",
+                MANUAL_NOTE,
+                "Below 0 ms",
+                "Tune",
+            ] {
+                assert!(!ts.iter().any(|t| t.contains(gone)), "{gone} at {w}: {ts:?}");
+            }
+            assert!(
+                !ts.iter().any(|t| t.contains('\u{2026}')),
+                "nothing cut short at {w}: {ts:?}"
+            );
+        }
+        // set by hand, ahead of the chart: the by-hand note, its way back, and the red line
+        st.config.set("input_offset", 0.010);
+        st.config.set(crate::timing_cal::AUTO_KEY, false);
+        let ts = page(&mut st, &ctx, 1400.0);
+        for want in ["Set by hand", "Let quickRS auto-calibrate", "\u{2212}10 ms"] {
+            assert!(ts.iter().any(|t| t.contains(want)), "{want}: {ts:?}");
+        }
+        assert!(
+            ts.concat().contains("Below 0 ms means you tend to strike notes"),
+            "{ts:?}"
+        );
+        assert!(
+            ts.concat().contains("Auto calibrate is off because you set"),
+            "{ts:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// P37.6a (D132): the delay is how late your playing reaches quickRS, the opposite of `input_offset`.

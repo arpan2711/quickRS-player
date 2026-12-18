@@ -15,13 +15,45 @@ use qrs_ui::widgets::{self, ButtonStyle};
 use super::{SettingsView, line_h};
 use crate::state::AppState;
 
-/// The jam's settings before the drums took it.
-struct JamSaved {
+/// The jam's settings before the drums (or the Screen tool's click, `screen_sync.rs`) took it.
+pub(super) struct JamSaved {
     bpm: f64,
     meter: u32,
     click: ClickParams,
     drums: DrumParams,
     backing: Option<BackingSpec>,
+}
+
+impl JamSaved {
+    pub(super) fn of(engine: &Engine) -> JamSaved {
+        JamSaved {
+            bpm: engine.jam_tempo(),
+            meter: engine.jam().beats_per_bar,
+            click: engine.click(),
+            drums: engine.drums(),
+            backing: engine.backing(),
+        }
+    }
+
+    /// The jam stopped and put back as it was.
+    pub(super) fn restore(self, e: &Engine) {
+        e.jam_stop();
+        e.set_click(self.click);
+        e.set_drums(self.drums);
+        e.set_jam_meter(self.meter);
+        e.set_jam_tempo(self.bpm);
+        if self.backing.is_some() {
+            e.set_backing(self.backing);
+        }
+    }
+
+    pub(super) fn click(&self) -> ClickParams {
+        self.click
+    }
+
+    pub(super) fn drums(&self) -> DrumParams {
+        self.drums
+    }
 }
 
 /// The jam's drums playing to balance the guitar against (the song's level is the song volume).
@@ -32,21 +64,15 @@ pub(super) struct Band {
 
 impl Band {
     fn start(engine: Arc<Engine>) -> Band {
-        let saved = JamSaved {
-            bpm: engine.jam_tempo(),
-            meter: engine.jam().beats_per_bar,
-            click: engine.click(),
-            drums: engine.drums(),
-            backing: engine.backing(),
-        };
+        let saved = JamSaved::of(&engine);
         engine.set_click(ClickParams {
             on: false,
-            ..saved.click
+            ..saved.click()
         });
         engine.set_drums(DrumParams {
             on: true,
             volume: 0.9,
-            ..saved.drums
+            ..saved.drums()
         });
         engine.set_jam_meter(4);
         engine.set_jam_tempo(100.0);
@@ -60,15 +86,8 @@ impl Band {
 
 impl Drop for Band {
     fn drop(&mut self) {
-        let Some(s) = self.saved.take() else { return };
-        let e = &self.engine;
-        e.jam_stop();
-        e.set_click(s.click);
-        e.set_drums(s.drums);
-        e.set_jam_meter(s.meter);
-        e.set_jam_tempo(s.bpm);
-        if s.backing.is_some() {
-            e.set_backing(s.backing);
+        if let Some(s) = self.saved.take() {
+            s.restore(&self.engine);
         }
     }
 }
