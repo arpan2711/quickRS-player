@@ -666,6 +666,10 @@ impl SettingsView {
                     let now = (st.config.f64(k, 0.0) * 1000.0).round() as i64;
                     let to = stepped_ms(now, step.parse::<i64>().unwrap_or(0));
                     st.config.set(k, to as f64 / 1000.0);
+                    if k == "input_offset" {
+                        // (set by hand: Auto calibrate off, until "Let quickRS auto-calibrate")
+                        st.config.set(crate::timing_cal::AUTO_KEY, false);
+                    }
                     self.changed(st, player);
                 }
             }

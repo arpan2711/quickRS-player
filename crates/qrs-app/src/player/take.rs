@@ -641,7 +641,7 @@ impl PlayerView {
         }
         if let Some(r) = report_in {
             self.take_report(st, r);
-            self.keep_timing(st); // (the take's notes, as the scorer timed them live)
+            self.keep_timing(st, true); // (the take's notes, as the scorer timed them live)
         }
         // "your tab" stays until the song plays again
         let playing = self.transport.playing() || self.countdown_until.is_some();
@@ -1024,9 +1024,12 @@ impl PlayerView {
         let going = s.going();
         let done = s.report.is_some();
         let listening = s.listen.is_some();
-        // (the delay learned from playing, `timing_cal::learned_offer`: this take's notes, timed live, are one of the
-        // runs once it's done; offered with `gtime_set`, as the results card's offer is)
-        let offer = self.learned_now().filter(|_| done && !going).cloned();
+        // (what Auto calibrate set from this take's notes, timed live, as the results card says it: with an Undo; the
+        // results card alone says it's still learning)
+        let offer = self
+            .timing_note
+            .clone()
+            .filter(|n| done && !going && matches!(n, crate::timing_cal::TimingNote::Set { .. }));
         let r_offer = Rect::from_min_size(pos2(x, r_row1.min.y - bh - px(8.0)), vec2(w, bh));
         let room_end = if offer.is_some() {
             r_offer.min.y - px(26.0)
@@ -1057,11 +1060,11 @@ impl PlayerView {
         } else {
             ("Record again", !done)
         };
-        if let Some(l) = offer {
-            let target = l.target;
+        if let Some(note) = offer {
+            let (words, button_) = super::timing_note_row(&note, self.instrument.noun_cap());
             txt(
                 &p,
-                &crate::timing_cal::learned_words(&l, self.input_offset),
+                &words,
                 pos2(x, r_offer.min.y - px(19.0)),
                 12.0,
                 th.caption,
@@ -1069,21 +1072,10 @@ impl PlayerView {
                 Align2::LEFT_TOP,
                 Some(w),
             );
-            if button(
-                ui,
-                r_offer,
-                "take-offer",
-                &format!(
-                    "Set {} delay to {}",
-                    self.instrument.noun_cap(),
-                    crate::settings::delay_label(target)
-                ),
-                "",
-                style(false),
-            )
-            .clicked()
+            if let Some((label, act)) = button_
+                && button(ui, r_offer, "take-offer", label, "", style(false)).clicked()
             {
-                acts.push(format!("gtime_set:{target}"));
+                acts.push(act.into());
             }
         }
         if button(ui, r_row1, "take-rec", label, "Ctrl R", style(primary)).clicked() {

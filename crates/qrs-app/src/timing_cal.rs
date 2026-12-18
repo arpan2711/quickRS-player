@@ -568,9 +568,11 @@ pub fn route_of(input: &str, output: &str, mode: &str) -> String {
 //
 // Every note the live scorer credits while a song plays at 1.0x (a whole song, a stretch, a loop, a take) is timed:
 // pluck - note. A visit to a song's part is one `RunTiming`; config.json `timing_runs` keeps the last `RUNS_KEPT`
-// of them per route. A first song (or take) offers a delay at once, as 0.6.0's take card did; from then on runs from
-// two different songs must agree (a fan chart a few tens of ms out of sync makes one song look early for everyone),
-// so one rushed run, or one chart, can't keep the delay wrong.
+// of them per route. A first song (or take) sets the delay at once when it's clearly off (`FIRST_SONG_MIN`: a player
+// whose first song feels wrong may not play a second); a smaller difference waits until runs from two different
+// songs agree (a fan chart a few tens of ms out of sync makes one song look early for everyone), so one rushed run,
+// or one chart, can't keep the delay wrong. With Auto calibrate on (`AUTO_KEY`, the default) what playing says is
+// set by itself, between songs, and the results card says so with an Undo; a delay set by hand turns it off.
 //
 // Single notes say the delay best: a strum's first string is what the pluck detector times, and players put the
 // middle of the strum on the beat, so chords read 12-42 ms earlier than single notes (the owner's takes, 2026-12-15
@@ -591,6 +593,13 @@ pub const RUNS_KEPT: usize = 5;
 pub const AGREE: f64 = 0.015;
 /// The least change worth offering (s): below it is the player's feel, inside the noise.
 pub const OFFER_MIN: f64 = 0.015;
+/// The least change one song alone may set (s): a first song this far off is worth fixing at once (the player may
+/// not play a second); less waits for a second song to agree.
+pub const FIRST_SONG_MIN: f64 = 0.030;
+/// The songs whose runs must agree before a change under `FIRST_SONG_MIN` is set.
+pub const SONGS_TO_AGREE: usize = 2;
+/// config.json: whether playing sets the delay by itself (Auto calibrate; default on). Set off by a delay set by hand.
+pub const AUTO_KEY: &str = "timing_auto";
 /// The most `input_offset` playing may offer (s): more is more likely a chart out of sync, or a bad pass, than the
 /// guitar; a slow output (`slow_output`) may go to `GUITAR_RANGE`.
 pub const TAKE_MAX: f64 = 0.120;
@@ -684,7 +693,8 @@ pub struct Learned {
 
 /// The delay playing says to set, offered when it differs from `io` (the one in use) by `OFFER_MIN` or more and is
 /// within `limit` (`TAKE_MAX`, or `GUITAR_RANGE` on a slow output). While the kept runs are all of one song (a first
-/// song or take, as 0.6.0's take card offered at once): that song's runs, the newest within `AGREE` of their median.
+/// song or take): that song's runs, the newest within `AGREE` of their median, and only when `FIRST_SONG_MIN` or more
+/// from `io` (less waits for a second song).
 /// Once two songs or more are kept: the median of the runs' targets, with runs of two songs or more within `AGREE` of
 /// it and the newest among them (an offer says how you play now). So a song charted out of sync can move the delay
 /// once, and the next songs, which won't agree with it, offer it back.
@@ -716,11 +726,30 @@ pub fn learned_offer(runs: &[RunTiming], io: f64, limit: f64) -> Option<Learned>
         return None;
     }
     let target = ms_round(m);
-    ((target - io).abs() >= OFFER_MIN && target.abs() <= limit).then_some(Learned {
+    let least = if one_song { FIRST_SONG_MIN } else { OFFER_MIN };
+    ((target - io).abs() >= least - 1e-9 && target.abs() <= limit).then_some(Learned {
         target,
         runs: agree.len(),
         songs: songs.len(),
     })
+}
+
+/// The different songs among the runs that can say a delay (for "Learning your timing, 1 of 2 songs").
+pub fn songs_heard(runs: &[RunTiming]) -> usize {
+    let gap = strum_gap(runs);
+    let mut songs: Vec<&str> = runs
+        .iter()
+        .filter(|r| run_target(r, gap).is_some())
+        .map(|r| r.song.as_str())
+        .collect();
+    songs.sort_unstable();
+    songs.dedup();
+    songs.len()
+}
+
+/// Whether playing sets the delay by itself (config.json `timing_auto`, default on).
+pub fn auto_on(cfg: &qrs_library::Config) -> bool {
+    cfg.bool(AUTO_KEY, true)
 }
 
 /// The most a learned delay may be on this route (s).
@@ -732,18 +761,52 @@ pub fn learned_limit(route: &str) -> f64 {
     }
 }
 
-/// The offer in words, for the results card and the take card: how the runs sat (`io` in use, `l` the offer).
-pub fn learned_words(l: &Learned, io: f64) -> String {
+/// What the results card (and the take card) says about timing after a song.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TimingNote {
+    /// Auto calibrate set the delay (`input_offset`, s) from `old` to `new`; `undone` once the player took it back.
+    Set {
+        old: f64,
+        new: f64,
+        words: String,
+        undone: bool,
+    },
+    /// Still learning: the songs heard so far, of `SONGS_TO_AGREE`.
+    Learning(usize),
+}
+
+/// After a song: what Auto calibrate does with the kept runs (`io` the delay in use, `limit` the route's). None with
+/// it off (a delay set by hand: nothing is said or set), or when there's nothing to say.
+pub fn decide(runs: &[RunTiming], io: f64, limit: f64, auto: bool) -> Option<TimingNote> {
+    if !auto {
+        return None;
+    }
+    if let Some(l) = learned_offer(runs, io, limit) {
+        return Some(TimingNote::Set {
+            old: io,
+            new: l.target,
+            words: calibrated_words(&l, io),
+            undone: false,
+        });
+    }
+    let n = songs_heard(runs);
+    (1..SONGS_TO_AGREE)
+        .contains(&n)
+        .then_some(TimingNote::Learning(n))
+}
+
+/// The results card's line when Auto calibrate set the delay.
+pub fn calibrated_words(l: &Learned, io: f64) -> String {
     let d = l.target - io; // + : count plucks later: they came early
     let (ms, way) = ((d * 1000.0).abs(), if d > 0.0 { "early" } else { "late" });
-    if l.songs < 2 {
-        format!("In this song your notes came about {ms:.0} ms {way}.")
-    } else {
-        format!(
-            "Over your last {} songs, your notes came about {ms:.0} ms {way}.",
-            l.songs
-        )
-    }
+    format!(
+        "Timing calibrated to your setup: your notes came about {ms:.0} ms {way}, so quickRS now accounts for that."
+    )
+}
+
+/// Forget the kept runs (an Undo: learning starts again from the next song).
+pub fn clear_runs(cfg: &mut qrs_library::Config) {
+    cfg.set(RUNS_KEY, Value::Null);
 }
 
 /// config.json `timing_runs`: the route they were played on and the runs, oldest first. Another route starts afresh.
@@ -1323,11 +1386,11 @@ mod tests {
 
     #[test]
     fn playing_offers_a_delay_after_one_song_then_when_songs_agree() {
-        // a first song (or take): offered at once, as 0.6.0's take card did, and said to be this song's
+        // a first song (or take) clearly off (`FIRST_SONG_MIN`): offered at once, and said to be this song's
         let mut runs = vec![run("bib", 0.0, 40, -0.030, 0, 0.0)];
         let l = learned_offer(&runs, 0.0, TAKE_MAX).unwrap();
         assert_eq!((l.target, l.runs, l.songs), (0.030, 1, 1));
-        assert!(learned_words(&l, 0.0).starts_with("In this song your notes came about 30 ms early"));
+        assert!(calibrated_words(&l, 0.0).contains("about 30 ms early"));
         runs.push(run("bib", 0.0, 40, -0.032, 0, 0.0));
         assert_eq!(
             learned_offer(&runs, 0.0, TAKE_MAX).map(|l| (l.runs, l.songs)),
@@ -1337,7 +1400,7 @@ mod tests {
         runs.push(run("tnt", 0.0, 40, -0.028, 0, 0.0));
         let l = learned_offer(&runs, 0.0, TAKE_MAX).unwrap();
         assert_eq!((l.target, l.runs, l.songs), (0.030, 3, 2));
-        assert!(learned_words(&l, 0.0).contains("30 ms early"));
+        assert!(calibrated_words(&l, 0.0).contains("30 ms early"));
         // already set (within `OFFER_MIN`): nothing to offer
         assert_eq!(learned_offer(&runs, 0.025, TAKE_MAX), None);
         // the newest run disagrees: how you play now isn't settled, so no offer
@@ -1364,6 +1427,16 @@ mod tests {
             learned_offer(&after, 0.0, TAKE_MAX).map(|l| l.target),
             Some(0.030)
         );
+        // a first song only a little off waits for a second song to agree
+        let small = vec![run("bib", 0.0, 40, -0.020, 0, 0.0)];
+        assert_eq!(learned_offer(&small, 0.0, TAKE_MAX), None);
+        assert_eq!(songs_heard(&small), 1);
+        let small2 = vec![small[0].clone(), run("tnt", 0.0, 40, -0.018, 0, 0.0)];
+        assert_eq!(
+            learned_offer(&small2, 0.0, TAKE_MAX).map(|l| (l.target, l.songs)),
+            Some((0.019, 2))
+        );
+        assert_eq!(songs_heard(&small2), SONGS_TO_AGREE);
         // past the limit only on a slow output
         let far = vec![run("a", 0.0, 40, -0.2, 0, 0.0), run("b", 0.0, 40, -0.2, 0, 0.0)];
         assert_eq!(
@@ -1378,6 +1451,45 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    #[test]
+    fn auto_calibrate_sets_says_learning_or_stays_quiet() {
+        // a first song 34 ms late: set at once, with words for the results card
+        let late = vec![run("bib", 0.0, 40, 0.034, 0, 0.0)];
+        match decide(&late, 0.0, TAKE_MAX, true) {
+            Some(TimingNote::Set {
+                old,
+                new,
+                words,
+                undone,
+            }) => {
+                assert_eq!((old, new, undone), (0.0, -0.034, false));
+                assert!(words.contains("about 34 ms late"), "{words}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // a first song a little off: learning, 1 of 2
+        let small = vec![run("bib", 0.0, 40, -0.020, 0, 0.0)];
+        assert_eq!(decide(&small, 0.0, TAKE_MAX, true), Some(TimingNote::Learning(1)));
+        // two songs on time: nothing to say
+        let fine = vec![
+            run("a", 0.0, 40, 0.002, 0, 0.0),
+            run("b", 0.0, 40, -0.003, 0, 0.0),
+        ];
+        assert_eq!(decide(&fine, 0.0, TAKE_MAX, true), None);
+        // set by hand (Auto calibrate off): nothing set or said, however far off
+        assert_eq!(decide(&late, 0.0, TAKE_MAX, false), None);
+        // a chord-heavy first song with no strum gap known yet can't say anything
+        let chords = vec![run("c", 0.0, 5, 0.0, 80, -0.060)];
+        assert_eq!(decide(&chords, 0.0, TAKE_MAX, true), None);
+        // an Undo forgets the runs
+        let mut cfg = qrs_library::Config::default();
+        let route = route_of("in", "out", "System");
+        add_run(&mut cfg, &route, late[0].clone());
+        clear_runs(&mut cfg);
+        assert!(load_runs(&cfg, &route).is_empty());
+        assert!(auto_on(&cfg));
     }
 
     #[test]
