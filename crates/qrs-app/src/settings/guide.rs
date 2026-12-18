@@ -51,10 +51,8 @@ pub(super) struct Guide {
     /// Run inside the first-time setup's guitar page (P23.14): Close closes the setup, Back from the first step and
     /// Finish go back to it (`SettingsView::guide_exit`).
     pub embedded: bool,
-    /// The timing step's tool (P36.2): its runs and results (a run stops when the guide goes).
-    pub timing: super::timing_tool::TimingTool,
-    /// Settings > Timing's Calibrate timing: the timing step on its own.
-    pub only_timing: bool,
+    /// The Output step's drums, playing (`balance.rs`; they stop when the guide goes or the step is left).
+    pub(super) band: Option<super::balance::Band>,
     /// A Real Tone Cable's run (D231): its steps (`guitar_setup::CABLE_STEPS`) and its own "nothing heard" words.
     pub cable: bool,
     /// Screenshots: the turbo offer's answer (nothing is saved).
@@ -76,15 +74,11 @@ pub(super) enum GuideExit {
 
 /// The steps the Audio page's Calibrate shows.
 const CAL_STEPS: [Step; 2] = [Step::Calibrate, Step::Settings];
-/// Settings > Timing's Calibrate timing.
-const TIMING_STEPS: [Step; 1] = [Step::Timing];
 
 impl Guide {
-    /// Screenshots: Calibrate and the play-along passed by with Next (no calibration, so both are left to do).
+    /// Screenshots: Calibrate passed by with Next (no calibration, so it's left to do).
     pub(super) fn stage_left(&mut self) {
-        for s in [Step::Calibrate, Step::Timing] {
-            self.flow.marks[s.index()] = Mark::Skipped;
-        }
+        self.flow.marks[Step::Calibrate.index()] = Mark::Skipped;
         if let Some(c) = &mut self.staged_cal {
             c.peak_db = None;
         }
@@ -104,8 +98,7 @@ impl Guide {
             staged_cal: None,
             pluck_at: None,
             embedded: false,
-            timing: Default::default(),
-            only_timing: false,
+            band: None,
             cable: false,
             turbo_staged: None,
             tuning: 0,
@@ -178,14 +171,9 @@ fn staged_cal() -> InputCal {
     staged_outcome().cal.unwrap_or_default()
 }
 
-/// The first-time setup's "change it later" line under one part of "Your instrument" (its timing part lives on
-/// Settings > Timing, the rest on Sound).
-fn guide_later(step: Step) -> String {
-    if step == Step::Timing {
-        crate::setup::Page::Latency.later()
-    } else {
-        crate::setup::Page::Guitar.later()
-    }
+/// The first-time setup's "change it later" line under the parts of "Your instrument" (Sound has them all).
+fn guide_later() -> String {
+    crate::setup::Page::Guitar.later()
 }
 
 fn lin(db: f32) -> f32 {
@@ -318,12 +306,8 @@ fn intro(step: Step, only_cal: bool) -> &'static str {
             "What calibration recommends. Play and watch the meters; move a slider if you like, or keep going."
         }
         Step::Notes => {
-            "Play the open strings, one at a time: each lights up when quickRS hears it. Next you'll play a short \
-             tune, which checks the rest."
-        }
-        Step::Timing => {
-            "Play this along with the click. quickRS checks it hears every note and measures how late your notes \
-             reach it, then sets your timing. About 20 seconds."
+            "Play the open strings, one at a time: each lights up when quickRS hears it. Your timing needs no \
+             test: quickRS learns it from the songs you play and adjusts it for you."
         }
         Step::Done => "Saved for this input: plug in another and set it up the same way.",
     }
@@ -343,7 +327,6 @@ impl SettingsView {
         if let Some(g) = &mut self.setup
             && cable
             && !g.only_cal
-            && !g.only_timing
         {
             g.flow.only(&gs::CABLE_STEPS);
             g.cable = true;
@@ -372,27 +355,6 @@ impl SettingsView {
         self.scroll = 0.0;
     }
 
-    /// Settings > Timing's Calibrate timing: the timing step on its own (`staged`: "", "measure", "screenmeasure",
-    /// "result" for the screenshots).
-    pub(super) fn open_timing_guide(&mut self, staged: Option<&str>) {
-        let mut g = Guide::new(Step::Timing, staged.is_some(), false);
-        g.only_timing = true;
-        g.flow.only(&TIMING_STEPS);
-        g.timing = super::timing_tool::TimingTool::staged(staged.unwrap_or(""));
-        self.setup = Some(g);
-        self.cal_run = None;
-        self.cal_out = None;
-        self.scroll = 0.0;
-    }
-
-    /// Screenshots: the guide's timing step in a state ("measure", "screenmeasure", "result").
-    pub(super) fn open_staged_timing(&mut self, what: &str) {
-        self.open_guide(Step::Timing, true);
-        if let Some(g) = &mut self.setup {
-            g.timing = super::timing_tool::TimingTool::staged(what);
-        }
-    }
-
     /// Screenshots: calibrating, held mid-strum.
     pub(super) fn open_staged_measure(&mut self, only_cal: bool) {
         self.setup = Some(Guide::new(Step::Calibrate, true, only_cal));
@@ -408,83 +370,11 @@ impl SettingsView {
         let last = g.last(step);
         let only_cal = g.only_cal;
         let Event::Key {
-            key,
-            pressed: true,
-            modifiers,
-            ..
+            key, pressed: true, ..
         } = ev
         else {
             return matches!(ev, Event::MouseWheel { .. });
         };
-        if step == Step::Timing && !g.timing.advanced {
-            // (the play-along, P38.4: Enter plays the tune until it has set the timing, L listens first, A the click
-            // tool; , . the delay as on the click tool's page)
-            let ms = if modifiers.shift { 1 } else { 5 };
-            let busy = g.timing.play.busy();
-            let done = g.timing.play.outcome.as_ref().is_some_and(|o| o.ok());
-            let act = match key {
-                Key::Escape if busy => Some("pa:stop".to_string()),
-                Key::Escape => Some("setup:close".into()),
-                Key::Enter if g.timing.play.running() => None,
-                Key::Enter if !done => Some("pa:play".into()),
-                Key::Enter | Key::ArrowRight => Some(if last {
-                    "setup:finish".into()
-                } else {
-                    "setup:next".into()
-                }),
-                Key::ArrowLeft | Key::Backspace if !busy => Some("setup:back".into()),
-                Key::S if !last && !busy => Some("setup:skip".into()),
-                Key::L => Some("pa:listen".into()),
-                Key::P if !g.timing.play.running() => Some("pa:play".into()),
-                Key::A => Some("pa:advanced".into()),
-                Key::Comma => Some(format!("ms:input_offset:{ms}")),
-                Key::Period => Some(format!("ms:input_offset:-{ms}")),
-                Key::M => Some("monitor".into()),
-                _ => None,
-            };
-            if let Some(a) = act {
-                self.acts.push(a);
-            }
-            return true;
-        }
-        if step == Step::Timing {
-            // (the Advanced fine-tuning fold open, P38.4: Enter is still Next; 1 Your timing, 2 Screen timing, P
-            // plays along, A rolls it up; , . make
-            // the delay shorter / longer (`input_offset` up / down, D132) and ; ' move the Screen, 5 ms a press,
-            // Shift 1 ms)
-            let ms = if modifiers.shift { 1 } else { 5 };
-            let running = g.timing.running();
-            let act = match key {
-                Key::Escape if running => Some("tcal:stop".to_string()),
-                Key::Escape => Some("setup:close".into()),
-                Key::Enter if running => None,
-                Key::Enter | Key::ArrowRight => Some(if last {
-                    "setup:finish".into()
-                } else {
-                    "setup:next".into()
-                }),
-                Key::ArrowLeft | Key::Backspace if !running => Some("setup:back".into()),
-                Key::S if !last && !only_cal && !running => Some("setup:skip".into()),
-                Key::Num1 if !running => Some("tcal:guitar".into()),
-                Key::Num2 if !running => Some("tcal:screen".into()),
-                Key::P => Some(if running {
-                    "tcal:stop".into()
-                } else {
-                    "tcal:along".into()
-                }),
-                Key::A if !running => Some("pa:advanced".into()),
-                Key::Comma => Some(format!("ms:input_offset:{ms}")),
-                Key::Period => Some(format!("ms:input_offset:-{ms}")),
-                Key::Semicolon => Some(format!("ms:display_offset:-{ms}")),
-                Key::Quote => Some(format!("ms:display_offset:{ms}")),
-                Key::M => Some("monitor".into()),
-                _ => None,
-            };
-            if let Some(a) = act {
-                self.acts.push(a);
-            }
-            return true;
-        }
         let digit = match key {
             Key::Num1 => Some(0),
             Key::Num2 => Some(1),
@@ -552,25 +442,19 @@ impl SettingsView {
             self.open_cal_guide(Step::Calibrate, false);
             return;
         }
-        if arg == "timing" {
-            self.open_timing_guide(None);
-            return;
-        }
         if let Some(ans) = arg.strip_prefix("turbo_") {
             return self.turbo_act(st, ans);
         }
-        // Next on a Calibrate that didn't run or a play-along that measured nothing: left to do (P54.39d, D610)
+        // Next on a Calibrate that didn't run: left to do (P54.39d, D610)
         let passed = arg == "next"
-            && self.setup.as_ref().is_some_and(|g| {
-                !g.staged && !g.only_cal && matches!(g.flow.step, Step::Calibrate | Step::Timing)
-            })
-            && self.setup.as_ref().is_some_and(|g| {
-                gs::passed_by(
-                    g.flow.step,
-                    self.shown_cal(st).peak_db.is_some(),
-                    super::timing_tool::summary(st).is_some(),
-                )
-            });
+            && self
+                .setup
+                .as_ref()
+                .is_some_and(|g| !g.staged && !g.only_cal && g.flow.step == Step::Calibrate)
+            && self
+                .setup
+                .as_ref()
+                .is_some_and(|g| gs::passed_by(g.flow.step, self.shown_cal(st).peak_db.is_some()));
         let Some(g) = &mut self.setup else { return };
         let was = g.flow.step;
         let steps = g.steps();
@@ -603,7 +487,6 @@ impl SettingsView {
             }
             "next" => g.flow.next_or_skip(passed),
             "skip" => g.flow.skip(),
-            "goto_timing" => g.flow.step = Step::Timing,
             t if t.starts_with("tuning_") => {
                 g.tuning = t["tuning_".len()..].parse().unwrap_or(0);
                 g.heard = [false; 6];
@@ -628,13 +511,8 @@ impl SettingsView {
             }
             "finish" => {
                 let only_cal = g.only_cal;
-                let only_timing = g.only_timing;
                 self.setup = None;
                 self.cal_run = None;
-                if only_timing {
-                    self.say("Timing saved");
-                    return;
-                }
                 if only_cal {
                     self.say(match calibrate::current_input(st) {
                         Some((_, name)) => format!("Saved for {name}"),
@@ -668,8 +546,8 @@ impl SettingsView {
                 g.heard = [false; 6];
                 g.any_note = false;
             }
-            if matches!(was, Step::Timing | Step::Notes | Step::Output) {
-                g.timing.stop();
+            if was == Step::Output {
+                g.band = None; // (the balance's drums stop)
             }
         }
     }
@@ -726,10 +604,6 @@ impl SettingsView {
             g.level = Some(verdict);
         }
         let flow = g.flow.clone();
-        // (the play-along before it has set the timing: Enter is its Play it, so Next doesn't say Enter too, P54.13)
-        let play_first = step == Step::Timing
-            && !g.timing.advanced
-            && !g.timing.play.outcome.as_ref().is_some_and(|o| o.ok());
         let staged = g.staged;
         let only_cal = g.only_cal;
         let embedded = g.embedded;
@@ -742,22 +616,18 @@ impl SettingsView {
         let mut y = body.min.y;
         let cr = text::caps(
             &p,
-            &if g.only_timing {
-                "CALIBRATE TIMING  ·  ABOUT 30 SECONDS".to_string()
-            } else {
-                format!(
-                    "{} {} OF {n}",
-                    if only_cal {
-                        "CALIBRATE YOUR INPUT  \u{b7}  STEP".to_string()
-                    } else if embedded {
-                        // (inside the first-time setup, its own step "Your instrument": these are its parts)
-                        format!("YOUR {}  \u{b7}  PART", inst.noun_upper())
-                    } else {
-                        format!("SET UP YOUR {}  \u{b7}  STEP", inst.noun_upper())
-                    },
-                    si + 1
-                )
-            },
+            &format!(
+                "{} {} OF {n}",
+                if only_cal {
+                    "CALIBRATE YOUR INPUT  \u{b7}  STEP".to_string()
+                } else if embedded {
+                    // (inside the first-time setup, its own step "Your instrument": these are its parts)
+                    format!("YOUR {}  \u{b7}  PART", inst.noun_upper())
+                } else {
+                    format!("SET UP YOUR {}  \u{b7}  STEP", inst.noun_upper())
+                },
+                si + 1
+            ),
             pos2(x, y),
             12.0,
             th.caption,
@@ -837,14 +707,14 @@ impl SettingsView {
         if last {
             buttons.push((
                 if only_cal { "Done" } else { "Finish" },
-                if play_first { "" } else { "Enter" },
+                "Enter",
                 "setup:finish",
-                !play_first,
+                true,
                 true,
             ));
         } else {
-            let primary = !play_first
-                && !(step == Step::Calibrate && (start_first || running || staged && self.cal_out.is_none()));
+            let primary =
+                !(step == Step::Calibrate && (start_first || running || staged && self.cal_out.is_none()));
             buttons.push((
                 "Next",
                 if primary { "Enter" } else { "" },
@@ -868,7 +738,7 @@ impl SettingsView {
             let lx = x + cw + px(18.0);
             text::draw(
                 &p,
-                &guide_later(step),
+                &guide_later(),
                 pos2(lx, fy + bh / 2.0),
                 Align2::LEFT_CENTER,
                 Style::new(13.0, 500, th.caption),
@@ -884,10 +754,8 @@ impl SettingsView {
             Step::Calibrate => self.guide_calibrate(ui, st, area, peak, staged),
             Step::Settings => self.guide_settings(ui, st, area, (peak, level), staged),
             Step::Notes => {
-                // (the note check's "notes on a click" is the next step's play-along now, P38.4)
                 self.guide_notes(ui, area, &strings);
             }
-            Step::Timing => self.guide_timing(ui, st, area),
             Step::Done => self.guide_done(ui, st, area, (peak, level)),
         }
         body.max.y
@@ -2191,17 +2059,13 @@ impl SettingsView {
         card.max.y
     }
 
-    /// What's left to do on the last part (P54.39d, D610): [Calibrate, the play-along], each when it was skipped or
-    /// passed by and still isn't done. The heading counts these, so it says what the "Left to do" line offers.
-    fn left_to_do(&self, st: &AppState) -> [bool; 2] {
+    /// What's left to do on the last part (P54.39d, D610): [Calibrate], when it was skipped or passed by and still
+    /// isn't done. The heading counts these, so it says what the "Left to do" line offers.
+    fn left_to_do(&self, st: &AppState) -> [bool; 1] {
         let Some(g) = &self.setup else {
-            return [false; 2];
+            return [false; 1];
         };
-        let skipped = |s: Step| g.flow.mark(s) == Mark::Skipped;
-        [
-            skipped(Step::Calibrate) && self.shown_cal(st).peak_db.is_none(),
-            skipped(Step::Timing) && super::timing_tool::summary(st).is_none(),
-        ]
+        [g.flow.mark(Step::Calibrate) == Mark::Skipped && self.shown_cal(st).peak_db.is_none()]
     }
 
     fn guide_done(&mut self, ui: &mut Ui, st: &mut AppState, area: Rect, meters: (f32, f32)) {
@@ -2298,23 +2162,6 @@ impl SettingsView {
                 "not checked".into()
             },
         ));
-        // timing (P36.6): what the tool set, and on what
-        let timing = super::timing_tool::summary(st);
-        rows.push((
-            Step::Timing,
-            match &timing {
-                Some(_) => Some(true),
-                None if skipped(Step::Timing) => Some(false),
-                None => None,
-            },
-            match timing {
-                Some(s) => s,
-                None if skipped(Step::Timing) => {
-                    "skipped: Settings > Timing > Calibrate timing any time".into()
-                }
-                None => "not measured".into(),
-            },
-        ));
         let row_h = px(34.0);
         let card = Rect::from_min_size(
             area.min,
@@ -2353,8 +2200,8 @@ impl SettingsView {
         }
         // what's left, offered here (P54.39d, D610): a Calibrate or play-along passed by, a key to do it now
         let mut top = card.max.y + px(24.0);
-        let [cal_left, time_left] = self.left_to_do(st);
-        if cal_left || time_left {
+        let [cal_left] = self.left_to_do(st);
+        if cal_left {
             let lst = Style::new(14.0, 600, th.text_2);
             let lr = text::draw(
                 &p,
@@ -2365,10 +2212,7 @@ impl SettingsView {
                 None,
             );
             let mut bx = lr.max.x + px(14.0);
-            let keys: [(bool, &str, &str); 2] = [
-                (cal_left, "Calibrate now", "setup:again"),
-                (time_left, "Play along now", "setup:goto_timing"),
-            ];
+            let keys: [(bool, &str, &str); 1] = [(cal_left, "Calibrate now", "setup:again")];
             for (_, label, act) in keys.into_iter().filter(|k| k.0) {
                 let bw = widgets::button_width(&ctx, label, "", 14.0, false);
                 let r = Rect::from_min_size(pos2(bx, top), vec2(bw, px(40.0)));
@@ -2428,8 +2272,8 @@ impl SettingsView {
         for line in text::wrap(
             &ctx,
             &format!(
-                "Changed devices, or notes still late or early in a song? Settings > Timing > Calibrate timing \
-                 measures it again, and {} delay there moves them by hand. Crackles: raise the Buffer there.",
+                "quickRS learns your timing from the songs you play and adjusts it for you. Notes still late or \
+                 early? Settings > Timing has {} latency to set by hand. Crackles: raise the Buffer there.",
                 st.instrument().noun_cap()
             ),
             cst,
@@ -2786,10 +2630,9 @@ mod tests {
         assert!(string_box_w(w, gap, 5) > six);
     }
 
-    /// P53.5: inside the first-time setup, the timing part points at Settings > Timing, the others at Sound.
+    /// P53.5: inside the first-time setup, the parts point at Settings > Sound (the timing part went, 2026-12-17).
     #[test]
     fn each_part_names_its_own_settings_page() {
-        assert!(guide_later(Step::Timing).ends_with("Settings › Timing."));
-        assert!(guide_later(Step::Calibrate).ends_with("Settings › Sound."));
+        assert!(guide_later().ends_with("Settings › Sound."));
     }
 }

@@ -1,11 +1,13 @@
 //! The Timing page (P35.4, D92; replaces the Python app's Practice page, settingsview.py `draw_practice`): where to
 //! go when it feels late. Its cards, top to bottom:
 //!
-//!     CALIBRATE TIMING   the timing tool's way in (`timing_tool.rs`, P36.2) and its last run
+//!     Guitar timing      how it's set (learned from your songs, still learning, or by hand), Auto calibrate
+//!                        (`timing_cal::decide`, config.json `timing_auto`), and the Guitar latency `input_offset`
+//!                        shown as the delay (-input_offset, D132; Ctrl+, shorter / Ctrl+. longer; Bass on a bass):
+//!                        set by hand, it turns Auto calibrate off. Below 0 (you play ahead of the chart) a red line
+//!                        says so. The click test that measured it went with the calibration plan of 2026-12-17.
 //!     REDUCE DELAY       low-latency output (Windows' exclusive mode), the buffer, and the latency chip
-//!     › Fine-tune        folded (P54.5): GUITAR DELAY `input_offset`, shown as the delay (-input_offset, D132):
-//!                        when your playing counts (Ctrl+, shorter / Ctrl+. longer; BASS DELAY on a bass), and
-//!                        SCREEN `display_offset`, the picture only (P36.1)
+//!     › Screen           folded: SCREEN `display_offset`, the picture only (P36.1)
 //!     › Chart sync       `av_offset` (, / .), folded: only for a chart whose notes run ahead of its own music
 //!
 //! Level up after a clean loop, once on the Practice page, is the song's Controls panel's alone (P35.1); so is the
@@ -49,6 +51,36 @@ pub fn delay_label(input_offset: f64) -> String {
 /// Every timing nudge's step (P37.6a, review 3 #5): 5 ms, Shift 1 ms, in the setup, Settings and the player alike.
 pub const NUDGE_MS: i32 = 5;
 
+/// The Guitar timing card's words (the calibration plan of 2026-12-17).
+pub const LEARNS: &str = "quickRS learns your timing from the songs you play and adjusts it for you.";
+pub const MANUAL_NOTE: &str = "Auto calibrate is off because you set the latency yourself.";
+pub const LATENCY_CAPTION: &str =
+    "Added to what your audio system reports. Set it by hand if you prefer: 5 ms a step (Shift: 1 ms).";
+pub const BELOW_ZERO: &str =
+    "Below 0 ms means you tend to strike notes ahead of the chart. quickRS accounts for it.";
+
+/// How the Guitar latency is set now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// Auto calibrate set it, or the songs played agree it's right.
+    Learned,
+    /// Auto calibrate is on and still listening.
+    Learning,
+    /// Set by hand: Auto calibrate is off.
+    ByHand,
+}
+
+/// The card's status line: Auto calibrate on or off, the latency in use (`io`, s), the songs heard on this setup.
+pub fn guitar_status(auto: bool, io: f64, songs: usize) -> (&'static str, Status) {
+    if !auto {
+        ("Set by hand", Status::ByHand)
+    } else if io.abs() >= 0.0005 || songs >= crate::timing_cal::SONGS_TO_AGREE {
+        ("Calibrated from songs you have played", Status::Learned)
+    } else {
+        ("Calibrating as you play", Status::Learning)
+    }
+}
+
 impl SettingsView {
     pub(super) fn draw_timing(&mut self, ui: &mut Ui, st: &mut AppState, body: Rect) -> f32 {
         let th = t();
@@ -72,33 +104,30 @@ impl SettingsView {
             13.0,
             2,
         ) + px(16.0);
-        y = self.draw_timing_tool_card(ui, st, body, y) + gap;
+        y = self.draw_guitar_timing(ui, st, body, y) + gap;
         y = self.draw_reduce_delay(ui, st, body, y) + gap;
-        // the numbers Calibrate timing sets, by hand, folded (P54.5; the count-in is the song's Controls' since then,
-        // D208): the guitar's delay and the screen's
-        let (iv, dv) = (
-            st.config.f64("input_offset", 0.0),
-            st.config.f64("display_offset", 0.0),
-        );
+        // the screen's timing, by hand, folded (P54.5; the count-in is the song's Controls' since then, D208)
+        let dv = st.config.f64("display_offset", 0.0);
         let (h, open) = self.fold(
             ui,
             body.min.x,
             y,
             body.width(),
             "offsets",
-            &format!("Fine-tune by hand: {} delay, screen", st.instrument().noun()),
+            "Screen (the picture against the sound)",
             &format!(
-                "Calibrate timing sets these  \u{b7}  delay {}  \u{b7}  screen {}",
-                delay_label(iv),
+                "only if the notes look ahead of or behind what you hear  \u{b7}  {}",
                 ms_label(dv)
             ),
         );
-        if iv.abs() >= 0.0005 || dv.abs() >= 0.0005 {
+        if dv.abs() >= 0.0005 {
             Self::changed_dot(&p, pos2(body.max.x - px(18.0), y + snap(h / 2.0)));
         }
         y += h;
         if open {
-            y = self.draw_offsets(ui, st, body, y + px(14.0)) + gap;
+            let w = body.width().min(px(560.0));
+            let r = Rect::from_min_size(pos2(body.min.x, y + px(14.0)), vec2(w, body.height()));
+            y = self.draw_screen_card(ui, st, r).unwrap_or(y) + gap;
         } else {
             y += px(12.0);
         }
@@ -137,7 +166,7 @@ impl SettingsView {
                 &p,
                 &format!(
                     "Moves the chart against the song for every song (5 ms a step). Your playing's timing is {} \
-                     delay, in the fold above.",
+                     latency, at the top.",
                     st.instrument().noun_cap()
                 ),
                 x,
@@ -150,99 +179,176 @@ impl SettingsView {
         y
     }
 
-    /// CALIBRATE TIMING (P36.2): the timing tool's way in (RS2014 / Guitar Hero style: strum along with a
-    /// click, then with gems) and its last run. Returns the card's bottom.
-    pub(super) fn draw_timing_tool_card(
-        &mut self,
-        ui: &mut Ui,
-        st: &mut AppState,
-        body: Rect,
-        y: f32,
-    ) -> f32 {
+    /// Guitar timing: how the Guitar latency is set now, Auto calibrate, and the latency itself (Shorter / Longer, 5
+    /// ms a step, Shift 1 ms; set by hand it turns Auto calibrate off). Returns the card's bottom.
+    pub(super) fn draw_guitar_timing(&mut self, ui: &mut Ui, st: &mut AppState, body: Rect, y: f32) -> f32 {
         let th = t();
         let p = ui.painter().clone();
         let ctx = ui.ctx().clone();
         let pad = px(22.0);
-        let hh = Self::h_heading(&ctx);
-        let label = "Calibrate timing\u{2026}";
-        let bw = widgets::button_width(&ctx, label, "", 15.0, false).max(px(200.0));
-        let tw = body.width() - 2.0 * pad - bw - px(24.0);
-        let last = super::timing_tool::summary(st);
-        let stale = crate::timing_cal::Record::load(&st.config)
-            .is_some_and(|r| crate::timing_cal::timing_stale(&r.route, &super::timing_tool::route(st)));
         let inst = st.instrument();
-        // (the play-along, P38.4; the click runs and the fine-tune are its Advanced fold)
-        let words = format!(
-            "Play a short tune on a tab along with a click: quickRS checks it hears every note and sets {} delay \
-             for you. About 30 seconds. Advanced fine-tuning (clicks, the screen, the numbers) is under it.",
-            inst.noun_cap()
-        );
-        let lines = text::wrap(&ctx, &words, Style::new(13.0, 500, th.text_2), tw);
-        let last_line = match &last {
-            Some(l) => format!("Last run: {l}"),
-            None => "Not measured yet.".into(),
-        };
-        let card = Rect::from_min_size(
-            pos2(body.min.x, y),
-            vec2(
-                body.width(),
-                2.0 * pad
-                    + hh
-                    + line_h(&ctx, 17.0)
-                    + px(6.0)
-                    + lines.len() as f32 * line_h(&ctx, 13.0)
-                    + px(8.0)
-                    + line_h(&ctx, 12.0),
-            ),
-        );
+        let io = st.config.f64("input_offset", 0.0);
+        let auto = crate::timing_cal::auto_on(&st.config);
+        let route = super::timing_route(st);
+        let runs = crate::timing_cal::load_runs(&st.config, &route);
+        let (status, status_c) = guitar_status(auto, io, crate::timing_cal::songs_heard(&runs));
+        let (x, wd) = (body.min.x + pad, body.width() - 2.0 * pad);
+        let cw = wd.min(px(620.0));
+        let sst = Style::new(13.0, 500, th.text_2);
+        let cst = Style::new(12.0, 500, th.caption);
+        let lines = text::wrap(&ctx, LEARNS, sst, cw);
+        let manual = text::wrap(&ctx, MANUAL_NOTE, Style::new(12.0, 700, th.warn), cw);
+        let caption = text::wrap(&ctx, LATENCY_CAPTION, cst, cw);
+        let below = (-io * 1000.0).round() < 0.0;
+        let neg = text::wrap(&ctx, BELOW_ZERO, Style::new(12.0, 700, th.miss), cw);
+        let sw_h = Self::h_switch("md", false);
+        let lh = |n: usize, size: f32| n as f32 * line_h(&ctx, size);
+        let h = 2.0 * pad
+            + line_h(&ctx, 20.0)
+            + px(6.0)
+            + line_h(&ctx, 12.0)
+            + px(10.0)
+            + lh(lines.len(), 13.0)
+            + px(10.0)
+            + sw_h
+            + if auto {
+                0.0
+            } else {
+                px(6.0) + lh(manual.len(), 12.0) + px(8.0) + px(36.0)
+            }
+            + px(20.0)
+            + line_h(&ctx, 15.0)
+            + px(4.0)
+            + lh(caption.len(), 12.0)
+            + px(10.0)
+            + px(46.0)
+            + if below {
+                px(10.0) + lh(neg.len(), 12.0)
+            } else {
+                0.0
+            };
+        let card = Rect::from_min_size(pos2(body.min.x, y), vec2(body.width(), h));
         paint::card(&p, card, 24.0, false);
-        let x = card.min.x + pad;
-        let yy = self.heading(&p, "CALIBRATE TIMING", x, card.min.y + pad, None, "", "");
-        let tr = text::draw(
+        let mut yy = card.min.y + pad;
+        yy = text::draw(
             &p,
-            "Your timing",
+            &format!("{} timing", inst.noun_cap()),
             pos2(x, yy),
             Align2::LEFT_TOP,
-            Style::new(17.0, 800, th.text),
-            Some(tw),
-        );
-        let mut ly = tr.max.y + px(6.0);
-        for line in &lines {
-            ly = text::draw(
-                &p,
-                line,
-                pos2(x, ly),
-                Align2::LEFT_TOP,
-                Style::new(13.0, 500, th.text_2),
-                None,
-            )
-            .max
-            .y;
-        }
+            Style::new(20.0, 800, th.text),
+            Some(wd),
+        )
+        .max
+        .y + px(6.0);
+        let colour = match status_c {
+            Status::Learned => th.hit,
+            Status::Learning => th.late,
+            Status::ByHand => th.warn,
+        };
+        let r = Rect::from_min_size(pos2(x, yy), vec2(cw, line_h(&ctx, 12.0)));
+        paint::dot(&p, pos2(x + px(4.0), centre_y(r)), 3.5, colour);
         text::draw(
             &p,
-            &last_line,
-            pos2(x, ly + px(8.0)),
-            Align2::LEFT_TOP,
-            Style::new(12.0, 700, if stale { th.warn } else { th.caption }),
-            Some(tw),
+            status,
+            pos2(x + px(16.0), centre_y(r)),
+            Align2::LEFT_CENTER,
+            Style::new(12.0, 700, colour),
+            Some(cw - px(16.0)),
         );
-        self.button(
+        yy = r.max.y + px(10.0);
+        for line in &lines {
+            yy = text::draw(&p, line, pos2(x, yy), Align2::LEFT_TOP, sst, None)
+                .max
+                .y;
+        }
+        yy += px(10.0);
+        yy += self.switch_row(
             ui,
-            Rect::from_min_size(
-                pos2(card.max.x - pad - bw, centre_y(card) - px(23.0)),
-                vec2(bw, px(46.0)),
-            ),
-            label,
+            x,
+            yy,
+            cw,
+            "Auto calibrate from my playing",
             "",
-            "setup:timing",
-            ButtonStyle {
-                size: 15.0,
-                r: Some(14.0),
-                primary: last.is_none() || stale,
-                ..Default::default()
-            },
+            auto,
+            "tauto:toggle",
+            "md",
+            "",
+            700,
         );
+        if !auto {
+            yy += px(6.0);
+            for line in &manual {
+                yy = text::draw(
+                    &p,
+                    line,
+                    pos2(x, yy),
+                    Align2::LEFT_TOP,
+                    Style::new(12.0, 700, th.warn),
+                    None,
+                )
+                .max
+                .y;
+            }
+            yy += px(8.0);
+            let label = "Let quickRS auto-calibrate";
+            let bw = widgets::button_width(&ctx, label, "", 13.0, false);
+            self.button(
+                ui,
+                Rect::from_min_size(pos2(x, yy), vec2(bw, px(36.0))),
+                label,
+                "",
+                "tauto:on",
+                ButtonStyle {
+                    size: 13.0,
+                    r: Some(12.0),
+                    ..Default::default()
+                },
+            );
+            yy += px(36.0);
+        }
+        yy += px(20.0);
+        p.hline(x..=x + wd, yy - px(10.0), (1.0, th.divider));
+        yy = text::draw(
+            &p,
+            &format!("{} latency", inst.noun_cap()),
+            pos2(x, yy),
+            Align2::LEFT_TOP,
+            Style::new(15.0, 700, th.text),
+            Some(wd),
+        )
+        .max
+        .y + px(4.0);
+        for line in &caption {
+            yy = text::draw(&p, line, pos2(x, yy), Align2::LEFT_TOP, cst, None)
+                .max
+                .y;
+        }
+        yy += px(10.0);
+        yy += self.stepper(
+            ui,
+            x,
+            yy,
+            wd.min(px(520.0)),
+            ("Shorter", "Ctrl+,", "ms:input_offset:5"),
+            &delay_label(io),
+            ("Longer", "Ctrl+.", "ms:input_offset:-5"),
+        );
+        if below {
+            yy += px(10.0);
+            for line in &neg {
+                yy = text::draw(
+                    &p,
+                    line,
+                    pos2(x, yy),
+                    Align2::LEFT_TOP,
+                    Style::new(12.0, 700, th.miss),
+                    None,
+                )
+                .max
+                .y;
+            }
+        }
+        let _ = yy;
         card.max.y
     }
 
@@ -307,100 +413,6 @@ impl SettingsView {
         Some(card.max.y)
     }
 
-    /// The offsets: Screen (when it exists) and the delay, side by side; the delay alone takes the whole row.
-    fn draw_offsets(&mut self, ui: &mut Ui, st: &mut AppState, body: Rect, y: f32) -> f32 {
-        let gap = px(24.0);
-        let colw = snap((body.width() - gap) / 2.0);
-        // (the guitar's delay on the left and the screen's on the right, as the calibration tool lays its two runs out)
-        let right = Rect::from_min_size(pos2(body.min.x + colw + gap, y), vec2(colw, body.height()));
-        match self.draw_screen_card(ui, st, right) {
-            Some(bottom) => {
-                let left = Rect::from_min_size(pos2(body.min.x, y), vec2(colw, body.height()));
-                self.draw_hits(ui, st, left, false).max(bottom)
-            }
-            None => self.draw_hits(
-                ui,
-                st,
-                Rect::from_min_size(pos2(body.min.x, y), vec2(body.width(), body.height())),
-                true,
-            ),
-        }
-    }
-
-    /// GUITAR (BASS) DELAY: `input_offset` shown as the delay (`delay_label`), Shorter / the value / Longer (5 ms a
-    /// step; Ctrl+, / Ctrl+. too). `wide`: the whole row, the words beside the stepper. Returns the card's bottom.
-    fn draw_hits(&mut self, ui: &mut Ui, st: &mut AppState, rect: Rect, wide: bool) -> f32 {
-        let th = t();
-        let p = ui.painter().clone();
-        let ctx = ui.ctx().clone();
-        let pad = px(22.0);
-        let hh = Self::h_heading(&ctx);
-        let v = st.config.f64("input_offset", 0.0);
-        let card = Rect::from_min_size(
-            rect.min,
-            vec2(
-                rect.width(),
-                2.0 * pad + hh + px(18.0) + px(46.0) + if wide { 0.0 } else { px(14.0) + line_h(&ctx, 12.0) },
-            ),
-        );
-        paint::card(&p, card, 24.0, false);
-        let (x, wd) = (card.min.x + pad, card.width() - 2.0 * pad);
-        let inst = st.instrument();
-        let title = format!("{} DELAY", inst.noun_upper());
-        let mut y = self.heading(&p, &title, x, card.min.y + pad, None, "", "");
-        if v.abs() >= 0.0005 {
-            let r = text::caps(
-                &p,
-                &title,
-                pos2(x, card.min.y + pad),
-                12.0,
-                th.caption,
-                Align2::LEFT_TOP,
-                None,
-            );
-            Self::changed_dot(&p, pos2(r.max.x + px(10.0), centre_y(r)));
-        }
-        text::draw(
-            &p,
-            &format!("how late your {} reaches quickRS", inst.noun()),
-            pos2(x, y - px(4.0)),
-            Align2::LEFT_TOP,
-            Style::new(12.0, 500, th.caption),
-            Some(wd),
-        );
-        y += px(18.0);
-        let sw = if wide { wd.min(px(520.0)) } else { wd };
-        let h = self.stepper(
-            ui,
-            x,
-            y,
-            sw,
-            ("Shorter", "Ctrl+,", "ms:input_offset:5"),
-            &delay_label(v),
-            ("Longer", "Ctrl+.", "ms:input_offset:-5"),
-        );
-        // (one line beside the Screen card: Calibrate timing, the card above, says it sets this; P53.5)
-        let words = if wide {
-            "Your notes count this much earlier. 5 ms a step (Shift: 1 ms); Calibrate timing sets it."
-        } else {
-            "Your notes count this much earlier. 5 ms a step (Shift: 1 ms)."
-        };
-        if wide {
-            caption_lines(
-                &p,
-                words,
-                x + sw + px(24.0),
-                y + px(2.0),
-                wd - sw - px(24.0),
-                12.0,
-                3,
-            );
-        } else {
-            caption_lines(&p, words, x, y + h + px(14.0), wd, 12.0, 1);
-        }
-        card.max.y
-    }
-
     /// REDUCE DELAY: Low-latency output (highlighted: a TURBO badge, a tinted plate), the buffer, the latency chip
     /// (`fastout.rs`, P41.4). Returns the card's bottom.
     fn draw_reduce_delay(&mut self, ui: &mut Ui, st: &mut AppState, body: Rect, y: f32) -> f32 {
@@ -423,6 +435,17 @@ mod tests {
         assert_eq!(ms_label(0.031), "+31 ms");
         assert_eq!(ms_label(-0.01), "\u{2212}10 ms");
         assert_eq!(ms_label(0.0002), "0 ms");
+    }
+
+    #[test]
+    fn the_status_says_how_the_latency_is_set() {
+        assert_eq!(guitar_status(true, 0.0, 0).1, Status::Learning);
+        assert_eq!(guitar_status(true, 0.0, 1).1, Status::Learning);
+        assert_eq!(guitar_status(true, 0.0, 2).1, Status::Learned);
+        assert_eq!(guitar_status(true, -0.034, 1).1, Status::Learned);
+        assert_eq!(guitar_status(false, -0.034, 3), ("Set by hand", Status::ByHand));
+        assert!(!LEARNS.to_lowercase().contains("tune"));
+        assert!(BELOW_ZERO.starts_with("Below 0 ms"));
     }
 
     /// P37.6a (D132): the delay is how late your playing reaches quickRS, the opposite of `input_offset`.

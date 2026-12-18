@@ -32,6 +32,7 @@
 //! matters (`centre_x`, `centre_y`, `centred`, `inflate`).
 
 mod audio;
+mod balance;
 mod convert;
 pub mod fastout;
 mod guide;
@@ -40,11 +41,9 @@ mod nam;
 mod namintro;
 pub mod nav;
 mod pages;
-mod play_along;
 pub mod reset;
 mod setup;
 mod timing;
-mod timing_tool;
 mod tone;
 mod updates;
 mod widget;
@@ -52,9 +51,16 @@ mod widget;
 pub use setup::FirstSetup;
 pub use timing::{NUDGE_MS, delay_label};
 
-/// The route timing is measured and learned on ("input -> output (mode)"), "" with no devices.
+/// The route timing is learned on ("NUX Audio -> Speakers (Realtek) (WASAPI shared)"), "" with no devices.
 pub(crate) fn timing_route(st: &crate::state::AppState) -> String {
-    timing_tool::route(st)
+    let Some(a) = &st.audio else {
+        return String::new();
+    };
+    let s = a.engine.status();
+    match (&s.input, &s.output) {
+        (Some(i), Some(o)) => crate::timing_cal::route_of(&i.device_name, &o.device_name, &o.mode),
+        _ => String::new(),
+    }
 }
 
 use std::time::{Duration, Instant};
@@ -298,13 +304,9 @@ impl SettingsView {
         self.message = Some((msg.into(), Instant::now()));
     }
 
-    /// Whether the page showing is the guide's: Sound's, or Timing's for Calibrate timing.
+    /// Whether the page showing is the guide's (Sound's).
     fn guide_here(&self) -> bool {
-        match &self.setup {
-            Some(g) if g.only_timing => self.section == "timing",
-            Some(_) => self.section == sound_id(),
-            None => false,
-        }
+        self.setup.is_some() && self.section == sound_id()
     }
 
     /// Show another section.
@@ -319,14 +321,7 @@ impl SettingsView {
             self.section = sound_id();
             match rest.strip_prefix('_') {
                 Some("measure") => self.open_staged_measure(false),
-                Some("timingmeasure") => self.open_staged_timing("measure"),
-                Some("timingscreen") => self.open_staged_timing("screenmeasure"),
-                Some("timingresult") => self.open_staged_timing("result"),
-                // (the play-along, P38.4: listening, playing mid-tune, its result; "timingclicks": the click tool)
-                Some(k @ ("playlisten" | "playing" | "playresult" | "timingclicks")) => {
-                    self.open_staged_timing(k)
-                }
-                // (the last part with Calibrate and the play-along passed by: what's left, P54.39d)
+                // (the last part with Calibrate passed by: what's left, P54.39d)
                 Some("doneleft") => {
                     self.open_guide(crate::guitar_setup::Step::Done, true);
                     if let Some(g) = &mut self.setup {
@@ -343,16 +338,6 @@ impl SettingsView {
                 },
                 None => self.open_guide(crate::guitar_setup::Step::Input, false),
             }
-            return;
-        }
-        // Settings > Timing's Calibrate timing ("timingtool"; "timingtool_<state>": a screenshot of it, P36.2)
-        if let Some(rest) = section.strip_prefix("timingtool") {
-            self.section = "timing";
-            self.open_timing_guide(match rest.strip_prefix('_') {
-                Some(k) => Some(k),
-                None if rest.is_empty() => None,
-                None => Some(""),
-            });
             return;
         }
         if let Some(rest) = section.strip_prefix("calibrate") {
@@ -602,14 +587,6 @@ impl SettingsView {
             "band" => {
                 self.band_act(st);
             }
-            "pa" => {
-                self.play_act(st, arg);
-                self.changed(st, player);
-            }
-            "tcal" => {
-                self.timing_act(st, arg);
-                self.changed(st, player);
-            }
             "update" => crate::update::act(st, arg),
             "whatsnew" => self.show_whats_new(&st.config),
             "backups" => self.backups_act(st, arg),
@@ -672,6 +649,17 @@ impl SettingsView {
                     }
                     self.changed(st, player);
                 }
+            }
+            "tauto" => {
+                // (Guitar timing's Auto calibrate: the switch, or "Let quickRS auto-calibrate")
+                let on = arg == "on" || !crate::timing_cal::auto_on(&st.config);
+                st.config.set(crate::timing_cal::AUTO_KEY, on);
+                self.say(if on {
+                    "Auto calibrate on: quickRS adjusts your timing from the songs you play"
+                } else {
+                    "Auto calibrate off: your latency stays as you set it"
+                });
+                self.changed(st, player);
             }
             "notewidget" => {
                 let on = !crate::notewidget::enabled(&st.config);
@@ -1093,9 +1081,6 @@ impl SettingsView {
             }
             let guide = self.setup.is_some();
             let bottom = match self.section {
-                "timing" if self.setup.as_ref().is_some_and(|g| g.only_timing) => {
-                    self.draw_guide(&mut child, st, body)
-                }
                 "sound" if guide => self.draw_guide(&mut child, st, body),
                 "timing" => self.draw_timing(&mut child, st, body),
                 "tone" => self.draw_tone(&mut child, st, body),

@@ -2835,7 +2835,7 @@ impl PlayerView {
                 st.config.set(crate::timing_cal::AUTO_KEY, false); // (set by hand: Auto calibrate off)
                 self.say(
                     format!(
-                        "{} delay {}",
+                        "{} latency {}",
                         st.instrument().noun_cap(),
                         crate::settings::delay_label(self.input_offset)
                     ),
@@ -3474,7 +3474,6 @@ impl PlayerView {
         }
         if let Some(e) = e
             && e.status().input.is_some()
-            && !crate::timing_cal::onsets_held()
         {
             let wall = Instant::now();
             let onsets = e.take_onsets();
@@ -6042,10 +6041,11 @@ impl PlayerView {
                 hud::Lit::Amber,
             ));
         }
-        if self.input_offset.abs() >= 0.0005 {
+        // (a latency Auto calibrate learned is where it should be: only one set by hand is away from normal)
+        if self.input_offset.abs() >= 0.0005 && !crate::timing_cal::auto_on(&st.config) {
             items.push(It::Chip(
                 format!(
-                    "{} delay {}",
+                    "{} latency {}",
                     st.instrument().noun(),
                     crate::settings::delay_label(self.input_offset)
                 ),

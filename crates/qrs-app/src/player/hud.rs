@@ -273,7 +273,10 @@ pub(super) const MORE: &[(&str, &str)] = &[
     ("Shift T", "Your sounds (on the Rig)"),
     ("Shift ↑ ↓", "Transpose the song"),
     (", .", "Sync offset"),
-    ("Ctrl , .", "Instrument delay: shorter, longer"),
+    (
+        "Ctrl , .",
+        "Instrument latency: shorter, longer (turns Auto calibrate off)",
+    ),
     ("Shift R", "Stop and save the recording"),
     ("C", "Compact rows"),
     ("K", "Chord names: charted or in key"),

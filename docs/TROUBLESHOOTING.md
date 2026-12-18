@@ -218,12 +218,15 @@ still score low:
 
 ### Everything is late or early
 
-The easiest fix is Settings (`F2`) > *Timing* > *Calibrate timing...*: play a
-few bars along with a tab and quickRS sets your delay.
+quickRS learns your timing from the songs you play and adjusts it for you
+(*Auto calibrate*, on by default): after a song its results card says what it
+changed, with an Undo. A song 30 ms or more off is fixed at once; a smaller
+difference waits until two songs agree.
 
 By hand: if your hits show as late or early (blue, with a short bar under the
-note), move your guitar's delay with `Ctrl+,` and `Ctrl+.` until they turn
-green. If the tab is out of step with the music, move the sync with `,` and
+note), move your guitar's latency with `Ctrl+,` and `Ctrl+.` until they turn
+green. Setting it by hand turns Auto calibrate off; Settings > *Timing* >
+*Let quickRS auto-calibrate* turns it back on. If the tab is out of step with the music, move the sync with `,` and
 `.`. Both are in Settings > *Timing* too.
 
 If what you play comes back to your ears too late to play along with, see
