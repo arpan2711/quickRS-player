@@ -111,9 +111,11 @@ pub const AUTO_KEY: &str = "timing_auto";
 /// config.json: an Undo of what Auto calibrate set is in force: one song alone no longer sets the delay (it would set
 /// the same again at once); two songs must agree. Cleared when Auto calibrate next sets it.
 pub const WAIT_KEY: &str = "timing_wait";
-/// The most `input_offset` playing may offer (s): more is more likely a chart out of sync, or a bad pass, than the
-/// guitar; a slow output (`slow_output`) may go to `GUITAR_RANGE`.
-pub const TAKE_MAX: f64 = 0.120;
+/// The most `input_offset` Auto calibrate may set (s): more is more likely a chart out of sync, a bad pass, or a
+/// beginner reading the tab late than the guitar, and it's set without asking, so it stays where an ordinary setup's
+/// unreported delay lies (the click test's cap; 120 ms when it was only offered, PR #29). A slow output
+/// (`slow_output`) may go to `GUITAR_RANGE`.
+pub const TAKE_MAX: f64 = 0.040;
 pub const RUNS_KEY: &str = "timing_runs";
 
 /// The notes timed while a song's part plays: each pluck - its note (s, + late).
@@ -522,6 +524,14 @@ mod tests {
             Some((0.019, 2))
         );
         assert_eq!(songs_heard(&small2), SONGS_TO_AGREE);
+        // set without asking, so within 40 ms on an ordinary output: 45 ms late is left alone, 40 ms set
+        let late45 = vec![run("a", 0.0, 40, 0.045, 0, 0.0)];
+        assert_eq!(learned_offer(&late45, 0.0, TAKE_MAX), None);
+        let late40 = vec![run("a", 0.0, 40, 0.040, 0, 0.0)];
+        assert_eq!(
+            learned_offer(&late40, 0.0, TAKE_MAX).map(|l| l.target),
+            Some(-0.040)
+        );
         // past the limit only on a slow output
         let far = vec![run("a", 0.0, 40, -0.2, 0, 0.0), run("b", 0.0, 40, -0.2, 0, 0.0)];
         assert_eq!(
