@@ -76,7 +76,7 @@ pub fn route_of(input: &str, output: &str, mode: &str) -> String {
 //
 // Every note the live scorer credits while a song plays at 1.0x (a whole song, a stretch, a loop, a take) is timed:
 // pluck - note. A visit to a song's part is one `RunTiming`; config.json `timing_runs` keeps the last `RUNS_KEPT`
-// of them per route. A first song (or take) sets the delay at once when it's clearly off (`FIRST_SONG_MIN`: a player
+// of them per route, `SONG_RUNS_KEPT` of any one song. A first song (or take) sets the delay at once when it's clearly off (`FIRST_SONG_MIN`: a player
 // whose first song feels wrong may not play a second); a smaller difference waits until runs from two different
 // songs agree (a fan chart a few tens of ms out of sync makes one song look early for everyone), so one rushed run,
 // or one chart, can't keep the delay wrong. With Auto calibrate on (`AUTO_KEY`, the default) what playing says is
@@ -96,7 +96,14 @@ pub const SINGLES_MIN: usize = 20;
 /// Single notes and chords a run needs of each to say the player's strum gap.
 pub const GAP_EACH: usize = 10;
 /// The runs kept per route.
-pub const RUNS_KEPT: usize = 5;
+pub const RUNS_KEPT: usize = 8;
+/// The runs kept of any one song (its newest): replaying one song (to test a chart, say) can't push your other
+/// songs out of the kept runs, which Auto calibrate and `song_off` compare it with (the owner's test, 2026-12-19:
+/// three plays of one song and two of another left one other song, and "Fix this song" couldn't be offered).
+pub const SONG_RUNS_KEPT: usize = 2;
+/// The newest songs that, agreeing with each other, win over older runs (`verdict`): three, so one song charted out
+/// of step can't pair with one other song and move the latency.
+pub const RECENT_SONGS: usize = 3;
 /// Runs agree when their delays are within this of the runs' median (s).
 pub const AGREE: f64 = 0.015;
 /// The least change worth offering (s): below it is the player's feel, inside the noise.
@@ -252,9 +259,10 @@ pub enum Verdict {
     Unknown,
 }
 
-/// The runs' verdict. The median of the songs' targets (one vote per song: a song played twice, its plays agreeing,
-/// is the median of its runs), with runs of two songs or more within `AGREE` of it and the newest among them. When the newest isn't (how you play has moved: a new screen, a new setup), the two newest
-/// runs win if they're of two songs and agree with each other: how you play now, over older runs.
+/// The runs' verdict. First, the newest `RECENT_SONGS` songs, if they agree with each other: how you play now.
+/// Else the median of the songs' targets (one vote per song: a song played twice, its plays agreeing, is the median
+/// of its runs), with runs of two songs or more within `AGREE` of it and the newest among them. So one song charted
+/// out of step can't move the latency on its own: it would need two other songs agreeing with it.
 pub fn verdict(runs: &[RunTiming]) -> Verdict {
     let gap = strum_gap(runs);
     let targets: Vec<(usize, f64)> = runs
@@ -275,8 +283,34 @@ pub fn verdict(runs: &[RunTiming]) -> Verdict {
         s.dedup();
         s.len()
     };
-    // one vote per song: a song played again, its plays agreeing (all within `AGREE` of each other), is the median of its runs, so
-    // replaying one song (a chart out of step, say) can't outvote the others. Plays that disagree (how you play
+    // the newest `RECENT_SONGS` songs (each its newest play) agreeing with each other: how you play now, first,
+    // over older runs (which, half of them from before a change, would settle between the two). Three, not two:
+    // one song charted out of step that happens to sit near one other song mustn't move the latency every other
+    // song is scored by (the owner, 2026-12-19)
+    let mut recent: Vec<(&str, f64)> = Vec::new();
+    for &(i, t) in targets.iter().rev() {
+        let s = runs[i].song.as_str();
+        if !recent.iter().any(|r| r.0 == s) {
+            recent.push((s, t));
+        }
+        if recent.len() == RECENT_SONGS {
+            break;
+        }
+    }
+    if !one_song && recent.len() == RECENT_SONGS {
+        let ts: Vec<f64> = recent.iter().map(|r| r.1).collect();
+        let mr = median(&ts);
+        if ts.iter().all(|t| (t - mr).abs() <= AGREE) {
+            return Verdict::Agreed {
+                m: mr,
+                runs: RECENT_SONGS,
+                songs: RECENT_SONGS,
+                one_song: false,
+            };
+        }
+    }
+    // one vote per song: a song played again, its plays agreeing (all within `AGREE` of each other), is the median
+    // of its runs, so replaying one song (a chart out of step, say) can't outvote the others. Plays that disagree (how you play
     // moved between them) and one song alone count run by run.
     let mine = |i: usize| -> Vec<f64> {
         targets
@@ -317,18 +351,6 @@ pub fn verdict(runs: &[RunTiming]) -> Verdict {
             runs: agree.len(),
             songs,
             one_song,
-        };
-    }
-    // the two newest, of two songs, agreeing with each other: how you play now
-    if let [.., (a, ta), (b, tb)] = targets[..]
-        && runs[a].song != runs[b].song
-        && (ta - tb).abs() <= AGREE
-    {
-        return Verdict::Agreed {
-            m: (ta + tb) / 2.0,
-            runs: 2,
-            songs: 2,
-            one_song: false,
         };
     }
     if one_song {
@@ -539,10 +561,16 @@ pub fn load_runs(cfg: &qrs_library::Config, route: &str) -> Vec<RunTiming> {
         .unwrap_or_default()
 }
 
-/// Add a run to the route's kept runs (the oldest dropped past `RUNS_KEPT`) and save them; returns them, oldest first.
+/// Add a run to the route's kept runs (the song's oldest dropped past `SONG_RUNS_KEPT`, then the oldest past
+/// `RUNS_KEPT`) and save them; returns them, oldest first.
 pub fn add_run(cfg: &mut qrs_library::Config, route: &str, run: RunTiming) -> Vec<RunTiming> {
     let mut runs = load_runs(cfg, route);
     runs.push(run);
+    let song = runs.last().map(|r| r.song.clone()).unwrap_or_default();
+    while runs.iter().filter(|r| r.song == song).count() > SONG_RUNS_KEPT {
+        let i = runs.iter().position(|r| r.song == song).unwrap_or(0);
+        runs.remove(i);
+    }
     let cut = runs.len().saturating_sub(RUNS_KEPT);
     runs.drain(..cut);
     save_runs(cfg, route, &runs);
@@ -771,9 +799,12 @@ mod tests {
             decide(&again, 0.0, TAKE_MAX, true, false),
             Some(TimingNote::Differs)
         );
-        // another song agreeing with it: the newest two win (within the 50 ms limit), and it's said
+        // another song agreeing with it isn't enough (two could be one chart out of step and one song near it)
         runs.remove(0);
         runs.push(run("tnt", 0.0, 300, -0.041, 50, -0.070));
+        assert_eq!(learned_offer(&runs, 0.0, TAKE_MAX), None);
+        // a third song agreeing: the newest three win (within the 50 ms limit), and it's said
+        runs.push(run("whisky", 0.0, 300, -0.042, 0, 0.0));
         match decide(&runs, 0.0, TAKE_MAX, true, false) {
             Some(TimingNote::Set { new, words, .. }) => {
                 assert_eq!(new, 0.042);
@@ -784,9 +815,35 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        // the newest two disagreeing with each other and the rest: still settling
+        // the newest disagreeing with them and the rest: still settling
         runs.push(run("fly", 0.0, 60, 0.010, 0, 0.0));
         assert_eq!(verdict(&runs), Verdict::Differs);
+    }
+
+    #[test]
+    fn one_song_charted_out_of_step_never_moves_the_latency() {
+        // the owner's ask, 2026-12-19: three songs charted in sync say 40 ms early (latency -40 set); a custom
+        // song charted 45 ms late comes out 85 ms early, played and played again, with a song near it
+        let good = [
+            run("smoke", 0.040, 400, 0.0, 0, 0.0),
+            run("burnin", 0.040, 400, -0.003, 0, 0.0),
+            run("whisky", 0.040, 400, 0.002, 0, 0.0),
+        ];
+        let mut runs = good.to_vec();
+        for k in 0..3 {
+            runs.push(run("cdlc", 0.040, 200, -0.045 - 0.002 * k as f64, 0, 0.0));
+            let note = decide(&runs, 0.040, TAKE_MAX, true, false);
+            assert!(
+                !matches!(note, Some(TimingNote::Set { .. })),
+                "play {k}: {note:?}"
+            );
+        }
+        // a song between them, near the custom one (the newest two would have paired): still nothing set
+        runs.push(run("near", 0.040, 200, -0.035, 0, 0.0));
+        let note = decide(&runs, 0.040, TAKE_MAX, true, false);
+        assert!(!matches!(note, Some(TimingNote::Set { .. })), "{note:?}");
+        // and the custom song is offered its own fix
+        assert!(song_off(&runs, "cdlc").is_some_and(|d| d > 0.035));
     }
 
     #[test]
@@ -925,10 +982,10 @@ mod tests {
     }
 
     #[test]
-    fn runs_are_kept_per_route_the_last_five() {
+    fn runs_are_kept_per_route_the_last_eight_two_a_song() {
         let mut cfg = qrs_library::Config::default();
         let route = route_of("KATANA", "Speakers", "System");
-        for i in 0..7 {
+        for i in 0..10 {
             add_run(
                 &mut cfg,
                 &route,
@@ -938,14 +995,22 @@ mod tests {
         let runs = load_runs(&cfg, &route);
         assert_eq!(runs.len(), RUNS_KEPT);
         assert_eq!(runs[0].song, "s2");
-        let r = &runs[4];
-        assert_eq!((r.song.as_str(), r.notes, r.chords), ("s6", 40, 60));
+        let r = &runs[7];
+        assert_eq!((r.song.as_str(), r.notes, r.chords), ("s9", 40, 60));
         // (kept to 0.1 ms)
         assert!(
             (r.io + 0.022).abs() < 1e-9
                 && (r.note_med + 0.0031).abs() < 1e-9
                 && (r.chord_med + 0.0409).abs() < 1e-9
         );
+        // one song played again and again keeps its newest two, and the other songs stay
+        for _ in 0..4 {
+            add_run(&mut cfg, &route, run("smoke", 0.0, 40, -0.060, 0, 0.0));
+        }
+        let runs = load_runs(&cfg, &route);
+        assert_eq!(runs.iter().filter(|r| r.song == "smoke").count(), SONG_RUNS_KEPT);
+        assert_eq!(runs.len(), RUNS_KEPT);
+        assert_eq!(runs[0].song, "s4");
         // another route starts afresh
         assert!(load_runs(&cfg, &route_of("Cable", "Speakers", "System")).is_empty());
         assert_eq!(
