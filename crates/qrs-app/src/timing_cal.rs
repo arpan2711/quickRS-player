@@ -111,7 +111,7 @@ pub const AUTO_KEY: &str = "timing_auto";
 /// config.json: an Undo of what Auto calibrate set is in force: one song alone no longer sets the delay (it would set
 /// the same again at once); two songs must agree. Cleared when Auto calibrate next sets it.
 pub const WAIT_KEY: &str = "timing_wait";
-/// The most `input_offset` Auto calibrate may set (s): more is more likely a chart out of sync, a bad pass, or a
+/// The most `input_offset` Auto calibrate may set (s; more heard sets this much, and says so): more is more likely a chart out of sync, a bad pass, or a
 /// beginner reading the tab late than the guitar, and it's set without asking, so it stays where an ordinary setup's
 /// unreported delay lies (the click test's cap; 120 ms when it was only offered, PR #29). A slow output
 /// (`slow_output`) may go to `GUITAR_RANGE`.
@@ -197,54 +197,112 @@ pub fn run_target(r: &RunTiming, gap: Option<f64>) -> Option<f64> {
 /// What playing says the delay should be.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Learned {
-    /// The `input_offset` to set (s).
+    /// The `input_offset` to set (s): what playing says, held within the route's limit.
     pub target: f64,
+    /// What playing says (s), before the limit: more than `target` when the limit held it back.
+    pub heard: f64,
     /// The runs that agree on it, and the songs they were.
     pub runs: usize,
     pub songs: usize,
 }
 
-/// The delay playing says to set, offered when it differs from `io` (the one in use) by `OFFER_MIN` or more and is
-/// within `limit` (`TAKE_MAX`, or `GUITAR_RANGE` on a slow output). While the kept runs are all of one song (a first
-/// song or take): that song's runs, the newest within `AGREE` of their median, and only when `FIRST_SONG_MIN` or more
-/// from `io` (less waits for a second song).
-/// Once two songs or more are kept: the median of the runs' targets, with runs of two songs or more within `AGREE` of
-/// it and the newest among them (an offer says how you play now). So a song charted out of sync can move the delay
-/// once, and the next songs, which won't agree with it, offer it back.
+/// The delay playing says to set (`verdict`), held within `limit` (`TAKE_MAX`, or `GUITAR_RANGE` on a slow output:
+/// past it, the limit is set and the words say so), offered when that differs from `io` (the one in use) by
+/// `OFFER_MIN` or more. While the kept runs are all of one song (a first song or take): only when `FIRST_SONG_MIN` or
+/// more from `io` (less waits for a second song). So a song charted out of sync can move the delay once, and the next
+/// songs, which won't agree with it, offer it back.
 pub fn learned_offer(runs: &[RunTiming], io: f64, limit: f64) -> Option<Learned> {
+    let Verdict::Agreed {
+        m,
+        runs: n,
+        songs,
+        one_song,
+    } = verdict(runs)
+    else {
+        return None;
+    };
+    let heard = ms_round(m);
+    let target = heard.clamp(-limit, limit);
+    let least = if one_song { FIRST_SONG_MIN } else { OFFER_MIN };
+    ((target - io).abs() >= least - 1e-9).then_some(Learned {
+        target,
+        heard,
+        runs: n,
+        songs,
+    })
+}
+
+/// What the kept runs say, before the delay in use and the limit are looked at.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Verdict {
+    /// The runs agree on `m` (s): `runs` of them, of `songs` songs (`one_song`: all one song's).
+    Agreed {
+        m: f64,
+        runs: usize,
+        songs: usize,
+        one_song: bool,
+    },
+    /// The newest song disagrees with the songs before it, and nothing yet agrees with it: one more song settles it.
+    Differs,
+    /// Nothing to go on (no runs that can say a delay, or the newest can't).
+    Unknown,
+}
+
+/// The runs' verdict. The median of the runs' targets, with runs of two songs or more within `AGREE` of it and the
+/// newest among them. When the newest isn't (how you play has moved: a new screen, a new setup), the two newest
+/// runs win if they're of two songs and agree with each other: how you play now, over older runs.
+pub fn verdict(runs: &[RunTiming]) -> Verdict {
     let gap = strum_gap(runs);
     let targets: Vec<(usize, f64)> = runs
         .iter()
         .enumerate()
         .filter_map(|(i, r)| run_target(r, gap).map(|t| (i, t)))
         .collect();
-    let newest = runs.len().checked_sub(1)?;
+    let Some(newest) = runs.len().checked_sub(1) else {
+        return Verdict::Unknown;
+    };
     if targets.last().map(|t| t.0) != Some(newest) {
-        return None;
+        return Verdict::Unknown;
     }
     let one_song = targets.iter().all(|t| runs[t.0].song == runs[newest].song);
+    let songs_of = |idx: &[usize]| {
+        let mut s: Vec<&str> = idx.iter().map(|&i| runs[i].song.as_str()).collect();
+        s.sort_unstable();
+        s.dedup();
+        s.len()
+    };
     let m = median(&targets.iter().map(|t| t.1).collect::<Vec<_>>());
     let agree: Vec<usize> = targets
         .iter()
         .filter(|t| (t.1 - m).abs() <= AGREE)
         .map(|t| t.0)
         .collect();
-    if !agree.contains(&newest) {
-        return None;
+    let songs = songs_of(&agree);
+    if agree.contains(&newest) && (one_song || (agree.len() >= 2 && songs >= 2)) {
+        return Verdict::Agreed {
+            m,
+            runs: agree.len(),
+            songs,
+            one_song,
+        };
     }
-    let mut songs: Vec<&str> = agree.iter().map(|&i| runs[i].song.as_str()).collect();
-    songs.sort_unstable();
-    songs.dedup();
-    if !one_song && (agree.len() < 2 || songs.len() < 2) {
-        return None;
+    // the two newest, of two songs, agreeing with each other: how you play now
+    if let [.., (a, ta), (b, tb)] = targets[..]
+        && runs[a].song != runs[b].song
+        && (ta - tb).abs() <= AGREE
+    {
+        return Verdict::Agreed {
+            m: (ta + tb) / 2.0,
+            runs: 2,
+            songs: 2,
+            one_song: false,
+        };
     }
-    let target = ms_round(m);
-    let least = if one_song { FIRST_SONG_MIN } else { OFFER_MIN };
-    ((target - io).abs() >= least - 1e-9 && target.abs() <= limit).then_some(Learned {
-        target,
-        runs: agree.len(),
-        songs: songs.len(),
-    })
+    if one_song {
+        Verdict::Unknown
+    } else {
+        Verdict::Differs
+    }
 }
 
 /// The different songs among the runs that can say a delay (for "Learning your timing, 1 of 2 songs").
@@ -286,6 +344,8 @@ pub enum TimingNote {
     },
     /// Still learning: the songs heard so far, of `SONGS_TO_AGREE`.
     Learning(usize),
+    /// The song just played came out differently from the ones before it: one more (a different song) settles it.
+    Differs,
 }
 
 /// After a song: what Auto calibrate does with the kept runs (`io` the delay in use, `limit` the route's). None with
@@ -303,18 +363,27 @@ pub fn decide(runs: &[RunTiming], io: f64, limit: f64, auto: bool, wait: bool) -
         });
     }
     let n = songs_heard(runs);
-    (1..SONGS_TO_AGREE)
-        .contains(&n)
-        .then_some(TimingNote::Learning(n))
+    if (1..SONGS_TO_AGREE).contains(&n) {
+        return Some(TimingNote::Learning(n));
+    }
+    (verdict(runs) == Verdict::Differs).then_some(TimingNote::Differs)
 }
 
 /// The results card's line when Auto calibrate set the delay.
 pub fn calibrated_words(l: &Learned, io: f64) -> String {
-    let d = l.target - io; // + : count plucks later: they came early
+    let d = l.heard - io; // + : count plucks later: they came early
     let (ms, way) = ((d * 1000.0).abs(), if d > 0.0 { "early" } else { "late" });
-    format!(
-        "Timing calibrated to your setup: your notes came about {ms:.0} ms {way}, so quickRS now accounts for that."
-    )
+    if (l.heard - l.target).abs() > 0.0005 {
+        let set = ((l.target - io) * 1000.0).abs();
+        format!(
+            "Timing calibrated to your setup: your notes came about {ms:.0} ms {way}, so quickRS now accounts for \
+             {set:.0} ms of it (the most it sets by itself)."
+        )
+    } else {
+        format!(
+            "Timing calibrated to your setup: your notes came about {ms:.0} ms {way}, so quickRS now accounts for that."
+        )
+    }
 }
 
 /// Forget the kept runs (an Undo: learning starts again from the next song).
@@ -524,9 +593,17 @@ mod tests {
             Some((0.019, 2))
         );
         assert_eq!(songs_heard(&small2), SONGS_TO_AGREE);
-        // set without asking, so within 40 ms on an ordinary output: 45 ms late is left alone, 40 ms set
+        // set without asking, so within 40 ms on an ordinary output: 45 ms late sets 40 ms, and says so
         let late45 = vec![run("a", 0.0, 40, 0.045, 0, 0.0)];
-        assert_eq!(learned_offer(&late45, 0.0, TAKE_MAX), None);
+        let l = learned_offer(&late45, 0.0, TAKE_MAX).unwrap();
+        assert_eq!((l.target, l.heard), (-0.040, -0.045));
+        let words = calibrated_words(&l, 0.0);
+        assert!(
+            words.contains("about 45 ms late") && words.contains("40 ms of it"),
+            "{words}"
+        );
+        // already at the limit: nothing more to set
+        assert_eq!(learned_offer(&late45, -0.040, TAKE_MAX), None);
         let late40 = vec![run("a", 0.0, 40, 0.040, 0, 0.0)];
         assert_eq!(
             learned_offer(&late40, 0.0, TAKE_MAX).map(|l| l.target),
@@ -535,17 +612,61 @@ mod tests {
         // past the limit only on a slow output
         let far = vec![run("a", 0.0, 40, -0.2, 0, 0.0), run("b", 0.0, 40, -0.2, 0, 0.0)];
         assert_eq!(
-            learned_offer(&far, 0.0, learned_limit("Cable -> Speakers (WASAPI)")),
-            None
+            learned_offer(&far, 0.0, learned_limit("Cable -> Speakers (WASAPI)")).map(|l| l.target),
+            Some(0.040)
         );
-        assert!(
+        assert_eq!(
             learned_offer(
                 &far,
                 0.0,
                 learned_limit("Cable -> TV (NVIDIA High Definition) (WASAPI)")
             )
-            .is_some()
+            .map(|l| l.target),
+            Some(0.2)
         );
+    }
+
+    #[test]
+    fn the_newest_songs_win_when_how_you_play_has_moved() {
+        // the owner's runs, 2026-12-18: four songs from 0.6.0 (18-19 ms early, one 51), then, with the screen now
+        // 70 ms earlier, Smoke on the Water 42.5 ms early. The newest disagrees with the median (19): one more says
+        let mut runs = vec![
+            run("boston", 0.0, 153, -0.0511, 321, -0.0272),
+            run("acdc", 0.0, 252, -0.0183, 246, -0.0362),
+            run("smoke", 0.0, 617, -0.0191, 0, 0.0),
+            run("burnin", 0.019, 463, 0.0015, 167, -0.0231),
+            run("smoke", 0.0, 457, -0.0425, 133, -0.0418),
+        ];
+        assert_eq!(learned_offer(&runs, 0.0, TAKE_MAX), None);
+        assert_eq!(verdict(&runs), Verdict::Differs);
+        assert_eq!(
+            decide(&runs, 0.0, TAKE_MAX, true, false),
+            Some(TimingNote::Differs)
+        );
+        // the same song again isn't a second opinion (its chart could be out of sync)
+        let mut again = runs.clone();
+        again.remove(0);
+        again.push(run("smoke", 0.0, 450, -0.041, 130, -0.040));
+        assert_eq!(
+            decide(&again, 0.0, TAKE_MAX, true, false),
+            Some(TimingNote::Differs)
+        );
+        // another song agreeing with it: the newest two win, held at the 40 ms limit, and said
+        runs.remove(0);
+        runs.push(run("tnt", 0.0, 300, -0.041, 50, -0.070));
+        match decide(&runs, 0.0, TAKE_MAX, true, false) {
+            Some(TimingNote::Set { new, words, .. }) => {
+                assert_eq!(new, 0.040);
+                assert!(
+                    words.contains("about 42 ms early") && words.contains("40 ms of it"),
+                    "{words}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // the newest two disagreeing with each other and the rest: still settling
+        runs.push(run("fly", 0.0, 60, 0.010, 0, 0.0));
+        assert_eq!(verdict(&runs), Verdict::Differs);
     }
 
     #[test]

@@ -667,8 +667,13 @@ impl SettingsView {
                 // (Guitar timing's Auto calibrate: the switch, or "Let quickRS auto-calibrate")
                 let on = arg == "on" || !crate::timing_cal::auto_on(&st.config);
                 st.config.set(crate::timing_cal::AUTO_KEY, on);
+                if on {
+                    // a fresh start: songs played with a delay set by hand may not be how you play now
+                    crate::timing_cal::clear_runs(&mut st.config);
+                    st.config.set(crate::timing_cal::WAIT_KEY, false);
+                }
                 self.say(if on {
-                    "Auto calibrate on: quickRS adjusts your timing from the songs you play"
+                    "Auto calibrate on: quickRS learns your timing afresh from the songs you play"
                 } else {
                     "Auto calibrate off: your latency stays as you set it"
                 });

@@ -490,7 +490,13 @@ impl SettingsView {
                 let pick = self
                     .screen_pick
                     .unwrap_or(-st.config.f64("display_offset", 0.0) * 1000.0);
+                let was = st.config.f64("display_offset", 0.0);
                 st.config.set("display_offset", -pick / 1000.0);
+                if (was + pick / 1000.0).abs() >= 0.0005 {
+                    // the picture moved: you may strike differently now, so Auto calibrate learns afresh
+                    crate::timing_cal::clear_runs(&mut st.config);
+                    st.config.set(crate::timing_cal::WAIT_KEY, false);
+                }
                 self.say(format!(
                     "Screen: picture {}",
                     super::screen_sync::pick_words(pick)

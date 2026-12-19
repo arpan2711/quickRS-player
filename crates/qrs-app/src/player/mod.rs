@@ -118,6 +118,12 @@ pub(super) fn timing_note_row(
             ),
             None,
         ),
+        TimingNote::Differs => (
+            "Learning your timing \u{b7} this song came out differently from your earlier ones. Play another song \
+             and quickRS will settle it."
+                .into(),
+            None,
+        ),
     }
 }
 pub const SPEEDS: [f64; 24] = [
