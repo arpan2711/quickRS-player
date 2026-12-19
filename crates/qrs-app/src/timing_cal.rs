@@ -118,6 +118,9 @@ pub const WAIT_KEY: &str = "timing_wait";
 /// output (`slow_output`) may go to `GUITAR_RANGE`.
 pub const TAKE_MAX: f64 = 0.050;
 pub const RUNS_KEY: &str = "timing_runs";
+/// How far one song must come out from your other songs, on two plays or more, before its chart is said to be out
+/// of step with its own music (s): less is your feel on that song.
+pub const SONG_OFF_MIN: f64 = 0.025;
 
 /// The notes timed while a song's part plays: each pluck - its note (s, + late).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -306,6 +309,70 @@ pub fn verdict(runs: &[RunTiming]) -> Verdict {
     }
 }
 
+/// How far `song`'s chart seems out of step with its own music (s, rounded to 1 ms; + you come out earlier on it
+/// than on your other songs: its notes are charted late, behind the music). Said when its runs (two or more) agree
+/// with each other, your other songs' runs agree (two songs or more), and the two are `SONG_OFF_MIN` or more apart.
+/// The song's chart sync that fixes it is its sync now less this (`song_sync_fix`).
+pub fn song_off(runs: &[RunTiming], song: &str) -> Option<f64> {
+    let gap = strum_gap(runs);
+    let (mine, others): (Vec<(&RunTiming, f64)>, Vec<(&RunTiming, f64)>) = runs
+        .iter()
+        .filter_map(|r| run_target(r, gap).map(|t| (r, t)))
+        .partition(|(r, _)| r.song == song);
+    if mine.len() < 2 || others.len() < 2 {
+        return None;
+    }
+    let tm: Vec<f64> = mine.iter().map(|m| m.1).collect();
+    let m_song = median(&tm);
+    if tm.iter().any(|t| (t - m_song).abs() > AGREE) {
+        return None;
+    }
+    let m_rest = median(&others.iter().map(|o| o.1).collect::<Vec<_>>());
+    let mut songs: Vec<&str> = others
+        .iter()
+        .filter(|o| (o.1 - m_rest).abs() <= AGREE)
+        .map(|o| o.0.song.as_str())
+        .collect();
+    songs.sort_unstable();
+    songs.dedup();
+    let d = ms_round(m_song - m_rest);
+    (songs.len() >= 2 && d.abs() >= SONG_OFF_MIN - 1e-9).then_some(d)
+}
+
+/// The results card's words for a song whose chart seems `d` out of step (`song_off`).
+pub fn song_off_words(d: f64) -> String {
+    let ms = (d * 1000.0).abs();
+    let (chart, you) = if d > 0.0 {
+        ("behind", "earlier")
+    } else {
+        ("ahead of", "later")
+    };
+    format!(
+        "This song's chart seems about {ms:.0} ms {chart} its music: you play it {ms:.0} ms {you} than your other \
+         songs. Fix it for this song? Your other songs and your latency stay as they are."
+    )
+}
+
+/// The results card's words once a song's chart sync was fixed (`from` -> `to`, s; + notes later).
+pub fn song_fixed_words(from: f64, to: f64) -> String {
+    let d = to - from;
+    let way = if d < 0.0 { "earlier" } else { "later" };
+    format!(
+        "Fixed for this song: its notes now come {:.0} ms {way}. Your other songs and your latency are unchanged.",
+        (d * 1000.0).abs()
+    )
+}
+
+/// Forget one song's runs (its chart sync changed: they were timed against the chart where it was).
+pub fn drop_song_runs(cfg: &mut qrs_library::Config, route: &str, song: &str) {
+    let mut runs = load_runs(cfg, route);
+    let before = runs.len();
+    runs.retain(|r| r.song != song);
+    if runs.len() != before {
+        save_runs(cfg, route, &runs);
+    }
+}
+
 /// The different songs among the runs that can say a delay (for "Learning your timing, 1 of 2 songs").
 pub fn songs_heard(runs: &[RunTiming]) -> usize {
     let gap = strum_gap(runs);
@@ -347,6 +414,9 @@ pub enum TimingNote {
     Learning(usize),
     /// The song just played came out differently from the ones before it: one more (a different song) settles it.
     Differs,
+    /// This song's chart seems out of step with its music (`song_off`): its chart sync `from` -> `to` (s, + notes
+    /// later) is offered ("Fix it for this song"), and `fixed` once it was taken.
+    ChartOff { from: f64, to: f64, fixed: bool },
 }
 
 /// After a song: what Auto calibrate does with the kept runs (`io` the delay in use, `limit` the route's). None with
@@ -430,6 +500,12 @@ pub fn add_run(cfg: &mut qrs_library::Config, route: &str, run: RunTiming) -> Ve
     runs.push(run);
     let cut = runs.len().saturating_sub(RUNS_KEPT);
     runs.drain(..cut);
+    save_runs(cfg, route, &runs);
+    runs
+}
+
+/// Keep `runs` as config.json `timing_runs` for `route`.
+fn save_runs(cfg: &mut qrs_library::Config, route: &str, runs: &[RunTiming]) {
     let r1 = |s: f64| (s * 10_000.0).round() / 10.0;
     let a: Vec<Value> = runs
         .iter()
@@ -439,7 +515,6 @@ pub fn add_run(cfg: &mut qrs_library::Config, route: &str, run: RunTiming) -> Ve
         })
         .collect();
     cfg.set(RUNS_KEY, json!({"route": route, "runs": a}));
-    runs
 }
 
 #[cfg(test)]
@@ -667,6 +742,56 @@ mod tests {
         // the newest two disagreeing with each other and the rest: still settling
         runs.push(run("fly", 0.0, 60, 0.010, 0, 0.0));
         assert_eq!(verdict(&runs), Verdict::Differs);
+    }
+
+    #[test]
+    fn a_song_apart_from_your_others_is_its_chart() {
+        // your songs agree on about 20 ms early; one custom song comes out 50 ms early, twice
+        let mut runs = vec![
+            run("acdc", 0.0, 200, -0.018, 0, 0.0),
+            run("smoke", 0.0, 400, -0.020, 0, 0.0),
+            run("cdlc", 0.0, 150, -0.050, 0, 0.0),
+        ];
+        // once isn't enough (it could be you, rushing a hard song)
+        assert_eq!(song_off(&runs, "cdlc"), None);
+        runs.push(run("cdlc", 0.0, 150, -0.048, 0, 0.0));
+        // 30 ms earlier than your others (49 against 19): its notes are charted late, so they move 30 ms earlier
+        let d = song_off(&runs, "cdlc").unwrap();
+        assert!((d - 0.030).abs() < 1e-9, "{d}");
+        let words = song_off_words(d);
+        assert!(
+            words.contains("about 30 ms behind its music") && words.contains("30 ms earlier"),
+            "{words}"
+        );
+        assert!(song_off_words(-d).contains("ahead of its music"));
+        assert!(song_fixed_words(0.0, -0.030).contains("30 ms earlier"));
+        // your other songs say nothing about it, and nor does a song only a little apart
+        assert_eq!(song_off(&runs, "acdc"), None);
+        let near = vec![
+            runs[0].clone(),
+            runs[1].clone(),
+            run("ok", 0.0, 150, -0.035, 0, 0.0),
+            run("ok", 0.0, 150, -0.037, 0, 0.0),
+        ];
+        assert_eq!(song_off(&near, "ok"), None);
+        // its two plays disagreeing, or too few other songs: nothing
+        let unsure = vec![
+            runs[0].clone(),
+            runs[1].clone(),
+            run("cdlc", 0.0, 150, -0.050, 0, 0.0),
+            run("cdlc", 0.0, 150, -0.020, 0, 0.0),
+        ];
+        assert_eq!(song_off(&unsure, "cdlc"), None);
+        assert_eq!(song_off(&runs[1..], "cdlc"), None);
+        // fixing it forgets that song's runs (timed against the chart where it was), and keeps the others
+        let mut cfg = qrs_library::Config::default();
+        let route = route_of("in", "out", "System");
+        for r in &runs {
+            add_run(&mut cfg, &route, r.clone());
+        }
+        drop_song_runs(&mut cfg, &route, "cdlc");
+        let left: Vec<String> = load_runs(&cfg, &route).into_iter().map(|r| r.song).collect();
+        assert_eq!(left, ["acdc", "smoke"]);
     }
 
     #[test]

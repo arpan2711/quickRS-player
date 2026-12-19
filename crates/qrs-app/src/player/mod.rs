@@ -118,6 +118,18 @@ pub(super) fn timing_note_row(
             ),
             None,
         ),
+        TimingNote::ChartOff {
+            from, to, fixed: false,
+        } => (
+            crate::timing_cal::song_off_words(*from - *to),
+            Some(("Fix it for this song", "song_sync_fix")),
+        ),
+        TimingNote::ChartOff {
+            from, to, fixed: true,
+        } => (
+            crate::timing_cal::song_fixed_words(*from, *to),
+            Some(("Undo", "song_sync_undo")),
+        ),
         TimingNote::Differs => (
             "Learning your timing \u{b7} this song came out differently from your earlier ones. Play another song \
              and quickRS will settle it."
@@ -2831,6 +2843,23 @@ impl PlayerView {
                     );
                 }
             }
+            "song_sync_fix" | "song_sync_undo" => {
+                // (the results card's "Fix it for this song", and its Undo: this song's chart sync only)
+                use crate::timing_cal::TimingNote;
+                let fix = name == "song_sync_fix";
+                if let Some(TimingNote::ChartOff { from, to, fixed }) = self.timing_note.as_mut()
+                    && *fixed != fix
+                {
+                    *fixed = fix;
+                    self.offset = if fix { *to } else { *from };
+                    self.save_song_audio(st);
+                    // (its runs were timed against the chart where it was)
+                    let route = crate::settings::timing_route(st);
+                    crate::timing_cal::drop_song_runs(&mut st.config, &route, &self.sid);
+                    st.save_config();
+                    self.say(self.song_sync_words(), "");
+                }
+            }
             "gtime-" | "gtime+" | "gtime-1" | "gtime+1" => {
                 // (Ctrl+. a longer delay: the notes count earlier, `input_offset` down; 5 ms as everywhere, D132)
                 let step = if name.ends_with('1') {
@@ -2862,17 +2891,10 @@ impl PlayerView {
                     (self.offset + if name.starts_with("sync+") { step } else { -step }).clamp(-max, max);
                 self.offset = (self.offset * 1000.0).round() / 1000.0;
                 self.save_song_audio(st);
-                self.say(
-                    format!(
-                        "This song's notes {} (this song only)",
-                        if self.offset.abs() < 0.0005 {
-                            "in step with its music".to_string()
-                        } else {
-                            format!("{:+.0} ms", self.offset * 1000.0)
-                        }
-                    ),
-                    "",
-                );
+                // (this song's runs were timed against the chart where it was)
+                let route = crate::settings::timing_route(st);
+                crate::timing_cal::drop_song_runs(&mut st.config, &route, &self.sid);
+                self.say(self.song_sync_words(), "");
             }
             "song_synth" => self.toggle_song_synth(st),
             "monitor" => {
@@ -4745,7 +4767,19 @@ impl PlayerView {
             return;
         }
         let runs = crate::timing_cal::add_run(&mut st.config, &route, run);
-        if apply {
+        // this song apart from your others: its chart, not you; offered for this song, and your latency left alone
+        let max = qrs_library::userdata::SYNC_MAX_MS as f64 / 1000.0;
+        let off = crate::timing_cal::song_off(&runs, &self.sid).map(|d| {
+            let to = ((self.offset - d).clamp(-max, max) * 1000.0).round() / 1000.0;
+            crate::timing_cal::TimingNote::ChartOff {
+                from: self.offset,
+                to,
+                fixed: false,
+            }
+        });
+        if apply && off.is_some() {
+            self.timing_note = off;
+        } else if apply {
             self.timing_note = crate::timing_cal::decide(
                 &runs,
                 self.input_offset,
@@ -4759,6 +4793,18 @@ impl PlayerView {
             }
         }
         st.save_config();
+    }
+
+    /// What the song's chart sync is now, for a toast.
+    fn song_sync_words(&self) -> String {
+        format!(
+            "This song's notes {} (this song only)",
+            if self.offset.abs() < 0.0005 {
+                "in step with its music".to_string()
+            } else {
+                format!("{:+.0} ms", self.offset * 1000.0)
+            }
+        )
     }
 
     /// Set the delay (`input_offset`, s) and save it, as Auto calibrate or its Undo does (not a change by hand).
