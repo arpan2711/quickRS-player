@@ -253,8 +253,10 @@ pub enum Verdict {
         songs: usize,
         one_song: bool,
     },
-    /// The newest song disagrees with the songs before it, and nothing yet agrees with it: one more song settles it.
-    Differs,
+    /// The newest song disagrees with the songs before it, and nothing yet agrees with it: by this much (s, its
+    /// target less theirs; + it came out earlier). Playing it again checks its chart (`song_off`); other songs
+    /// settle the latency.
+    Differs(f64),
     /// Nothing to go on (no runs that can say a delay, or the newest can't).
     Unknown,
 }
@@ -264,6 +266,28 @@ pub enum Verdict {
 /// of its runs), with runs of two songs or more within `AGREE` of it and the newest among them. So one song charted
 /// out of step can't move the latency on its own: it would need two other songs agreeing with it.
 pub fn verdict(runs: &[RunTiming]) -> Verdict {
+    // a song whose chart seems out of step with its music (`song_off`, fixed or not) has no vote on the latency
+    // every other song is scored by: two such songs together mustn't move it either (the owner, 2026-12-19)
+    // (again on what's left, as one such song can hide another: a few rounds at most)
+    let mut kept: Vec<RunTiming> = runs.to_vec();
+    for _ in 0..3 {
+        let mut names: Vec<String> = kept.iter().map(|r| r.song.clone()).collect();
+        names.sort_unstable();
+        names.dedup();
+        let off: Vec<String> = names
+            .into_iter()
+            .filter(|s| song_off(&kept, s).is_some())
+            .collect();
+        if off.is_empty() {
+            break;
+        }
+        kept.retain(|r| !off.contains(&r.song));
+    }
+    verdict_of(&kept)
+}
+
+/// `verdict` on runs with no song's chart out of step.
+fn verdict_of(runs: &[RunTiming]) -> Verdict {
     let gap = strum_gap(runs);
     let targets: Vec<(usize, f64)> = runs
         .iter()
@@ -356,7 +380,8 @@ pub fn verdict(runs: &[RunTiming]) -> Verdict {
     if one_song {
         Verdict::Unknown
     } else {
-        Verdict::Differs
+        let t = targets.last().map_or(0.0, |t| t.1);
+        Verdict::Differs(ms_round(vote(newest, t) - m))
     }
 }
 
@@ -479,8 +504,9 @@ pub enum TimingNote {
     },
     /// Still learning: the songs heard so far, of `SONGS_TO_AGREE`.
     Learning(usize),
-    /// The song just played came out differently from the ones before it: one more (a different song) settles it.
-    Differs,
+    /// The song just played came out differently from the ones before it, by this much (s, + earlier): playing it
+    /// again checks its chart, other songs settle the latency.
+    Differs(f64),
     /// This song's chart seems out of step with its music (`song_off`): its chart sync `from` -> `to` (s, + notes
     /// later) is offered ("Fix it for this song"), and `fixed` once it was taken.
     ChartOff { from: f64, to: f64, fixed: bool },
@@ -504,7 +530,10 @@ pub fn decide(runs: &[RunTiming], io: f64, limit: f64, auto: bool, wait: bool) -
     if (1..SONGS_TO_AGREE).contains(&n) {
         return Some(TimingNote::Learning(n));
     }
-    (verdict(runs) == Verdict::Differs).then_some(TimingNote::Differs)
+    match verdict(runs) {
+        Verdict::Differs(d) => Some(TimingNote::Differs(d)),
+        _ => None,
+    }
 }
 
 /// The results card's line when Auto calibrate set the delay.
@@ -786,19 +815,19 @@ mod tests {
             run("smoke", 0.0, 457, -0.0425, 133, -0.0418),
         ];
         assert_eq!(learned_offer(&runs, 0.0, TAKE_MAX), None);
-        assert_eq!(verdict(&runs), Verdict::Differs);
-        assert_eq!(
+        assert!(matches!(verdict(&runs), Verdict::Differs(_)));
+        assert!(matches!(
             decide(&runs, 0.0, TAKE_MAX, true, false),
-            Some(TimingNote::Differs)
-        );
+            Some(TimingNote::Differs(_))
+        ));
         // the same song again isn't a second opinion (its chart could be out of sync)
         let mut again = runs.clone();
         again.remove(0);
         again.push(run("smoke", 0.0, 450, -0.041, 130, -0.040));
-        assert_eq!(
+        assert!(matches!(
             decide(&again, 0.0, TAKE_MAX, true, false),
-            Some(TimingNote::Differs)
-        );
+            Some(TimingNote::Differs(_))
+        ));
         // another song agreeing with it isn't enough (two could be one chart out of step and one song near it)
         runs.remove(0);
         runs.push(run("tnt", 0.0, 300, -0.041, 50, -0.070));
@@ -817,7 +846,42 @@ mod tests {
         }
         // the newest disagreeing with them and the rest: still settling
         runs.push(run("fly", 0.0, 60, 0.010, 0, 0.0));
-        assert_eq!(verdict(&runs), Verdict::Differs);
+        assert!(matches!(verdict(&runs), Verdict::Differs(_)));
+    }
+
+    #[test]
+    fn a_song_whose_chart_is_off_has_no_vote() {
+        // the owner's runs, 2026-12-19: Smoke on the Water moved 60 ms late on purpose (three plays near -100),
+        // a custom song near -63, and three official songs (-33, -52.5, -33)
+        let runs = vec![
+            run("boston", 0.037, 152, -0.0277, 322, -0.0028),
+            run("boston", 0.037, 157, -0.0246, 323, -0.0056),
+            run("smoke", 0.037, 460, -0.0674, 140, -0.0492),
+            run("smoke", 0.037, 474, -0.0589, 141, -0.0418),
+            run("smoke", 0.037, 487, -0.0624, 145, -0.0417),
+            run("burnin", 0.037, 485, 0.0039, 163, -0.0052),
+            run("rush", 0.037, 697, -0.0155, 210, -0.0213),
+            run("whisky", 0.037, 985, 0.0039, 15, -0.0049),
+        ];
+        // Smoke on the Water is apart from the rest (its chart): it's offered a fix, and has no say on the latency;
+        // without it the custom song is apart too (30 ms from the official songs), and has no say either
+        assert!(song_off(&runs, "smoke").is_some_and(|d| d > 0.05));
+        let official: Vec<RunTiming> = runs
+            .iter()
+            .filter(|r| r.song != "smoke" && r.song != "boston")
+            .cloned()
+            .collect();
+        assert_eq!(verdict(&runs), verdict(&official));
+        // Whiskey in the Jar agrees with Burnin' for You (-33), and -37 is within 15 ms of it: nothing to say
+        // (it said "came out differently" while the two songs whose charts are off still voted)
+        assert_eq!(decide(&runs, 0.037, TAKE_MAX, true, false), None);
+        // a song that does come out apart says how far and which way
+        let mut later = runs.clone();
+        later.push(run("tnt", 0.037, 300, 0.030, 0, 0.0));
+        match decide(&later, 0.037, TAKE_MAX, true, false) {
+            Some(TimingNote::Differs(d)) => assert!(d < -0.02, "{d}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -857,11 +921,11 @@ mod tests {
             run("boston", 0.037, 152, -0.0277, 322, -0.0028),
             run("boston", 0.037, 150, -0.027, 320, -0.003),
         ];
-        assert_eq!(verdict(&runs), Verdict::Differs);
-        assert_eq!(
+        assert!(matches!(verdict(&runs), Verdict::Differs(_)));
+        assert!(matches!(
             decide(&runs, 0.037, TAKE_MAX, true, false),
-            Some(TimingNote::Differs)
-        );
+            Some(TimingNote::Differs(_))
+        ));
         assert_eq!(song_off(&runs, "boston"), None);
         // the official songs alone agree, and -37 is within 15 ms of where they say: nothing to set
         assert_eq!(learned_offer(&runs[..2], 0.037, TAKE_MAX), None);

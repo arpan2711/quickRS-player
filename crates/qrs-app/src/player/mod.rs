@@ -129,21 +129,28 @@ pub(super) fn timing_note_row(
             None,
         ),
         TimingNote::ChartOff {
-            from, to, fixed: false,
+            from,
+            to,
+            fixed: false,
         } => (
             crate::timing_cal::song_off_words(*from - *to),
             Some(("Fix this song", "song_sync_fix")),
         ),
         TimingNote::ChartOff {
-            from, to, fixed: true,
+            from,
+            to,
+            fixed: true,
         } => (
             crate::timing_cal::song_fixed_words(*from, *to),
             Some(("Undo", "song_sync_undo")),
         ),
-        TimingNote::Differs => (
-            "Learning your timing \u{b7} this song came out differently from your earlier ones. Play another song \
-             and quickRS will settle it."
-                .into(),
+        TimingNote::Differs(d) => (
+            format!(
+                "This song came out {:.0} ms {} than your other songs. The next time you play it, quickRS will \
+                 check its chart and suggest a fix if it needs one.",
+                (d * 1000.0).abs(),
+                if *d > 0.0 { "earlier" } else { "later" }
+            ),
             None,
         ),
     }
@@ -8501,7 +8508,7 @@ mod timing_row_tests {
                 undone: true,
             },
             TimingNote::Learning(1),
-            TimingNote::Differs,
+            TimingNote::Differs(0.245),
             TimingNote::ChartOff {
                 from: 0.5,
                 to: -0.388,
