@@ -90,7 +90,17 @@ pub const LOOP_LEAD_IN: f64 = 1.5;
 pub const SECTION_LEAD_IN: f64 = 1.0;
 pub const COUNTDOWN: f32 = 3.0;
 /// The results card's delay offer's row (pt): two lines of words beside its button.
-const OFFER_H: f32 = 64.0;
+const OFFER_H: f32 = 80.0;
+/// The most lines the results card's timing row wraps to (`timing_row_text_w`).
+const OFFER_LINES: usize = 3;
+/// The results card's timing row (`OFFER_H` high, `row_w` wide): its words' style, the width they wrap to, and the
+/// button's width (beside them, on the right), if it has one.
+fn timing_row_text_w(ctx: &egui::Context, row_w: f32, button_: Option<&str>) -> (Style, f32, Option<f32>) {
+    let st_w = Style::new(14.0, 700, t().text);
+    let bw = button_.map(|label| widgets::button_width(ctx, label, "", 14.0, false));
+    let right = bw.map_or(px(18.0), |bw| px(12.0) + bw + px(16.0));
+    (st_w, row_w - px(18.0) - right, bw)
+}
 
 /// The results card's (and take card's) timing row: its words, and its button (label, action) if any.
 pub(super) fn timing_note_row(
@@ -122,7 +132,7 @@ pub(super) fn timing_note_row(
             from, to, fixed: false,
         } => (
             crate::timing_cal::song_off_words(*from - *to),
-            Some(("Fix it for this song", "song_sync_fix")),
+            Some(("Fix this song", "song_sync_fix")),
         ),
         TimingNote::ChartOff {
             from, to, fixed: true,
@@ -7931,16 +7941,14 @@ impl PlayerView {
             let (words, button_) = timing_note_row(note, st.instrument().noun_cap());
             let row = Rect::from_min_size(pos2(lx, y), vec2(snap(rx - lx), px(OFFER_H)));
             paint::well(&p, row, 17.0);
-            let bt = button_.map(|(label, _)| {
-                let bw = widgets::button_width(&ctx, label, "", 14.0, false);
+            let (st_w, text_w, bw) = timing_row_text_w(&ctx, row.width(), button_.map(|b| b.0));
+            let bt = bw.map(|bw| {
                 Rect::from_min_size(
                     pos2(row.max.x - px(12.0) - bw, row.center().y - px(20.0)),
                     vec2(bw, px(40.0)),
                 )
             });
-            let st_w = Style::new(14.0, 700, th.text);
-            let text_right = bt.map_or(row.max.x - px(18.0), |b| b.min.x - px(16.0));
-            let lines = text::wrap_max(&ctx, &words, st_w, text_right - row.min.x - px(18.0), 2);
+            let lines = text::wrap_max(&ctx, &words, st_w, text_w, OFFER_LINES);
             let lh = text::line_height(&ctx, st_w);
             let mut ty = row.center().y - lh * lines.len() as f32 / 2.0;
             for line in &lines {
@@ -8429,5 +8437,64 @@ mod plain_words_tests {
         );
         assert_eq!(p("the song has no audio"), "the song file has no audio in it");
         assert!(!p("wem: setup data ended early").contains("wem"));
+    }
+}
+
+#[cfg(test)]
+mod timing_row_tests {
+    use super::*;
+    use crate::timing_cal::{Learned, TimingNote, calibrated_words};
+
+    /// Every timing row the results card can show fits its row whole (no "…"), with the longest numbers, on the
+    /// card at its usual width (620 px less its sides): the owner's first "Fix it for this song" was cut off.
+    #[test]
+    fn every_timing_row_fits_the_results_card() {
+        let ctx = egui::Context::default();
+        qrs_ui::text::install(&ctx);
+        let held = Learned {
+            target: 0.050,
+            heard: 0.245,
+            runs: 2,
+            songs: 2,
+        };
+        let notes = [
+            TimingNote::Set {
+                old: 0.0,
+                new: 0.050,
+                words: calibrated_words(&held, -0.2),
+                undone: false,
+            },
+            TimingNote::Set {
+                old: -0.245,
+                new: 0.050,
+                words: String::new(),
+                undone: true,
+            },
+            TimingNote::Learning(1),
+            TimingNote::Differs,
+            TimingNote::ChartOff {
+                from: 0.5,
+                to: -0.388,
+                fixed: false,
+            },
+            TimingNote::ChartOff {
+                from: 0.5,
+                to: -0.388,
+                fixed: true,
+            },
+        ];
+        let mut bad = Vec::new();
+        let mut o = ctx.run_ui(egui::RawInput::default(), |_| {
+            for note in &notes {
+                let (words, button_) = timing_note_row(note, "Guitar");
+                let (st_w, text_w, _) = timing_row_text_w(&ctx, 620.0 - 2.0 * 34.0, button_.map(|b| b.0));
+                let lines = text::wrap(&ctx, &words, st_w, text_w);
+                if lines.len() > OFFER_LINES {
+                    bad.push((words, lines.len()));
+                }
+            }
+        });
+        o.textures_delta.clear();
+        assert!(bad.is_empty(), "{bad:?}");
     }
 }

@@ -356,11 +356,28 @@ pub fn song_off(runs: &[RunTiming], song: &str) -> Option<f64> {
     if tm.iter().any(|t| (t - m_song).abs() > AGREE) {
         return None;
     }
-    let m_rest = median(&others.iter().map(|o| o.1).collect::<Vec<_>>());
-    let mut songs: Vec<&str> = others
+    // your other songs, one vote each (a song played again, its plays agreeing, is the median of them)
+    let mut votes: Vec<(&str, f64)> = Vec::new();
+    let mut names: Vec<&str> = others.iter().map(|o| o.0.song.as_str()).collect();
+    names.dedup();
+    names.sort_unstable();
+    names.dedup();
+    for name in names {
+        let ts: Vec<f64> = others.iter().filter(|o| o.0.song == name).map(|o| o.1).collect();
+        let (lo, hi) = ts
+            .iter()
+            .fold((f64::MAX, f64::MIN), |(l, h), &t| (l.min(t), h.max(t)));
+        if hi - lo <= AGREE {
+            votes.push((name, median(&ts)));
+        } else {
+            votes.extend(ts.iter().map(|&t| (name, t)));
+        }
+    }
+    let m_rest = median(&votes.iter().map(|v| v.1).collect::<Vec<_>>());
+    let mut songs: Vec<&str> = votes
         .iter()
-        .filter(|o| (o.1 - m_rest).abs() <= AGREE)
-        .map(|o| o.0.song.as_str())
+        .filter(|v| (v.1 - m_rest).abs() <= AGREE)
+        .map(|v| v.0)
         .collect();
     songs.sort_unstable();
     songs.dedup();
@@ -377,8 +394,7 @@ pub fn song_off_words(d: f64) -> String {
         ("ahead of", "later")
     };
     format!(
-        "This song's chart seems about {ms:.0} ms {chart} its music: you play it {ms:.0} ms {you} than your other \
-         songs. Fix it for this song? Your other songs and your latency stay as they are."
+        "This song's chart seems {ms:.0} ms {chart} its music: you play it {ms:.0} ms {you} than your other songs."
     )
 }
 
@@ -387,7 +403,7 @@ pub fn song_fixed_words(from: f64, to: f64) -> String {
     let d = to - from;
     let way = if d < 0.0 { "earlier" } else { "later" };
     format!(
-        "Fixed for this song: its notes now come {:.0} ms {way}. Your other songs and your latency are unchanged.",
+        "Fixed for this song only: its notes now come {:.0} ms {way}. Your latency is unchanged.",
         (d * 1000.0).abs()
     )
 }
@@ -810,7 +826,7 @@ mod tests {
         assert!((d - 0.030).abs() < 1e-9, "{d}");
         let words = song_off_words(d);
         assert!(
-            words.contains("about 30 ms behind its music") && words.contains("30 ms earlier"),
+            words.contains("30 ms behind its music") && words.contains("30 ms earlier"),
             "{words}"
         );
         assert!(song_off_words(-d).contains("ahead of its music"));
@@ -842,6 +858,18 @@ mod tests {
         drop_song_runs(&mut cfg, &route, "cdlc");
         let left: Vec<String> = load_runs(&cfg, &route).into_iter().map(|r| r.song).collect();
         assert_eq!(left, ["acdc", "smoke"]);
+        // the owner's test, 2026-12-19: Smoke on the Water moved 60 ms late on purpose and played twice (-104, -96
+        // ms) beside Burnin' for You (-48) and a custom song played twice (-65, -62): that song is one vote, so
+        // the others say -55, and the fix takes 45 of the 60 ms back (39 when it was two votes)
+        let owner = vec![
+            run("burnin", 0.037, 469, -0.011, 168, -0.021),
+            run("boston", 0.037, 152, -0.0277, 322, -0.0028),
+            run("boston", 0.037, 150, -0.0246, 320, -0.0056),
+            run("smoke", 0.037, 465, -0.0674, 140, -0.0492),
+            run("smoke", 0.037, 460, -0.0589, 140, -0.050),
+        ];
+        let d = song_off(&owner, "smoke").unwrap();
+        assert!((d - 0.045).abs() < 1e-9, "{d}");
     }
 
     #[test]
