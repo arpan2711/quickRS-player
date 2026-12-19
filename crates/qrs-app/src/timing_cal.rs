@@ -252,8 +252,8 @@ pub enum Verdict {
     Unknown,
 }
 
-/// The runs' verdict. The median of the runs' targets, with runs of two songs or more within `AGREE` of it and the
-/// newest among them. When the newest isn't (how you play has moved: a new screen, a new setup), the two newest
+/// The runs' verdict. The median of the songs' targets (one vote per song: a song played twice, its plays agreeing,
+/// is the median of its runs), with runs of two songs or more within `AGREE` of it and the newest among them. When the newest isn't (how you play has moved: a new screen, a new setup), the two newest
 /// runs win if they're of two songs and agree with each other: how you play now, over older runs.
 pub fn verdict(runs: &[RunTiming]) -> Verdict {
     let gap = strum_gap(runs);
@@ -275,10 +275,39 @@ pub fn verdict(runs: &[RunTiming]) -> Verdict {
         s.dedup();
         s.len()
     };
-    let m = median(&targets.iter().map(|t| t.1).collect::<Vec<_>>());
+    // one vote per song: a song played again, its plays agreeing (all within `AGREE` of each other), is the median of its runs, so
+    // replaying one song (a chart out of step, say) can't outvote the others. Plays that disagree (how you play
+    // moved between them) and one song alone count run by run.
+    let mine = |i: usize| -> Vec<f64> {
+        targets
+            .iter()
+            .filter(|t| runs[t.0].song == runs[i].song)
+            .map(|t| t.1)
+            .collect()
+    };
+    let merged = |i: usize| -> Option<f64> {
+        let ts = mine(i);
+        let (lo, hi) = ts
+            .iter()
+            .fold((f64::MAX, f64::MIN), |(l, h), &t| (l.min(t), h.max(t)));
+        (!one_song && ts.len() >= 2 && hi - lo <= AGREE).then(|| median(&ts))
+    };
+    let vote = |i: usize, t: f64| merged(i).unwrap_or(t);
+    let mut seen: Vec<&str> = Vec::new();
+    let votes: Vec<f64> = targets
+        .iter()
+        .filter(|t| {
+            let s = runs[t.0].song.as_str();
+            let first = !seen.contains(&s);
+            seen.push(s);
+            first || merged(t.0).is_none()
+        })
+        .map(|t| vote(t.0, t.1))
+        .collect();
+    let m = median(&votes);
     let agree: Vec<usize> = targets
         .iter()
-        .filter(|t| (t.1 - m).abs() <= AGREE)
+        .filter(|t| (vote(t.0, t.1) - m).abs() <= AGREE)
         .map(|t| t.0)
         .collect();
     let songs = songs_of(&agree);
@@ -742,6 +771,27 @@ mod tests {
         // the newest two disagreeing with each other and the rest: still settling
         runs.push(run("fly", 0.0, 60, 0.010, 0, 0.0));
         assert_eq!(verdict(&runs), Verdict::Differs);
+    }
+
+    #[test]
+    fn a_song_played_again_is_one_vote() {
+        // the owner's runs, 2026-12-19: two official songs (-37, -48 ms), then a custom chart twice (-65, -64 ms).
+        // Counted run by run, the custom song's two plays pulled the median to 56 ms; one vote per song keeps it at
+        // the official songs' 48, and the custom song stays apart (not quite far enough to blame its chart)
+        let runs = vec![
+            run("smoke", 0.0, 465, -0.0371, 140, -0.0415),
+            run("burnin", 0.037, 469, -0.011, 168, -0.021),
+            run("boston", 0.037, 152, -0.0277, 322, -0.0028),
+            run("boston", 0.037, 150, -0.027, 320, -0.003),
+        ];
+        assert_eq!(verdict(&runs), Verdict::Differs);
+        assert_eq!(
+            decide(&runs, 0.037, TAKE_MAX, true, false),
+            Some(TimingNote::Differs)
+        );
+        assert_eq!(song_off(&runs, "boston"), None);
+        // the official songs alone agree, and -37 is within 15 ms of where they say: nothing to set
+        assert_eq!(learned_offer(&runs[..2], 0.037, TAKE_MAX), None);
     }
 
     #[test]
