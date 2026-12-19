@@ -6170,14 +6170,19 @@ impl PlayerView {
             widths.remove(i);
             dropped = Some(s);
         }
-        // a setting away from normal (an amber or red chip) matters more than the device's whole name: when they
-        // don't all fit, the name is cut short first (to 60 px at least), so the chips show
-        if items.iter().any(|it| matches!(it, It::Chip(..)))
-            && let Some(i) = items.iter().position(|it| matches!(it, It::Text(..)))
-        {
-            let over = inner_of(&widths) + px(26.0) - max_w;
-            if over > 0.0 {
-                widths[i] = (widths[i] - over).max(px(60.0));
+        // the song card (`fill`): chips that don't fit the strip (a setting away from normal, the guitar muted)
+        // go on a row of their own under it, never left out (the owner couldn't see "song sync +60 ms")
+        let mut below: Vec<(String, hud::Lit)> = Vec::new();
+        if fill && inner_of(&widths) + px(26.0) > max_w {
+            let mut i = 0;
+            while i < items.len() {
+                if let It::Chip(s, lit) = &items[i] {
+                    below.push((s.clone(), *lit));
+                    items.remove(i);
+                    widths.remove(i);
+                } else {
+                    i += 1;
+                }
             }
         }
         let inner = inner_of(&widths);
@@ -6243,7 +6248,7 @@ impl PlayerView {
                         *col,
                         *w,
                         Align2::LEFT_CENTER,
-                        Some(wd.min(room)),
+                        Some(room),
                     );
                 }
                 It::Key(k) => {
@@ -6291,7 +6296,22 @@ impl PlayerView {
             }
             cx = snap(cx + wd + gap);
         }
-        strip
+        if below.is_empty() {
+            return strip;
+        }
+        // (the chips' row: from the strip's left, wrapping when one doesn't fit)
+        let ch = px(20.0);
+        let (mut x, mut y) = (strip.min.x + px(4.0), strip.max.y + px(8.0) + ch / 2.0);
+        for (s, lit) in &below {
+            let cw = hud::chip_width(&ctx, s);
+            if x > strip.min.x + px(4.0) && x + cw > strip.max.x {
+                x = strip.min.x + px(4.0);
+                y += ch + px(6.0);
+            }
+            hud::chip(&p, s, pos2(x, y), *lit);
+            x += cw + px(8.0);
+        }
+        Rect::from_min_max(strip.min, pos2(strip.max.x, snap(y + ch / 2.0)))
     }
 
     /// The view switch's width: the first key of the tab's and the highway's floating toolbars.
