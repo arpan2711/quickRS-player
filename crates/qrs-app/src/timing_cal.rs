@@ -111,11 +111,12 @@ pub const AUTO_KEY: &str = "timing_auto";
 /// config.json: an Undo of what Auto calibrate set is in force: one song alone no longer sets the delay (it would set
 /// the same again at once); two songs must agree. Cleared when Auto calibrate next sets it.
 pub const WAIT_KEY: &str = "timing_wait";
-/// The most `input_offset` Auto calibrate may set (s; more heard sets this much, and says so): more is more likely a chart out of sync, a bad pass, or a
-/// beginner reading the tab late than the guitar, and it's set without asking, so it stays where an ordinary setup's
-/// unreported delay lies (the click test's cap; 120 ms when it was only offered, PR #29). A slow output
-/// (`slow_output`) may go to `GUITAR_RANGE`.
-pub const TAKE_MAX: f64 = 0.040;
+/// The most `input_offset` Auto calibrate may set (s; more heard sets this much, and says so): more is more likely a
+/// chart out of sync, a bad pass, or a beginner reading the tab late than the guitar, and it's set without asking,
+/// so it stays near where an ordinary setup's unreported delay and a player's own feel lie (40 ms at first; 50 ms
+/// after the owner's songs came out 42-51 ms early, 2026-12-19; 120 ms when it was only offered, PR #29). A slow
+/// output (`slow_output`) may go to `GUITAR_RANGE`.
+pub const TAKE_MAX: f64 = 0.050;
 pub const RUNS_KEY: &str = "timing_runs";
 
 /// The notes timed while a song's part plays: each pluck - its note (s, + late).
@@ -593,27 +594,26 @@ mod tests {
             Some((0.019, 2))
         );
         assert_eq!(songs_heard(&small2), SONGS_TO_AGREE);
-        // set without asking, so within 40 ms on an ordinary output: 45 ms late sets 40 ms, and says so
-        let late45 = vec![run("a", 0.0, 40, 0.045, 0, 0.0)];
-        let l = learned_offer(&late45, 0.0, TAKE_MAX).unwrap();
-        assert_eq!((l.target, l.heard), (-0.040, -0.045));
+        // set without asking, so within 50 ms on an ordinary output: 55 ms late sets 50 ms, and says so
+        let late55 = vec![run("a", 0.0, 40, 0.055, 0, 0.0)];
+        let l = learned_offer(&late55, 0.0, TAKE_MAX).unwrap();
+        assert_eq!((l.target, l.heard), (-0.050, -0.055));
         let words = calibrated_words(&l, 0.0);
         assert!(
-            words.contains("about 45 ms late") && words.contains("40 ms of it"),
+            words.contains("about 55 ms late") && words.contains("50 ms of it"),
             "{words}"
         );
         // already at the limit: nothing more to set
-        assert_eq!(learned_offer(&late45, -0.040, TAKE_MAX), None);
-        let late40 = vec![run("a", 0.0, 40, 0.040, 0, 0.0)];
-        assert_eq!(
-            learned_offer(&late40, 0.0, TAKE_MAX).map(|l| l.target),
-            Some(-0.040)
-        );
+        assert_eq!(learned_offer(&late55, -0.050, TAKE_MAX), None);
+        let late50 = vec![run("a", 0.0, 40, 0.050, 0, 0.0)];
+        let l = learned_offer(&late50, 0.0, TAKE_MAX).unwrap();
+        assert_eq!(l.target, -0.050);
+        assert!(calibrated_words(&l, 0.0).ends_with("accounts for that."));
         // past the limit only on a slow output
         let far = vec![run("a", 0.0, 40, -0.2, 0, 0.0), run("b", 0.0, 40, -0.2, 0, 0.0)];
         assert_eq!(
             learned_offer(&far, 0.0, learned_limit("Cable -> Speakers (WASAPI)")).map(|l| l.target),
-            Some(0.040)
+            Some(0.050)
         );
         assert_eq!(
             learned_offer(
@@ -651,14 +651,14 @@ mod tests {
             decide(&again, 0.0, TAKE_MAX, true, false),
             Some(TimingNote::Differs)
         );
-        // another song agreeing with it: the newest two win, held at the 40 ms limit, and said
+        // another song agreeing with it: the newest two win (within the 50 ms limit), and it's said
         runs.remove(0);
         runs.push(run("tnt", 0.0, 300, -0.041, 50, -0.070));
         match decide(&runs, 0.0, TAKE_MAX, true, false) {
             Some(TimingNote::Set { new, words, .. }) => {
-                assert_eq!(new, 0.040);
+                assert_eq!(new, 0.042);
                 assert!(
-                    words.contains("about 42 ms early") && words.contains("40 ms of it"),
+                    words.contains("about 42 ms early") && words.ends_with("accounts for that."),
                     "{words}"
                 );
             }

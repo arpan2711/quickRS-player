@@ -7,7 +7,7 @@
 //!               (the song's Controls hold it), the input level (Check level, what kind of input it is); folds:
 //!               trim by hand, the RS2014 setup, all devices
 //!     Timing    [Calibrate timing…], Reduce delay (low-latency output, the buffer, the latency chip); folds:
-//!               fine-tune by hand (the delay `input_offset`, the screen), chart sync (`av_offset`)
+//!               fine-tune by hand (the delay `input_offset`, the screen), chart sync (per song: userdata.json `song_audio` `sync_ms`)
 //!     Tone      the tone choice, Edit in the amp room (the one editor, D142), other tones; folds: what As is
 //!               means, NAM captures (NAM builds: everything NAM)
 //!     Display   theme, string colours, notation's fine-tuning, the highway's background, the tiles'
@@ -514,17 +514,13 @@ impl SettingsView {
                     return;
                 }
                 let act = match key {
-                    Key::Comma | Key::Period => {
-                        let k = if modifiers.command {
-                            "input_offset"
-                        } else {
-                            "av_offset"
-                        };
-                        // (5 ms a press, 1 ms with Shift, as everywhere; P37.6a. Ctrl+. makes the delay longer:
-                        // `input_offset` down, D132)
+                    // (Ctrl: the Guitar latency, 5 ms a press, 1 ms with Shift, as everywhere; P37.6a. Ctrl+. makes
+                    // the delay longer: `input_offset` down, D132. Without Ctrl, , and . are a song's chart sync:
+                    // the player's, per song)
+                    Key::Comma | Key::Period if modifiers.command => {
                         let step = if modifiers.shift { 1 } else { timing::NUDGE_MS };
-                        let up = (*key == Key::Period) != (k == "input_offset");
-                        Some(format!("ms:{k}:{}", if up { step } else { -step }))
+                        let up = *key != Key::Period;
+                        Some(format!("ms:input_offset:{}", if up { step } else { -step }))
                     }
                     Key::Num9 => Some("vol:-0.1".into()),
                     Key::Num0 => Some("vol:0.1".into()),

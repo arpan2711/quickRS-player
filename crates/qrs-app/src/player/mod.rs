@@ -867,7 +867,8 @@ pub struct PlayerView {
     loop_acc: Option<f64>,
     /// The loop seen last frame (its ends in ms): a new one picks up its kept ladder speed (P54.39b, D584).
     loop_seen: Option<(i64, i64)>,
-    /// Chart sync (`av_offset`): +: notes later than audio (the picture and the scoring both).
+    /// This song's chart sync (userdata.json `song_audio` `sync_ms`, the `,` and `.` keys): +: notes later than the
+    /// music (the picture and the scoring both). For a song charted out of step with its own music; this song only.
     pub offset: f64,
     /// Your hits (`input_offset`): +: count your playing later (a pluck heard at `st` counts at `st - offset +
     /// input_offset`, `timing_cal::chart_pluck`).
@@ -1225,7 +1226,8 @@ impl PlayerView {
             loop_passes: 0,
             loop_seen: None,
             loop_acc: None,
-            offset: st.config.f64("av_offset", 0.0),
+            // (this song's chart sync: kept per song, never the old global `av_offset`)
+            offset: saved_audio.sync_ms as f64 / 1000.0,
             input_offset: st.config.f64("input_offset", 0.0),
             display_offset: st.config.f64("display_offset", 0.0),
             toast: None,
@@ -2100,7 +2102,6 @@ impl PlayerView {
             d.engine.auto = dd::auto_on(&st.config);
         }
         self.practice.click_on = st.config.bool("song_click", false);
-        self.offset = st.config.f64("av_offset", 0.0);
         self.input_offset = st.config.f64("input_offset", 0.0);
         self.highway.backdrop = highway::Backdrop::parse(&st.config.str("hw_backdrop", "live"));
         self.highway.size = highway::size_from(&st.config);
@@ -2856,10 +2857,22 @@ impl PlayerView {
                 } else {
                     crate::settings::NUDGE_MS as f64 / 1000.0
                 };
-                self.offset += if name.starts_with("sync+") { step } else { -step };
-                st.config
-                    .set("av_offset", (self.offset * 1000.0).round() / 1000.0);
-                self.say(format!("Sync offset {:+.0} ms", self.offset * 1000.0), "");
+                let max = qrs_library::userdata::SYNC_MAX_MS as f64 / 1000.0;
+                self.offset =
+                    (self.offset + if name.starts_with("sync+") { step } else { -step }).clamp(-max, max);
+                self.offset = (self.offset * 1000.0).round() / 1000.0;
+                self.save_song_audio(st);
+                self.say(
+                    format!(
+                        "This song's notes {} (this song only)",
+                        if self.offset.abs() < 0.0005 {
+                            "in step with its music".to_string()
+                        } else {
+                            format!("{:+.0} ms", self.offset * 1000.0)
+                        }
+                    ),
+                    "",
+                );
             }
             "song_synth" => self.toggle_song_synth(st),
             "monitor" => {
@@ -6047,7 +6060,7 @@ impl PlayerView {
         // is where the player is, not a setting left on; the Teacher tile shows it, P54.28, D471)
         if self.offset.abs() >= 0.0005 {
             items.push(It::Chip(
-                format!("sync {:+.0} ms", self.offset * 1000.0),
+                format!("song sync {:+.0} ms", self.offset * 1000.0),
                 hud::Lit::Amber,
             ));
         }

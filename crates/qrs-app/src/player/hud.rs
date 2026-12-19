@@ -272,7 +272,7 @@ pub(super) const MORE: &[(&str, &str)] = &[
     ("Shift M", "Click on the song's beats"),
     ("Shift T", "Your sounds (on the Rig)"),
     ("Shift ↑ ↓", "Transpose the song"),
-    (", .", "Sync offset"),
+    (", .", "Chart sync: this song's notes earlier, later"),
     (
         "Ctrl , .",
         "Instrument latency: shorter, longer (turns Auto calibrate off)",

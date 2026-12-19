@@ -155,23 +155,33 @@ pub struct StemSetting {
     pub solo: bool,
 }
 
-/// A song's own audio settings (P20.3): its pitch shift (semitones) and, for a stemmed feedpak, its stem mix by
-/// stem id (empty: the pack's own mix).
+/// A song's own audio settings (P20.3): its pitch shift (semitones), for a stemmed feedpak its stem mix by stem id
+/// (empty: the pack's own mix), and its chart sync (ms, + notes later than the music: for a song charted out of step
+/// with its own music; this song only, never the player's latency).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SongAudio {
     pub pitch: i32,
     pub stems: BTreeMap<String, StemSetting>,
+    pub sync_ms: i32,
 }
+
+/// The most a song's chart sync may move its notes (ms).
+pub const SYNC_MAX_MS: i32 = 500;
 
 impl SongAudio {
     pub fn is_default(&self) -> bool {
-        self.pitch == 0 && self.stems.is_empty()
+        self.pitch == 0 && self.stems.is_empty() && self.sync_ms == 0
     }
 
     fn from_json(v: &Value) -> Option<SongAudio> {
         let m = v.as_object()?;
         let mut a = SongAudio {
             pitch: m.get("pitch").and_then(Value::as_i64).unwrap_or(0).clamp(-24, 24) as i32,
+            sync_ms: m
+                .get("sync_ms")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .clamp(-SYNC_MAX_MS as i64, SYNC_MAX_MS as i64) as i32,
             ..Default::default()
         };
         if let Some(Value::Object(st)) = m.get("stems") {
@@ -198,6 +208,9 @@ impl SongAudio {
         let mut m = Map::new();
         if self.pitch != 0 {
             m.insert("pitch".into(), json!(self.pitch));
+        }
+        if self.sync_ms != 0 {
+            m.insert("sync_ms".into(), json!(self.sync_ms));
         }
         if !self.stems.is_empty() {
             let mut st = Map::new();
@@ -1091,6 +1104,16 @@ mod tests {
         let back = UserData::load(&p);
         assert_eq!(back.song_audio("a.feedpak|"), a);
         assert!(std::fs::read_to_string(&p).unwrap().contains("song_audio"));
+        // a song's chart sync alone is kept too, and read back within its limit
+        let synced = SongAudio {
+            sync_ms: -35,
+            ..Default::default()
+        };
+        u.set_song_audio("b.psarc|", synced.clone());
+        assert_eq!(UserData::load(&p).song_audio("b.psarc|"), synced);
+        let far = SongAudio::from_json(&json!({"sync_ms": 9000})).unwrap();
+        assert_eq!(far.sync_ms, SYNC_MAX_MS);
+        u.set_song_audio("b.psarc|", SongAudio::default());
         u.set_song_audio("a.feedpak|", SongAudio::default());
         let back = UserData::load(&p);
         assert!(back.song_audio.is_empty());

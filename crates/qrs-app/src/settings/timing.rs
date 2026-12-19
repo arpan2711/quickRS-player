@@ -10,7 +10,8 @@
 //!                        the sound (`screen_sync.rs`: a light flashes with a click, a slider moves it, Use this keeps
 //!                        it as `display_offset`, the picture only, P36.1); REDUCE DELAY is low-latency output
 //!                        (Windows' exclusive mode; the switch on Windows only), the buffer, and the latency chip
-//!     › Chart sync       `av_offset` (, / .), folded: only for a chart whose notes run ahead of its own music
+//!     › Chart sync       per song (userdata.json `song_audio` `sync_ms`, set in the player with , and .), folded:
+//!                        how to fix a song charted out of step with its own music, and how many songs are moved
 //!
 //! Level up after a clean loop, once on the Practice page, is the song's Controls panel's alone (P35.1); so is the
 //! count-in since P54.5 (D208; Shift C).
@@ -26,15 +27,10 @@ use qrs_ui::widgets::{self, ButtonStyle};
 use super::{SettingsView, caption_lines, centre_y, fastout, line_h, snap};
 use crate::state::AppState;
 
-/// An offset in config.json (seconds) as the page shows it: "+31 ms", "−10 ms", "0 ms".
-pub fn ms_label(secs: f64) -> String {
-    let ms = (secs * 1000.0).round();
-    if ms == 0.0 {
-        "0 ms".into()
-    } else {
-        format!("{ms:+.0} ms").replace('-', "\u{2212}")
-    }
-}
+/// The Chart sync fold's words: it's per song, set in the player, and never your latency.
+pub const CHART_SYNC: &str = "Some custom songs are charted a little out of step with their own music. While that \
+     song plays, press , to move its notes earlier or . to move them later (5 ms a press; Shift: 1 ms). quickRS \
+     remembers it for that song only, and it doesn't change your Guitar latency.";
 
 /// The instrument's delay for `input_offset` (P37.6a, D132): how late your playing reaches quickRS, which is what
 /// the scorer takes off, so `input_offset` -18 ms is a delay of "18 ms" (no sign when it's late, the usual way;
@@ -121,50 +117,32 @@ impl SettingsView {
             ) + gap;
             y = self.draw_reduce_delay(ui, st, body.min.x, y, body.width()).0 + gap;
         }
-        // Chart sync, folded: the chart against its own music (not your setup)
-        let av = st.config.f64("av_offset", 0.0);
+        // Chart sync, folded: per song (userdata.json `song_audio` `sync_ms`), set in the player with , and .
+        let synced = st.userdata.song_audio.values().filter(|a| a.sync_ms != 0).count();
         let (h, open) = self.fold(
             ui,
             body.min.x,
             y,
             body.width(),
             "chartsync",
-            "Chart sync (notes against the song)",
+            "Chart sync (per song)",
             &format!(
-                "comma and full stop keys  \u{b7}  only if a chart's notes run ahead of or behind the music itself  \u{b7}  {}",
-                ms_label(av)
+                "for a song whose notes are out of step with its own music  \u{b7}  {}",
+                match synced {
+                    0 => "no songs moved".to_string(),
+                    1 => "1 song moved".to_string(),
+                    n => format!("{n} songs moved"),
+                }
             ),
         );
-        if av.abs() >= 0.0005 {
+        if synced > 0 {
             Self::changed_dot(&p, pos2(body.max.x - px(18.0), y + snap(h / 2.0)));
         }
         y += h;
         if open {
             y += px(14.0);
             let x = body.min.x + px(42.0);
-            let w = (body.width() - px(42.0)).min(px(520.0));
-            y += self.stepper(
-                ui,
-                x,
-                y,
-                w,
-                ("Notes earlier", ",", "ms:av_offset:-5"),
-                &ms_label(av),
-                ("Notes later", ".", "ms:av_offset:5"),
-            );
-            y = caption_lines(
-                &p,
-                &format!(
-                    "Moves the chart against the song for every song (5 ms a step). Your playing's timing is {} \
-                     latency, at the top.",
-                    st.instrument().noun_cap()
-                ),
-                x,
-                y + px(10.0),
-                body.max.x - x,
-                12.0,
-                2,
-            );
+            y = caption_lines(&p, CHART_SYNC, x, y, body.max.x - x, 13.0, 4);
         }
         y
     }
@@ -523,14 +501,6 @@ impl SettingsView {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn offsets_read_in_ms() {
-        assert_eq!(ms_label(0.0), "0 ms");
-        assert_eq!(ms_label(0.031), "+31 ms");
-        assert_eq!(ms_label(-0.01), "\u{2212}10 ms");
-        assert_eq!(ms_label(0.0002), "0 ms");
-    }
 
     #[test]
     fn the_status_says_how_the_latency_is_set() {

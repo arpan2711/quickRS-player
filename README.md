@@ -212,7 +212,7 @@ In a song:
 | `T` / `Shift+T` | Next tone / your saved sounds |
 | `7` `8` / `9` `0` | Your guitar / the song quieter, louder |
 | `Shift+↑` / `Shift+↓` | Transpose the song |
-| `,` `.` / `Ctrl+,` `Ctrl+.` | Sync / your guitar's delay |
+| `,` `.` / `Ctrl+,` `Ctrl+.` | This song's chart sync / your guitar's delay |
 | `R` / `Shift+R` | Record what you hear (again: pause) / stop and save |
 | `A` / `Shift+A`, `1`-`6` | Next / previous part, a part |
 | `V` | Tab or highway |
