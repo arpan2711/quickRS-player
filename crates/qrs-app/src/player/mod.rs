@@ -6170,6 +6170,16 @@ impl PlayerView {
             widths.remove(i);
             dropped = Some(s);
         }
+        // a setting away from normal (an amber or red chip) matters more than the device's whole name: when they
+        // don't all fit, the name is cut short first (to 60 px at least), so the chips show
+        if items.iter().any(|it| matches!(it, It::Chip(..)))
+            && let Some(i) = items.iter().position(|it| matches!(it, It::Text(..)))
+        {
+            let over = inner_of(&widths) + px(26.0) - max_w;
+            if over > 0.0 {
+                widths[i] = (widths[i] - over).max(px(60.0));
+            }
+        }
         let inner = inner_of(&widths);
         let w = if fill {
             snap(max_w)
@@ -6233,7 +6243,7 @@ impl PlayerView {
                         *col,
                         *w,
                         Align2::LEFT_CENTER,
-                        Some(room),
+                        Some(wd.min(room)),
                     );
                 }
                 It::Key(k) => {
