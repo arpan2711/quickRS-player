@@ -12,9 +12,8 @@
 
 use std::path::PathBuf;
 
-use qrs_analysis::detect::{self, Judgement, Live, Pluck, SampleSource, Scorer};
+use qrs_analysis::detect::{self, Judgement};
 use qrs_audio::board;
-use qrs_audio::rt::onset::OnsetDetector;
 use qrs_audio::synth::{Rng, midi_hz, string_tone};
 use qrs_formats::model::{Arrangement, Beat, Chord, Note, Techs};
 
@@ -833,35 +832,6 @@ pub(crate) fn chart(items: &[Item]) -> Arrangement {
     a
 }
 
-/// The recording up to `now` (what the capture ring holds at that moment).
-struct Rec<'a> {
-    x: &'a [f32],
-    now: usize,
-}
-impl SampleSource for Rec<'_> {
-    fn rate(&self) -> u32 {
-        RATE
-    }
-    fn written(&self) -> u64 {
-        self.now as u64
-    }
-    fn read(&self, start: u64, out: &mut [f32]) -> bool {
-        let s = start as usize;
-        if s + out.len() > self.now {
-            return false;
-        }
-        out.copy_from_slice(&self.x[s..s + out.len()]);
-        true
-    }
-    fn latest(&self, out: &mut [f32]) -> bool {
-        if out.len() > self.now {
-            return false;
-        }
-        out.copy_from_slice(&self.x[self.now - out.len()..self.now]);
-        true
-    }
-}
-
 /// Score a take live: the pluck detector in 128-sample blocks, the scorer every 10 ms. Returns each group's
 /// judgement and the plucks found.
 pub(crate) fn score(
@@ -872,50 +842,22 @@ pub(crate) fn score(
     score_moved(arr, x, oracle, 0)
 }
 
-/// `score` with every expected pitch moved `semitones` (`Scorer::transpose`): a null test of `--transpose`.
+/// `score` with every expected pitch moved `semitones` (`Scorer::transpose`): a null test of `--transpose`. The
+/// take is replayed through the live scorer (`qrs_audio::replay`), sample i at chart time i / RATE.
 fn score_moved(
     arr: &Arrangement,
     x: &[f32],
     oracle: Option<Vec<u64>>,
     semitones: i32,
 ) -> (Vec<Option<Judgement>>, Vec<u64>) {
-    let mut plucks = Vec::new();
-    if let Some(o) = oracle {
-        plucks = o;
-    } else {
-        let mut det = OnsetDetector::new(RATE);
-        for (k, c) in x.chunks(128).enumerate() {
-            det.feed(c, (k * 128) as u64, |i, _| plucks.push(i));
-        }
-    }
-    let mut s = Scorer::new(arr);
-    s.transpose(semitones);
-    let step = (0.01 * RATE as f64) as usize;
-    let mut fed = 0;
-    let mut now = 0;
-    while now < x.len() {
-        now = (now + step).min(x.len());
-        let new: Vec<Pluck> = plucks
-            .iter()
-            .skip(fed)
-            .take_while(|&&i| (i as usize) + 256 <= now)
-            .map(|&i| Pluck {
-                index: i,
-                song_time: i as f64 / RATE as f64,
-            })
-            .collect();
-        fed += new.len();
-        s.feed(new);
-        let rec = Rec { x, now };
-        let live = Live {
-            source: &rec,
-            level: 0.05,
-            latency: 0.0,
-        };
-        let t = now as f64 / RATE as f64;
-        s.update(t, Some(&live), t);
-    }
-    (s.groups.iter().map(|g| g.state).collect(), plucks)
+    let opts = qrs_audio::replay::Options {
+        transpose: semitones,
+        plucks: oracle,
+        instrument: None,
+    };
+    let timing = qrs_analysis::take::TakeTiming::linear(RATE, 0.0, 1.0);
+    let r = qrs_audio::replay::replay(arr, x, &timing, &opts);
+    (r.states(), r.plucks)
 }
 
 /// Why a chord wasn't heard (or was): the scorer's tests at the best pluck in its window.

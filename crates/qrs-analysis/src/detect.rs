@@ -104,6 +104,10 @@ pub struct NoteGroup {
 /// Seconds after a moving note's sustain that its pitch may still be off (a bend let down, a slide's ring).
 pub const MOVING_TAIL: f64 = 0.3;
 
+/// Seconds apart under which a legato note (no pluck of its own) yields a pluck to the picked note before it, and
+/// how much further it's taken to be (`Scorer::candidates`).
+const LEGATO_YIELD: f64 = 0.1;
+
 /// Whether a note whose pitch moves (`NoteGroup::moves`) is sounding at chart time `now`, or ended under
 /// `MOVING_TAIL` ago: the tuner's reading then isn't the guitar's tuning (the out-of-tune warning skips it).
 pub fn pitch_moving(groups: &[NoteGroup], now: f64) -> bool {
@@ -1085,6 +1089,11 @@ pub struct Scorer {
     plucked: HashMap<usize, u64>,
     /// Groups a pluck was checked against and refused (a wrong or muted strike): `between_hits` mustn't credit them.
     refused: HashSet<usize>,
+    /// The pluck (capture index) each refused group was refused at nearest its time (seconds off): where a take's
+    /// card looks for what was played instead (`outcome`; a stray pluck refused before the note's own isn't it).
+    refused_at: HashMap<usize, (u64, f64)>,
+    /// Plucks that played no group (capture index, oldest first; at most `STRAYS_KEPT`): a take's extra notes.
+    strays: std::collections::VecDeque<u64>,
     /// Groups `between_hits` heard no restrike at, once their audio was in: not measured again every frame (its
     /// string test runs ~40 FFTs).
     no_rise: HashSet<usize>,
@@ -1228,6 +1237,34 @@ pub enum Held {
     Played,
 }
 
+/// Plucks that played nothing kept for `Scorer::outcome` (a few minutes of playing).
+const STRAYS_KEPT: usize = 2048;
+
+/// What the scorer judged over a stretch (`Scorer::outcome`): a take's result is this, so its card and the
+/// highway agree.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LiveTake {
+    pub groups: Vec<LiveGroup>,
+    /// Plucks that played no chart note (samples of the take).
+    pub strays: Vec<usize>,
+}
+
+/// One chart group in a take, as the scorer judged it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiveGroup {
+    /// Its index in the scorer's groups (the tab's marks).
+    pub gi: usize,
+    pub t: f64,
+    /// Never `None`: a group the take ended before judging is a miss.
+    pub state: Judgement,
+    /// Seconds (chart) from its time to the pluck that played it (+ late).
+    pub dt: f64,
+    /// The take sample of the pluck that played it (None: heard without one, or missed).
+    pub sample: Option<usize>,
+    /// The take sample of the first pluck it was checked against and refused: a wrong note there.
+    pub refused_at: Option<usize>,
+}
+
 /// Whether a pluck played a note group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Check {
@@ -1264,6 +1301,8 @@ impl Scorer {
             raked: HashMap::new(),
             plucked: HashMap::new(),
             refused: HashSet::new(),
+            refused_at: HashMap::new(),
+            strays: std::collections::VecDeque::new(),
             no_rise: HashSet::new(),
             readings: std::collections::VecDeque::new(),
         }
@@ -1420,6 +1459,7 @@ impl Scorer {
         self.raked.retain(|_, gi| *gi < keep);
         self.plucked.retain(|gi, _| *gi < keep);
         self.refused.retain(|gi| *gi < keep);
+        self.refused_at.retain(|gi, _| *gi < keep);
         self.no_rise.retain(|gi| *gi < keep);
         dropped
     }
@@ -1511,6 +1551,8 @@ impl Scorer {
         self.raked.clear();
         self.plucked.clear();
         self.refused.clear();
+        self.refused_at.clear();
+        self.strays.clear();
         self.no_rise.clear();
     }
 
@@ -1682,11 +1724,23 @@ impl Scorer {
         let lo = self.times.partition_point(|&t| t < st - LATE);
         let hi = self.times.partition_point(|&t| t <= st + EARLY);
         let mut c: Vec<usize> = (lo..hi).filter(|&i| self.groups[i].state.is_none()).collect();
-        c.sort_by(|&a, &b| {
-            (self.groups[a].t - st)
-                .abs()
-                .total_cmp(&(self.groups[b].t - st).abs())
-        });
+        // nearest first; a hammer-on, pull-off or tap (no pluck of its own) after a picked note not yet judged
+        // yields to it: a pluck a little late for a grace note's picked note is that note's (it was taken by the
+        // grace note, and the picked note, right, counted as missed)
+        let picked: Vec<usize> = c.iter().copied().filter(|&j| !self.groups[j].legato).collect();
+        let key = |i: usize| {
+            let g = &self.groups[i];
+            let mut d = (g.t - st).abs();
+            if g.legato
+                && picked
+                    .iter()
+                    .any(|&j| j < i && g.t - self.groups[j].t < LEGATO_YIELD)
+            {
+                d += LEGATO_YIELD;
+            }
+            d
+        };
+        c.sort_by(|&a, &b| key(a).total_cmp(&key(b)));
         c.truncate(2);
         c
     }
@@ -1814,6 +1868,7 @@ impl Scorer {
         }
         if cands.is_empty() {
             self.used.insert(p.index);
+            self.stray(p.index);
             return Place::None;
         }
         for gi in cands {
@@ -1837,11 +1892,52 @@ impl Scorer {
                 }
                 Check::No => {
                     self.refused.insert(gi);
+                    let off = (p.song_time - self.groups[gi].t).abs();
+                    let e = self.refused_at.entry(gi).or_insert((p.index, off));
+                    if off < e.1 {
+                        *e = (p.index, off);
+                    }
                 }
             }
         }
         self.used.insert(p.index); // a pluck that matched nothing (wrong note)
+        self.stray(p.index);
         Place::None
+    }
+
+    fn stray(&mut self, index: u64) {
+        if self.strays.len() == STRAYS_KEPT {
+            self.strays.pop_front();
+        }
+        self.strays.push_back(index);
+    }
+
+    /// What was judged in the chart stretch [`from`, `to`) (a take's), for its card: each group with its judgement
+    /// and its pluck, and the plucks that played nothing, as samples of a recording that starts at capture index
+    /// `start`. A group not judged yet counts as missed (the take is over).
+    pub fn outcome(&self, from: f64, to: f64, start: u64) -> LiveTake {
+        let sample = |i: u64| i.checked_sub(start).map(|d| d as usize);
+        let lo = self.groups.partition_point(|g| g.t < from - 1e-3);
+        let hi = self.groups.partition_point(|g| g.t < to);
+        let groups = (lo..hi)
+            .map(|gi| {
+                let g = &self.groups[gi];
+                LiveGroup {
+                    gi,
+                    t: g.t,
+                    state: g.state.unwrap_or(Judgement::Miss),
+                    dt: g.dt,
+                    sample: g
+                        .state
+                        .filter(|&j| j != Judgement::Miss)
+                        .and(self.plucked.get(&gi).copied())
+                        .and_then(sample),
+                    refused_at: self.refused_at.get(&gi).and_then(|&(i, _)| sample(i)),
+                }
+            })
+            .collect();
+        let strays = self.strays.iter().filter_map(|&i| sample(i)).collect();
+        LiveTake { groups, strays }
     }
 
     /// A pluck heard at song time `from` or later whose sound isn't read yet (it may still play the next note).

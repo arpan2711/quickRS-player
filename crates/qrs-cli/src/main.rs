@@ -157,10 +157,10 @@ enum Cmd {
     Jam(jam_cmd::Args),
     /// Which bars and sections of a part repeat: bar patterns, a similarity matrix, the bars that differ
     Sections(sections_cmd::Args),
-    /// Analyse a take (a recording of the guitar over a stretch) against the chart: right, wrong (and what was
-    /// played), missed, extra, timing, bar by bar, the problems in words, the chart's tab and yours
+    /// A take (a recording of the guitar over a stretch) scored by the live scorer, as the app scores it: right,
+    /// wrong (and what was played), missed, extra, timing, bar by bar, the problems in words, the chart's tab and yours
     Take(take_cmd::TakeArgs),
-    /// Check the take analysis on the synth: a passage played clean and with errors put in
+    /// Check the take report on the synth: a passage played clean and with errors put in
     TakeCheck(take_cmd::CheckArgs),
     /// Every pluck in a recording with its pitch and a string/fret (no chart)
     Transcribe(take_cmd::TranscribeArgs),
