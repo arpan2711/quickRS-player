@@ -104,6 +104,10 @@ pub struct NoteGroup {
 /// Seconds after a moving note's sustain that its pitch may still be off (a bend let down, a slide's ring).
 pub const MOVING_TAIL: f64 = 0.3;
 
+/// Seconds apart under which a legato note (no pluck of its own) yields a pluck to the picked note before it, and
+/// how much further it's taken to be (`Scorer::candidates`).
+const LEGATO_YIELD: f64 = 0.1;
+
 /// Whether a note whose pitch moves (`NoteGroup::moves`) is sounding at chart time `now`, or ended under
 /// `MOVING_TAIL` ago: the tuner's reading then isn't the guitar's tuning (the out-of-tune warning skips it).
 pub fn pitch_moving(groups: &[NoteGroup], now: f64) -> bool {
@@ -1682,11 +1686,23 @@ impl Scorer {
         let lo = self.times.partition_point(|&t| t < st - LATE);
         let hi = self.times.partition_point(|&t| t <= st + EARLY);
         let mut c: Vec<usize> = (lo..hi).filter(|&i| self.groups[i].state.is_none()).collect();
-        c.sort_by(|&a, &b| {
-            (self.groups[a].t - st)
-                .abs()
-                .total_cmp(&(self.groups[b].t - st).abs())
-        });
+        // nearest first; a hammer-on, pull-off or tap (no pluck of its own) after a picked note not yet judged
+        // yields to it: a pluck a little late for a grace note's picked note is that note's (it was taken by the
+        // grace note, and the picked note, right, counted as missed)
+        let picked: Vec<usize> = c.iter().copied().filter(|&j| !self.groups[j].legato).collect();
+        let key = |i: usize| {
+            let g = &self.groups[i];
+            let mut d = (g.t - st).abs();
+            if g.legato
+                && picked
+                    .iter()
+                    .any(|&j| j < i && g.t - self.groups[j].t < LEGATO_YIELD)
+            {
+                d += LEGATO_YIELD;
+            }
+            d
+        };
+        c.sort_by(|&a, &b| key(a).total_cmp(&key(b)));
         c.truncate(2);
         c
     }
