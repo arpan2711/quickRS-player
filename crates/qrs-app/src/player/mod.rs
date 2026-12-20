@@ -144,6 +144,7 @@ pub(super) fn timing_note_row(
             crate::timing_cal::song_fixed_words(*from, *to),
             Some(("Undo", "song_sync_undo")),
         ),
+        TimingNote::Uneven => (crate::timing_cal::UNEVEN_WORDS.into(), None),
         TimingNote::Differs(d) => (
             format!(
                 "This song came out {:.0} ms {} than your other songs. The next time you play it, quickRS will \
@@ -899,6 +900,8 @@ pub struct PlayerView {
     /// This song's chart sync (userdata.json `song_audio` `sync_ms`, the `,` and `.` keys): +: notes later than the
     /// music (the picture and the scoring both). For a song charted out of step with its own music; this song only.
     pub offset: f64,
+    /// This song's chart sync was set by "Fix this song" (userdata.json `sync_fixed`): it isn't offered again.
+    pub(super) sync_fixed: bool,
     /// Your hits (`input_offset`): +: count your playing later (a pluck heard at `st` counts at `st - offset +
     /// input_offset`, `timing_cal::chart_pluck`).
     pub input_offset: f64,
@@ -1257,6 +1260,7 @@ impl PlayerView {
             loop_acc: None,
             // (this song's chart sync: kept per song, never the old global `av_offset`)
             offset: saved_audio.sync_ms as f64 / 1000.0,
+            sync_fixed: saved_audio.sync_fixed,
             input_offset: st.config.f64("input_offset", 0.0),
             display_offset: st.config.f64("display_offset", 0.0),
             toast: None,
@@ -2869,6 +2873,7 @@ impl PlayerView {
                 {
                     *fixed = fix;
                     self.offset = if fix { *to } else { *from };
+                    self.sync_fixed = fix;
                     self.save_song_audio(st);
                     // (its runs were timed against the chart where it was)
                     let route = crate::settings::timing_route(st);
@@ -2907,6 +2912,7 @@ impl PlayerView {
                 self.offset =
                     (self.offset + if name.starts_with("sync+") { step } else { -step }).clamp(-max, max);
                 self.offset = (self.offset * 1000.0).round() / 1000.0;
+                self.sync_fixed = false; // (moved by hand: "Fix this song" may be offered again)
                 self.save_song_audio(st);
                 // (this song's runs were timed against the chart where it was)
                 let route = crate::settings::timing_route(st);
@@ -4786,13 +4792,17 @@ impl PlayerView {
         let runs = crate::timing_cal::add_run(&mut st.config, &route, run);
         // this song apart from your others: its chart, not you; offered for this song, and your latency left alone
         let max = qrs_library::userdata::SYNC_MAX_MS as f64 / 1000.0;
-        let off = crate::timing_cal::song_off(&runs, &self.sid).map(|d| {
-            let to = ((self.offset - d).clamp(-max, max) * 1000.0).round() / 1000.0;
-            crate::timing_cal::TimingNote::ChartOff {
-                from: self.offset,
-                to,
-                fixed: false,
+        // (once a song: a song fixed before and still apart has inconsistent timing, and isn't offered again)
+        let off = crate::timing_cal::song_check(&runs, &self.sid, self.sync_fixed).map(|c| match c {
+            crate::timing_cal::SongCheck::Offer(d) => {
+                let to = ((self.offset - d).clamp(-max, max) * 1000.0).round() / 1000.0;
+                crate::timing_cal::TimingNote::ChartOff {
+                    from: self.offset,
+                    to,
+                    fixed: false,
+                }
             }
+            crate::timing_cal::SongCheck::Uneven => crate::timing_cal::TimingNote::Uneven,
         });
         if apply && off.is_some() {
             self.timing_note = off;
@@ -8509,6 +8519,7 @@ mod timing_row_tests {
             },
             TimingNote::Learning(1),
             TimingNote::Differs(0.245),
+            TimingNote::Uneven,
             TimingNote::ChartOff {
                 from: 0.5,
                 to: -0.388,

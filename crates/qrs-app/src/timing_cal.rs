@@ -432,6 +432,30 @@ pub fn song_off(runs: &[RunTiming], song: &str) -> Option<f64> {
     (songs.len() >= 2 && d.abs() >= SONG_OFF_MIN - 1e-9).then_some(d)
 }
 
+/// What the results card says of a song apart from your others (`song_off`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum SongCheck {
+    /// Offer to fix its chart sync by this much (s, as `song_off`).
+    Offer(f64),
+    /// It was fixed once and is still apart: its chart's timing is inconsistent, past what one shift can line up
+    /// (the owner's custom song, 2026-12-19: a 34 ms fix, and it came out 30 ms apart again). No second offer.
+    Uneven,
+}
+
+/// `song_off`, with the once-a-song rule: a song fixed before (`fixed`) is never offered again.
+pub fn song_check(runs: &[RunTiming], song: &str, fixed: bool) -> Option<SongCheck> {
+    let d = song_off(runs, song)?;
+    Some(if fixed {
+        SongCheck::Uneven
+    } else {
+        SongCheck::Offer(d)
+    })
+}
+
+/// The results card's words for a song whose chart has inconsistent timing (`SongCheck::Uneven`).
+pub const UNEVEN_WORDS: &str = "This song's chart has inconsistent timing, so quickRS can't line it up. Your \
+     latency and other songs aren't affected.";
+
 /// The results card's words for a song whose chart seems `d` out of step (`song_off`).
 pub fn song_off_words(d: f64) -> String {
     let ms = (d * 1000.0).abs();
@@ -510,6 +534,8 @@ pub enum TimingNote {
     /// This song's chart seems out of step with its music (`song_off`): its chart sync `from` -> `to` (s, + notes
     /// later) is offered ("Fix it for this song"), and `fixed` once it was taken.
     ChartOff { from: f64, to: f64, fixed: bool },
+    /// This song was fixed once and is still apart (`SongCheck::Uneven`): nothing more is offered.
+    Uneven,
 }
 
 /// After a song: what Auto calibrate does with the kept runs (`io` the delay in use, `limit` the route's). None with
@@ -882,6 +908,28 @@ mod tests {
             Some(TimingNote::Differs(d)) => assert!(d < -0.02, "{d}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_song_is_offered_one_fix_then_called_uneven() {
+        // the owner's custom song, 2026-12-19: fixed by 34 ms, it came out 30 ms apart from the official songs
+        // again (-73 against -33, -52.5, -33). Its chart's timing is inconsistent: no second fix, and it says so
+        let mut runs = vec![
+            run("burnin", 0.037, 485, 0.0039, 163, -0.0052),
+            run("rush", 0.037, 697, -0.0155, 210, -0.0213),
+            run("whisky", 0.037, 985, 0.0039, 15, -0.0049),
+            run("boston", 0.037, 157, -0.0361, 324, 0.0128),
+        ];
+        // one play after the fix: nothing yet
+        assert_eq!(song_check(&runs, "boston", true), None);
+        runs.push(run("boston", 0.037, 155, -0.034, 320, 0.010));
+        assert_eq!(song_check(&runs, "boston", true), Some(SongCheck::Uneven));
+        // not fixed before (moved by hand since, or the fix undone): offered
+        assert!(matches!(song_check(&runs, "boston", false), Some(SongCheck::Offer(d)) if d > 0.025));
+        // and its timing still has no say on the latency
+        let official: Vec<RunTiming> = runs.iter().filter(|r| r.song != "boston").cloned().collect();
+        assert_eq!(verdict(&runs), verdict(&official));
+        assert!(UNEVEN_WORDS.contains("inconsistent timing") && !UNEVEN_WORDS.contains("chord"));
     }
 
     #[test]

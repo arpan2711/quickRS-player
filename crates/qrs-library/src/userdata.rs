@@ -163,6 +163,9 @@ pub struct SongAudio {
     pub pitch: i32,
     pub stems: BTreeMap<String, StemSetting>,
     pub sync_ms: i32,
+    /// The chart sync was set by the results card's "Fix this song" (once a song: offered again only after it's
+    /// moved by hand or the fix is undone).
+    pub sync_fixed: bool,
 }
 
 /// The most a song's chart sync may move its notes (ms).
@@ -170,7 +173,7 @@ pub const SYNC_MAX_MS: i32 = 500;
 
 impl SongAudio {
     pub fn is_default(&self) -> bool {
-        self.pitch == 0 && self.stems.is_empty() && self.sync_ms == 0
+        self.pitch == 0 && self.stems.is_empty() && self.sync_ms == 0 && !self.sync_fixed
     }
 
     fn from_json(v: &Value) -> Option<SongAudio> {
@@ -182,6 +185,7 @@ impl SongAudio {
                 .and_then(Value::as_i64)
                 .unwrap_or(0)
                 .clamp(-SYNC_MAX_MS as i64, SYNC_MAX_MS as i64) as i32,
+            sync_fixed: m.get("sync_fixed").and_then(Value::as_bool).unwrap_or(false),
             ..Default::default()
         };
         if let Some(Value::Object(st)) = m.get("stems") {
@@ -211,6 +215,9 @@ impl SongAudio {
         }
         if self.sync_ms != 0 {
             m.insert("sync_ms".into(), json!(self.sync_ms));
+        }
+        if self.sync_fixed {
+            m.insert("sync_fixed".into(), json!(true));
         }
         if !self.stems.is_empty() {
             let mut st = Map::new();
@@ -1107,6 +1114,7 @@ mod tests {
         // a song's chart sync alone is kept too, and read back within its limit
         let synced = SongAudio {
             sync_ms: -35,
+            sync_fixed: true,
             ..Default::default()
         };
         u.set_song_audio("b.psarc|", synced.clone());

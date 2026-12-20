@@ -165,6 +165,7 @@ impl PlayerView {
     pub(super) fn save_song_audio(&self, st: &mut AppState) {
         let mut a = self.mixer.saved();
         a.sync_ms = (self.offset * 1000.0).round() as i32;
+        a.sync_fixed = self.sync_fixed;
         st.userdata.set_song_audio(&self.sid, a);
     }
 
