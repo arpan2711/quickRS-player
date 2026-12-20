@@ -453,8 +453,8 @@ pub fn song_check(runs: &[RunTiming], song: &str, fixed: bool) -> Option<SongChe
 }
 
 /// The results card's words for a song whose chart has inconsistent timing (`SongCheck::Uneven`).
-pub const UNEVEN_WORDS: &str = "This song's chart has inconsistent timing, so quickRS can't line it up. Your \
-     latency and other songs aren't affected.";
+pub const UNEVEN_WORDS: &str = "This song's chart has inconsistent timing, so quickRS can't perfectly align it to \
+     your playing. Your latency and other songs aren't affected.";
 
 /// The results card's words for a song whose chart seems `d` out of step (`song_off`).
 pub fn song_off_words(d: f64) -> String {
