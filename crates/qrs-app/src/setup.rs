@@ -332,10 +332,12 @@ pub fn set_low_latency(cfg: &mut Config, on: bool) {
     cfg.set("audio", serde_json::to_value(&prefs).unwrap_or_default());
 }
 
+/// Low-latency output as the engine will start it: on for a new user (`AudioPrefs`' default, as the engine's).
 pub fn low_latency(cfg: &Config) -> bool {
     cfg.get("audio")
         .and_then(|v| serde_json::from_value::<qrs_audio::AudioPrefs>(v.clone()).ok())
-        .is_some_and(|p| p.exclusive)
+        .unwrap_or_default()
+        .exclusive
 }
 
 /// The note widget on or off (off unless switched on: P54.6, D222).
@@ -651,13 +653,14 @@ mod tests {
         assert!(!nam_set_up(Some(true), 0, false) && !nam_set_up(Some(false), 4, true));
     }
 
-    /// P54.23: a new user starts with low latency and the note widget off (P54.20 keeps these too).
+    /// P54.23: a new user starts with the note widget off (P54.20 keeps it too); low latency starts on (the
+    /// calibration plan of 2026-12-17: Windows' mixer is most of the 20-30 ms a shared output adds).
     #[test]
-    fn low_latency_and_the_widget_start_off() {
+    fn low_latency_starts_on_and_the_widget_off() {
         let c = Config::default();
-        assert!(!low_latency(&c));
+        assert!(low_latency(&c));
         assert!(!note_widget(&c));
-        assert!(!qrs_audio::AudioPrefs::default().exclusive);
+        assert!(qrs_audio::AudioPrefs::default().exclusive);
         assert!(latency_state(false).starts_with("Off"));
         assert!(latency_state(true).contains("other apps go quiet"));
     }
@@ -676,20 +679,23 @@ mod tests {
         assert_eq!(Page::Widget.settings_section(), Some("Display › Note widget"));
     }
 
-    /// P54.20 (D342): a new user starts with the note widget and low latency both off, at the first start and the
-    /// next; a config.json from before keeps what it had (the widget on when it has no key, low latency as saved).
+    /// P54.20 (D342): a new user starts with the note widget off and low latency on, at the first start and the
+    /// next; a config.json from before keeps what it had (the widget on when it has no key, low latency as saved,
+    /// off when its audio prefs don't say).
     #[test]
-    fn new_users_start_with_the_widget_and_low_latency_off() {
+    fn new_users_start_with_the_widget_off_and_low_latency_on() {
         let mut fresh = Config::default();
         crate::notewidget::keep_note_widget(&mut fresh, true);
-        assert!(!note_widget(&fresh) && !low_latency(&fresh));
-        assert!(!qrs_audio::AudioPrefs::default().exclusive);
+        assert!(!note_widget(&fresh) && low_latency(&fresh));
         crate::notewidget::keep_note_widget(&mut fresh, false); // (the second start)
-        assert!(!note_widget(&fresh) && !low_latency(&fresh));
+        assert!(!note_widget(&fresh) && low_latency(&fresh));
         let mut old = Config::default();
         old.set("audio", serde_json::json!({"exclusive": true}));
         crate::notewidget::keep_note_widget(&mut old, false);
         assert!(note_widget(&old) && low_latency(&old));
+        let mut shared = Config::default();
+        shared.set("audio", serde_json::json!({"buffer": 256}));
+        assert!(!low_latency(&shared));
         let mut chose = Config::default();
         set_note_widget(&mut chose, true);
         set_low_latency(&mut chose, true);
@@ -707,8 +713,9 @@ mod tests {
         assert_eq!(c.str("theme", ""), "daylight");
         assert_eq!(c.str("dark_theme", ""), "graphite"); // (the sidebar's dark one kept)
         // low latency: in the audio prefs the engine starts from, the rest of them kept
-        assert!(!low_latency(&c));
+        assert!(low_latency(&c));
         c.set("audio", serde_json::json!({"buffer": 128}));
+        assert!(!low_latency(&c));
         set_low_latency(&mut c, true);
         let p: qrs_audio::AudioPrefs = serde_json::from_value(c.get("audio").cloned().unwrap()).unwrap();
         assert!(p.exclusive);

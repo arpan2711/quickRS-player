@@ -89,6 +89,73 @@ pub const LOOP_LEAD_IN: f64 = 1.5;
 /// A jump to a section (the sections list, PgUp / PgDn) lands this long before it.
 pub const SECTION_LEAD_IN: f64 = 1.0;
 pub const COUNTDOWN: f32 = 3.0;
+/// The results card's delay offer's row (pt): two lines of words beside its button.
+const OFFER_H: f32 = 80.0;
+/// The most lines the results card's timing row wraps to (`timing_row_text_w`).
+const OFFER_LINES: usize = 3;
+/// The results card's timing row (`OFFER_H` high, `row_w` wide): its words' style, the width they wrap to, and the
+/// button's width (beside them, on the right), if it has one.
+fn timing_row_text_w(ctx: &egui::Context, row_w: f32, button_: Option<&str>) -> (Style, f32, Option<f32>) {
+    let st_w = Style::new(14.0, 700, t().text);
+    let bw = button_.map(|label| widgets::button_width(ctx, label, "", 14.0, false));
+    let right = bw.map_or(px(18.0), |bw| px(12.0) + bw + px(16.0));
+    (st_w, row_w - px(18.0) - right, bw)
+}
+
+/// The results card's (and take card's) timing row: its words, and its button (label, action) if any.
+pub(super) fn timing_note_row(
+    note: &crate::timing_cal::TimingNote,
+    noun: &str,
+) -> (String, Option<(&'static str, &'static str)>) {
+    use crate::timing_cal::{SONGS_TO_AGREE, TimingNote};
+    match note {
+        TimingNote::Set {
+            words, undone: false, ..
+        } => (words.clone(), Some(("Undo", "gtime_undo"))),
+        TimingNote::Set {
+            old, undone: true, ..
+        } => (
+            format!(
+                "Kept your timing as it was: {noun} latency {}.",
+                crate::settings::delay_label(*old)
+            ),
+            Some(("Apply it after all", "gtime_redo")),
+        ),
+        TimingNote::Learning(n) => (
+            format!(
+                "Learning your timing \u{b7} {n} of {SONGS_TO_AGREE} songs. quickRS learns your timing from the \
+                 songs you play and adjusts it for you."
+            ),
+            None,
+        ),
+        TimingNote::ChartOff {
+            from,
+            to,
+            fixed: false,
+        } => (
+            crate::timing_cal::song_off_words(*from - *to),
+            Some(("Fix this song", "song_sync_fix")),
+        ),
+        TimingNote::ChartOff {
+            from,
+            to,
+            fixed: true,
+        } => (
+            crate::timing_cal::song_fixed_words(*from, *to),
+            Some(("Undo", "song_sync_undo")),
+        ),
+        TimingNote::Uneven => (crate::timing_cal::UNEVEN_WORDS.into(), None),
+        TimingNote::Differs(d) => (
+            format!(
+                "This song came out {:.0} ms {} than your other songs. The next time you play it, quickRS will \
+                 check its chart and suggest a fix if it needs one.",
+                (d * 1000.0).abs(),
+                if *d > 0.0 { "earlier" } else { "later" }
+            ),
+            None,
+        ),
+    }
+}
 pub const SPEEDS: [f64; 24] = [
     0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95, 1.0, 1.05, 1.1, 1.15,
     1.2, 1.25, 1.3, 1.4, 1.5,
@@ -770,6 +837,13 @@ pub struct PlayerView {
     /// The scorer's own states last frame (not `states`, which a take's "your tab" paints over): what continuous
     /// mode's game compares with to find the notes judged since.
     judged_was: Vec<Option<Judgement>>,
+    /// The notes credited since the last run was kept, timed (`timing_cal::Sample`), and the `input_offset` they were
+    /// played with: the delay learned from playing.
+    timing_sample: crate::timing_cal::Sample,
+    timing_io: f64,
+    /// What Auto calibrate did or is doing after the last song (`timing_cal::decide`): the results card and the take
+    /// card say it (set, with an Undo; or still learning). Cleared when a new run starts.
+    pub(super) timing_note: Option<crate::timing_cal::TimingNote>,
     /// Ear mode (H, P13.1): the tab's notes hidden until you find them.
     pub ear: bool,
     /// For each of `chart.glyphs`: shown in ear mode (played right, or found in a lesson).
@@ -823,8 +897,11 @@ pub struct PlayerView {
     loop_acc: Option<f64>,
     /// The loop seen last frame (its ends in ms): a new one picks up its kept ladder speed (P54.39b, D584).
     loop_seen: Option<(i64, i64)>,
-    /// Chart sync (`av_offset`): +: notes later than audio (the picture and the scoring both).
+    /// This song's chart sync (userdata.json `song_audio` `sync_ms`, the `,` and `.` keys): +: notes later than the
+    /// music (the picture and the scoring both). For a song charted out of step with its own music; this song only.
     pub offset: f64,
+    /// This song's chart sync was set by "Fix this song" (userdata.json `sync_fixed`): it isn't offered again.
+    pub(super) sync_fixed: bool,
     /// Your hits (`input_offset`): +: count your playing later (a pluck heard at `st` counts at `st - offset +
     /// input_offset`, `timing_cal::chart_pluck`).
     pub input_offset: f64,
@@ -1153,6 +1230,9 @@ impl PlayerView {
             scorer,
             states: Vec::new(),
             judged_was: Vec::new(),
+            timing_sample: Default::default(),
+            timing_io: 0.0,
+            timing_note: None,
             ear: false,
             revealed,
             #[cfg(feature = "lessons")]
@@ -1178,7 +1258,9 @@ impl PlayerView {
             loop_passes: 0,
             loop_seen: None,
             loop_acc: None,
-            offset: st.config.f64("av_offset", 0.0),
+            // (this song's chart sync: kept per song, never the old global `av_offset`)
+            offset: saved_audio.sync_ms as f64 / 1000.0,
+            sync_fixed: saved_audio.sync_fixed,
             input_offset: st.config.f64("input_offset", 0.0),
             display_offset: st.config.f64("display_offset", 0.0),
             toast: None,
@@ -2053,7 +2135,6 @@ impl PlayerView {
             d.engine.auto = dd::auto_on(&st.config);
         }
         self.practice.click_on = st.config.bool("song_click", false);
-        self.offset = st.config.f64("av_offset", 0.0);
         self.input_offset = st.config.f64("input_offset", 0.0);
         self.highway.backdrop = highway::Backdrop::parse(&st.config.str("hw_backdrop", "live"));
         self.highway.size = highway::size_from(&st.config);
@@ -2757,20 +2838,48 @@ impl PlayerView {
     /// Timing and sound: the guitar's timing, sync, synth guitar, monitoring, tones, volumes, transpose. (P54.13: `act` was one 729-line match.)
     fn act_sound(&mut self, st: &mut AppState, name: &str) -> bool {
         match name {
-            n if n.starts_with("gtime_set:") => {
-                // (the results card's offer: Your hits set outright)
-                if let Ok(v) = n["gtime_set:".len()..].parse::<f64>() {
-                    self.input_offset = v.clamp(-0.25, 0.25);
-                    st.config.set("input_offset", self.input_offset);
+            "gtime_undo" | "gtime_redo" => {
+                // (the results card's or take card's Undo of what Auto calibrate set, and "Apply it after all")
+                use crate::timing_cal::TimingNote;
+                let undo = name == "gtime_undo";
+                if let Some(TimingNote::Set { old, new, undone, .. }) = self.timing_note.as_mut()
+                    && *undone != undo
+                {
+                    let (old, new) = (*old, *new);
+                    *undone = undo;
+                    self.set_input_offset(st, if undo { old } else { new });
+                    if undo {
+                        // (learning starts again, and one song alone won't set the same again at once)
+                        crate::timing_cal::clear_runs(&mut st.config);
+                    }
+                    st.config.set(crate::timing_cal::WAIT_KEY, undo);
                     st.save_config();
                     self.say(
                         format!(
-                            "{} delay {}",
+                            "{} latency {}",
                             st.instrument().noun_cap(),
                             crate::settings::delay_label(self.input_offset)
                         ),
                         "",
                     );
+                }
+            }
+            "song_sync_fix" | "song_sync_undo" => {
+                // (the results card's "Fix it for this song", and its Undo: this song's chart sync only)
+                use crate::timing_cal::TimingNote;
+                let fix = name == "song_sync_fix";
+                if let Some(TimingNote::ChartOff { from, to, fixed }) = self.timing_note.as_mut()
+                    && *fixed != fix
+                {
+                    *fixed = fix;
+                    self.offset = if fix { *to } else { *from };
+                    self.sync_fixed = fix;
+                    self.save_song_audio(st);
+                    // (its runs were timed against the chart where it was)
+                    let route = crate::settings::timing_route(st);
+                    crate::timing_cal::drop_song_runs(&mut st.config, &route, &self.sid);
+                    st.save_config();
+                    self.say(self.song_sync_words(), "");
                 }
             }
             "gtime-" | "gtime+" | "gtime-1" | "gtime+1" => {
@@ -2783,9 +2892,10 @@ impl PlayerView {
                 self.input_offset += if name.starts_with("gtime+") { -step } else { step };
                 st.config
                     .set("input_offset", (self.input_offset * 1000.0).round() / 1000.0);
+                st.config.set(crate::timing_cal::AUTO_KEY, false); // (set by hand: Auto calibrate off)
                 self.say(
                     format!(
-                        "{} delay {}",
+                        "{} latency {}",
                         st.instrument().noun_cap(),
                         crate::settings::delay_label(self.input_offset)
                     ),
@@ -2798,10 +2908,16 @@ impl PlayerView {
                 } else {
                     crate::settings::NUDGE_MS as f64 / 1000.0
                 };
-                self.offset += if name.starts_with("sync+") { step } else { -step };
-                st.config
-                    .set("av_offset", (self.offset * 1000.0).round() / 1000.0);
-                self.say(format!("Sync offset {:+.0} ms", self.offset * 1000.0), "");
+                let max = qrs_library::userdata::SYNC_MAX_MS as f64 / 1000.0;
+                self.offset =
+                    (self.offset + if name.starts_with("sync+") { step } else { -step }).clamp(-max, max);
+                self.offset = (self.offset * 1000.0).round() / 1000.0;
+                self.sync_fixed = false; // (moved by hand: "Fix this song" may be offered again)
+                self.save_song_audio(st);
+                // (this song's runs were timed against the chart where it was)
+                let route = crate::settings::timing_route(st);
+                crate::timing_cal::drop_song_runs(&mut st.config, &route, &self.sid);
+                self.say(self.song_sync_words(), "");
             }
             "song_synth" => self.toggle_song_synth(st),
             "monitor" => {
@@ -3393,10 +3509,12 @@ impl PlayerView {
         if self.transport.playing() {
             self.recorded = false;
             self.new_best = false; // a new run: the last one's results card no longer applies
+            self.timing_note = None;
             self.result_rank = None;
         } else if ended_now {
             self.recorded = true;
             self.dd_flush(); // (the last phrase's pass)
+            self.keep_timing(st, true);
             self.record_completion(st);
             self.dd_save();
             if self.loop_a.zip(self.loop_b).is_none() {
@@ -3422,7 +3540,6 @@ impl PlayerView {
         }
         if let Some(e) = e
             && e.status().input.is_some()
-            && !crate::timing_cal::onsets_held()
         {
             let wall = Instant::now();
             let onsets = e.take_onsets();
@@ -3475,6 +3592,7 @@ impl PlayerView {
             self.scorer.groups.iter().map(|g| g.state).collect(),
         );
         self.states.clone_from(&self.judged_was);
+        self.time_notes(st, &before);
         self.arcade_notes(&before);
         self.reveal_played();
         #[cfg(feature = "lessons")]
@@ -4632,6 +4750,94 @@ impl PlayerView {
                 .then(|| pos2(self.review_rect.max.x - px(10.0), self.review_rect.center().y)),
             _ => None,
         }
+    }
+
+    /// Time the notes the scorer credited this frame (each pluck - its note): a song played at 1.0x, outside note by
+    /// note. A change of the delay keeps what was timed with the old one as a run first.
+    fn time_notes(&mut self, st: &mut AppState, before: &[Option<Judgement>]) {
+        if !self.transport.playing() || self.nbn || (self.speed() - 1.0).abs() > 1e-6 {
+            return;
+        }
+        if !self.timing_sample.is_empty() && (self.input_offset - self.timing_io).abs() > 1e-6 {
+            self.keep_timing(st, false); // (kept, but nothing is set mid-song)
+        }
+        for (gi, g) in self.scorer.groups.iter().enumerate() {
+            let was = before.get(gi).copied().flatten();
+            if was.is_none()
+                && let Some(j) = g.state
+                && j != Judgement::Miss
+                && !g.legato
+                && !g.muted
+            {
+                if self.timing_sample.is_empty() {
+                    self.timing_io = self.input_offset;
+                }
+                self.timing_sample.push(g.dt, g.midis.len() > 1);
+            }
+        }
+    }
+
+    /// Keep what was timed since the last as a run of this song (`timing_cal::add_run`, if it can say anything) and,
+    /// when `apply` (between songs: a song's end, a take's report; never mid-song), let Auto calibrate act on the kept
+    /// runs (`timing_cal::decide`): it may set the delay, which the results card then says, with an Undo.
+    pub(crate) fn keep_timing(&mut self, st: &mut AppState, apply: bool) {
+        let sample = std::mem::take(&mut self.timing_sample);
+        let Some(run) = crate::timing_cal::run_timing(&sample, &self.sid, self.timing_io) else {
+            return;
+        };
+        let route = crate::settings::timing_route(st);
+        if route.is_empty() {
+            return;
+        }
+        let runs = crate::timing_cal::add_run(&mut st.config, &route, run);
+        // this song apart from your others: its chart, not you; offered for this song, and your latency left alone
+        let max = qrs_library::userdata::SYNC_MAX_MS as f64 / 1000.0;
+        // (once a song: a song fixed before and still apart has inconsistent timing, and isn't offered again)
+        let off = crate::timing_cal::song_check(&runs, &self.sid, self.sync_fixed).map(|c| match c {
+            crate::timing_cal::SongCheck::Offer(d) => {
+                let to = ((self.offset - d).clamp(-max, max) * 1000.0).round() / 1000.0;
+                crate::timing_cal::TimingNote::ChartOff {
+                    from: self.offset,
+                    to,
+                    fixed: false,
+                }
+            }
+            crate::timing_cal::SongCheck::Uneven => crate::timing_cal::TimingNote::Uneven,
+        });
+        if apply && off.is_some() {
+            self.timing_note = off;
+        } else if apply {
+            self.timing_note = crate::timing_cal::decide(
+                &runs,
+                self.input_offset,
+                crate::timing_cal::learned_limit(&route),
+                crate::timing_cal::auto_on(&st.config),
+                crate::timing_cal::waiting(&st.config),
+            );
+            if let Some(crate::timing_cal::TimingNote::Set { new, .. }) = &self.timing_note {
+                self.set_input_offset(st, *new);
+                st.config.set(crate::timing_cal::WAIT_KEY, false);
+            }
+        }
+        st.save_config();
+    }
+
+    /// What the song's chart sync is now, for a toast.
+    fn song_sync_words(&self) -> String {
+        format!(
+            "This song's notes {} (this song only)",
+            if self.offset.abs() < 0.0005 {
+                "in step with its music".to_string()
+            } else {
+                format!("{:+.0} ms", self.offset * 1000.0)
+            }
+        )
+    }
+
+    /// Set the delay (`input_offset`, s) and save it, as Auto calibrate or its Undo does (not a change by hand).
+    fn set_input_offset(&mut self, st: &mut AppState, v: f64) {
+        self.input_offset = v.clamp(-0.25, 0.25);
+        st.config.set("input_offset", self.input_offset);
     }
 
     /// A line in practice.jsonl for the time played since the last one (`acc`: a whole run's accuracy).
@@ -5927,14 +6133,15 @@ impl PlayerView {
         // is where the player is, not a setting left on; the Teacher tile shows it, P54.28, D471)
         if self.offset.abs() >= 0.0005 {
             items.push(It::Chip(
-                format!("sync {:+.0} ms", self.offset * 1000.0),
+                format!("song sync {:+.0} ms", self.offset * 1000.0),
                 hud::Lit::Amber,
             ));
         }
-        if self.input_offset.abs() >= 0.0005 {
+        // (a latency Auto calibrate learned is where it should be: only one set by hand is away from normal)
+        if self.input_offset.abs() >= 0.0005 && !crate::timing_cal::auto_on(&st.config) {
             items.push(It::Chip(
                 format!(
-                    "{} delay {}",
+                    "{} latency {}",
                     st.instrument().noun(),
                     crate::settings::delay_label(self.input_offset)
                 ),
@@ -5979,6 +6186,21 @@ impl PlayerView {
         {
             widths.remove(i);
             dropped = Some(s);
+        }
+        // the song card (`fill`): chips that don't fit the strip (a setting away from normal, the guitar muted)
+        // go on a row of their own under it, never left out (the owner couldn't see "song sync +60 ms")
+        let mut below: Vec<(String, hud::Lit)> = Vec::new();
+        if fill && inner_of(&widths) + px(26.0) > max_w {
+            let mut i = 0;
+            while i < items.len() {
+                if let It::Chip(s, lit) = &items[i] {
+                    below.push((s.clone(), *lit));
+                    items.remove(i);
+                    widths.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
         }
         let inner = inner_of(&widths);
         let w = if fill {
@@ -6091,7 +6313,22 @@ impl PlayerView {
             }
             cx = snap(cx + wd + gap);
         }
-        strip
+        if below.is_empty() {
+            return strip;
+        }
+        // (the chips' row: from the strip's left, wrapping when one doesn't fit)
+        let ch = px(20.0);
+        let (mut x, mut y) = (strip.min.x + px(4.0), strip.max.y + px(8.0) + ch / 2.0);
+        for (s, lit) in &below {
+            let cw = hud::chip_width(&ctx, s);
+            if x > strip.min.x + px(4.0) && x + cw > strip.max.x {
+                x = strip.min.x + px(4.0);
+                y += ch + px(6.0);
+            }
+            hud::chip(&p, s, pos2(x, y), *lit);
+            x += cw + px(8.0);
+        }
+        Rect::from_min_max(strip.min, pos2(strip.max.x, snap(y + ch / 2.0)))
     }
 
     /// The view switch's width: the first key of the tab's and the highway's floating toolbars.
@@ -7311,6 +7548,9 @@ impl PlayerView {
         // its costliest part slower, a clean slow one goes faster; a row of its own over the keys, Play again
         // beside Review on Space
         let advice = self.run_advice();
+        // (P36.6, the review's P2.4) Auto calibrate after this song (`timing_cal::decide`): the latency it set, with an
+        // Undo, or that it's still learning. In the card, above its buttons: under it, it was cut off and missed
+        let offer = self.timing_note.clone();
         let (w, h) = (snap(area.width()), snap(area.height()));
         let pw = pixels(to_px(620.0).min(ipx(w) - to_px(40.0)).trunc() as f32);
         let (px_, py_) = (px(34.0), px(30.0));
@@ -7330,6 +7570,11 @@ impl PlayerView {
                 + px(54.0)
                 + if advice.is_some() {
                     px(54.0) + px(14.0)
+                } else {
+                    0.0
+                }
+                + if offer.is_some() {
+                    px(OFFER_H) + px(14.0)
                 } else {
                     0.0
                 }
@@ -7739,6 +7984,51 @@ impl PlayerView {
             }
             y = snap(bx.max.y + px(20.0));
         }
+        if let Some(note) = &offer {
+            let (words, button_) = timing_note_row(note, st.instrument().noun_cap());
+            let row = Rect::from_min_size(pos2(lx, y), vec2(snap(rx - lx), px(OFFER_H)));
+            paint::well(&p, row, 17.0);
+            let (st_w, text_w, bw) = timing_row_text_w(&ctx, row.width(), button_.map(|b| b.0));
+            let bt = bw.map(|bw| {
+                Rect::from_min_size(
+                    pos2(row.max.x - px(12.0) - bw, row.center().y - px(20.0)),
+                    vec2(bw, px(40.0)),
+                )
+            });
+            let lines = text::wrap_max(&ctx, &words, st_w, text_w, OFFER_LINES);
+            let lh = text::line_height(&ctx, st_w);
+            let mut ty = row.center().y - lh * lines.len() as f32 / 2.0;
+            for line in &lines {
+                text::draw(
+                    &p,
+                    line,
+                    pos2(row.min.x + px(18.0), ty),
+                    Align2::LEFT_TOP,
+                    st_w,
+                    None,
+                );
+                ty += lh;
+            }
+            if let (Some(bt), Some((label, act))) = (bt, button_)
+                && widgets::button(
+                    ui,
+                    bt,
+                    "summary-timing-note",
+                    label,
+                    "",
+                    ButtonStyle {
+                        accent: false,
+                        size: 14.0,
+                        r: Some(14.0),
+                        ..Default::default()
+                    },
+                )
+                .clicked()
+            {
+                self.acts.push(act.to_string());
+            }
+            y = snap(y + px(OFFER_H) + px(14.0));
+        }
         if let Some((label, act)) = &advice {
             let nx = Rect::from_min_size(pos2(lx, y), vec2(snap(rx - lx), px(54.0)));
             if button(
@@ -7825,62 +8115,6 @@ impl PlayerView {
         .clicked()
         {
             self.acts.push("library".into());
-        }
-        // (P36.6, the review's P2.4) the hits sat one way all run: offer the delay that centres them
-        let dts: Vec<f64> = self
-            .scorer
-            .groups
-            .iter()
-            .filter(|g| g.state.is_some_and(|j| j != Judgement::Miss))
-            .map(|g| g.dt)
-            .collect();
-        if let Some(v) = crate::timing_cal::offer(&dts) {
-            let target = crate::timing_cal::ms_round(self.input_offset + v);
-            let words = format!(
-                "Your notes sat {:.0} ms {} all run.",
-                (v * 1000.0).abs(),
-                if v < 0.0 { "late" } else { "early" }
-            );
-            let label = format!(
-                "Set {} delay to {}",
-                st.instrument().noun(),
-                crate::settings::delay_label(target)
-            );
-            let bw = widgets::button_width(&ctx, &label, "", 13.0, false);
-            let plate = Rect::from_min_size(
-                pos2(panel.min.x, panel.max.y + px(14.0)),
-                vec2(panel.width(), px(52.0)),
-            );
-            if plate.max.y <= area.max.y {
-                paint::floating(&p, plate, Some(18.0));
-                text::draw(
-                    &p,
-                    &words,
-                    pos2(plate.min.x + px(20.0), mid_y(plate)),
-                    Align2::LEFT_CENTER,
-                    Style::new(13.0, 700, th.text),
-                    Some(plate.width() - bw - px(50.0)),
-                );
-                if widgets::button(
-                    ui,
-                    Rect::from_min_size(
-                        pos2(plate.max.x - px(14.0) - bw, plate.min.y + px(9.0)),
-                        vec2(bw, px(34.0)),
-                    ),
-                    "summary-timing-offer",
-                    &label,
-                    "",
-                    ButtonStyle {
-                        size: 13.0,
-                        r: Some(11.0),
-                        ..Default::default()
-                    },
-                )
-                .clicked()
-                {
-                    self.acts.push(format!("gtime_set:{target}"));
-                }
-            }
         }
         if close_hover {
             draw_tip(
@@ -8250,5 +8484,65 @@ mod plain_words_tests {
         );
         assert_eq!(p("the song has no audio"), "the song file has no audio in it");
         assert!(!p("wem: setup data ended early").contains("wem"));
+    }
+}
+
+#[cfg(test)]
+mod timing_row_tests {
+    use super::*;
+    use crate::timing_cal::{Learned, TimingNote, calibrated_words};
+
+    /// Every timing row the results card can show fits its row whole (no "…"), with the longest numbers, on the
+    /// card at its usual width (620 px less its sides): the owner's first "Fix it for this song" was cut off.
+    #[test]
+    fn every_timing_row_fits_the_results_card() {
+        let ctx = egui::Context::default();
+        qrs_ui::text::install(&ctx);
+        let held = Learned {
+            target: 0.050,
+            heard: 0.245,
+            runs: 2,
+            songs: 2,
+        };
+        let notes = [
+            TimingNote::Set {
+                old: 0.0,
+                new: 0.050,
+                words: calibrated_words(&held, -0.2),
+                undone: false,
+            },
+            TimingNote::Set {
+                old: -0.245,
+                new: 0.050,
+                words: String::new(),
+                undone: true,
+            },
+            TimingNote::Learning(1),
+            TimingNote::Differs(0.245),
+            TimingNote::Uneven,
+            TimingNote::ChartOff {
+                from: 0.5,
+                to: -0.388,
+                fixed: false,
+            },
+            TimingNote::ChartOff {
+                from: 0.5,
+                to: -0.388,
+                fixed: true,
+            },
+        ];
+        let mut bad = Vec::new();
+        let mut o = ctx.run_ui(egui::RawInput::default(), |_| {
+            for note in &notes {
+                let (words, button_) = timing_note_row(note, "Guitar");
+                let (st_w, text_w, _) = timing_row_text_w(&ctx, 620.0 - 2.0 * 34.0, button_.map(|b| b.0));
+                let lines = text::wrap(&ctx, &words, st_w, text_w);
+                if lines.len() > OFFER_LINES {
+                    bad.push((words, lines.len()));
+                }
+            }
+        });
+        o.textures_delta.clear();
+        assert!(bad.is_empty(), "{bad:?}");
     }
 }

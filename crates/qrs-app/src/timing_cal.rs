@@ -1,143 +1,19 @@
-//! The timing tool's maths (P36.1, D95; new code, no Python source; the setup review's "proposed timing step"):
-//! plucks against clicks, a robust estimate of how late they land, whether to trust it, and what to set.
+//! Timing (P36.1, D95; new code, no Python source): the guitar's delay learned from the songs you play, and the
+//! offsets' maths. The click test that measured it (the timing tool, P36.2, and the play-along, P38.4) went with the
+//! calibration plan of 2026-12-17: players rush or drag a bare click by 30-100 ms, more than any setup hides, so what
+//! it measured was the player; playing songs says it better, and Auto calibrate (`decide`) sets it.
 //!
 //! The three offsets (config.json, seconds):
-//! - `input_offset` (shown as the Guitar / Bass delay, -input_offset, D132): the scorer counts a pluck heard at song time `st` at `st - av_offset +
-//!   input_offset` (`chart_pluck`); + counts your playing later.
+//! - `input_offset` (shown as the Guitar / Bass latency, -input_offset, D132): the scorer counts a pluck heard at
+//!   song time `st` at `st - av_offset + input_offset` (`chart_pluck`); + counts your playing later.
 //! - `display_offset` (Screen): the picture only, `draw_now = position - av_offset + display_offset`; + draws the
 //!   notes that much further on (a screen that lags).
-//! - `av_offset` (Chart sync): a chart against its own music. The timing tool never sets it.
-//!
-//! Guitar timing: strum on each click. The clicks are audio, heard on the jam's clock (the engine stamps output
-//! blocks with when they're heard and input with when it was played, so device latency it knows of is already out);
-//! each pluck's residual is `pluck - click`. What's left is unreported latency + the detector's bias + your feel,
-//! and `input_offset = -median` makes your hits count where you feel them. Screen timing: no sound, strum as each
-//! gem crosses the line; `display_offset += m_screen - m_guitar` (the feel and the detector cancel).
+//! - `av_offset` (Chart sync): a chart against its own music. Nothing here sets it.
 
 use serde_json::{Value, json};
 
-/// The timing tool or the note check is reading the plucks (P36.2): an open song (paused under Settings) leaves them
-/// to it. Set and cleared by the tool's run (cleared when it's dropped, however the setup is left).
-static ONSETS_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-pub fn onsets_held() -> bool {
-    ONSETS_HELD.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-pub fn hold_onsets(on: bool) {
-    ONSETS_HELD.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// The click's tempo (bpm), the count-in and the clicks that count.
-pub const BPM: f64 = 100.0;
-pub const COUNT_IN: usize = 4;
-/// The fewest strums a run counts (it goes on from here until the estimate is good enough, up to `MAX_SCORED`).
-pub const SCORED: usize = 16;
-/// The most clicks a run goes on for: at 100 bpm about 25 seconds after the count-in.
-pub const MAX_SCORED: usize = 42;
-/// Clicks that must be hit, of `SCORED`.
-pub const NEED: usize = 12;
-/// The estimate's 95% interval (the median's: 1.96 x 1.253 x spread / √n) must be within this (s): a 25 ms spread over
-/// 16 strums gives ±15 ms, a 40 ms one ±25 ms. Twenty is a fifth of the scorer's perfect window (D95): it was ten,
-/// which needed a spread under about 16 ms over 15 notes, tighter than players keep in a song (30-45 ms), so
-/// players were turned away again and again, and only a lucky, unusually even run (often one steady habit of
-/// playing ahead of or behind the click) was ever accepted.
-pub const MAX_CI: f64 = 0.020;
-/// A measured offset beyond this (s) is not set by itself: no ordinary device delays a guitar's signal by that much
-/// after the engine has taken off what the driver reports, so it is more likely how the run was played (reading
-/// the tab ahead of the click, say) than the setup, and a song would score it wrongly (a take of 31 s was 150 ms
-/// late after a run of -116 ms set the delay).
-pub const SANE_OFFSET: f64 = 0.060;
-/// A screen run's result beyond this (s: the screen's own share, what is left of the strums' offset on the dots after
-/// the player's own timing on the clicks is taken off) is not set by itself: a screen that lags this much is rare, and
-/// most often the dots were struck to the beat of the song's habit, or the guitar's own timing (run 1) is out.
-pub const SCREEN_SANE: f64 = 0.120;
-/// The offsets' ranges (s).
+/// The offsets' range (s).
 pub const GUITAR_RANGE: (f64, f64) = (-0.25, 0.25);
-pub const SCREEN_RANGE: (f64, f64) = (-0.05, 0.25);
-
-/// How far a measured offset may be before it is held back, on this route ("input -> output (mode)"): a slow output
-/// (Bluetooth, a TV: `slow_output`) really does add a delay no driver reports, so it may be as large as the range.
-pub fn offset_limit(route: &str) -> f64 {
-    if slow_output(route) {
-        GUITAR_RANGE.1
-    } else {
-        SANE_OFFSET
-    }
-}
-
-/// The click period (s).
-pub fn period() -> f64 {
-    60.0 / BPM
-}
-
-/// The click times (s from the first click of the count-in): `COUNT_IN + SCORED` of them; the first `COUNT_IN`
-/// don't count.
-pub fn clicks() -> Vec<f64> {
-    clicks_to(SCORED)
-}
-
-/// The click times for a run of up to `scored` clicks that count.
-pub fn clicks_to(scored: usize) -> Vec<f64> {
-    (0..COUNT_IN + scored).map(|k| k as f64 * period()).collect()
-}
-
-/// A pluck further than this from its click is a stray, not a late or early hit (s): under half a period, so a
-/// big offset can't wrap round to the next click.
-pub fn window(t: f64) -> f64 {
-    0.25f64.min(t / 2.0 - 0.05)
-}
-
-/// The plucks matched to clicks.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Matched {
-    /// The first pluck's residual (pluck - click, s) per click hit.
-    pub residuals: Vec<f64>,
-    /// Which scored click (0 = the first after the count-in) each of those residuals is of.
-    pub hit_clicks: Vec<usize>,
-    /// Plucks after the first on the same click.
-    pub doubles: usize,
-    /// Plucks near no click (or in the count-in).
-    pub strays: usize,
-}
-
-/// Match plucks (s, any order) to `clicks` (sorted), skipping the first `skip` clicks (the count-in).
-pub fn match_plucks(clicks: &[f64], plucks: &[f64], skip: usize) -> Matched {
-    let mut m = Matched::default();
-    if clicks.len() < 2 {
-        return m;
-    }
-    let t = clicks[1] - clicks[0];
-    let w = window(t);
-    let mut ps: Vec<f64> = plucks.iter().copied().filter(|p| p.is_finite()).collect();
-    ps.sort_by(f64::total_cmp);
-    let mut taken = vec![false; clicks.len()];
-    for p in ps {
-        // the nearest click
-        let i = clicks.partition_point(|c| *c < p);
-        let k = [i.checked_sub(1), (i < clicks.len()).then_some(i)]
-            .into_iter()
-            .flatten()
-            .min_by(|a, b| (clicks[*a] - p).abs().total_cmp(&(clicks[*b] - p).abs()));
-        let Some(k) = k else { continue };
-        let r = p - clicks[k];
-        if r.abs() >= w || k < skip {
-            m.strays += 1;
-        } else if taken[k] {
-            m.doubles += 1;
-        } else {
-            taken[k] = true;
-            m.residuals.push(r);
-            m.hit_clicks.push(k - skip);
-        }
-    }
-    m
-}
-
-/// The median of `v` (0 for none).
-pub fn median_of(v: &[f64]) -> f64 {
-    median(v)
-}
 
 fn median(v: &[f64]) -> f64 {
     if v.is_empty() {
@@ -159,311 +35,9 @@ fn spread(v: &[f64], m: f64) -> f64 {
     1.4826 * median(&d)
 }
 
-/// A robust estimate of a set of residuals.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Fit {
-    /// The median residual (s; + late) and the spread (s).
-    pub offset: f64,
-    pub spread: f64,
-    /// Residuals kept, and dropped as outliers.
-    pub n: usize,
-    pub outliers: usize,
-    /// The estimate's 95% interval (s, ±): 1.96 x 1.253 x spread / √n (the median's standard error).
-    pub ci: f64,
-}
-
-/// Median and spread, outliers (over max(3 spread, 60 ms) off) dropped, then again on the rest.
-pub fn fit(residuals: &[f64]) -> Fit {
-    if residuals.is_empty() {
-        return Fit::default();
-    }
-    let m0 = median(residuals);
-    let s0 = spread(residuals, m0);
-    let lim = (3.0 * s0).max(0.06);
-    let kept: Vec<f64> = residuals
-        .iter()
-        .copied()
-        .filter(|r| (r - m0).abs() <= lim)
-        .collect();
-    let m = median(&kept);
-    let s = spread(&kept, m);
-    let n = kept.len();
-    Fit {
-        offset: m,
-        spread: s,
-        n,
-        outliers: residuals.len() - n,
-        ci: 1.96 * 1.253 * s / (n.max(1) as f64).sqrt(),
-    }
-}
-
-/// Why a run can't be trusted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Problem {
-    /// Too few clicks hit (n of `SCORED`).
-    Missed,
-    /// The strums too far apart to say where they land.
-    Scattered,
-    /// Steady, but further off than a setup's delay can be (`SANE_OFFSET`): not set by itself.
-    TooFar,
-}
-
-/// What to say when a steady run is further off than the route's limit (`offset_limit`): `offset` is its median (s, + late).
-pub fn too_far_words(offset: f64) -> String {
-    let ms = (offset * 1000.0).abs().round();
-    let dir = if offset >= 0.0 { "behind" } else { "ahead of" };
-    format!(
-        "You played about {ms:.0} ms {dir} the beat: more than a setup normally delays you, so your delay is left \
-         as it was. Try again, listening to the click and drums; if your setup really is that slow, set the delay \
-         by hand in Fine-tune."
-    )
-}
-
-/// A run's result.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Run {
-    pub fit: Fit,
-    pub doubles: usize,
-    pub strays: usize,
-    /// Every strum's offset (s, + late: the first on each click it hit, in order), as measured.
-    pub residuals: Vec<f64>,
-    /// None: trusted.
-    pub problem: Option<Problem>,
-    /// The clicks it scored (at least `SCORED`; a run goes on to `MAX_SCORED`), for "n of these".
-    pub clicks: usize,
-}
-
-impl Run {
-    pub fn ok(&self) -> bool {
-        self.problem.is_none()
-    }
-
-    /// What it says, in a line (the result's words), for the guitar run (strum on the clicks).
-    #[cfg(test)] // (the app says `words_for` / `measure_for`)
-    pub fn words(&self) -> String {
-        self.words_for(false)
-    }
-
-    /// `words`, for the run `screen` (strum as each dot fills the ring: silent, so no clicks to say anything about).
-    pub fn words_for(&self, screen: bool) -> String {
-        let ms = (self.fit.offset * 1000.0).round();
-        let dir = if ms >= 0.0 { "late" } else { "early" };
-        let (things, on) = if screen {
-            ("dots", "as each dot fills the ring")
-        } else {
-            ("clicks", "on every click")
-        };
-        match self.problem {
-            None => format!(
-                "Your strums landed {:.0} ms {dir} on average (±{:.0} ms; {} strums, {:.0} ms apart).",
-                ms.abs(),
-                (self.fit.ci * 1000.0).max(1.0),
-                self.fit.n,
-                self.fit.spread * 1000.0
-            ),
-            Some(Problem::Missed) if self.doubles >= 3 => format!(
-                "Only {} of {} {things} counted, and {} strums counted twice: lower the note sensitivity (Settings > Sound), then try again.",
-                self.fit.n, self.clicks, self.doubles
-            ),
-            Some(Problem::Missed) => format!(
-                "Only {} of {} {things} heard a strum. Strum a little harder, {on}, or raise the note sensitivity (Settings > Sound), then try again.",
-                self.fit.n, self.clicks
-            ),
-            Some(Problem::Scattered) => format!(
-                "The strums were spread too widely to tell ({:.0} ms apart). Strum short and muted, {}, and try again.",
-                self.fit.spread * 1000.0,
-                if screen {
-                    "the moment each dot fills the ring"
-                } else {
-                    "right on the click"
-                }
-            ),
-            Some(Problem::TooFar) => too_far_words(self.fit.offset),
-        }
-    }
-}
-
-/// What to say when a screen run says the screen lags (+) or runs ahead of (-) the sound by more than `SCREEN_SANE`:
-/// `rest` is the screen's share (s).
-pub fn screen_too_far_words(rest: f64) -> String {
-    let ms = (rest * 1000.0).abs().round();
-    let dir = if rest >= 0.0 { "behind" } else { "ahead of" };
-    format!(
-        "Your screen looks about {ms:.0} ms {dir} the sound: more than a screen usually is, so Screen is left as \
-         it was. Strum the moment each dot fills the ring (the clicks are silent here) and try again; if it is \
-         really that far off, set Screen by hand in Fine-tune."
-    )
-}
-
-// -- a run under way: what it says, and when it has enough ---------------------------------------------------------
-
-/// What a run says while the strums come in. Never about early or late: a player told that starts to correct it,
-/// and the calibration would then measure the correction and not the setup. Only how steady the strums are and how
-/// many more it needs.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Say {
-    Listening,
-    /// Three clicks in a row with no strum.
-    Missing,
-    /// About this many more strums.
-    Good(usize),
-    LockingIn,
-    Uneven,
-    Drifting,
-    Erratic,
-}
-
-/// How a run ends.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Verdict {
-    /// Enough strums, steady and precise enough: judge it now.
-    Accept,
-    /// Too uneven to ever be precise enough in `MAX_SCORED` clicks: stop and say so (it would only waste time).
-    Erratic,
-    /// The clicks ran out, or too few strums came: judge it as it stands.
-    Out,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Track {
-    pub say: Say,
-    pub verdict: Option<Verdict>,
-    /// Strums counted so far, and about how many it will take (at least `SCORED`, at most `MAX_SCORED`).
-    pub n: usize,
-    pub total: usize,
-    pub spread: f64,
-}
-
-/// A spread (s) this wide after 12 strums ends the run.
-pub const ERRATIC_SPREAD: f64 = 0.080;
-/// Beyond this (s) the strums are called a bit uneven (and the run still goes on).
-pub const UNEVEN_SPREAD: f64 = 0.060;
-
-/// Whether the latest strums sit away from the earlier ones (a tiring or speeding player): the median of the last 6
-/// against the rest, further than 30 ms and further than 3 standard errors.
-fn drifting(res: &[f64], spread: f64) -> bool {
-    let n = res.len();
-    if n < 12 {
-        return false;
-    }
-    let (before, recent) = res.split_at(n - 6);
-    let se = spread * 1.25 * (1.0 / 6.0 + 1.0 / before.len() as f64).sqrt();
-    (median(recent) - median(before)).abs() > (3.0 * se).max(0.030)
-}
-
-/// The run so far: `res` the strums' offsets in order, `hits` the click each is of, `passed` how many scored clicks
-/// are over. What it says, and whether it is done.
-pub fn track(res: &[f64], hits: &[usize], passed: usize) -> Track {
-    let n = res.len();
-    let f = fit(res);
-    let miss_run = match hits.last() {
-        Some(&k) => passed.saturating_sub(k + 1),
-        None => passed,
-    };
-    let need = if n >= 4 {
-        ((1.96 * 1.253 * f.spread / MAX_CI).powi(2)).ceil() as usize
-    } else {
-        SCORED
-    };
-    let total = need.clamp(SCORED, MAX_SCORED).max(n);
-    // (the estimate has stopped moving: without the last 4 strums it is within 10 ms)
-    let settled = n < 5 || (fit(&res[..n - 4]).offset - f.offset).abs() < 0.010;
-    let drift = drifting(res, f.spread);
-    let (say, mut verdict) = if n >= SCORED && f.ci <= MAX_CI && settled && !drift {
-        (Say::LockingIn, Some(Verdict::Accept))
-    } else if (n >= 12 && f.spread > ERRATIC_SPREAD) || (n >= SCORED && need > MAX_SCORED) {
-        (Say::Erratic, Some(Verdict::Erratic))
-    } else if miss_run >= 3 {
-        (Say::Missing, None)
-    } else if n < 6 {
-        (Say::Listening, None)
-    } else if drift {
-        (Say::Drifting, None)
-    } else if f.spread > UNEVEN_SPREAD {
-        (Say::Uneven, None)
-    } else if total > n {
-        (Say::Good(total - n), None)
-    } else {
-        (Say::LockingIn, None)
-    };
-    if verdict.is_none() && (passed >= MAX_SCORED || (passed >= 24 && n < 10)) {
-        verdict = Some(Verdict::Out);
-    }
-    Track {
-        say,
-        verdict,
-        n,
-        total,
-        spread: f.spread,
-    }
-}
-
-impl Say {
-    /// The words (`screen`: the run is silent, the strums are to the dots).
-    pub fn words(self, screen: bool) -> String {
-        match self {
-            Say::Listening => "Listening…".into(),
-            Say::Missing => {
-                if screen {
-                    "Strum with every dot.".into()
-                } else {
-                    "Strum on every click.".into()
-                }
-            }
-            Say::Good(more) if more >= 2 => format!("Good timing! About {more} more."),
-            Say::Good(_) => "Good timing! Almost there.".into(),
-            Say::LockingIn => "Locking in…".into(),
-            Say::Uneven => "A little uneven: short and steady, keep going.".into(),
-            Say::Drifting => "Your timing is drifting…".into(),
-            Say::Erratic => "Timing too erratic to pin down: try again.".into(),
-        }
-    }
-}
-
-/// Plucks against clicks: the estimate, and whether it's trusted (at least `NEED` clicks hit, its interval within
-/// `MAX_CI`, its size within `SANE_OFFSET`).
-#[cfg(test)] // (the app says `words_for` / `measure_for`)
-pub fn measure(clicks: &[f64], plucks: &[f64], skip: usize) -> Run {
-    measure_for(clicks, plucks, skip, SANE_OFFSET)
-}
-
-/// `measure`, with the size limit of the route (`offset_limit`).
-pub fn measure_for(clicks: &[f64], plucks: &[f64], skip: usize, limit: f64) -> Run {
-    let m = match_plucks(clicks, plucks, skip);
-    let f = fit(&m.residuals);
-    let problem = if f.n < NEED {
-        Some(Problem::Missed)
-    } else if f.ci > MAX_CI {
-        Some(Problem::Scattered)
-    } else if f.offset.abs() > limit {
-        Some(Problem::TooFar)
-    } else {
-        None
-    };
-    Run {
-        fit: f,
-        doubles: m.doubles,
-        strays: m.strays,
-        residuals: m.residuals,
-        problem,
-        clicks: clicks.len().saturating_sub(skip),
-    }
-}
-
 /// Round to 1 ms.
 pub fn ms_round(s: f64) -> f64 {
     (s * 1000.0).round() / 1000.0
-}
-
-/// Your hits after a guitar run: the plucks land `m` late, so count them `m` earlier (absolute: what the run
-/// measured excludes the old `input_offset`).
-pub fn guitar_offset(m: f64) -> f64 {
-    ms_round((-m).clamp(GUITAR_RANGE.0, GUITAR_RANGE.1))
-}
-
-/// The screen's offset after a screen run (`m_screen`, drawn with `old` in place) and a guitar run (`m_guitar`).
-pub fn screen_offset(old: f64, m_screen: f64, m_guitar: f64) -> f64 {
-    ms_round((old + m_screen - m_guitar).clamp(SCREEN_RANGE.0, SCREEN_RANGE.1))
 }
 
 /// When the scorer counts a pluck heard at song time `st` (chart time; `player/mod.rs`'s feed).
@@ -474,61 +48,6 @@ pub fn chart_pluck(st: f64, av: f64, io: f64) -> f64 {
 /// The chart time the picture shows at song position `pos` (the player's draw).
 pub fn draw_now(pos: f64, av: f64, disp: f64) -> f64 {
     pos - av + disp
-}
-
-// -- what was measured, and on what ------------------------------------------------------------------------------
-
-/// config.json `timing_cal`: the last run, and the devices it was measured on.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Record {
-    /// "input name -> output name (mode)".
-    pub route: String,
-    /// Seconds since 1970.
-    pub at: f64,
-    pub guitar_ms: Option<f64>,
-    pub spread_ms: Option<f64>,
-    pub n: Option<usize>,
-    pub screen_ms: Option<f64>,
-}
-
-pub const KEY: &str = "timing_cal";
-
-impl Record {
-    pub fn load(cfg: &qrs_library::Config) -> Option<Record> {
-        let v = cfg.get(KEY)?;
-        let f = |k: &str| v.get(k).and_then(Value::as_f64);
-        Some(Record {
-            route: v.get("route").and_then(Value::as_str).unwrap_or("").to_string(),
-            at: f("measured_at").unwrap_or(0.0),
-            guitar_ms: f("m_a"),
-            spread_ms: f("s_a"),
-            n: v.get("n_a").and_then(Value::as_u64).map(|n| n as usize),
-            screen_ms: f("m_v"),
-        })
-    }
-
-    pub fn save(&self, cfg: &mut qrs_library::Config) {
-        let mut v = json!({"route": self.route, "measured_at": self.at.round()});
-        for (k, x) in [
-            ("m_a", self.guitar_ms),
-            ("s_a", self.spread_ms),
-            ("m_v", self.screen_ms),
-        ] {
-            if let Some(x) = x {
-                v[k] = json!((x * 10.0).round() / 10.0);
-            }
-        }
-        if let Some(n) = self.n {
-            v["n_a"] = json!(n);
-        }
-        cfg.set(KEY, v);
-    }
-}
-
-/// Whether timing measured on `saved` should be checked again on `now` (another input or output device, or the
-/// output mode; a buffer's own latency is reported and allowed for, so it isn't part of a route).
-pub fn timing_stale(saved: &str, now: &str) -> bool {
-    !saved.is_empty() && !now.is_empty() && saved != now
 }
 
 /// Whether an output's name says it adds a delay no driver reports (Bluetooth, a TV over HDMI).
@@ -548,167 +67,582 @@ pub fn slow_output(name: &str) -> bool {
     .any(|k| n.contains(k))
 }
 
-/// The route as `Record` keeps it.
+/// The route the learned runs are kept for (config.json `timing_runs`).
 pub fn route_of(input: &str, output: &str, mode: &str) -> String {
     format!("{input} -> {output} ({mode})")
 }
 
-// -- the results card's offer (P2.4) -----------------------------------------------------------------------------
+// -- the delay learned from playing (the results card and the take card) ----------------------------------------
+//
+// Every note the live scorer credits while a song plays at 1.0x (a whole song, a stretch, a loop, a take) is timed:
+// pluck - note. A visit to a song's part is one `RunTiming`; config.json `timing_runs` keeps the last `RUNS_KEPT`
+// of them per route, `SONG_RUNS_KEPT` of any one song. A first song (or take) sets the delay at once when it's clearly off (`FIRST_SONG_MIN`: a player
+// whose first song feels wrong may not play a second); a smaller difference waits until runs from two different
+// songs agree (a fan chart a few tens of ms out of sync makes one song look early for everyone), so one rushed run,
+// or one chart, can't keep the delay wrong. With Auto calibrate on (`AUTO_KEY`, the default) what playing says is
+// set by itself, between songs, and the results card says so with an Undo; a delay set by hand turns it off.
+//
+// Single notes say the delay best: a strum's first string is what the pluck detector times, and players put the
+// middle of the strum on the beat, so chords read 12-42 ms earlier than single notes (the owner's takes, 2026-12-15
+// and 16). A run with enough single notes is judged by them; a chord-heavy run by its chords less the player's own
+// strum gap, learned from runs with plenty of both; until a gap is learned, a chord-heavy run isn't used.
 
-/// After a run of a song: when its hits (each pluck - its note, s) sit consistently one way, the Your hits that
-/// would centre them. At least 30 hits, the median over 20 ms off, their spread under 30 ms.
-pub fn offer(hit_dts: &[f64]) -> Option<f64> {
-    if hit_dts.len() < 30 {
+/// The timed notes a run needs to count.
+pub const RUN_MIN: usize = 30;
+/// A run's notes may spread this much (s, robust: 1.4826 x MAD) and still count. Real songs spread 30-60 ms.
+pub const RUN_SPREAD: f64 = 0.070;
+/// Single notes enough to judge a run by them alone.
+pub const SINGLES_MIN: usize = 20;
+/// Single notes and chords a run needs of each to say the player's strum gap.
+pub const GAP_EACH: usize = 10;
+/// The runs kept per route.
+pub const RUNS_KEPT: usize = 8;
+/// The runs kept of any one song (its newest): replaying one song (to test a chart, say) can't push your other
+/// songs out of the kept runs, which Auto calibrate and `song_off` compare it with (the owner's test, 2026-12-19:
+/// three plays of one song and two of another left one other song, and "Fix this song" couldn't be offered).
+pub const SONG_RUNS_KEPT: usize = 2;
+/// The newest songs that, agreeing with each other, win over older runs (`verdict`): three, so one song charted out
+/// of step can't pair with one other song and move the latency.
+pub const RECENT_SONGS: usize = 3;
+/// Runs agree when their delays are within this of the runs' median (s).
+pub const AGREE: f64 = 0.015;
+/// The least change worth offering (s): below it is the player's feel, inside the noise.
+pub const OFFER_MIN: f64 = 0.015;
+/// The least change one song alone may set (s): a first song this far off is worth fixing at once (the player may
+/// not play a second); less waits for a second song to agree.
+pub const FIRST_SONG_MIN: f64 = 0.030;
+/// The songs whose runs must agree before a change under `FIRST_SONG_MIN` is set.
+pub const SONGS_TO_AGREE: usize = 2;
+/// config.json: whether playing sets the delay by itself (Auto calibrate; default on). Set off by a delay set by hand.
+pub const AUTO_KEY: &str = "timing_auto";
+/// config.json: an Undo of what Auto calibrate set is in force: one song alone no longer sets the delay (it would set
+/// the same again at once); two songs must agree. Cleared when Auto calibrate next sets it.
+pub const WAIT_KEY: &str = "timing_wait";
+/// The most `input_offset` Auto calibrate may set (s; more heard sets this much, and says so): more is more likely a
+/// chart out of sync, a bad pass, or a beginner reading the tab late than the guitar, and it's set without asking,
+/// so it stays near where an ordinary setup's unreported delay and a player's own feel lie (40 ms at first; 50 ms
+/// after the owner's songs came out 42-51 ms early, 2026-12-19; 120 ms when it was only offered, PR #29). A slow
+/// output (`slow_output`) may go to `GUITAR_RANGE`.
+pub const TAKE_MAX: f64 = 0.050;
+pub const RUNS_KEY: &str = "timing_runs";
+/// How far one song must come out from your other songs, on two plays or more, before its chart is said to be out
+/// of step with its own music (s): less is your feel on that song.
+pub const SONG_OFF_MIN: f64 = 0.025;
+
+/// The notes timed while a song's part plays: each pluck - its note (s, + late).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Sample {
+    pub notes: Vec<f64>,
+    pub chords: Vec<f64>,
+}
+
+impl Sample {
+    pub fn push(&mut self, dt: f64, chord: bool) {
+        if dt.is_finite() {
+            if chord { &mut self.chords } else { &mut self.notes }.push(dt);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.notes.len() + self.chords.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// One run's timing, as kept: the song it was, the `input_offset` it was played with (s), and its single notes' and
+/// chords' counts and medians (s, + late).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RunTiming {
+    pub song: String,
+    pub io: f64,
+    pub notes: usize,
+    pub note_med: f64,
+    pub chords: usize,
+    pub chord_med: f64,
+}
+
+/// A run's timing from its sample, None when it can't say: too few notes, or too scattered.
+pub fn run_timing(s: &Sample, song: &str, io: f64) -> Option<RunTiming> {
+    if s.len() < RUN_MIN {
         return None;
     }
-    let m = median(hit_dts);
-    let s = spread(hit_dts, m);
-    (m.abs() > 0.020 && s < 0.030).then(|| ms_round(-m))
+    let all: Vec<f64> = s.notes.iter().chain(&s.chords).copied().collect();
+    if spread(&all, median(&all)) > RUN_SPREAD {
+        return None;
+    }
+    Some(RunTiming {
+        song: song.to_string(),
+        io,
+        notes: s.notes.len(),
+        note_med: median(&s.notes),
+        chords: s.chords.len(),
+        chord_med: median(&s.chords),
+    })
 }
 
-/// After a take (the song's notes, played to what you hear): when the timed notes sit one way, the amount to add to
-/// `input_offset` (s) to centre them. At least 30 timed notes, the
-/// median 15 ms or more off (below that it is the player's feel, and inside the noise), the spread (standard
-/// deviation, as the report gives it) under 70 ms. A take is a better witness than the calibrator: 30-60 notes of
-/// the actual song, played as you play it.
-pub fn take_offer(n: usize, median_ms: f64, spread_ms: f64) -> Option<f64> {
-    (n >= 30 && median_ms.abs() >= 15.0 && spread_ms < 70.0).then(|| ms_round(-median_ms / 1000.0))
+/// The player's strum gap (s, chords less single notes; + chords later), from the runs with `GAP_EACH` of each.
+pub fn strum_gap(runs: &[RunTiming]) -> Option<f64> {
+    let gaps: Vec<f64> = runs
+        .iter()
+        .filter(|r| r.notes >= GAP_EACH && r.chords >= GAP_EACH)
+        .map(|r| r.chord_med - r.note_med)
+        .collect();
+    (!gaps.is_empty()).then(|| median(&gaps))
 }
 
-/// The most `input_offset` a take may offer (s, `SCREEN_SANE`'s size): a take that says more is more likely off for
-/// a chart's sync (Settings' song sync) or a bad pass than the guitar; the click tool covers a slow output's larger.
-pub const TAKE_MAX: f64 = 0.120;
-
-/// The `input_offset` a take offer sets, from the one the take was made with (`io`, s) and `take_offer`'s `d`;
-/// None past `TAKE_MAX`.
-pub fn take_target(io: f64, d: f64) -> Option<f64> {
-    let t = ms_round(io + d);
-    (t.abs() <= TAKE_MAX).then_some(t)
+/// The `input_offset` that centres a run (s): by its single notes when it has `SINGLES_MIN`, else by its chords less
+/// the strum gap; None for a chord-heavy run while no gap is known.
+pub fn run_target(r: &RunTiming, gap: Option<f64>) -> Option<f64> {
+    if r.notes >= SINGLES_MIN {
+        Some(r.io - r.note_med)
+    } else if r.chords >= SINGLES_MIN {
+        gap.map(|g| r.io - (r.chord_med - g))
+    } else {
+        None
+    }
 }
 
-// -- the note check's diagnosis (P1.3) ---------------------------------------------------------------------------
-
-/// One note of the note check, as it was played.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct NoteResult {
-    /// The note expected (MIDI; the lowest of a chord).
-    pub expected: i32,
-    /// The first pluck in its window (pluck - note, s), None: no pluck counted.
-    pub dt: Option<f64>,
-    /// Plucks counted in its window.
-    pub plucks: usize,
-    /// The pitch heard around it (MIDI, fractional), if any.
-    pub heard: Option<f64>,
-    /// The loudest level around it was under the pluck threshold, but within 10 dB of it.
-    pub soft: bool,
-}
-
-/// What the note check says about the misses.
+/// What playing says the delay should be.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Diagnosis {
-    /// Every note heard on time and in tune.
-    AllGood,
-    /// Nothing heard at all.
-    Nothing,
-    /// Played, but under the pluck threshold.
-    Sensitivity,
-    /// A note heard as another: (expected, heard).
-    Tuning(i32, f64),
-    /// Each note counted twice.
-    TooSensitive,
-    /// Every pluck the same way off (s, + late): the setup's latency, Apply is `-offset`.
-    Offset(f64),
-    /// Detection and latency fine; the timing varies note to note.
-    Player,
+pub struct Learned {
+    /// The `input_offset` to set (s): what playing says, held within the route's limit.
+    pub target: f64,
+    /// What playing says (s), before the limit: more than `target` when the limit held it back.
+    pub heard: f64,
+    /// The runs that agree on it, and the songs they were.
+    pub runs: usize,
+    pub songs: usize,
 }
 
-// (the note check's own lines; since P38.4 the play-along words its result itself, `playcheck::notes_words`)
-#[cfg(test)]
-impl Diagnosis {
-    /// The line it says.
-    pub fn words(&self, bass: bool) -> String {
-        let name = |m: f64| qrs_analysis::pitch::note_label(m);
-        match self {
-            Diagnosis::AllGood => "Every note heard, in tune and on time: quickRS hears you well.".into(),
-            Diagnosis::Nothing => {
-                "Nothing was heard: check the input (step 1) and play each note as it reaches \
-                                   the line."
-                    .into()
-            }
-            Diagnosis::Sensitivity => format!(
-                "Played too softly for the note sensitivity: your {} was heard, just under it. Raise Note \
-                 sensitivity (back at Your input settings, or Settings > Sound).",
-                if bass { "bass" } else { "guitar" }
-            ),
-            Diagnosis::Tuning(e, h) => {
-                let cents = ((h - h.round()) * 100.0).round();
-                format!(
-                    "Heard {} ({cents:+.0} cents) for {}: check the tuning or the string.",
-                    name(h.round()),
-                    name(*e as f64)
-                )
-            }
-            Diagnosis::TooSensitive => {
-                "Each note counted twice: the note sensitivity is too high, or the input \
-                                        is noisy. Lower Note sensitivity a little."
-                    .into()
-            }
-            // (it only reports: the Timing step after it measures the delay and sets it, D132)
-            Diagnosis::Offset(o) => format!(
-                "Your notes land {:.0} ms {} every time: that's your setup's delay, not you. The next step, \
-                 Timing, measures it and sets {} delay.",
-                (o * 1000.0).abs(),
-                if *o > 0.0 { "late" } else { "early" },
-                if bass { "Bass" } else { "Guitar" }
-            ),
-            Diagnosis::Player => "Detection and latency look fine; the timing varies note to note, which is \
-                                  practice."
-                .into(),
+/// The delay playing says to set (`verdict`), held within `limit` (`TAKE_MAX`, or `GUITAR_RANGE` on a slow output:
+/// past it, the limit is set and the words say so), offered when that differs from `io` (the one in use) by
+/// `OFFER_MIN` or more. While the kept runs are all of one song (a first song or take): only when `FIRST_SONG_MIN` or
+/// more from `io` (less waits for a second song). So a song charted out of sync can move the delay once, and the next
+/// songs, which won't agree with it, offer it back.
+pub fn learned_offer(runs: &[RunTiming], io: f64, limit: f64) -> Option<Learned> {
+    let Verdict::Agreed {
+        m,
+        runs: n,
+        songs,
+        one_song,
+    } = verdict(runs)
+    else {
+        return None;
+    };
+    let heard = ms_round(m);
+    let target = heard.clamp(-limit, limit);
+    let least = if one_song { FIRST_SONG_MIN } else { OFFER_MIN };
+    ((target - io).abs() >= least - 1e-9).then_some(Learned {
+        target,
+        heard,
+        runs: n,
+        songs,
+    })
+}
+
+/// What the kept runs say, before the delay in use and the limit are looked at.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Verdict {
+    /// The runs agree on `m` (s): `runs` of them, of `songs` songs (`one_song`: all one song's).
+    Agreed {
+        m: f64,
+        runs: usize,
+        songs: usize,
+        one_song: bool,
+    },
+    /// The newest song disagrees with the songs before it, and nothing yet agrees with it: by this much (s, its
+    /// target less theirs; + it came out earlier). Playing it again checks its chart (`song_off`); other songs
+    /// settle the latency.
+    Differs(f64),
+    /// Nothing to go on (no runs that can say a delay, or the newest can't).
+    Unknown,
+}
+
+/// The runs' verdict. First, the newest `RECENT_SONGS` songs, if they agree with each other: how you play now.
+/// Else the median of the songs' targets (one vote per song: a song played twice, its plays agreeing, is the median
+/// of its runs), with runs of two songs or more within `AGREE` of it and the newest among them. So one song charted
+/// out of step can't move the latency on its own: it would need two other songs agreeing with it.
+pub fn verdict(runs: &[RunTiming]) -> Verdict {
+    // a song whose chart seems out of step with its music (`song_off`, fixed or not) has no vote on the latency
+    // every other song is scored by: two such songs together mustn't move it either (the owner, 2026-12-19)
+    // (again on what's left, as one such song can hide another: a few rounds at most)
+    let mut kept: Vec<RunTiming> = runs.to_vec();
+    for _ in 0..3 {
+        let mut names: Vec<String> = kept.iter().map(|r| r.song.clone()).collect();
+        names.sort_unstable();
+        names.dedup();
+        let off: Vec<String> = names
+            .into_iter()
+            .filter(|s| song_off(&kept, s).is_some())
+            .collect();
+        if off.is_empty() {
+            break;
         }
+        kept.retain(|r| !off.contains(&r.song));
+    }
+    verdict_of(&kept)
+}
+
+/// `verdict` on runs with no song's chart out of step.
+fn verdict_of(runs: &[RunTiming]) -> Verdict {
+    let gap = strum_gap(runs);
+    let targets: Vec<(usize, f64)> = runs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| run_target(r, gap).map(|t| (i, t)))
+        .collect();
+    let Some(newest) = runs.len().checked_sub(1) else {
+        return Verdict::Unknown;
+    };
+    if targets.last().map(|t| t.0) != Some(newest) {
+        return Verdict::Unknown;
+    }
+    let one_song = targets.iter().all(|t| runs[t.0].song == runs[newest].song);
+    let songs_of = |idx: &[usize]| {
+        let mut s: Vec<&str> = idx.iter().map(|&i| runs[i].song.as_str()).collect();
+        s.sort_unstable();
+        s.dedup();
+        s.len()
+    };
+    // the newest `RECENT_SONGS` songs (each its newest play) agreeing with each other: how you play now, first,
+    // over older runs (which, half of them from before a change, would settle between the two). Three, not two:
+    // one song charted out of step that happens to sit near one other song mustn't move the latency every other
+    // song is scored by (the owner, 2026-12-19)
+    let mut recent: Vec<(&str, f64)> = Vec::new();
+    for &(i, t) in targets.iter().rev() {
+        let s = runs[i].song.as_str();
+        if !recent.iter().any(|r| r.0 == s) {
+            recent.push((s, t));
+        }
+        if recent.len() == RECENT_SONGS {
+            break;
+        }
+    }
+    if !one_song && recent.len() == RECENT_SONGS {
+        let ts: Vec<f64> = recent.iter().map(|r| r.1).collect();
+        let mr = median(&ts);
+        if ts.iter().all(|t| (t - mr).abs() <= AGREE) {
+            return Verdict::Agreed {
+                m: mr,
+                runs: RECENT_SONGS,
+                songs: RECENT_SONGS,
+                one_song: false,
+            };
+        }
+    }
+    // one vote per song: a song played again, its plays agreeing (all within `AGREE` of each other), is the median
+    // of its runs, so replaying one song (a chart out of step, say) can't outvote the others. Plays that disagree (how you play
+    // moved between them) and one song alone count run by run.
+    let mine = |i: usize| -> Vec<f64> {
+        targets
+            .iter()
+            .filter(|t| runs[t.0].song == runs[i].song)
+            .map(|t| t.1)
+            .collect()
+    };
+    let merged = |i: usize| -> Option<f64> {
+        let ts = mine(i);
+        let (lo, hi) = ts
+            .iter()
+            .fold((f64::MAX, f64::MIN), |(l, h), &t| (l.min(t), h.max(t)));
+        (!one_song && ts.len() >= 2 && hi - lo <= AGREE).then(|| median(&ts))
+    };
+    let vote = |i: usize, t: f64| merged(i).unwrap_or(t);
+    let mut seen: Vec<&str> = Vec::new();
+    let votes: Vec<f64> = targets
+        .iter()
+        .filter(|t| {
+            let s = runs[t.0].song.as_str();
+            let first = !seen.contains(&s);
+            seen.push(s);
+            first || merged(t.0).is_none()
+        })
+        .map(|t| vote(t.0, t.1))
+        .collect();
+    let m = median(&votes);
+    let agree: Vec<usize> = targets
+        .iter()
+        .filter(|t| (vote(t.0, t.1) - m).abs() <= AGREE)
+        .map(|t| t.0)
+        .collect();
+    let songs = songs_of(&agree);
+    if agree.contains(&newest) && (one_song || (agree.len() >= 2 && songs >= 2)) {
+        return Verdict::Agreed {
+            m,
+            runs: agree.len(),
+            songs,
+            one_song,
+        };
+    }
+    if one_song {
+        Verdict::Unknown
+    } else {
+        let t = targets.last().map_or(0.0, |t| t.1);
+        Verdict::Differs(ms_round(vote(newest, t) - m))
     }
 }
 
-/// The diagnosis of a note check: the first that fits of nothing heard, too soft, doubles, a wrong pitch, a
-/// steady offset (6 of 8 the same way, the median over 20 ms), a spread over 35 ms, else all good.
-pub fn diagnose(notes: &[NoteResult]) -> Diagnosis {
-    let played: Vec<&NoteResult> = notes.iter().filter(|n| n.plucks > 0).collect();
-    if played.is_empty() && !notes.iter().any(|n| n.soft || n.heard.is_some()) {
-        return Diagnosis::Nothing;
+/// How far `song`'s chart seems out of step with its own music (s, rounded to 1 ms; + you come out earlier on it
+/// than on your other songs: its notes are charted late, behind the music). Said when its runs (two or more) agree
+/// with each other, your other songs' runs agree (two songs or more), and the two are `SONG_OFF_MIN` or more apart.
+/// The song's chart sync that fixes it is its sync now less this (`song_sync_fix`).
+pub fn song_off(runs: &[RunTiming], song: &str) -> Option<f64> {
+    let gap = strum_gap(runs);
+    let (mine, others): (Vec<(&RunTiming, f64)>, Vec<(&RunTiming, f64)>) = runs
+        .iter()
+        .filter_map(|r| run_target(r, gap).map(|t| (r, t)))
+        .partition(|(r, _)| r.song == song);
+    if mine.len() < 2 || others.len() < 2 {
+        return None;
     }
-    let missed_soft = notes.iter().filter(|n| n.plucks == 0 && n.soft).count();
-    if missed_soft >= 2 || (played.is_empty() && missed_soft > 0) {
-        return Diagnosis::Sensitivity;
+    let tm: Vec<f64> = mine.iter().map(|m| m.1).collect();
+    let m_song = median(&tm);
+    if tm.iter().any(|t| (t - m_song).abs() > AGREE) {
+        return None;
     }
-    if notes.iter().filter(|n| n.plucks >= 2).count() * 2 >= notes.len().max(1) {
-        return Diagnosis::TooSensitive;
-    }
-    // a different note (over 40 cents off; an octave either way is the same note to the scorer)
-    for n in notes {
-        if let Some(h) = n.heard {
-            let d = h - n.expected as f64;
-            let d12 = d - 12.0 * (d / 12.0).round();
-            if d12.abs() > 0.4 {
-                return Diagnosis::Tuning(n.expected, h);
-            }
+    // your other songs, one vote each (a song played again, its plays agreeing, is the median of them)
+    let mut votes: Vec<(&str, f64)> = Vec::new();
+    let mut names: Vec<&str> = others.iter().map(|o| o.0.song.as_str()).collect();
+    names.dedup();
+    names.sort_unstable();
+    names.dedup();
+    for name in names {
+        let ts: Vec<f64> = others.iter().filter(|o| o.0.song == name).map(|o| o.1).collect();
+        let (lo, hi) = ts
+            .iter()
+            .fold((f64::MAX, f64::MIN), |(l, h), &t| (l.min(t), h.max(t)));
+        if hi - lo <= AGREE {
+            votes.push((name, median(&ts)));
+        } else {
+            votes.extend(ts.iter().map(|&t| (name, t)));
         }
     }
-    let dts: Vec<f64> = played.iter().filter_map(|n| n.dt).collect();
-    if dts.len() >= 4 {
-        let m = median(&dts);
-        let same = dts.iter().filter(|d| d.signum() == m.signum()).count();
-        let need = (notes.len() * 3).div_ceil(4).min(dts.len());
-        if same >= need && m.abs() > 0.020 {
-            return Diagnosis::Offset(m);
-        }
-        if spread(&dts, m) > 0.035 {
-            return Diagnosis::Player;
-        }
+    let m_rest = median(&votes.iter().map(|v| v.1).collect::<Vec<_>>());
+    let mut songs: Vec<&str> = votes
+        .iter()
+        .filter(|v| (v.1 - m_rest).abs() <= AGREE)
+        .map(|v| v.0)
+        .collect();
+    songs.sort_unstable();
+    songs.dedup();
+    let d = ms_round(m_song - m_rest);
+    (songs.len() >= 2 && d.abs() >= SONG_OFF_MIN - 1e-9).then_some(d)
+}
+
+/// What the results card says of a song apart from your others (`song_off`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum SongCheck {
+    /// Offer to fix its chart sync by this much (s, as `song_off`).
+    Offer(f64),
+    /// It was fixed once and is still apart: its chart's timing is inconsistent, past what one shift can line up
+    /// (the owner's custom song, 2026-12-19: a 34 ms fix, and it came out 30 ms apart again). No second offer.
+    Uneven,
+}
+
+/// `song_off`, with the once-a-song rule: a song fixed before (`fixed`) is never offered again.
+pub fn song_check(runs: &[RunTiming], song: &str, fixed: bool) -> Option<SongCheck> {
+    let d = song_off(runs, song)?;
+    Some(if fixed {
+        SongCheck::Uneven
+    } else {
+        SongCheck::Offer(d)
+    })
+}
+
+/// The results card's words for a song whose chart has inconsistent timing (`SongCheck::Uneven`).
+pub const UNEVEN_WORDS: &str = "This song's chart has inconsistent timing, so quickRS can't perfectly align it to \
+     your playing. Your latency and other songs aren't affected.";
+
+/// The results card's words for a song whose chart seems `d` out of step (`song_off`).
+pub fn song_off_words(d: f64) -> String {
+    let ms = (d * 1000.0).abs();
+    let (chart, you) = if d > 0.0 {
+        ("behind", "earlier")
+    } else {
+        ("ahead of", "later")
+    };
+    format!(
+        "This song's chart seems {ms:.0} ms {chart} its music: you play it {ms:.0} ms {you} than your other songs."
+    )
+}
+
+/// The results card's words once a song's chart sync was fixed (`from` -> `to`, s; + notes later).
+pub fn song_fixed_words(from: f64, to: f64) -> String {
+    let d = to - from;
+    let way = if d < 0.0 { "earlier" } else { "later" };
+    format!(
+        "Fixed for this song only: its notes now come {:.0} ms {way}. Your latency is unchanged.",
+        (d * 1000.0).abs()
+    )
+}
+
+/// Forget one song's runs (its chart sync changed: they were timed against the chart where it was).
+pub fn drop_song_runs(cfg: &mut qrs_library::Config, route: &str, song: &str) {
+    let mut runs = load_runs(cfg, route);
+    let before = runs.len();
+    runs.retain(|r| r.song != song);
+    if runs.len() != before {
+        save_runs(cfg, route, &runs);
     }
-    if played.len() < notes.len() {
-        // (missed ones not soft: the player, most likely)
-        return Diagnosis::Player;
+}
+
+/// The different songs among the runs that can say a delay (for "Learning your timing, 1 of 2 songs").
+pub fn songs_heard(runs: &[RunTiming]) -> usize {
+    let gap = strum_gap(runs);
+    let mut songs: Vec<&str> = runs
+        .iter()
+        .filter(|r| run_target(r, gap).is_some())
+        .map(|r| r.song.as_str())
+        .collect();
+    songs.sort_unstable();
+    songs.dedup();
+    songs.len()
+}
+
+/// Whether playing sets the delay by itself (config.json `timing_auto`, default on).
+pub fn auto_on(cfg: &qrs_library::Config) -> bool {
+    cfg.bool(AUTO_KEY, true)
+}
+
+/// The most a learned delay may be on this route (s).
+pub fn learned_limit(route: &str) -> f64 {
+    if slow_output(route) {
+        GUITAR_RANGE.1
+    } else {
+        TAKE_MAX
     }
-    Diagnosis::AllGood
+}
+
+/// What the results card (and the take card) says about timing after a song.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TimingNote {
+    /// Auto calibrate set the delay (`input_offset`, s) from `old` to `new`; `undone` once the player took it back.
+    Set {
+        old: f64,
+        new: f64,
+        words: String,
+        undone: bool,
+    },
+    /// Still learning: the songs heard so far, of `SONGS_TO_AGREE`.
+    Learning(usize),
+    /// The song just played came out differently from the ones before it, by this much (s, + earlier): playing it
+    /// again checks its chart, other songs settle the latency.
+    Differs(f64),
+    /// This song's chart seems out of step with its music (`song_off`): its chart sync `from` -> `to` (s, + notes
+    /// later) is offered ("Fix it for this song"), and `fixed` once it was taken.
+    ChartOff { from: f64, to: f64, fixed: bool },
+    /// This song was fixed once and is still apart (`SongCheck::Uneven`): nothing more is offered.
+    Uneven,
+}
+
+/// After a song: what Auto calibrate does with the kept runs (`io` the delay in use, `limit` the route's). None with
+/// it off (a delay set by hand: nothing is said or set), or when there's nothing to say.
+pub fn decide(runs: &[RunTiming], io: f64, limit: f64, auto: bool, wait: bool) -> Option<TimingNote> {
+    if !auto {
+        return None;
+    }
+    if let Some(l) = learned_offer(runs, io, limit).filter(|l| !wait || l.songs >= SONGS_TO_AGREE) {
+        return Some(TimingNote::Set {
+            old: io,
+            new: l.target,
+            words: calibrated_words(&l, io),
+            undone: false,
+        });
+    }
+    let n = songs_heard(runs);
+    if (1..SONGS_TO_AGREE).contains(&n) {
+        return Some(TimingNote::Learning(n));
+    }
+    match verdict(runs) {
+        Verdict::Differs(d) => Some(TimingNote::Differs(d)),
+        _ => None,
+    }
+}
+
+/// The results card's line when Auto calibrate set the delay.
+pub fn calibrated_words(l: &Learned, io: f64) -> String {
+    let d = l.heard - io; // + : count plucks later: they came early
+    let (ms, way) = ((d * 1000.0).abs(), if d > 0.0 { "early" } else { "late" });
+    if (l.heard - l.target).abs() > 0.0005 {
+        let set = ((l.target - io) * 1000.0).abs();
+        format!(
+            "Timing calibrated to your setup: your notes came about {ms:.0} ms {way}, so quickRS now accounts for \
+             {set:.0} ms of it (the most it sets by itself)."
+        )
+    } else {
+        format!(
+            "Timing calibrated to your setup: your notes came about {ms:.0} ms {way}, so quickRS now accounts for that."
+        )
+    }
+}
+
+/// Forget the kept runs (an Undo: learning starts again from the next song).
+pub fn clear_runs(cfg: &mut qrs_library::Config) {
+    cfg.set(RUNS_KEY, Value::Null);
+}
+
+/// Whether an Undo is in force (`WAIT_KEY`).
+pub fn waiting(cfg: &qrs_library::Config) -> bool {
+    cfg.bool(WAIT_KEY, false)
+}
+
+/// config.json `timing_runs`: the route they were played on and the runs, oldest first. Another route starts afresh.
+pub fn load_runs(cfg: &qrs_library::Config, route: &str) -> Vec<RunTiming> {
+    let Some(v) = cfg.get(RUNS_KEY) else {
+        return Vec::new();
+    };
+    if v.get("route").and_then(Value::as_str).unwrap_or("") != route {
+        return Vec::new();
+    }
+    let ms = |r: &Value, k: &str| r.get(k).and_then(Value::as_f64).unwrap_or(0.0) / 1000.0;
+    let n = |r: &Value, k: &str| r.get(k).and_then(Value::as_u64).unwrap_or(0) as usize;
+    v.get("runs")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .map(|r| RunTiming {
+                    song: r.get("song").and_then(Value::as_str).unwrap_or("").to_string(),
+                    io: ms(r, "io_ms"),
+                    notes: n(r, "notes"),
+                    note_med: ms(r, "note_ms"),
+                    chords: n(r, "chords"),
+                    chord_med: ms(r, "chord_ms"),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Add a run to the route's kept runs (the song's oldest dropped past `SONG_RUNS_KEPT`, then the oldest past
+/// `RUNS_KEPT`) and save them; returns them, oldest first.
+pub fn add_run(cfg: &mut qrs_library::Config, route: &str, run: RunTiming) -> Vec<RunTiming> {
+    let mut runs = load_runs(cfg, route);
+    runs.push(run);
+    let song = runs.last().map(|r| r.song.clone()).unwrap_or_default();
+    while runs.iter().filter(|r| r.song == song).count() > SONG_RUNS_KEPT {
+        let i = runs.iter().position(|r| r.song == song).unwrap_or(0);
+        runs.remove(i);
+    }
+    let cut = runs.len().saturating_sub(RUNS_KEPT);
+    runs.drain(..cut);
+    save_runs(cfg, route, &runs);
+    runs
+}
+
+/// Keep `runs` as config.json `timing_runs` for `route`.
+fn save_runs(cfg: &mut qrs_library::Config, route: &str, runs: &[RunTiming]) {
+    let r1 = |s: f64| (s * 10_000.0).round() / 10.0;
+    let a: Vec<Value> = runs
+        .iter()
+        .map(|r| {
+            json!({"song": r.song, "io_ms": r1(r.io), "notes": r.notes, "note_ms": r1(r.note_med),
+                   "chords": r.chords, "chord_ms": r1(r.chord_med)})
+        })
+        .collect();
+    cfg.set(RUNS_KEY, json!({"route": route, "runs": a}));
 }
 
 #[cfg(test)]
@@ -731,422 +665,469 @@ mod tests {
         }
     }
 
-    fn plucks(off: f64, sd: f64, seed: u64) -> Vec<f64> {
-        let mut r = Rng(seed);
-        clicks().iter().map(|c| c + off + r.normal(sd)).collect()
-    }
-
     #[test]
-    fn a_steady_late_strummer_is_measured() {
-        for seed in 1..6 {
-            let run = measure(&clicks(), &plucks(0.023, 0.012, seed), COUNT_IN);
-            assert!(run.ok(), "{run:?}");
-            assert!((run.fit.offset - 0.023).abs() < 0.008, "{}", run.fit.offset);
-            assert_eq!(run.fit.n, SCORED);
-            assert_eq!(run.strays, COUNT_IN); // (the count-in's strums don't count)
-            assert_eq!(guitar_offset(run.fit.offset), ms_round(-run.fit.offset));
-        }
-        // no jitter: exact
-        let run = measure(&clicks(), &plucks(-0.031, 0.0, 1), COUNT_IN);
-        assert!(run.ok());
-        assert!((run.fit.offset + 0.031).abs() < 1e-9);
-        assert!(run.words().contains("31 ms early"));
-    }
-
-    #[test]
-    fn a_scattered_strummer_is_told_why() {
-        let run = measure(&clicks(), &plucks(0.0, 0.040, 7), COUNT_IN);
-        assert_eq!(run.problem, Some(Problem::Scattered), "{run:?}");
-        assert!(run.words().contains("spread"));
-    }
-
-    #[test]
-    fn an_ordinary_human_spread_is_accepted() {
-        // 20 ms apart is a steady player (a song's takes run 30-45 ms): it used to be turned away
-        for seed in 1..8 {
-            let run = measure(&clicks(), &plucks(-0.012, 0.020, seed), COUNT_IN);
-            assert!(run.ok(), "seed {seed}: {run:?}");
-            assert!(run.fit.ci <= MAX_CI);
-            // the words say how sure it is
-            assert!(
-                run.words().contains("ms early") && run.words().contains('±'),
-                "{}",
-                run.words()
-            );
-        }
-    }
-
-    #[test]
-    fn a_steady_but_enormous_offset_is_held_back_not_set() {
-        // -116 ms from a steady player: not a device delay, so nothing is set
-        let run = measure(&clicks(), &plucks(-0.116, 0.008, 3), COUNT_IN);
-        assert_eq!(run.problem, Some(Problem::TooFar), "{run:?}");
-        assert!(!run.ok());
-        let w = run.words();
-        assert!(
-            w.contains(" ms ahead of the beat") && w.contains("about 11"),
-            "{w}"
-        );
-        assert!(w.contains("left as it was"), "{w}");
-        // just inside the limit is set
-        assert!(measure(&clicks(), &plucks(0.055, 0.008, 3), COUNT_IN).ok());
-        assert!(measure(&clicks(), &plucks(-0.055, 0.008, 3), COUNT_IN).ok());
-        // a slow output (Bluetooth) is allowed its real delay
-        let slow = offset_limit("Guitar -> Headphones (WH-1000XM4 Hands-Free AG Audio) (WASAPI shared)");
-        assert!(measure_for(&clicks(), &plucks(0.150, 0.008, 3), COUNT_IN, slow).ok());
-        assert_eq!(
-            offset_limit("Katana -> Speakers (Realtek(R) Audio) (WASAPI exclusive)"),
-            SANE_OFFSET
-        );
-    }
-
-    #[test]
-    fn the_screen_run_never_talks_about_clicks() {
-        // the screen run is silent: its words are about the dots, whatever went wrong
-        for run in [
-            measure(&clicks(), &plucks(0.0, 0.040, 7), COUNT_IN),
-            measure(&clicks(), &plucks(0.012, 0.004, 3)[..10], COUNT_IN),
-        ] {
-            let w = run.words_for(true);
-            assert!(!w.contains("click"), "{w}");
-            assert!(w.contains("dot"), "{w}");
-            // (and the guitar run's own words are as they were)
-            assert!(run.words().contains("click"), "{}", run.words());
-        }
-        let w = screen_too_far_words(0.15);
-        assert!(
-            w.contains("150 ms behind the sound") && w.contains("silent"),
-            "{w}"
-        );
-        assert!(!w.contains("listening") && !w.contains("drums"), "{w}");
-        assert!(screen_too_far_words(-0.15).contains("ahead of the sound"));
-    }
-
-    /// A run of `strums` clicks played with `off` + `sd` jitter, `shift` added from strum `shift_at` on: the tracker
-    /// after every click, until it says it is done. (The strums so far, what it said last, its verdict.)
-    fn simulate(off: f64, sd: f64, seed: u64, shift: Option<(usize, f64)>) -> (usize, Say, Option<Verdict>) {
-        let mut r = Rng(seed);
-        let (mut res, mut hits) = (Vec::new(), Vec::new());
-        let mut last = track(&res, &hits, 0);
-        for j in 0..MAX_SCORED {
-            let extra = shift.map_or(0.0, |(at, d)| if j >= at { d } else { 0.0 });
-            res.push(off + extra + r.normal(sd));
-            hits.push(j);
-            last = track(&res, &hits, j + 1);
-            if last.verdict.is_some() {
-                return (j + 1, last.say, last.verdict);
-            }
-        }
-        (MAX_SCORED, last.say, last.verdict)
-    }
-
-    #[test]
-    fn a_run_goes_on_until_it_is_precise_enough_and_no_longer() {
-        // a steady player is done at the minimum
-        for seed in 1..9 {
-            let (n, _, v) = simulate(-0.027, 0.012, seed, None);
-            assert_eq!(v, Some(Verdict::Accept), "seed {seed}");
-            assert!((SCORED..=SCORED + 4).contains(&n), "seed {seed}: {n} strums");
-        }
-        // the owner's 40 ms spread is accepted before the cap: the old fixed 16 turned it away
-        for seed in 1..9 {
-            let (n, _, v) = simulate(-0.015, 0.040, seed, None);
-            assert_eq!(v, Some(Verdict::Accept), "seed {seed}: {n} strums");
-            assert!(n <= MAX_SCORED, "seed {seed}: {n} strums");
-        }
-        // the estimate it ends with is the right one, for everyone it accepts
-        let mut r = Rng(5);
-        let (mut res, mut hits) = (Vec::new(), Vec::new());
-        for j in 0..MAX_SCORED {
-            res.push(0.031 + r.normal(0.035));
-            hits.push(j);
-            if track(&res, &hits, j + 1).verdict == Some(Verdict::Accept) {
-                break;
-            }
-        }
-        assert!((fit(&res).offset - 0.031).abs() < 0.025, "{}", fit(&res).offset);
-    }
-
-    #[test]
-    fn a_hopeless_run_stops_early_and_says_so() {
-        // 100 ms apart: no 42 clicks would make it precise: it ends at 12 strums, not 42
-        for seed in 1..6 {
-            let (n, say, v) = simulate(0.0, 0.100, seed, None);
-            assert_eq!(v, Some(Verdict::Erratic), "seed {seed}");
-            assert_eq!(say, Say::Erratic);
-            assert!(n <= 16, "seed {seed}: {n} strums");
-        }
-        // 60 ms apart would need 55 strums: stopped at 16 instead of making the player strum 42
-        let (n, _, v) = simulate(0.0, 0.065, 3, None);
-        assert_eq!(v, Some(Verdict::Erratic));
-        assert!(n <= 20, "{n}");
-    }
-
-    #[test]
-    fn the_words_follow_the_strums_and_never_name_a_direction() {
-        // the first strums: listening
-        let t = track(&[0.01, -0.02, 0.0], &[0, 1, 2], 3);
-        assert_eq!(t.say, Say::Listening);
-        // nothing for three clicks
-        let t = track(
-            &[0.01, -0.02, 0.0, 0.01, 0.0, 0.02, 0.01],
-            &[0, 1, 2, 3, 4, 5, 6],
-            11,
-        );
-        assert_eq!(t.say, Say::Missing);
-        // a drift: 14 steady strums, then six 60 ms later
-        let mut res: Vec<f64> = (0..14).map(|k| if k % 2 == 0 { 0.008 } else { -0.008 }).collect();
-        res.extend([0.060; 6]);
-        let hits: Vec<usize> = (0..res.len()).collect();
-        assert_eq!(track(&res, &hits, res.len()).say, Say::Drifting);
-        // a first-half-versus-second-half jump in the simulated run shows up too
-        let (_, say, _) = simulate(0.0, 0.010, 4, Some((10, 0.07)));
-        assert!(
-            matches!(
-                say,
-                Say::Drifting | Say::LockingIn | Say::Good(_) | Say::Uneven | Say::Erratic
-            ),
-            "{say:?}"
-        );
-        // good timing counts down
-        let t = track(
-            &[0.004, -0.006, 0.002, 0.0, -0.003, 0.005, -0.001],
-            &[0, 1, 2, 3, 4, 5, 6],
-            7,
-        );
-        assert!(matches!(t.say, Say::Good(m) if m >= 2), "{t:?}");
-        // no wording says early or late
-        for say in [
-            Say::Listening,
-            Say::Missing,
-            Say::Good(5),
-            Say::Good(1),
-            Say::LockingIn,
-            Say::Uneven,
-            Say::Drifting,
-            Say::Erratic,
-        ] {
-            for screen in [false, true] {
-                let w = say.words(screen).to_lowercase();
-                assert!(
-                    !w.contains("early") && !w.contains("late") && !w.contains("ahead"),
-                    "{w}"
-                );
-            }
-        }
-        // the silent run's words are about dots
-        assert!(Say::Missing.words(true).contains("dot") && Say::Missing.words(false).contains("click"));
-    }
-
-    #[test]
-    fn the_clicks_run_out_or_too_few_strums_end_it_as_it_stands() {
-        // only a third of the clicks hit: out at 24 clicks, not 42
-        let res = vec![0.0, 0.01, -0.01, 0.0, 0.005, 0.0, -0.01, 0.01];
-        let hits: Vec<usize> = (0..8).map(|k| k * 3).collect();
-        let t = track(&res, &hits, 24);
-        assert_eq!(t.verdict, Some(Verdict::Out), "{t:?}");
-        // the cap
-        let t = track(
-            &[
-                0.0, 0.01, -0.01, 0.0, 0.005, 0.03, 0.04, 0.05, 0.06, 0.07, 0.0, 0.0,
-            ],
-            &(0..12).collect::<Vec<_>>(),
-            MAX_SCORED,
-        );
-        assert_eq!(t.verdict, Some(Verdict::Out));
-    }
-
-    #[test]
-    fn a_take_offers_the_delay_that_centres_it() {
-        // 31 s of takes: 56-66 timed notes, 140-190 ms late, as the owner's first take was: 150 ms earlier
-        assert_eq!(take_offer(56, 153.0, 33.5), Some(-0.153));
-        // early plucks: count them later (+)
-        assert_eq!(take_offer(66, -30.0, 43.0), Some(0.030));
-        // already centred (a median of -11 ms is feel, not a setup), too few notes, too scattered: no offer
-        assert_eq!(take_offer(66, -11.2, 43.0), None);
-        assert_eq!(take_offer(20, 80.0, 30.0), None);
-        assert_eq!(take_offer(60, 80.0, 90.0), None);
-        // from the delay the take was made with: a bad calibration (+116 ms) and a take 153 ms late come back near 0;
-        // a take that would set more than TAKE_MAX offers nothing
-        assert_eq!(take_target(0.116, -0.153), Some(-0.037));
-        assert_eq!(take_target(-0.05, -0.153), None);
-    }
-
-    #[test]
-    fn misses_doubles_and_strays_leave_the_estimate_alone() {
-        let mut p = plucks(0.023, 0.004, 3);
-        // 3 missed (scored clicks 5, 9, 13), 2 doubles 40 ms after their first, 1 stray 250 ms off a click
-        for k in [COUNT_IN + 13, COUNT_IN + 9, COUNT_IN + 5] {
-            p.remove(k);
-        }
-        p.push(clicks()[COUNT_IN + 2] + 0.063);
-        p.push(clicks()[COUNT_IN + 7] + 0.063);
-        p.push(clicks()[COUNT_IN + 10] + 0.29);
-        let run = measure(&clicks(), &p, COUNT_IN);
-        assert!(run.ok(), "{run:?}");
-        assert!((run.fit.offset - 0.023).abs() < 0.003);
-        assert_eq!(run.doubles, 2);
-        assert_eq!(run.fit.n, SCORED - 3);
-        // an outlier inside the window is dropped from the estimate
-        let mut q = plucks(0.010, 0.003, 4);
-        q[COUNT_IN + 4] += 0.15;
-        let run = measure(&clicks(), &q, COUNT_IN);
-        assert_eq!(run.fit.outliers, 1);
-        assert!((run.fit.offset - 0.010).abs() < 0.003);
-        // 6 missed: not enough
-        let mut p = plucks(0.023, 0.004, 5);
-        for k in (0..6).rev() {
-            p.remove(COUNT_IN + 2 * k);
-        }
-        let run = measure(&clicks(), &p, COUNT_IN);
-        assert_eq!(run.problem, Some(Problem::Missed));
-        assert!(run.words().contains("10 of 16"));
-    }
-
-    #[test]
-    fn a_big_offset_does_not_wrap_to_the_next_click() {
-        // 0.28 s late at 0.6 s a click: never read as 0.32 s early (and a slow output's 250 ms is still in the window)
-        let run = measure(&clicks(), &plucks(0.28, 0.0, 1), COUNT_IN);
-        assert!(!run.ok());
-        assert_eq!(run.problem, Some(Problem::Missed));
-        assert!(run.fit.n == 0);
-        assert!((window(period()) - GUITAR_RANGE.1).abs() < 1e-12);
-    }
-
-    #[test]
-    fn the_suggestion_lines_plucks_up_whatever_the_chart_sync() {
-        let m = 0.037;
-        let io = guitar_offset(m);
+    fn the_offsets_move_the_scoring_and_the_picture_apart() {
+        // a pluck 37 ms late, counted 37 ms earlier, lands on its note whatever the chart sync
         for av in [-0.05, 0.0, 0.05] {
-            for click in [1.2, 7.8, 33.0] {
-                // a note on the click's audio sits at chart time click - av
-                let dt = chart_pluck(click + m, av, io) - (click - av);
-                assert!(dt.abs() < 0.001, "{dt}");
+            for t in [1.2, 7.8, 33.0] {
+                let dt = chart_pluck(t + 0.037, av, -0.037) - (t - av);
+                assert!(dt.abs() < 1e-9, "{dt}");
             }
         }
-        assert_eq!(guitar_offset(0.4), -0.25); // (clamped)
-    }
-
-    #[test]
-    fn the_screen_offset_moves_the_picture_only() {
-        let d = screen_offset(0.0, 0.042, 0.010);
-        assert!((d - 0.032).abs() < 1e-9);
-        // measured again with it in place: the screen run now lands where the guitar one does
-        assert!((screen_offset(d, 0.010, 0.010) - 0.032).abs() < 1e-9);
-        assert!((draw_now(10.0, 0.0, d) - 10.032).abs() < 1e-9);
-        // the scoring doesn't change with it
+        assert!((draw_now(10.0, 0.0, 0.032) - 10.032).abs() < 1e-9);
         assert_eq!(chart_pluck(10.0, 0.0, 0.0), 10.0);
-        assert_eq!(screen_offset(0.0, 0.9, 0.0), SCREEN_RANGE.1);
+        assert_eq!(ms_round(0.0374), 0.037);
     }
 
     #[test]
-    fn the_record_round_trips_and_a_route_change_is_stale() {
-        let mut cfg = qrs_library::Config::default();
-        assert!(Record::load(&cfg).is_none());
-        let r = Record {
-            route: route_of("NUX Audio", "Speakers (Realtek)", "WASAPI shared"),
-            at: 1_762_300_000.0,
-            guitar_ms: Some(18.0),
-            spread_ms: Some(9.4),
-            n: Some(15),
-            screen_ms: Some(12.0),
-        };
-        r.save(&mut cfg);
-        assert_eq!(Record::load(&cfg), Some(r.clone()));
-        assert!(!timing_stale(&r.route, &r.route));
-        assert!(timing_stale(
-            &r.route,
-            &route_of("NUX Audio", "Buds (Bluetooth)", "WASAPI shared")
-        ));
-        assert!(!timing_stale("", &r.route));
+    fn slow_outputs_are_told_by_name() {
         assert!(slow_output("Headphones (WH-1000XM4 Hands-Free AG Audio)"));
         assert!(slow_output("LG TV (NVIDIA High Definition Audio)"));
         assert!(slow_output("Galaxy Buds2 Pro"));
         assert!(!slow_output("Speakers (Realtek(R) Audio)"));
-    }
-
-    #[test]
-    fn the_results_card_offers_only_a_steady_offset() {
-        let mut r = Rng(9);
-        let steady: Vec<f64> = (0..40).map(|_| 0.032 + r.normal(0.010)).collect();
-        let o = offer(&steady).unwrap();
-        assert!((o + 0.032).abs() < 0.006, "{o}");
-        assert_eq!(offer(&steady[..20]), None); // too few
-        let wide: Vec<f64> = (0..40).map(|_| 0.032 + r.normal(0.060)).collect();
-        assert_eq!(offer(&wide), None);
-        let centred: Vec<f64> = (0..40).map(|_| r.normal(0.010)).collect();
-        assert_eq!(offer(&centred), None);
-    }
-
-    fn note(expected: i32, dt: Option<f64>) -> NoteResult {
-        NoteResult {
-            expected,
-            dt,
-            plucks: dt.is_some() as usize,
-            heard: dt.map(|_| expected as f64 + 0.03),
-            soft: false,
-        }
-    }
-    const NOTES: [i32; 8] = [40, 45, 50, 55, 50, 62, 43, 45];
-
-    #[test]
-    fn the_note_check_says_whose_fault_a_miss_is() {
-        // all +35 ms: the setup
-        let late: Vec<_> = NOTES.iter().map(|&m| note(m, Some(0.035))).collect();
-        match diagnose(&late) {
-            Diagnosis::Offset(o) => assert!((o - 0.035).abs() < 1e-9),
-            d => panic!("{d:?}"),
-        }
-        assert!(diagnose(&late).words(false).contains("35 ms late"));
-        // one wrong pitch: tuning (D#3 for D3)
-        let mut tune: Vec<_> = NOTES.iter().map(|&m| note(m, Some(0.004))).collect();
-        tune[2].heard = Some(50.98);
-        assert_eq!(diagnose(&tune), Diagnosis::Tuning(50, 50.98));
-        assert!(
-            diagnose(&tune).words(false).contains("for D3"),
-            "{}",
-            diagnose(&tune).words(false)
+        assert_eq!(
+            route_of("NUX", "Buds", "WASAPI shared"),
+            "NUX -> Buds (WASAPI shared)"
         );
-        // an octave off isn't a wrong note
-        tune[2].heard = Some(62.0);
-        assert_eq!(diagnose(&tune), Diagnosis::AllGood);
-        // under the threshold: sensitivity
-        let mut soft: Vec<_> = NOTES.iter().map(|&m| note(m, Some(0.003))).collect();
-        for n in &mut soft[..3] {
-            *n = NoteResult {
-                expected: n.expected,
-                soft: true,
-                ..Default::default()
-            };
+    }
+
+    fn sample(notes: &[(usize, f64)], chords: &[(usize, f64)], sd: f64, seed: u64) -> Sample {
+        let mut r = Rng(seed);
+        let mut s = Sample::default();
+        for &(n, m) in notes {
+            (0..n).for_each(|_| s.push(m + r.normal(sd), false));
         }
-        assert_eq!(diagnose(&soft), Diagnosis::Sensitivity);
-        // scattered with the right pitches: the player
-        let mut r = Rng(11);
-        let wild: Vec<_> = NOTES
+        for &(n, m) in chords {
+            (0..n).for_each(|_| s.push(m + r.normal(sd), true));
+        }
+        s
+    }
+
+    fn run(song: &str, io: f64, notes: usize, note_med: f64, chords: usize, chord_med: f64) -> RunTiming {
+        RunTiming {
+            song: song.into(),
+            io,
+            notes,
+            note_med,
+            chords,
+            chord_med,
+        }
+    }
+
+    #[test]
+    fn a_run_needs_enough_steady_notes() {
+        // the owner's dry take, 2026-12-16: single notes on time, chords 41 ms early, about 34 ms of spread
+        let s = sample(&[(58, 0.001)], &[(100, -0.041)], 0.025, 3);
+        let r = run_timing(&s, "bib", 0.004).unwrap();
+        assert_eq!((r.notes, r.chords), (58, 100));
+        assert!(
+            (r.note_med - 0.001).abs() < 0.008 && (r.chord_med + 0.041).abs() < 0.008,
+            "{r:?}"
+        );
+        // too few notes, or scattered past `RUN_SPREAD`: says nothing
+        assert_eq!(run_timing(&sample(&[(29, 0.0)], &[], 0.01, 4), "x", 0.0), None);
+        assert_eq!(run_timing(&sample(&[(60, 0.0)], &[], 0.12, 5), "x", 0.0), None);
+    }
+
+    #[test]
+    fn single_notes_set_the_delay_and_chord_heavy_runs_wait_for_the_strum_gap() {
+        // 26 ms early on single notes with the delay at +4 ms (input_offset -0.004): count plucks 26 ms later
+        let notes = run("a", -0.004, 40, -0.026, 60, -0.060);
+        assert!((run_target(&notes, None).unwrap() - 0.022).abs() < 1e-9);
+        // a song of chords: no target until the player's strum gap is known, then its chords less the gap
+        let chords = run("b", 0.0, 5, 0.0, 80, -0.060);
+        assert_eq!(run_target(&chords, None), None);
+        let gap = strum_gap(&[notes.clone(), run("c", 0.0, 15, -0.010, 15, -0.045)]).unwrap();
+        assert!((gap + 0.0345).abs() < 1e-9, "{gap}"); // (the median of -34 and -35 ms)
+        assert!((run_target(&chords, Some(gap)).unwrap() - 0.0255).abs() < 1e-9);
+        // a run with too few of either says nothing either way
+        assert_eq!(run_target(&run("d", 0.0, 12, 0.0, 12, 0.0), Some(gap)), None);
+    }
+
+    #[test]
+    fn playing_offers_a_delay_after_one_song_then_when_songs_agree() {
+        // a first song (or take) clearly off (`FIRST_SONG_MIN`): offered at once, and said to be this song's
+        let mut runs = vec![run("bib", 0.0, 40, -0.030, 0, 0.0)];
+        let l = learned_offer(&runs, 0.0, TAKE_MAX).unwrap();
+        assert_eq!((l.target, l.runs, l.songs), (0.030, 1, 1));
+        assert!(calibrated_words(&l, 0.0).contains("about 30 ms early"));
+        runs.push(run("bib", 0.0, 40, -0.032, 0, 0.0));
+        assert_eq!(
+            learned_offer(&runs, 0.0, TAKE_MAX).map(|l| (l.runs, l.songs)),
+            Some((2, 1))
+        );
+        // a second song agrees: offered, from the runs' median
+        runs.push(run("tnt", 0.0, 40, -0.028, 0, 0.0));
+        let l = learned_offer(&runs, 0.0, TAKE_MAX).unwrap();
+        assert_eq!((l.target, l.runs, l.songs), (0.030, 3, 2));
+        assert!(calibrated_words(&l, 0.0).contains("30 ms early"));
+        // already set (within `OFFER_MIN`): nothing to offer
+        assert_eq!(learned_offer(&runs, 0.025, TAKE_MAX), None);
+        // the newest run disagrees: how you play now isn't settled, so no offer
+        runs.push(run("fly", 0.0, 40, 0.020, 0, 0.0));
+        assert_eq!(learned_offer(&runs, 0.0, TAKE_MAX), None);
+        // a first song charted 40 ms out of sync set the delay; the next song, on time, doesn't agree with it, and
+        // once a third agrees with that one, the delay is offered back
+        let mut sync = vec![
+            run("off", 0.0, 40, -0.040, 0, 0.0),
+            run("ok1", 0.040, 40, 0.040, 0, 0.0),
+        ];
+        assert_eq!(learned_offer(&sync, 0.040, TAKE_MAX), None);
+        sync.push(run("ok2", 0.040, 40, 0.039, 0, 0.0));
+        assert_eq!(
+            learned_offer(&sync, 0.040, TAKE_MAX).map(|l| l.target),
+            Some(0.001)
+        );
+        // runs taken at another delay count from where they were played: +30 ms set, notes now on time
+        let after = vec![
+            run("bib", 0.0, 40, -0.030, 0, 0.0),
+            run("tnt", 0.030, 40, 0.0, 0, 0.0),
+        ];
+        assert_eq!(
+            learned_offer(&after, 0.0, TAKE_MAX).map(|l| l.target),
+            Some(0.030)
+        );
+        // a first song only a little off waits for a second song to agree
+        let small = vec![run("bib", 0.0, 40, -0.020, 0, 0.0)];
+        assert_eq!(learned_offer(&small, 0.0, TAKE_MAX), None);
+        assert_eq!(songs_heard(&small), 1);
+        let small2 = vec![small[0].clone(), run("tnt", 0.0, 40, -0.018, 0, 0.0)];
+        assert_eq!(
+            learned_offer(&small2, 0.0, TAKE_MAX).map(|l| (l.target, l.songs)),
+            Some((0.019, 2))
+        );
+        assert_eq!(songs_heard(&small2), SONGS_TO_AGREE);
+        // set without asking, so within 50 ms on an ordinary output: 55 ms late sets 50 ms, and says so
+        let late55 = vec![run("a", 0.0, 40, 0.055, 0, 0.0)];
+        let l = learned_offer(&late55, 0.0, TAKE_MAX).unwrap();
+        assert_eq!((l.target, l.heard), (-0.050, -0.055));
+        let words = calibrated_words(&l, 0.0);
+        assert!(
+            words.contains("about 55 ms late") && words.contains("50 ms of it"),
+            "{words}"
+        );
+        // already at the limit: nothing more to set
+        assert_eq!(learned_offer(&late55, -0.050, TAKE_MAX), None);
+        let late50 = vec![run("a", 0.0, 40, 0.050, 0, 0.0)];
+        let l = learned_offer(&late50, 0.0, TAKE_MAX).unwrap();
+        assert_eq!(l.target, -0.050);
+        assert!(calibrated_words(&l, 0.0).ends_with("accounts for that."));
+        // past the limit only on a slow output
+        let far = vec![run("a", 0.0, 40, -0.2, 0, 0.0), run("b", 0.0, 40, -0.2, 0, 0.0)];
+        assert_eq!(
+            learned_offer(&far, 0.0, learned_limit("Cable -> Speakers (WASAPI)")).map(|l| l.target),
+            Some(0.050)
+        );
+        assert_eq!(
+            learned_offer(
+                &far,
+                0.0,
+                learned_limit("Cable -> TV (NVIDIA High Definition) (WASAPI)")
+            )
+            .map(|l| l.target),
+            Some(0.2)
+        );
+    }
+
+    #[test]
+    fn the_newest_songs_win_when_how_you_play_has_moved() {
+        // the owner's runs, 2026-12-18: four songs from 0.6.0 (18-19 ms early, one 51), then, with the screen now
+        // 70 ms earlier, Smoke on the Water 42.5 ms early. The newest disagrees with the median (19): one more says
+        let mut runs = vec![
+            run("boston", 0.0, 153, -0.0511, 321, -0.0272),
+            run("acdc", 0.0, 252, -0.0183, 246, -0.0362),
+            run("smoke", 0.0, 617, -0.0191, 0, 0.0),
+            run("burnin", 0.019, 463, 0.0015, 167, -0.0231),
+            run("smoke", 0.0, 457, -0.0425, 133, -0.0418),
+        ];
+        assert_eq!(learned_offer(&runs, 0.0, TAKE_MAX), None);
+        assert!(matches!(verdict(&runs), Verdict::Differs(_)));
+        assert!(matches!(
+            decide(&runs, 0.0, TAKE_MAX, true, false),
+            Some(TimingNote::Differs(_))
+        ));
+        // the same song again isn't a second opinion (its chart could be out of sync)
+        let mut again = runs.clone();
+        again.remove(0);
+        again.push(run("smoke", 0.0, 450, -0.041, 130, -0.040));
+        assert!(matches!(
+            decide(&again, 0.0, TAKE_MAX, true, false),
+            Some(TimingNote::Differs(_))
+        ));
+        // another song agreeing with it isn't enough (two could be one chart out of step and one song near it)
+        runs.remove(0);
+        runs.push(run("tnt", 0.0, 300, -0.041, 50, -0.070));
+        assert_eq!(learned_offer(&runs, 0.0, TAKE_MAX), None);
+        // a third song agreeing: the newest three win (within the 50 ms limit), and it's said
+        runs.push(run("whisky", 0.0, 300, -0.042, 0, 0.0));
+        match decide(&runs, 0.0, TAKE_MAX, true, false) {
+            Some(TimingNote::Set { new, words, .. }) => {
+                assert_eq!(new, 0.042);
+                assert!(
+                    words.contains("about 42 ms early") && words.ends_with("accounts for that."),
+                    "{words}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // the newest disagreeing with them and the rest: still settling
+        runs.push(run("fly", 0.0, 60, 0.010, 0, 0.0));
+        assert!(matches!(verdict(&runs), Verdict::Differs(_)));
+    }
+
+    #[test]
+    fn a_song_whose_chart_is_off_has_no_vote() {
+        // the owner's runs, 2026-12-19: Smoke on the Water moved 60 ms late on purpose (three plays near -100),
+        // a custom song near -63, and three official songs (-33, -52.5, -33)
+        let runs = vec![
+            run("boston", 0.037, 152, -0.0277, 322, -0.0028),
+            run("boston", 0.037, 157, -0.0246, 323, -0.0056),
+            run("smoke", 0.037, 460, -0.0674, 140, -0.0492),
+            run("smoke", 0.037, 474, -0.0589, 141, -0.0418),
+            run("smoke", 0.037, 487, -0.0624, 145, -0.0417),
+            run("burnin", 0.037, 485, 0.0039, 163, -0.0052),
+            run("rush", 0.037, 697, -0.0155, 210, -0.0213),
+            run("whisky", 0.037, 985, 0.0039, 15, -0.0049),
+        ];
+        // Smoke on the Water is apart from the rest (its chart): it's offered a fix, and has no say on the latency;
+        // without it the custom song is apart too (30 ms from the official songs), and has no say either
+        assert!(song_off(&runs, "smoke").is_some_and(|d| d > 0.05));
+        let official: Vec<RunTiming> = runs
             .iter()
-            .enumerate()
-            .map(|(i, &m)| {
-                note(
-                    m,
-                    Some(if i % 2 == 0 { 1.0 } else { -1.0 } * (0.03 + r.uniform() * 0.06)),
-                )
-            })
+            .filter(|r| r.song != "smoke" && r.song != "boston")
+            .cloned()
             .collect();
-        assert_eq!(diagnose(&wild), Diagnosis::Player);
-        // two plucks a note: too sensitive
-        let doubles: Vec<_> = NOTES
-            .iter()
-            .map(|&m| NoteResult {
-                plucks: 2,
-                ..note(m, Some(0.0))
-            })
-            .collect();
-        assert_eq!(diagnose(&doubles), Diagnosis::TooSensitive);
-        // nothing at all
-        let none: Vec<_> = NOTES.iter().map(|&m| note(m, None)).collect();
-        assert_eq!(diagnose(&none), Diagnosis::Nothing);
-        // good
-        let good: Vec<_> = NOTES.iter().map(|&m| note(m, Some(0.006))).collect();
-        assert_eq!(diagnose(&good), Diagnosis::AllGood);
+        assert_eq!(verdict(&runs), verdict(&official));
+        // Whiskey in the Jar agrees with Burnin' for You (-33), and -37 is within 15 ms of it: nothing to say
+        // (it said "came out differently" while the two songs whose charts are off still voted)
+        assert_eq!(decide(&runs, 0.037, TAKE_MAX, true, false), None);
+        // a song that does come out apart says how far and which way
+        let mut later = runs.clone();
+        later.push(run("tnt", 0.037, 300, 0.030, 0, 0.0));
+        match decide(&later, 0.037, TAKE_MAX, true, false) {
+            Some(TimingNote::Differs(d)) => assert!(d < -0.02, "{d}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_song_is_offered_one_fix_then_called_uneven() {
+        // the owner's custom song, 2026-12-19: fixed by 34 ms, it came out 30 ms apart from the official songs
+        // again (-73 against -33, -52.5, -33). Its chart's timing is inconsistent: no second fix, and it says so
+        let mut runs = vec![
+            run("burnin", 0.037, 485, 0.0039, 163, -0.0052),
+            run("rush", 0.037, 697, -0.0155, 210, -0.0213),
+            run("whisky", 0.037, 985, 0.0039, 15, -0.0049),
+            run("boston", 0.037, 157, -0.0361, 324, 0.0128),
+        ];
+        // one play after the fix: nothing yet
+        assert_eq!(song_check(&runs, "boston", true), None);
+        runs.push(run("boston", 0.037, 155, -0.034, 320, 0.010));
+        assert_eq!(song_check(&runs, "boston", true), Some(SongCheck::Uneven));
+        // not fixed before (moved by hand since, or the fix undone): offered
+        assert!(matches!(song_check(&runs, "boston", false), Some(SongCheck::Offer(d)) if d > 0.025));
+        // and its timing still has no say on the latency
+        let official: Vec<RunTiming> = runs.iter().filter(|r| r.song != "boston").cloned().collect();
+        assert_eq!(verdict(&runs), verdict(&official));
+        assert!(UNEVEN_WORDS.contains("inconsistent timing") && !UNEVEN_WORDS.contains("chord"));
+    }
+
+    #[test]
+    fn one_song_charted_out_of_step_never_moves_the_latency() {
+        // the owner's ask, 2026-12-19: three songs charted in sync say 40 ms early (latency -40 set); a custom
+        // song charted 45 ms late comes out 85 ms early, played and played again, with a song near it
+        let good = [
+            run("smoke", 0.040, 400, 0.0, 0, 0.0),
+            run("burnin", 0.040, 400, -0.003, 0, 0.0),
+            run("whisky", 0.040, 400, 0.002, 0, 0.0),
+        ];
+        let mut runs = good.to_vec();
+        for k in 0..3 {
+            runs.push(run("cdlc", 0.040, 200, -0.045 - 0.002 * k as f64, 0, 0.0));
+            let note = decide(&runs, 0.040, TAKE_MAX, true, false);
+            assert!(
+                !matches!(note, Some(TimingNote::Set { .. })),
+                "play {k}: {note:?}"
+            );
+        }
+        // a song between them, near the custom one (the newest two would have paired): still nothing set
+        runs.push(run("near", 0.040, 200, -0.035, 0, 0.0));
+        let note = decide(&runs, 0.040, TAKE_MAX, true, false);
+        assert!(!matches!(note, Some(TimingNote::Set { .. })), "{note:?}");
+        // and the custom song is offered its own fix
+        assert!(song_off(&runs, "cdlc").is_some_and(|d| d > 0.035));
+    }
+
+    #[test]
+    fn a_song_played_again_is_one_vote() {
+        // the owner's runs, 2026-12-19: two official songs (-37, -48 ms), then a custom chart twice (-65, -64 ms).
+        // Counted run by run, the custom song's two plays pulled the median to 56 ms; one vote per song keeps it at
+        // the official songs' 48, and the custom song stays apart (not quite far enough to blame its chart)
+        let runs = vec![
+            run("smoke", 0.0, 465, -0.0371, 140, -0.0415),
+            run("burnin", 0.037, 469, -0.011, 168, -0.021),
+            run("boston", 0.037, 152, -0.0277, 322, -0.0028),
+            run("boston", 0.037, 150, -0.027, 320, -0.003),
+        ];
+        assert!(matches!(verdict(&runs), Verdict::Differs(_)));
+        assert!(matches!(
+            decide(&runs, 0.037, TAKE_MAX, true, false),
+            Some(TimingNote::Differs(_))
+        ));
+        assert_eq!(song_off(&runs, "boston"), None);
+        // the official songs alone agree, and -37 is within 15 ms of where they say: nothing to set
+        assert_eq!(learned_offer(&runs[..2], 0.037, TAKE_MAX), None);
+    }
+
+    #[test]
+    fn a_song_apart_from_your_others_is_its_chart() {
+        // your songs agree on about 20 ms early; one custom song comes out 50 ms early, twice
+        let mut runs = vec![
+            run("acdc", 0.0, 200, -0.018, 0, 0.0),
+            run("smoke", 0.0, 400, -0.020, 0, 0.0),
+            run("cdlc", 0.0, 150, -0.050, 0, 0.0),
+        ];
+        // once isn't enough (it could be you, rushing a hard song)
+        assert_eq!(song_off(&runs, "cdlc"), None);
+        runs.push(run("cdlc", 0.0, 150, -0.048, 0, 0.0));
+        // 30 ms earlier than your others (49 against 19): its notes are charted late, so they move 30 ms earlier
+        let d = song_off(&runs, "cdlc").unwrap();
+        assert!((d - 0.030).abs() < 1e-9, "{d}");
+        let words = song_off_words(d);
+        assert!(
+            words.contains("30 ms behind its music") && words.contains("30 ms earlier"),
+            "{words}"
+        );
+        assert!(song_off_words(-d).contains("ahead of its music"));
+        assert!(song_fixed_words(0.0, -0.030).contains("30 ms earlier"));
+        // your other songs say nothing about it, and nor does a song only a little apart
+        assert_eq!(song_off(&runs, "acdc"), None);
+        let near = vec![
+            runs[0].clone(),
+            runs[1].clone(),
+            run("ok", 0.0, 150, -0.035, 0, 0.0),
+            run("ok", 0.0, 150, -0.037, 0, 0.0),
+        ];
+        assert_eq!(song_off(&near, "ok"), None);
+        // its two plays disagreeing, or too few other songs: nothing
+        let unsure = vec![
+            runs[0].clone(),
+            runs[1].clone(),
+            run("cdlc", 0.0, 150, -0.050, 0, 0.0),
+            run("cdlc", 0.0, 150, -0.020, 0, 0.0),
+        ];
+        assert_eq!(song_off(&unsure, "cdlc"), None);
+        assert_eq!(song_off(&runs[1..], "cdlc"), None);
+        // fixing it forgets that song's runs (timed against the chart where it was), and keeps the others
+        let mut cfg = qrs_library::Config::default();
+        let route = route_of("in", "out", "System");
+        for r in &runs {
+            add_run(&mut cfg, &route, r.clone());
+        }
+        drop_song_runs(&mut cfg, &route, "cdlc");
+        let left: Vec<String> = load_runs(&cfg, &route).into_iter().map(|r| r.song).collect();
+        assert_eq!(left, ["acdc", "smoke"]);
+        // the owner's test, 2026-12-19: Smoke on the Water moved 60 ms late on purpose and played twice (-104, -96
+        // ms) beside Burnin' for You (-48) and a custom song played twice (-65, -62): that song is one vote, so
+        // the others say -55, and the fix takes 45 of the 60 ms back (39 when it was two votes)
+        let owner = vec![
+            run("burnin", 0.037, 469, -0.011, 168, -0.021),
+            run("boston", 0.037, 152, -0.0277, 322, -0.0028),
+            run("boston", 0.037, 150, -0.0246, 320, -0.0056),
+            run("smoke", 0.037, 465, -0.0674, 140, -0.0492),
+            run("smoke", 0.037, 460, -0.0589, 140, -0.050),
+        ];
+        let d = song_off(&owner, "smoke").unwrap();
+        assert!((d - 0.045).abs() < 1e-9, "{d}");
+    }
+
+    #[test]
+    fn auto_calibrate_sets_says_learning_or_stays_quiet() {
+        // a first song 34 ms late: set at once, with words for the results card
+        let late = vec![run("bib", 0.0, 40, 0.034, 0, 0.0)];
+        match decide(&late, 0.0, TAKE_MAX, true, false) {
+            Some(TimingNote::Set {
+                old,
+                new,
+                words,
+                undone,
+            }) => {
+                assert_eq!((old, new, undone), (0.0, -0.034, false));
+                assert!(words.contains("about 34 ms late"), "{words}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // a first song a little off: learning, 1 of 2
+        let small = vec![run("bib", 0.0, 40, -0.020, 0, 0.0)];
+        assert_eq!(
+            decide(&small, 0.0, TAKE_MAX, true, false),
+            Some(TimingNote::Learning(1))
+        );
+        // two songs on time: nothing to say
+        let fine = vec![
+            run("a", 0.0, 40, 0.002, 0, 0.0),
+            run("b", 0.0, 40, -0.003, 0, 0.0),
+        ];
+        assert_eq!(decide(&fine, 0.0, TAKE_MAX, true, false), None);
+        // set by hand (Auto calibrate off): nothing set or said, however far off
+        assert_eq!(decide(&late, 0.0, TAKE_MAX, false, false), None);
+        // after an Undo, one song alone doesn't set it again; two songs that agree do
+        assert_eq!(
+            decide(&late, 0.0, TAKE_MAX, true, true),
+            Some(TimingNote::Learning(1))
+        );
+        let two = vec![late[0].clone(), run("tnt", 0.0, 40, 0.036, 0, 0.0)];
+        assert!(matches!(
+            decide(&two, 0.0, TAKE_MAX, true, true),
+            Some(TimingNote::Set { .. })
+        ));
+        // a chord-heavy first song with no strum gap known yet can't say anything
+        let chords = vec![run("c", 0.0, 5, 0.0, 80, -0.060)];
+        assert_eq!(decide(&chords, 0.0, TAKE_MAX, true, false), None);
+        // an Undo forgets the runs
+        let mut cfg = qrs_library::Config::default();
+        let route = route_of("in", "out", "System");
+        add_run(&mut cfg, &route, late[0].clone());
+        clear_runs(&mut cfg);
+        assert!(load_runs(&cfg, &route).is_empty());
+        assert!(auto_on(&cfg));
+    }
+
+    #[test]
+    fn runs_are_kept_per_route_the_last_eight_two_a_song() {
+        let mut cfg = qrs_library::Config::default();
+        let route = route_of("KATANA", "Speakers", "System");
+        for i in 0..10 {
+            add_run(
+                &mut cfg,
+                &route,
+                run(&format!("s{i}"), -0.022, 40, -0.0031, 60, -0.0409),
+            );
+        }
+        let runs = load_runs(&cfg, &route);
+        assert_eq!(runs.len(), RUNS_KEPT);
+        assert_eq!(runs[0].song, "s2");
+        let r = &runs[7];
+        assert_eq!((r.song.as_str(), r.notes, r.chords), ("s9", 40, 60));
+        // (kept to 0.1 ms)
+        assert!(
+            (r.io + 0.022).abs() < 1e-9
+                && (r.note_med + 0.0031).abs() < 1e-9
+                && (r.chord_med + 0.0409).abs() < 1e-9
+        );
+        // one song played again and again keeps its newest two, and the other songs stay
+        for _ in 0..4 {
+            add_run(&mut cfg, &route, run("smoke", 0.0, 40, -0.060, 0, 0.0));
+        }
+        let runs = load_runs(&cfg, &route);
+        assert_eq!(runs.iter().filter(|r| r.song == "smoke").count(), SONG_RUNS_KEPT);
+        assert_eq!(runs.len(), RUNS_KEPT);
+        assert_eq!(runs[0].song, "s4");
+        // another route starts afresh
+        assert!(load_runs(&cfg, &route_of("Cable", "Speakers", "System")).is_empty());
+        assert_eq!(
+            add_run(&mut cfg, "other", run("x", 0.0, 40, 0.0, 0, 0.0)).len(),
+            1
+        );
     }
 }
