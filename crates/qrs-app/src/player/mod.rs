@@ -3380,9 +3380,12 @@ impl PlayerView {
         }
         let playing = self.transport.playing();
         let prev = self.loop_prev.take();
+        // (a take recording the loop ends it itself, take.rs `take_frame`: going round would forget what the scorer
+        // judged before the take's report has it)
         if playing
             && let Some((a, _)) = self.range()
             && self.loop_due(prev, self.now())
+            && !self.take.as_ref().is_some_and(take::Session::recording)
         {
             self.loop_pass_done(st);
             if self.continuous {
