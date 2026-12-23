@@ -1,4 +1,4 @@
-//! The amp room's one knob panel (P54.24, the round-2 review's §6.2): two tabs, "Whole sound" (the six quick
+//! The amp room's one knob panel (P54.24, the round-2 review's §6.2): two tabs, "Whole rig" (the six quick
 //! controls and the goal chips, `rig::quick`) and the selected unit ("Mean Green · Overdrive pedal"), whose pages are
 //! its Face (every control on it turns; its controls as a list on a toggle) and what the editor overlay had: Back
 //! panel, Info, Starting points, Tempo, Mic. Selecting a unit opens its tab; Esc or a click on the chain's empty
@@ -32,7 +32,7 @@ pub enum Page {
 
 /// The knob panel's own state.
 pub struct Insp {
-    /// "Whole sound" chosen while a unit is selected (the unit stays lit in the chain).
+    /// "Whole rig" chosen while a unit is selected (the unit stays lit in the chain).
     pub whole: bool,
     /// The unit page shown.
     pub page: Page,
@@ -125,7 +125,7 @@ pub fn panel(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
         Some(x) => unit_tab_label(x),
         None => "A unit: click one in the chain".into(),
     };
-    let labels = ["Whole sound", second.as_str()];
+    let labels = ["Whole rig", second.as_str()];
     let widths = {
         let w = widgets::segment_widths(&ctx, &labels, 13.0, 4.0);
         let first = w[0].max(px(130.0));
@@ -171,7 +171,7 @@ pub fn panel(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
             ui,
             pos2(hint_x, tabs.center().y),
             "room-tutorial-hint",
-            "New here? Tutorial builds your first sound \u{203a}",
+            "New here? Tutorial builds your first rig \u{203a}",
             Align2::LEFT_CENTER,
             11.5,
         );

@@ -86,7 +86,7 @@ impl RoomView {
         if self.rack.board.rig.is_some() {
             chips.push((Source::Song, "Song tone"));
         }
-        chips.push((Source::Mine, "My sound"));
+        chips.push((Source::Mine, "My rig"));
         chips.push((Source::Blank, "Blank"));
         let chips_w: f32 = chips
             .iter()
@@ -245,9 +245,9 @@ impl RoomView {
                         }
                         .into()
                     } else if dir < 0 {
-                        "The previous sound (loads at once; Undo brings your edits back)".into()
+                        "The previous rig (loads at once; Undo brings your edits back)".into()
                     } else {
-                        "The next sound (loads at once; Undo brings your edits back)".into()
+                        "The next rig (loads at once; Undo brings your edits back)".into()
                     },
                     if dir < 0 { "PgUp" } else { "PgDn" }.into(),
                     pos2(rr.center().x, rr.max.y + px(4.0)),
@@ -271,7 +271,7 @@ impl RoomView {
                 egui::StrokeKind::Inside,
             );
             self.rack.tip = Some((
-                "Pick a sound: the list opens on the right".into(),
+                "Pick a rig: the list opens on the right".into(),
                 "L".into(),
                 pos2(pick_r.center().x, pick_r.max.y + px(4.0)),
                 Align2::CENTER_TOP,
@@ -377,7 +377,7 @@ impl RoomView {
                     "Hear the song's own tone, as RS had it. Click again (or the key left of 1) to come back."
                         .into()
                 } else {
-                    "Hear your sound as you last saved it. Click again (or the key left of 1) to come back."
+                    "Hear your rig as you last saved it. Click again (or the key left of 1) to come back."
                         .into()
                 },
                 AB_KEY.into(),
@@ -414,7 +414,7 @@ impl RoomView {
         self.anchor("room-tools", Rect::from_min_max(undo_r.min, save_r.max));
         if save.hovered() && !fit.save_cap() {
             self.rack.tip = Some((
-                "Save this sound".into(),
+                "Save this rig".into(),
                 "Ctrl S".into(),
                 pos2(save_r.center().x, save_r.max.y + px(4.0)),
                 Align2::CENTER_TOP,
@@ -436,7 +436,7 @@ impl RoomView {
         self.anchor("room-tutorial", help_r);
         if help.hovered() {
             self.rack.tip = Some((
-                "A guided first sound, or a quick tour of the room".into(),
+                "A guided first rig, or a quick tour of the room".into(),
                 String::new(),
                 pos2(help_r.center().x, help_r.max.y + px(4.0)),
                 Align2::CENTER_TOP,

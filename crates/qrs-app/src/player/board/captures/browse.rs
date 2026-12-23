@@ -168,7 +168,7 @@ fn pack(i: &Item) -> Option<&str> {
     i.path.as_deref()?.rsplit_once('/').map(|p| p.0)
 }
 
-/// A pack's folder as a title: "1971 Fender Twin Reverb - dahmanmusic" without who made it, "w_ Dumble" as it was.
+/// A pack's folder as a title: "1971 Fender Twin Reverb - someone" without who made it, "w_ Dumble" as it was.
 fn folder_title(dir: &str) -> String {
     let d = dir.rsplit('/').next().unwrap_or(dir);
     let d = d.rsplit_once(" - ").map_or(d, |x| x.0);
@@ -940,14 +940,14 @@ impl Rack {
             main.max.x = ar.min.x - px(8.0);
             if widgets::button(ui, ar, "captures-another", &label, "", ButtonStyle::default()).clicked() {
                 d.for_uid = None;
-                d.note = Some("Pick one, then Add to my sound: it goes in beside the one you have.".into());
+                d.note = Some("Pick one, then Add to my rig: it goes in beside the one you have.".into());
             }
         }
         let on = playing.is_some_and(|a| g.ids.contains(&a));
         let words = match (on, for_blk.is_some()) {
             (true, _) => "Playing",
             (false, true) => "Play this one",
-            (false, false) => "Add to my sound",
+            (false, false) => "Add to my rig",
         };
         let mut style = if on {
             ButtonStyle::default()
@@ -1358,7 +1358,7 @@ mod tests {
     #[test]
     fn a_pack_is_named_by_its_folder() {
         assert_eq!(
-            folder_title("Amps/1971 Fender Twin Reverb - dahmanmusic"),
+            folder_title("Amps/1971 Fender Twin Reverb - someone"),
             "1971 Fender Twin Reverb"
         );
         assert_eq!(folder_title("1976 Deluxe w_ Mod"), "1976 Deluxe w/ Mod");

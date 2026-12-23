@@ -185,11 +185,11 @@ pub const GLOSSARY: &[(&str, &str)] = &[
     ("reverb", "The sound of a room, a hall or a spring around you."),
     (
         "scene",
-        "Up to 4 versions of this sound (verse, solo...), picked with keys 1-4.",
+        "Up to 4 versions of this rig (verse, solo...), picked with keys 1-4.",
     ),
     (
         "compare",
-        "Flips between the sound as you're changing it and as you last saved it (the key left of 1).",
+        "Flips between the rig as you're changing it and as you last saved it (the key left of 1).",
     ),
     (
         "di",

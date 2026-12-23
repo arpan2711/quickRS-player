@@ -249,7 +249,7 @@ pub struct BoardUi {
     pub stage: bool,
     /// Your saved sounds listed on the tile (P23.3), and what putting one on changed (for Back).
     sounds: Option<sounds::SoundPick>,
-    sound_before: Option<sounds::Before>,
+    sound_before: Vec<sounds::Before>,
     /// The captures dialog (NAM captures and IR cabs, P31).
     pub captures: Option<captures::Dialog>,
     /// The frame `begin_frame` last ran in (it runs once a frame, whoever calls it first).
@@ -338,7 +338,7 @@ impl Default for BoardUi {
             audition: None,
             stage: false,
             sounds: None,
-            sound_before: None,
+            sound_before: Vec::new(),
             captures: None,
             frame: u64::MAX,
             inert: false,
@@ -385,7 +385,7 @@ pub struct Rack {
     /// Toasts to show: (text, tail).
     pub said: Vec<(String, String)>,
     pub reqs: Vec<super::PlayerReq>,
-    /// What "My board" is called here (the amp room: the rig's name).
+    /// What "My rig" is called here (the amp room: the rig's name).
     pub title: Option<String>,
 }
 
@@ -594,6 +594,23 @@ fn pill_widths(needs: &[f32], room: f32) -> Vec<f32> {
     needs.iter().map(|w| w.min(cap)).collect()
 }
 
+/// What a pill needs for its label.
+fn pill_need(ctx: &egui::Context, label: &str, size: f32) -> f32 {
+    text::width(ctx, label, Style::caps(size, t().caption)) + px(14.0)
+}
+
+/// The label of the pill that's your own rig, after the song's `tones` on a row `room` wide: "ALWAYS YOURS" when it's
+/// on for every song and there's room to say it whole, else "YOURS" (the line under the row says the rest).
+fn yours_label(ctx: &egui::Context, tones: &[String], room: f32, size: f32, always: bool) -> &'static str {
+    const WHOLE: &str = "ALWAYS YOURS";
+    let needs: f32 = tones.iter().map(|l| pill_need(ctx, l, size)).sum();
+    if always && needs + pill_need(ctx, WHOLE, size) <= room - px(6.0) {
+        WHOLE
+    } else {
+        "YOURS"
+    }
+}
+
 /// A row of pills in a sunken track, the chosen one an ivory key. Returns each pill's rect.
 fn pills(p: &Painter, track: Rect, labels: &[String], sel: Option<usize>, size: f32) -> Vec<Rect> {
     pills_tipped(p, track, labels, sel, size, 0)
@@ -613,10 +630,7 @@ fn pills_tipped(
     let ctx = p.ctx();
     paint::inset(p, track, Some(10.0), 2.0, Fill::Base);
     let inner = track.shrink(px(3.0));
-    let needs: Vec<f32> = labels
-        .iter()
-        .map(|l| text::width(ctx, l, Style::caps(size, th.caption)) + px(14.0))
-        .collect();
+    let needs: Vec<f32> = labels.iter().map(|l| pill_need(ctx, l, size)).collect();
     let widths = pill_widths(&needs, inner.width());
     let mut x = inner.min.x;
     let mut out = Vec::new();
@@ -846,7 +860,7 @@ fn mini(p: &Painter, r: Rect, b: &Block, sel: bool, hot: bool, dim: bool) {
     let th = t();
     let r = if sel { r.translate(vec2(0.0, -2.0)) } else { r };
     let l = faces::layout(b, r, Detail::Board);
-    faces::miniature(p, r, b, px(90.0));
+    faces::on_chain(p, r, b, px(90.0));
     if dim {
         paint::wash(p, r, Color32::BLACK, 0.5);
     }
@@ -901,7 +915,7 @@ impl Rack {
         }
     }
 
-    /// What's playing, as words: "Be Yourself · wah solo" or "My board".
+    /// What's playing, as words: "Be Yourself · wah solo" or "My rig".
     fn board_title(&self, st: &AppState) -> String {
         match self.source(st) {
             Source::Song(i) => {
@@ -914,7 +928,12 @@ impl Rack {
                     .unwrap_or_default();
                 format!("{} \u{b7} {label}", self.song.title)
             }
-            Source::Mine => self.title.clone().unwrap_or_else(|| "My board".into()),
+            // (a saved rig by its name, also after a restart)
+            Source::Mine => self
+                .title
+                .clone()
+                .or_else(|| crate::room::rigs::RoomState::load(&st.config).rig)
+                .unwrap_or_else(|| "My rig".into()),
         }
     }
 
@@ -1875,7 +1894,7 @@ impl Rack {
                 if faces::silver::missing(x) {
                     return h0 * 0.62;
                 }
-                let s = faces::board_size(x);
+                let s = faces::chain_size(x);
                 h0 * s.x / s.y.max(1.0)
             })
             .collect();
@@ -2166,40 +2185,69 @@ impl Rack {
         let inner_x1 = card.max.x - pad_x;
         // header: the title, what's playing, the expand key
         let hy = card.min.y + pad_y + head / 2.0;
-        let tt = caps(
-            &p,
-            "RIG",
-            pos2(card.min.x + px(16.0), hy),
-            12.0,
-            th.caption,
-            Align2::LEFT_CENTER,
-        );
         let kd = px(26.0);
         let key = Rect::from_min_size(
             pos2(card.max.x - px(CLOSE_SLOT) - kd, hy - kd / 2.0),
             vec2(kd, kd),
         );
-        // your saved sounds (the amp room's), beside the expand key
-        let star = key.translate(vec2(-(kd + px(8.0)), 0.0));
-        let resp = widgets::round_button(
-            ui,
-            star,
-            "board-sounds",
-            Icon::Star,
-            12.0,
-            RoundKind::Ivory,
-            self.sounds_open(),
+        // your saved rigs (the amp room's): their list, and arrows that step through them, beside the expand key
+        let label = "My Rigs";
+        let rs = Style::new(11.5, 800, th.text_2);
+        let mw = text::width(&ctx, label, rs) + px(20.0);
+        let rigs_r = Rect::from_min_size(pos2(key.min.x - px(8.0) - mw, hy - kd / 2.0), vec2(mw, kd));
+        let resp = interact(ui, rigs_r, "board-sounds", Sense::click());
+        let listed = self.sounds_open();
+        if listed {
+            paint::inset(&p, rigs_r, Some(9.0), 2.0, Fill::Base);
+        } else {
+            keys::key_face(&p, rigs_r, Some(9.0), false, resp.is_pointer_button_down_on());
+        }
+        text::draw(
+            &p,
+            label,
+            rigs_r.center(),
+            Align2::CENTER_CENTER,
+            Style {
+                color: if listed {
+                    th.accent_ink
+                } else {
+                    keys::key_ink(false)
+                },
+                ..rs
+            },
+            None,
         );
         if resp.hovered() {
+            ctx.set_cursor_icon(CursorIcon::PointingHand);
             self.tip = Some((
-                "Your sounds".into(),
+                "Your saved rigs".into(),
                 "Shift T".into(),
-                pos2(star.center().x, star.max.y + px(4.0)),
+                pos2(rigs_r.center().x, rigs_r.max.y + px(4.0)),
                 Align2::CENTER_TOP,
             ));
         }
         if resp.clicked() {
             self.sounds_toggle();
+        }
+        let ak = px(22.0);
+        let next_r = Rect::from_min_size(pos2(rigs_r.min.x - px(8.0) - ak, hy - ak / 2.0), Vec2::splat(ak));
+        let prev_r = next_r.translate(vec2(-(ak + px(4.0)), 0.0));
+        for (r, id, icon, dir, tip) in [
+            (prev_r, "board-rig-prev", Icon::Left, -1, "Previous rig"),
+            (next_r, "board-rig-next", Icon::Right, 1, "Next rig"),
+        ] {
+            let resp = widgets::round_button(ui, r, id, icon, 9.0, RoundKind::Ivory, false);
+            if resp.hovered() {
+                self.tip = Some((
+                    tip.into(),
+                    String::new(),
+                    pos2(r.center().x, r.max.y + px(4.0)),
+                    Align2::CENTER_TOP,
+                ));
+            }
+            if resp.clicked() {
+                self.step_saved(st, dir);
+            }
         }
         let mode = self.board_mode();
         // (not playing: everything under the wash is drawn only, B5)
@@ -2211,14 +2259,29 @@ impl Rack {
             "not on: your tone is ".to_string()
                 + &crate::player::tone_label(&self.engine().map(|e| e.tone()).unwrap_or_default())
         };
-        text::draw(
-            &p,
-            &status,
-            pos2(tt.max.x + px(10.0), hy),
-            Align2::LEFT_CENTER,
-            Style::new(13.0, 800, if mode { th.accent_ink } else { th.caption }),
-            Some(star.min.x - tt.max.x - px(18.0)),
-        );
+        // (the rig's name matters most here: the tile's title makes room when the name needs it, and a name that's
+        // still cut is whole on hover)
+        let ns = Style::new(13.0, 800, if mode { th.accent_ink } else { th.caption });
+        let x0 = card.min.x + px(16.0);
+        let end = prev_r.min.x - px(8.0);
+        let title_w = text::width(&ctx, "RIG", Style::caps(12.0, th.caption)) + px(10.0);
+        let need = text::width(&ctx, &status, ns);
+        let nx = if x0 + title_w + need <= end {
+            caps(&p, "RIG", pos2(x0, hy), 12.0, th.caption, Align2::LEFT_CENTER);
+            x0 + title_w
+        } else {
+            x0
+        };
+        let shown = text::fit_tipped(&ctx, &status, ns, end - nx);
+        let nr = text::draw(&p, &shown, pos2(nx, hy), Align2::LEFT_CENTER, ns, None);
+        if need > end - nx && ui.rect_contains_pointer(nr) {
+            self.tip = Some((
+                status.clone(),
+                String::new(),
+                pos2(nr.min.x, nr.max.y + px(4.0)),
+                Align2::LEFT_TOP,
+            ));
+        }
         // (the expand key opens the amp room in the song's context: one screen for the song's tone and yours, D102)
         if widgets::round_button(
             ui,
@@ -2255,14 +2318,8 @@ impl Rack {
             Some(rig) => {
                 let mut l: Vec<String> = rig.tones.iter().map(|t| short_tone(&t.label)).collect();
                 // (P41.1: yours on every song says so)
-                l.push(
-                    if pb::always_mine(&st.config) {
-                        "ALWAYS YOURS"
-                    } else {
-                        "YOURS"
-                    }
-                    .into(),
-                );
+                let yours = yours_label(&ctx, &l, track_r.width(), 9.0, pb::always_mine(&st.config));
+                l.push(yours.into());
                 let sel = match src {
                     Source::Song(i) => Some(i),
                     Source::Mine => Some(rig.tones.len()),
@@ -2311,11 +2368,11 @@ impl Rack {
                 let always = pb::always_mine(&st.config);
                 self.tip = Some((
                     if always {
-                        "Your sound, on every song: click to keep it for this song only".into()
+                        "Your rig, on every song: click to keep it for this song only".into()
                     } else if matches!(src, Source::Mine) {
-                        "Your sound, for this song: click again to keep it on every song".into()
+                        "Your rig, for this song: click again to keep it on every song".into()
                     } else {
-                        "Your own sound instead of the song's".into()
+                        "Your own rig instead of the song's".into()
                     },
                     "FOLLOW goes back to the song's tones".into(),
                     pos2(r.center().x, r.max.y + px(4.0)),
@@ -2337,9 +2394,9 @@ impl Rack {
                     st.save_config();
                     self.say(
                         if on {
-                            "Your sound on every song"
+                            "Your rig on every song"
                         } else {
-                            "Your sound for this song"
+                            "Your rig for this song"
                         },
                         "  \u{b7}  FOLLOW goes back to the song's tones",
                     );
@@ -2418,7 +2475,10 @@ impl Rack {
                         false,
                     )
                 }
-                Source::Mine => ("You're hearing your sound", has_rig),
+                Source::Mine if pb::always_mine(&st.config) => {
+                    ("You're hearing your rig, on every song", has_rig)
+                }
+                Source::Mine => ("You're hearing your rig", has_rig),
             };
             let ss = Style::new(11.5, 700, th.text_2);
             let link = "Back to the song's tone \u{203a}";
@@ -2502,40 +2562,38 @@ impl Rack {
                     let def = blk.def();
                     let tr = Rect::from_min_size(area.min, vec2(area.width(), title_h));
                     let ks = px(22.0);
-                    let lk = Rect::from_min_size(pos2(tr.min.x, tr.center().y - ks / 2.0), Vec2::splat(ks));
                     let rk =
                         Rect::from_min_size(pos2(tr.max.x - ks, tr.center().y - ks / 2.0), Vec2::splat(ks));
-                    if widgets::round_button(
-                        ui,
-                        lk,
-                        ("board-prev", blk.uid),
-                        Icon::Left,
-                        9.0,
-                        RoundKind::Ivory,
-                        false,
-                    )
-                    .clicked()
-                    {
-                        self.cycle_model(st, blk.uid, -1);
-                    }
-                    if widgets::round_button(
-                        ui,
-                        rk,
-                        ("board-next", blk.uid),
-                        Icon::Right,
-                        9.0,
-                        RoundKind::Ivory,
-                        false,
-                    )
-                    .clicked()
-                    {
-                        self.cycle_model(st, blk.uid, 1);
+                    let lk = rk.translate(vec2(-(ks + px(4.0)), 0.0));
+                    // (they change this unit, not the rig: said on hover)
+                    let what = if def.file {
+                        captures::kind_of(&blk).one().to_lowercase()
+                    } else {
+                        def.kind.label().to_lowercase()
+                    };
+                    for (r, id, icon, dir, way) in [
+                        (lk, "board-prev", Icon::Left, -1, "Previous"),
+                        (rk, "board-next", Icon::Right, 1, "Next"),
+                    ] {
+                        let resp =
+                            widgets::round_button(ui, r, (id, blk.uid), icon, 9.0, RoundKind::Ivory, false);
+                        if resp.hovered() {
+                            self.tip = Some((
+                                format!("{way} {what}"),
+                                "changes this unit only".into(),
+                                pos2(r.center().x, r.max.y + px(4.0)),
+                                Align2::CENTER_TOP,
+                            ));
+                        }
+                        if resp.clicked() {
+                            self.cycle_model(st, blk.uid, dir);
+                        }
                     }
                     let kind = def.kind.label().to_uppercase();
                     let kr = caps(
                         &p,
                         &kind,
-                        pos2(lk.max.x + px(8.0), tr.center().y),
+                        pos2(tr.min.x + px(4.0), tr.center().y),
                         10.0,
                         faces::kind_colour(def.kind),
                         Align2::LEFT_CENTER,
@@ -2553,14 +2611,14 @@ impl Rack {
                         pos2(kr.max.x + px(8.0), tr.center().y),
                         Align2::LEFT_CENTER,
                         Style::new(13.0, 800, th.text),
-                        Some(rk.min.x - kr.max.x - px(16.0)),
+                        Some(lk.min.x - kr.max.x - px(16.0)),
                     );
                     // (what it is in plain words, losing whole words from its end, else left off: "Acoustic
                     // simulator", "Acoustic", P54.36)
                     let words_st = Style::new(11.0, 600, th.caption);
-                    let room = rk.min.x - nr.max.x - px(14.0);
+                    let room = lk.min.x - nr.max.x - px(14.0);
                     let words = crate::room::plain::unit_words(&blk);
-                    if rk.min.x - nr.max.x > px(70.0)
+                    if lk.min.x - nr.max.x > px(70.0)
                         && let Some(w) = word_prefixes(&words)
                             .into_iter()
                             .find(|w| text::width(&ctx, w, words_st) <= room + 1e-3)
@@ -2953,14 +3011,8 @@ impl Rack {
         let mut x = hdr.min.x + px(440.0);
         if let Some(rig) = &self.board.rig {
             let mut labels: Vec<String> = rig.tones.iter().map(|t| t.label.to_uppercase()).collect();
-            labels.push(
-                if pb::always_mine(&st.config) {
-                    "ALWAYS YOURS"
-                } else {
-                    "YOURS"
-                }
-                .into(),
-            );
+            let yours = yours_label(&ctx, &labels, px(470.0), 10.5, pb::always_mine(&st.config));
+            labels.push(yours.into());
             let n = rig.tones.len();
             let sel = match self.source(st) {
                 Source::Song(i) => i,
@@ -3046,13 +3098,7 @@ impl Rack {
         }
         // (P37.6c, D142: one editor. Saving a sound and picking a starting board happen in the amp room (its Sounds
         // drawer and Save); this view sends you there instead of keeping a second Presets and Save as)
-        if key_btn(
-            ui,
-            &mut kx,
-            "board-room",
-            "Save & sounds: amp room \u{203a}",
-            true,
-        ) {
+        if key_btn(ui, &mut kx, "board-room", "Save & rigs: amp room \u{203a}", true) {
             self.board_commit(st);
             self.board.open = false;
             self.board.naming = None;
@@ -4444,6 +4490,23 @@ mod pill_tests {
             ["Acoustic simulator", "Acoustic"]
         );
         assert!(word_prefixes("").is_empty());
+    }
+
+    /// The pill of your own rig is never cut: "ALWAYS YOURS" only where it fits whole beside the song's tones.
+    #[test]
+    fn yours_is_said_whole() {
+        let ctx = egui::Context::default();
+        text::install(&ctx);
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let ctx = ui.ctx();
+            let tones: Vec<String> = ["INTRO", "CLEAN", "MELODY", "LEAD"].map(String::from).into();
+            let needs: f32 = tones.iter().map(|l| pill_need(ctx, l, 9.0)).sum();
+            let whole = needs + pill_need(ctx, "ALWAYS YOURS", 9.0) + px(6.0);
+            assert_eq!(yours_label(ctx, &tones, whole + 1.0, 9.0, true), "ALWAYS YOURS");
+            assert_eq!(yours_label(ctx, &tones, whole - 1.0, 9.0, true), "YOURS");
+            assert_eq!(yours_label(ctx, &tones, whole + 1.0, 9.0, false), "YOURS");
+        });
+        out.textures_delta.clear();
     }
 
     #[test]

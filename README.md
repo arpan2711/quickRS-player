@@ -209,7 +209,7 @@ In a song:
 | `Shift+M` | Click on the song's beats |
 | `M` | Hear your guitar on / off |
 | `G` | Synth or real guitar in the song |
-| `T` / `Shift+T` | Next tone / your saved sounds |
+| `T` / `Shift+T` | Next tone / your saved rigs |
 | `7` `8` / `9` `0` | Your guitar / the song quieter, louder |
 | `Shift+↑` / `Shift+↓` | Transpose the song |
 | `,` `.` / `Ctrl+,` `Ctrl+.` | Sync / your guitar's delay |

@@ -264,7 +264,7 @@ Next: [get your songs in](GETTING-SONGS.md).
 
 ### Where your data lives
 
-Settings, scores, favourites, playlists, saved licks and saved sounds are
+Settings, scores, favourites, playlists, saved licks and saved rigs are
 kept apart from the program, so replacing the program (by hand or with the
 updater) keeps them.
 
@@ -276,7 +276,7 @@ updater) keeps them.
 | Portable | the program's own folder, or a `quickRS Data` folder next to it (on a Mac, next to quickRS.app), if it has a `config.json` or `userdata.json` |
 
 In it: `config.json` (settings and song folders), `userdata.json` (scores,
-favourites, playlists, saved licks, the amp room's saved sounds, each song's
+favourites, playlists, saved licks, the amp room's saved rigs, each song's
 pitch and stem mix), `progress.json` (your bests at every speed, and each
 song's levels), `reviews.json` (the last runs' reviews), `keys.json` if you
 saved keys in Settings, `takes` (your recorded takes), `captures` (your NAM

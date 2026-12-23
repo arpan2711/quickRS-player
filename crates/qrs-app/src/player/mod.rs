@@ -2839,7 +2839,7 @@ impl PlayerView {
                 if !crate::calibrate::board_tile_wanted(st) {
                     self.say(
                         "Your amp modeller makes the tone",
-                        "  \u{b7}  your sounds play on the rig",
+                        "  \u{b7}  your rigs play on the Rig tile",
                     );
                 } else {
                     if tiles::tile_collapsed(st, "board") {
@@ -7957,12 +7957,20 @@ pub(crate) fn draw_tip(p: &Painter, label: &str, key: &str, pos: Pos2, anchor: A
     let ctx = p.ctx();
     let st = Style::new(13.0, 700, th.text);
     let lw = text::width(ctx, label, st);
+    // (a shortcut is drawn as key caps; anything else said after the label is plain words, quieter)
+    let (key, words) = qrs_ui::keys::shortcut_and_words(key);
+    let ws = Style::new(12.0, 600, th.text_2);
     let kw = if key.is_empty() {
         0.0
     } else {
         cap_w(ctx, key) + px(8.0)
     };
-    let (w, h) = (snap(lw + kw + px(28.0)), px(34.0));
+    let ww = if words.is_empty() {
+        0.0
+    } else {
+        text::width(ctx, words, ws) + px(10.0)
+    };
+    let (w, h) = (snap(lw + kw + ww + px(28.0)), px(34.0));
     // setattr(plate, anchor, (int(pos[0]), int(pos[1]))), then clamped into the window
     let (x, y) = (snap(pos.x), snap(pos.y));
     let x = match anchor.x() {
@@ -7997,6 +8005,16 @@ pub(crate) fn draw_tip(p: &Painter, label: &str, key: &str, pos: Pos2, anchor: A
             Align2::LEFT_CENTER,
             11.0,
             CapOn::Material,
+        );
+    }
+    if !words.is_empty() {
+        text::draw(
+            p,
+            words,
+            ipos(tr.max.x + kw + px(10.0), cy),
+            Align2::LEFT_CENTER,
+            ws,
+            None,
         );
     }
 }

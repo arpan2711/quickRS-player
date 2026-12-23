@@ -144,7 +144,7 @@ pub struct RoomView {
     /// The room's own undo steps (`room_step`): (tag, its state before, after), newest last.
     marks: Vec<(u64, RoomState, RoomState)>,
     next_mark: u64,
-    /// Your sound as it was when Blank went on (the My sound chip gives it back, P53.6).
+    /// Your sound as it was when Blank went on (the My rig chip gives it back, P53.6).
     before_blank: Option<(Board, RoomState)>,
     #[cfg_attr(not(feature = "shots"), allow(dead_code))]
     /// Screenshots: the staged sound, put back before each shot (P53.6: one shot's rig leaked into the next).
@@ -289,7 +289,7 @@ impl RoomView {
         self.saved.iter().find(|r| r.name.eq_ignore_ascii_case(n))
     }
 
-    /// The rig's name: the saved sound, else what it's based on, else "My rig".
+    /// The rig's name: the saved sound, else what it's based on, else "Unnamed rig".
     pub fn title(&self) -> String {
         if let Some(n) = &self.state.rig {
             return n.clone();
@@ -297,7 +297,7 @@ impl RoomView {
         if !self.state.based_on.is_empty() {
             return self.state.based_on.clone();
         }
-        "My rig".into()
+        "Unnamed rig".into()
     }
 
     /// The rig differs from the saved sound (or isn't one).
@@ -397,7 +397,7 @@ impl RoomView {
         );
     }
 
-    /// A step of the room's own (a whole rig put on, a scene switch, your sound back from Blank) as one undo step
+    /// A step of the room's own (a whole rig put on, a scene switch, your rig back from Blank) as one undo step
     /// that puts the room's state back with the board (P53.6: undo put only the board back, so after undoing a
     /// load Ctrl S saved the old chain under the new sound's name, and an undone scene switch left the room on the
     /// new scene, whose slot the next switch then overwrote). The source (`pick`) is set before.
@@ -633,7 +633,7 @@ impl RoomView {
         self.rack.board_send(st);
         self.say(
             if self.ab {
-                "Hearing the saved sound"
+                "Hearing the saved rig"
             } else {
                 "Hearing your rig"
             },
@@ -931,7 +931,7 @@ impl RoomView {
         self.typing = None;
         let name = sh.name.trim().to_string();
         if name.is_empty() {
-            self.say("A sound needs a name", "");
+            self.say("A rig needs a name", "");
             self.save = Some(sh);
             self.typing = Some(Typing::SaveName);
             return;
@@ -961,7 +961,7 @@ impl RoomView {
         self.rack.title = Some(self.title());
         self.say(
             format!("Saved \u{201c}{}\u{201d}", r.name),
-            "  \u{b7}  in your sounds",
+            "  \u{b7}  in your rigs",
         );
         self.tut_event(tutorial::Event::Saved);
     }
@@ -1117,7 +1117,7 @@ impl RoomView {
                 if from == Source::Blank {
                     match self.before_blank.take() {
                         Some((b, state)) => {
-                            self.room_step(st, "your sound back".into(), |room, st| {
+                            self.room_step(st, "your rig back".into(), |room, st| {
                                 room.rack.board_edit(st, |x| *x = b);
                                 room.rack.board_commit(st);
                                 room.state = state;
@@ -1125,12 +1125,9 @@ impl RoomView {
                             self.state.save(&mut st.config);
                             st.save_config();
                             self.rack.title = Some(self.title());
-                            self.say("Your sound is back", "  \u{b7}  Ctrl Z takes it back");
+                            self.say("Your rig is back", "  \u{b7}  Ctrl Z takes it back");
                         }
-                        None => self.say(
-                            "Your sound is this blank rig",
-                            "  \u{b7}  load a sound, or + adds a unit",
-                        ),
+                        None => self.say("Your rig is blank now", "  \u{b7}  load a rig, or + adds a unit"),
                     }
                 }
             }

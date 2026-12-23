@@ -379,13 +379,13 @@ impl SettingsView {
             "askcopies" => {
                 let (n, bytes) = captures::with(|l| l.copies());
                 self.confirm = Some(Confirm {
-                    title: format!("Free up {}?", megabytes(bytes)),
+                    title: format!("Delete the old copies ({})?", megabytes(bytes)),
                     text: format!(
-                        "quickRS keeps copies of {n} captures from before it could play them from your folder. The \
-                         files in your folder stay as they are, and your sounds keep working."
+                        "quickRS made copies of {n} captures before it could play them from your folder. The files in \
+                         your folder stay as they are, and your rigs keep working."
                     ),
                     action: "nam:copies".into(),
-                    ok: "Free up space",
+                    ok: "Delete copies",
                 });
             }
             "copies" => {
@@ -432,11 +432,11 @@ impl SettingsView {
                 self.confirm = Some(Confirm {
                     title: format!("Take {name} off the list?"),
                     text: if yours {
-                        "The file in your NAM folder isn't touched. Sounds and songs that used it play quickRS's own \
+                        "The file in your NAM folder isn't touched. Rigs and songs that used it play quickRS's own \
                          model in its place. \u{201c}Show hidden ones again\u{201d} brings it back."
                             .into()
                     } else {
-                        "quickRS's copy of it is deleted. Sounds and songs that used it play quickRS's own model in \
+                        "quickRS's copy of it is deleted. Rigs and songs that used it play quickRS's own model in \
                          its place; you can add it again from TONE3000 or its file."
                             .into()
                     },
@@ -1492,13 +1492,6 @@ impl SettingsView {
             keys.push(("Get their pictures".into(), "nam:pictures", true));
         }
         let (copies, bytes) = captures::with(|l| l.copies());
-        if copies > 0 {
-            keys.push((
-                format!("Free up {}\u{2026}", megabytes(bytes)),
-                "nam:askcopies",
-                true,
-            ));
-        }
         if captures::with(|l| l.hidden()) > 0 {
             keys.push(("Show hidden ones again".into(), "nam:unhide", true));
         }
@@ -1515,11 +1508,13 @@ impl SettingsView {
             kx += bw + px(12.0);
         }
         let keys_h = ky + px(42.0);
+        // (copies from before captures played from the player's folder: a quiet line under the list, while there are any)
+        let copies_h = if copies > 0 { px(46.0) } else { 0.0 };
         let card = Rect::from_min_size(
             pos2(body.min.x, top),
             vec2(
                 body.width(),
-                2.0 * pad + Self::h_heading(&ctx) + px(26.0) + keys_h + px(14.0) + list_h + more_h,
+                2.0 * pad + Self::h_heading(&ctx) + px(26.0) + keys_h + px(14.0) + list_h + more_h + copies_h,
             ),
         );
         paint::card(&p, card, 24.0, false);
@@ -1669,8 +1664,43 @@ impl SettingsView {
                 },
             );
         }
+        if copies > 0 {
+            let label = "Delete old copies";
+            let bw = widgets::button_width(&ctx, label, "", 12.0, false);
+            let cy = y + more_h + px(8.0) + px(16.0);
+            self.button(
+                ui,
+                Rect::from_min_size(pos2(x + full - bw, cy - px(15.0)), vec2(bw, px(30.0))),
+                label,
+                "",
+                "nam:askcopies",
+                ButtonStyle {
+                    size: 12.0,
+                    r: Some(11.0),
+                    plain: true,
+                    ..Default::default()
+                },
+            );
+            text::draw(
+                &p,
+                &old_copies_words(copies, bytes),
+                pos2(x, cy),
+                Align2::LEFT_CENTER,
+                Style::new(12.0, 600, th.caption),
+                Some(full - bw - px(16.0)),
+            );
+        }
         card.max.y
     }
+}
+
+/// The line about the copies quickRS made before captures played from the player's folder.
+fn old_copies_words(n: usize, bytes: u64) -> String {
+    format!(
+        "quickRS still has old copies of {n} capture{} it no longer needs ({}).",
+        if n == 1 { "" } else { "s" },
+        megabytes(bytes)
+    )
 }
 
 /// The guided setup's words for a step, a paragraph each (What it is has the intro's own words and picture).

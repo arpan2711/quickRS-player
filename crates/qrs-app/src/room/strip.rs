@@ -455,7 +455,7 @@ pub fn strip(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
                 room.rack.tip = Some((
                     match hiss {
                         Some(h) => format!(
-                            "Hiss while you're not playing? Turn on the gate: this sound makes your input's idle noise \
+                            "Hiss while you're not playing? Turn on the gate: this rig makes your input's idle noise \
                              {h:.0} dB louder"
                         ),
                         None => format!(
@@ -494,10 +494,10 @@ pub fn strip(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
                 room.rack.tip = Some((
                     match hiss {
                         Some(h) => format!(
-                            "Hiss while you're not playing? Add a gate: this sound makes your input's idle noise \
+                            "Hiss while you're not playing? Add a gate: this rig makes your input's idle noise \
                              {h:.0} dB louder"
                         ),
-                        None => "No gate on this sound: add one after the amp".into(),
+                        None => "No gate on this rig: add one after the amp".into(),
                     },
                     "it quiets hiss between notes".into(),
                     pos2(kr.center().x, kr.min.y - px(4.0)),
@@ -660,7 +660,7 @@ pub fn strip(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
                 None
             };
             let hold = format!("Hold {label}");
-            let long = ["Follow the song", hold.as_str(), "Always my sound"];
+            let long = ["Follow the song", hold.as_str(), "Always my rig"];
             let short = ["Follow", "Hold", "Mine"];
             let need: f32 = qrs_ui::widgets::segment_widths(&ctx, &long, 11.0, 4.0)
                 .iter()
@@ -709,7 +709,7 @@ pub fn strip(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
         None => {
             draw::label_w(
                 &p,
-                "Songs set to \u{201c}Your sound\u{201d} play this rig.",
+                "Songs set to \u{201c}My rig\u{201d} play this rig.",
                 pos2(dr.min.x, ym),
                 12.0,
                 700,
@@ -719,7 +719,7 @@ pub fn strip(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
             );
             draw::label_w(
                 &p,
-                "Change it in a song's Pedalboard tile.",
+                "Change it on the Rig tile, in a song.",
                 pos2(dr.min.x, yl),
                 10.5,
                 600,

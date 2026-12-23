@@ -507,7 +507,7 @@ fn probe_light(r: &mut Rig, done: &dyn Fn(&Rig) -> bool, what: &str) {
     assert!(done(r), "{what}: no click in the light did it");
 }
 
-/// 0.6.0's Windows QA (4bf1e96) and the release check (D697): Build your first sound runs 8 of 8 with the mouse alone.
+/// 0.6.0's Windows QA (4bf1e96) and the release check (D697): Build your first rig runs 8 of 8 with the mouse alone.
 /// Started from the Tutorial key's menu; the steps that are done by doing them (load Crunch, more drive, undo and
 /// redo, open the +, save with the sheet's own Save) by clicks in the light; the ones a test can't do (play the
 /// guitar, turn a mix knob, pick a delay) by the card's pass link, a click too; never a key.
@@ -517,7 +517,7 @@ fn the_build_tutorial_finishes_with_the_mouse_alone() {
     // the Tutorial key, then its menu's first row
     let key = r.room.anchor_rect("room-tutorial").expect("the Tutorial key");
     r.click(key.center());
-    let pick = widget(&r, ("room-tut-pick", 0usize)).expect("the menu's Build your first sound");
+    let pick = widget(&r, ("room-tut-pick", 0usize)).expect("the menu's Build your first rig");
     r.click(pick.center());
     assert_eq!(r.room.tutorial.kind, Some(tutorial::Kind::Build));
     let pass = |r: &mut Rig, step: usize| {
