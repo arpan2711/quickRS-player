@@ -236,25 +236,37 @@ Leaving the room puts your tone and monitoring back as they were.
 ### NAM captures
 
 A NAM capture is a recording of how a real amp or pedal behaves (a Neural Amp
-Modeler file, `.nam`); a cab IR (`.wav`) does the same for a speaker cabinet.
+Modeler file, `.nam`); an IR (`.wav`) does the same for a speaker cabinet, a
+room, a reverb or an echo.
 They're optional: quickRS's own amps play every song without them. Anything
 NAM in quickRS wears a violet *NAM* badge.
 
 Settings (`F2`) > *Tone* > *NAM captures* sets them up (it's also on the
 first-time setup's *EXTRAS* card):
 
+* **Tell quickRS where your captures are**: *Choose your NAM folder...*. It
+  plays them from there, folders inside it included, never changes your files,
+  and finds new ones by itself. No account needed. Without a folder, *Add
+  files...* or dropping files on the window works too.
 * **Get them on TONE3000.** It's free, but the first time quickRS asks for a
   key from your own TONE3000 account: sign in on tone3000.com, open
   *Settings* > *API Keys*, create one, copy the publishable key (it starts
   `t3k_pub_`) and paste it where quickRS asks. After that, each pick opens
-  TONE3000's page in your browser and the capture downloads into quickRS by
-  itself. quickRS suggests captures for the gear your songs use.
-* **Or use your own files**: *Add files...* or *Add a folder...* (many at
-  once), drop them on the window, or copy them into the captures folder and
-  press *Look for new files*. No account needed.
+  TONE3000's page in your browser and the capture downloads into your NAM
+  folder by itself, with its picture and description. quickRS suggests
+  captures for the gear your songs use. Captures you downloaded on the site
+  yourself get theirs with *Get their pictures*, when quickRS can tell which
+  tone they are.
 * **In songs**, a song's tone uses a matching capture where you have one,
   keeps quickRS's own model beside it to flip back to (*MODELLED | NAM*), and
   never goes silent if a capture is missing.
+
+In the amp room, *Gear* > *See all your captures* shows them all with their
+pictures: amps, pedals, cabs, reverbs and echoes, and studio gear, with a
+search. Click one to hear it. If quickRS put one in the wrong place, *This is:*
+beside its picture moves it. A cab IR takes over
+from quickRS's own cab; *Add another cab* puts a second one beside it, and the
+two play together.
 
 If a capture sounds too clean or too dirty, set *Interface reference level*
 there (raise it if too clean, lower it if too dirty), after

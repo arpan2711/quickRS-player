@@ -3163,6 +3163,10 @@ impl PlayerView {
 
     /// Keys and the wheel.
     pub fn handle(&mut self, st: &mut AppState, ev: &Event) {
+        // (the captures page takes every key while it's open: typing searches it)
+        if self.rack.captures_key(ev) {
+            return;
+        }
         if self.board_key(st, ev) {
             return;
         }

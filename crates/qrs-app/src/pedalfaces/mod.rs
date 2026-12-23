@@ -1423,7 +1423,7 @@ fn draw_face(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Detail, hot: H
     }
     // (the silver unit carries its own stamp)
     if neural && family(def) != Family::Silver {
-        capture_mark(p, r, def.id == "cab_ir");
+        capture_mark(p, r, matches!(def.id, "cab_ir" | "space_ir"));
     }
 }
 
@@ -1621,7 +1621,7 @@ fn miniature_face(p: &Painter, r: Rect, b: &Block, full_h: f32) {
     // (a capture drawn as its skin, with its sticker after)
     if let Some(s) = skinned(b) {
         miniature(p, r, &s, full_h);
-        capture_mark(p, r, b.def().id == "cab_ir");
+        capture_mark(p, r, matches!(b.def().id, "cab_ir" | "space_ir"));
         return;
     }
     let l = layout(b, r, Detail::Board);

@@ -380,6 +380,8 @@ pub struct Rack {
     pub engine: Option<std::sync::Arc<qrs_audio::Engine>>,
     /// The tooltip to draw this frame (text, key, where, anchor).
     pub tip: Option<(String, String, Pos2, Align2)>,
+    /// Where the pointer is (the capture browser's wheel).
+    pub(crate) mouse: Pos2,
     /// Toasts to show: (text, tail).
     pub said: Vec<(String, String)>,
     pub reqs: Vec<super::PlayerReq>,
@@ -394,6 +396,7 @@ impl Rack {
             song: SongCtx::default(),
             engine,
             tip: None,
+            mouse: Pos2::ZERO,
             said: Vec::new(),
             reqs: Vec::new(),
             title: None,
@@ -1047,11 +1050,7 @@ impl Rack {
         }
         // (P31: the file blocks get the library's newest capture and IR; QUICKRS_BOARD_CAPTURES opens the dialog)
         if crate::captures::ON {
-            crate::captures::with(|l| {
-                if l.items.is_empty() {
-                    *l = crate::captures::Library::open(&st.data.root);
-                }
-            });
+            crate::captures::ready();
             let newest = |k| {
                 crate::captures::with(|l| l.of(k).max_by(|a, c| a.added.total_cmp(&c.added)).map(|i| i.id))
                     .unwrap_or(0)
@@ -1094,11 +1093,10 @@ impl Rack {
         if crate::captures::ON
             && let Ok(k) = std::env::var("QUICKRS_BOARD_CAPTURES")
         {
-            let kind = match k.as_str() {
-                "ir" => crate::captures::Kind::Ir,
-                "pedal" => crate::captures::Kind::Pedal,
-                _ => crate::captures::Kind::Nam,
-            };
+            let kind = crate::captures::Kind::ALL
+                .into_iter()
+                .find(|x| x.key() == k)
+                .unwrap_or(crate::captures::Kind::Nam);
             self.board.captures = Some(captures::Dialog::new(kind, self.board.sel));
         }
         self.board.shot_hover = std::env::var("QUICKRS_BOARD_HOVER").ok();
@@ -1258,6 +1256,26 @@ impl Rack {
             }
         });
         self.board_commit(st);
+        self.say_cabs(st, uid);
+    }
+
+    /// Two cabs on play side by side: said when `uid` is the one that made it so.
+    fn say_cabs(&mut self, st: &AppState, uid: u32) {
+        let b = self.board_now(st);
+        let cabs = b
+            .blocks
+            .iter()
+            .filter(|x| x.on && x.def().kind == Kind::Cab)
+            .count();
+        if cabs > 1
+            && b.index_of(uid)
+                .is_some_and(|i| b.blocks[i].on && b.blocks[i].def().kind == Kind::Cab)
+        {
+            self.say(
+                format!("{cabs} cabs play together"),
+                "  \u{b7}  turn one off to hear the other alone",
+            );
+        }
     }
 
     /// Swap a block's model for another (its knobs carried over by key). An amp for an amp keeps the sound's level
@@ -1363,9 +1381,13 @@ impl Rack {
         blk.set_asset(asset);
         let uid = blk.uid;
         let ir = crate::captures::with(|l| l.get(asset).and_then(|i| i.ir));
+        let mut was = None;
         self.board_edit(st, |b| {
             let at = at.min(b.blocks.len());
             b.blocks.insert(at, blk);
+            if kind == crate::captures::Kind::Ir {
+                was = captures::ir_takes_over(b);
+            }
             if let Some(ir) = ir {
                 captures::with_ir(b, uid, ir);
             }
@@ -1375,8 +1397,10 @@ impl Rack {
         self.board.sel = Some(uid);
         self.board.picker = None;
         if let Some(n) = crate::captures::name_of(asset) {
-            self.say(format!("Added {n}"), "");
+            let tail = was.map_or(String::new(), |w| format!("  \u{b7}  {w} is off now"));
+            self.say(format!("Added {n}"), tail);
         }
+        self.say_cabs(st, uid);
     }
 
     pub(crate) fn remove_block(&mut self, st: &mut AppState, uid: u32) {
@@ -2427,10 +2451,9 @@ impl Rack {
                 }
             }
             // (playing on a NAM capture: its mark at the line's end, P54.16)
-            let on_nam = b_now
-                .blocks
-                .iter()
-                .any(|x| x.on && x.asset != 0 && matches!(x.def().id, "amp_nam" | "pedal_nam"));
+            let on_nam = b_now.blocks.iter().any(|x| {
+                x.on && x.asset != 0 && matches!(x.def().id, "amp_nam" | "pedal_nam" | "studio_nam")
+            });
             let mw = if on_nam {
                 qrs_ui::capmark::badge(
                     &p,

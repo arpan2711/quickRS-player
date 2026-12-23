@@ -447,7 +447,7 @@ fn the_info_cards_sweet_spot_gives_its_range() {
 
 #[test]
 fn capture_units_say_what_they_play() {
-    for id in ["amp_nam", "pedal_nam", "cab_ir"] {
+    for id in ["amp_nam", "pedal_nam", "cab_ir", "studio_nam", "space_ir"] {
         let m = board::catalog::find(id).unwrap();
         let (_, line, _) = catalogue::words(stage::Entry::Model(m));
         assert!(line.starts_with("plays "), "{id}: {line}");

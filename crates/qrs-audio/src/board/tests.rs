@@ -105,7 +105,8 @@ fn default_levels_sit_near_the_guitars() {
         let db = 20.0 * (rms(&y[RATE as usize..]) / rin).log10();
         let wet_only = make_pedal(&Block::new(i), RATE).wet_only();
         let (lo, hi) = if wet_only { (-30.0, 3.0) } else { (-8.0, 7.0) };
-        let ok = db > lo && db < hi;
+        // (an IR reverb with no file loaded adds nothing)
+        let ok = (db > lo && db < hi) || (m.file && wet_only && db < -100.0);
         report.push((
             format!("{:>14} {:+6.1} dB{}", m.id, db, if ok { "" } else { "  <--" }),
             ok,

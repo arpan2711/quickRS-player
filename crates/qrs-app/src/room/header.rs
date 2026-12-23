@@ -95,6 +95,11 @@ impl RoomView {
         let caps_w = text::width(&ctx, "AMP ROOM", Style::caps(10.5, th.caption)) + px(14.0);
         let b_word = if src == Source::Song { "Original" } else { "Saved" };
         let step_w = px(30.0);
+        let rec_word = if st.rec.status().is_some() {
+            "Stop"
+        } else {
+            "Record"
+        };
         let edited = self.edited(st) && (src != Source::Song || self.rack.can_undo());
         let blank = src == Source::Blank;
         let saved = self.state.rig.is_some();
@@ -126,7 +131,12 @@ impl RoomView {
             } else {
                 h
             };
-            draw::ab_w(&ctx, b_word) + saveas + save + help + h + px(8.0 * 4.0 + 28.0)
+            let rec = if f.help_word() {
+                draw::key_w(&ctx, rec_word, "", true)
+            } else {
+                h
+            };
+            draw::ab_w(&ctx, b_word) + saveas + save + help + rec + px(8.0 * 4.0 + 28.0)
         };
         let left_w = |f: Fit| {
             px(44.0 + 12.0)
@@ -191,7 +201,8 @@ impl RoomView {
             *rx = rr.min.x - px(8.0);
             rr
         };
-        let rec_r = place(&mut rx, h);
+        let rec_label = if fit.help_word() { rec_word } else { "" };
+        let rec_r = place(&mut rx, draw::key_w(&ctx, rec_label, "", true).max(h));
         self.rec_at = rec_r;
         rx -= px(12.0);
         divider(&p, rx + px(6.0), r);
@@ -452,7 +463,7 @@ impl RoomView {
             } else {
                 KeyLook::Dark
             },
-            "",
+            rec_label,
             "",
             Some(&dot),
         );

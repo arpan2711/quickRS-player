@@ -245,7 +245,10 @@ fn unit_card(room: &mut RoomView, ui: &Ui, st: &mut AppState, card: Rect, body: 
         Some(_) if def.file && blk.asset != 0 => Entry::Capture(blk.asset),
         _ => Entry::Model(blk.model),
     };
-    if super::catalogue::info_dot(ui, pos2(x + px(12.0), ry), "room-unit-i").clicked() {
+    // (a unit with an Info page says it there: one way in, not two side by side)
+    if !list.iter().any(|x| x.0 == Page::Unit(UnitPage::Info))
+        && super::catalogue::info_dot(ui, pos2(x + px(12.0), ry), "room-unit-i").clicked()
+    {
         room.info = Some(entry);
     }
     if sw_w > 0.0 {
@@ -298,11 +301,11 @@ fn unit_card(room: &mut RoomView, ui: &Ui, st: &mut AppState, card: Rect, body: 
             room.rack.unit_page(ui, st, pr, blk, up);
         }
     }
-    // the actions along the foot: quiet, at the left; the list toggle at the right on the face
-    let mut acts: Vec<(&str, &str)> = vec![(if blk.on { "On \u{25cf}" } else { "Off \u{25cb}" }, "on")];
+    // the actions along the foot, as keys, at the left; the list toggle at the right on the face
+    let mut acts: Vec<(&str, &str)> = vec![(if blk.on { "Turn off" } else { "Turn on" }, "on")];
     if def.file {
         acts.push((
-            if def.kind == Kind::Cab {
+            if matches!(def.id, "cab_ir" | "space_ir") {
                 "Choose IR\u{2026}"
             } else {
                 "Choose capture\u{2026}"
@@ -312,13 +315,21 @@ fn unit_card(room: &mut RoomView, ui: &Ui, st: &mut AppState, card: Rect, body: 
     } else {
         acts.push(("Defaults", "defaults"));
     }
-    acts.push(("Swap \u{25be}", "swap"));
+    acts.push(("Swap\u{2026}", "swap"));
     acts.push(("Remove", "remove"));
-    let mut ax = card.min.x + px(20.0);
+    let mut ax = card.min.x + px(14.0);
     let mut hit = None;
     for (s, id) in &acts {
-        let resp = super::rig::quiet_link(ui, pos2(ax, ay), ("room-unit-act", *id), s, 12.0);
-        ax = resp.rect.max.x + px(18.0);
+        let w = super::draw::key_w(&ctx, s, "", false) - px(4.0);
+        let kr = Rect::from_min_size(pos2(ax, ay - px(15.0)), vec2(w, px(28.0)));
+        // (an empty unit's one job is to be given a capture: the lit key)
+        let look = if *id == "choose" && faces::silver::missing(&blk) {
+            super::draw::KeyLook::Amber
+        } else {
+            super::draw::KeyLook::Dark
+        };
+        let resp = super::draw::key(ui, kr, ("room-unit-act", *id), look, s, "", None);
+        ax = kr.max.x + px(6.0);
         if *id == "swap" && resp.hovered() {
             room.rack.tip = Some((
                 format!(

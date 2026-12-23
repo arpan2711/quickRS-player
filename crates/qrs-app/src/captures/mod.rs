@@ -1,17 +1,22 @@
-//! Your NAM captures and IR cabs (new in quickRS, P31, D80): the files the board's `amp_nam` and `cab_ir` blocks run,
-//! kept in `captures/` in the data folder with an index, `captures.json` (not config.json: that keeps the Python
-//! app's shape). Added from a file on disk or picked on TONE3000 (`tone3000`). At start every file is registered with
-//! the audio side (`qrs_audio::board::nam`) by its id, which a block keeps (`Block::asset`), so a board saved with a
-//! capture finds it again. In NAM builds (the `nam` feature, `ON`). Files copied into the folder by hand join at
-//! start and on Look for new files (`adopt_loose`, D314).
+//! Your NAM captures and IRs (new in quickRS, P31, D80): the files the board's file blocks run (`Kind::model`). They
+//! live in the folder the player picks (`folder`: used where they are, found again when moved) or, for anyone who
+//! hasn't picked one and for files added before there was one, in quickRS's own `captures/` in the data folder. What
+//! quickRS knows about them is an index there, `captures.json` (not config.json: that keeps the Python app's shape).
+//! At start every file is registered with the audio side (`qrs_audio::board::nam`) by its id, which a block keeps
+//! (`Block::asset`), so a board saved with a capture finds it again. In NAM builds (the `nam` feature, `ON`).
 //!
 //! captures.json: {"next": id, "items": [{id, kind ("nam" | "ir"), name, file (in captures/), added (s since
 //! 1970), source ("file" | "tone3000"), creator, licence, tone_id, tone_url, gear, cab (true/false/absent),
 //! size, songs (titles it's set up for, lower case), ir (the IR it goes with, for a capture without its cab)}]};
-//! kind "pedal" is a NAM capture of a pedal (the board's NAM pedal, before the amp).
+//! kind "pedal" is a NAM capture of a pedal (the board's NAM pedal, before the amp). `what` ("studio" | "space")
+//! says more than `kind` could before: an older quickRS reads those as "pedal" and "ir". `path` is where the file is
+//! in the player's folder and `sum` its SHA-256; `file` is quickRS's own copy ("" for none). `about`, `image`, `tone`
+//! and `tags` are TONE3000's words and picture.
 //! The file is read again when it changes on disk (`sync`), so a set put there from outside shows up.
 
 pub mod auto;
+pub mod folder;
+pub mod pictures;
 pub mod suggest;
 pub use suggest::suggested_captures;
 pub mod tone3000;
@@ -31,15 +36,64 @@ pub enum Kind {
     Nam,
     /// A NAM capture of a pedal.
     Pedal,
+    /// A speaker cab's impulse response.
     Ir,
+    /// A NAM capture of studio gear (a compressor, a preamp, a tape machine).
+    Studio,
+    /// A reverb's or an echo's impulse response.
+    Space,
 }
 
 impl Kind {
+    pub const ALL: [Kind; 5] = [Kind::Nam, Kind::Pedal, Kind::Ir, Kind::Space, Kind::Studio];
+
+    /// The kind a board model plays.
+    pub fn of_model(id: &str) -> Option<Kind> {
+        Kind::ALL.into_iter().find(|k| k.model() == id)
+    }
+
+    /// Plays an impulse response (a .wav), not a NAM capture.
+    pub fn is_ir(self) -> bool {
+        matches!(self, Kind::Ir | Kind::Space)
+    }
+
+    /// What one is called ("Amp"), and the shelf of them ("Amps").
+    pub fn one(self) -> &'static str {
+        match self {
+            Kind::Nam => "Amp",
+            Kind::Pedal => "Pedal",
+            Kind::Ir => "Cab",
+            Kind::Space => "Reverb or echo",
+            Kind::Studio => "Studio gear",
+        }
+    }
+
+    pub fn shelf(self) -> &'static str {
+        match self {
+            Kind::Nam => "Amps",
+            Kind::Pedal => "Pedals",
+            Kind::Ir => "Cabs",
+            Kind::Space => "Reverbs",
+            Kind::Studio => "Studio",
+        }
+    }
+
+    /// The kind as an older quickRS reads it.
+    fn old_key(self) -> &'static str {
+        match self {
+            Kind::Studio => "pedal",
+            Kind::Space => "ir",
+            k => k.key(),
+        }
+    }
+
     pub fn key(self) -> &'static str {
         match self {
             Kind::Nam => "nam",
             Kind::Pedal => "pedal",
             Kind::Ir => "ir",
+            Kind::Studio => "studio",
+            Kind::Space => "space",
         }
     }
 
@@ -49,6 +103,8 @@ impl Kind {
             Kind::Nam => "amp_nam",
             Kind::Pedal => "pedal_nam",
             Kind::Ir => "cab_ir",
+            Kind::Studio => "studio_nam",
+            Kind::Space => "space_ir",
         }
     }
 }
@@ -85,6 +141,20 @@ pub struct Item {
     pub trim: Option<f32>,
     /// How its trim was measured (`TRIM_V`: 2 also levels a gain ladder's steps against each other, P37.6c).
     pub trim_v: u32,
+    /// Where its file is in the player's folder (`/` between the parts), and the file's SHA-256.
+    pub path: Option<String>,
+    pub sum: Option<String>,
+    /// TONE3000's words: the tone's title, its description, its makes and tags.
+    pub tone: Option<String>,
+    pub about: Option<String>,
+    pub tags: Option<String>,
+    /// Its picture: a file in the player's folder, or ("@name") one in captures/pictures.
+    pub image: Option<String>,
+    /// Its kind was told by the rules of `folder::sort`; `kind_set`: the player said what it is.
+    pub sorted: bool,
+    pub kind_set: bool,
+    /// Its file as found at the last look (not saved; None: not there now).
+    pub at: Option<PathBuf>,
 }
 
 /// The trim measurement's version: a capture trimmed by an older one is measured again at start.
@@ -94,7 +164,10 @@ impl Item {
     fn to_json(&self) -> Value {
         let mut m = Map::new();
         m.insert("id".into(), json!(self.id));
-        m.insert("kind".into(), json!(self.kind.key()));
+        m.insert("kind".into(), json!(self.kind.old_key()));
+        if self.kind.old_key() != self.kind.key() {
+            m.insert("what".into(), json!(self.kind.key()));
+        }
         m.insert("name".into(), json!(self.name));
         m.insert("file".into(), json!(self.file));
         m.insert("added".into(), json!(self.added));
@@ -109,6 +182,17 @@ impl Item {
         opt(&mut m, "tone_url", &self.tone_url);
         opt(&mut m, "gear", &self.gear);
         opt(&mut m, "size", &self.size);
+        opt(&mut m, "path", &self.path);
+        opt(&mut m, "sum", &self.sum);
+        opt(&mut m, "tone", &self.tone);
+        opt(&mut m, "about", &self.about);
+        opt(&mut m, "tags", &self.tags);
+        opt(&mut m, "image", &self.image);
+        for (k, on) in [("sorted", self.sorted), ("kind_set", self.kind_set)] {
+            if on {
+                m.insert(k.into(), json!(true));
+            }
+        }
         if let Some(t) = self.tone_id {
             m.insert("tone_id".into(), json!(t));
         }
@@ -140,6 +224,31 @@ impl Item {
             }
         }
         Value::Object(m)
+    }
+
+    /// Its words as the notes beside its file (`folder::NOTES`).
+    pub fn notes(&self) -> folder::Notes {
+        folder::Notes {
+            title: self.tone.clone().unwrap_or_else(|| self.name.clone()),
+            creator: self.creator.clone(),
+            licence: self.licence.clone(),
+            gear: Some(
+                match (self.kind, self.cab) {
+                    (Kind::Nam, Some(true)) => "amp-cab",
+                    (Kind::Nam, _) => "amp",
+                    (Kind::Pedal, _) => "pedal",
+                    (Kind::Ir, _) => "cab",
+                    (Kind::Studio, _) => "outboard",
+                    (Kind::Space, _) => "space",
+                }
+                .into(),
+            ),
+            makes: None,
+            tags: self.tags.clone(),
+            url: self.tone_url.clone(),
+            tone_id: self.tone_id,
+            about: self.about.clone(),
+        }
     }
 
     /// The model of ours a capture "sounds like", made consistent across a unit's captures (P37.6c, D141): a
@@ -226,12 +335,11 @@ impl Item {
         let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
         Some(Item {
             id: v.get("id")?.as_u64()? as u32,
-            kind: match v.get("kind")?.as_str()? {
-                "nam" => Kind::Nam,
-                "pedal" => Kind::Pedal,
-                "ir" => Kind::Ir,
-                _ => return None,
-            },
+            kind: v
+                .get("what")
+                .or(v.get("kind"))
+                .and_then(Value::as_str)
+                .and_then(|w| Kind::ALL.into_iter().find(|k| k.key() == w))?,
             name: s("name").unwrap_or_default(),
             file: s("file")?,
             added: v.get("added").and_then(Value::as_f64).unwrap_or(0.0),
@@ -264,6 +372,15 @@ impl Item {
             bass: v.get("bass").and_then(Value::as_bool).unwrap_or(false),
             trim: v.get("trim").and_then(Value::as_f64).map(|t| t as f32),
             trim_v: v.get("trim_v").and_then(Value::as_u64).unwrap_or(0) as u32,
+            path: s("path"),
+            sum: s("sum"),
+            tone: s("tone"),
+            about: s("about"),
+            tags: s("tags"),
+            image: s("image"),
+            sorted: v.get("sorted").and_then(Value::as_bool).unwrap_or(false),
+            kind_set: v.get("kind_set").and_then(Value::as_bool).unwrap_or(false),
+            at: None,
         })
     }
 
@@ -288,7 +405,7 @@ impl Item {
                 None => {}
             }
         }
-        if self.source == "tone3000" {
+        if self.source == "tone3000" || self.tone_url.is_some() {
             bits.push(match &self.licence {
                 Some(l) => format!("TONE3000 \u{b7} {}", licence_name(l)),
                 None => "TONE3000".into(),
@@ -322,12 +439,17 @@ pub struct Library {
     was_bad: bool,
     /// The SHA-256 of each file in the library, by file name (worked out once, not on every add).
     sums: std::collections::HashMap<String, [u8; 32]>,
+    /// The player's NAM folder (config.json `nam_folder`), and whether it couldn't be reached at the last look.
+    pub folder: Option<PathBuf>,
+    pub offline: bool,
+    /// Files in it taken off the list (SHA-256): a look doesn't bring them back.
+    hidden: Vec<String>,
 }
 
-/// The largest .nam taken from disk (TONE3000's own cap) and the largest .wav (an impulse response is a second or
-/// two; a bigger WAV is a recording dropped by mistake, P54.13).
+/// The largest .nam taken from disk (TONE3000's own cap) and the largest .wav (a long plate in four channels is
+/// 20 MB; a bigger WAV is a recording dropped by mistake, P54.13: so is one longer than `nam::IR_FILE_MAX_S`).
 pub const MAX_NAM_BYTES: u64 = 64 * 1024 * 1024;
-pub const MAX_IR_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_IR_BYTES: u64 = 48 * 1024 * 1024;
 
 /// Why a file is too big to add, by its size on disk (None: fine).
 pub fn too_big(path: &Path) -> Option<String> {
@@ -339,7 +461,7 @@ pub fn too_big(path: &Path) -> Option<String> {
     let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
     if wav && len > MAX_IR_BYTES {
         Some(format!(
-            "too long to be an impulse response ({:.0} MB; an IR is a second or two)",
+            "too long to be an impulse response ({:.0} MB: it looks like a recording)",
             mb(len)
         ))
     } else if !wav && len > MAX_NAM_BYTES {
@@ -416,6 +538,11 @@ impl InfoCache {
         );
     }
 
+    /// Keep the entries of captures not registered this time (a look registers only what changed).
+    fn keep(&mut self) {
+        self.new = self.old.clone();
+    }
+
     /// Written when it changed (a capture added, changed or gone).
     fn save(self) {
         if self.new != self.old {
@@ -432,6 +559,23 @@ fn lib() -> &'static Mutex<Library> {
 /// The library, to read or change.
 pub fn with<R>(f: impl FnOnce(&mut Library) -> R) -> R {
     f(&mut lib().lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Goes up with every change to the library: lists made from it are made again when it does.
+static REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub fn revision() -> u64 {
+    REV.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// How many tones lack a picture or a description TONE3000 could give (counted once a change).
+pub fn lacking_words() -> usize {
+    static N: Mutex<(u64, usize)> = Mutex::new((0, 0));
+    let mut n = N.lock().unwrap_or_else(|e| e.into_inner());
+    if n.0 != revision() {
+        *n = (revision(), tone3000::lacking().len());
+    }
+    n.1
 }
 
 fn now() -> f64 {
@@ -467,7 +611,13 @@ fn safe(name: &str) -> String {
 impl Library {
     /// The library in `data_root/captures`, every file registered for the board (off the UI thread is better: a
     /// big library parses for a moment).
+    #[cfg(test)]
     pub fn open(data_root: &Path) -> Library {
+        Library::open_in(data_root, None)
+    }
+
+    /// `open`, with the player's NAM folder.
+    pub fn open_in(data_root: &Path, folder: Option<PathBuf>) -> Library {
         let dir = data_root.join("captures");
         // (told apart like config.json, D199/D410: a locked file must never be taken for an empty one)
         let (mut locked, mut was_bad) = (None, false);
@@ -509,7 +659,15 @@ impl Library {
         let stamp = std::fs::metadata(dir.join("captures.json"))
             .and_then(|m| m.modified())
             .ok();
-        let lib = Library {
+        let hidden = v
+            .get("hidden")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        let mut lib = Library {
+            folder,
+            offline: false,
+            hidden,
             dir,
             next,
             items,
@@ -521,6 +679,10 @@ impl Library {
         // (each capture by its metadata, cached by file name, size and time: its model is read when a board first
         // uses it, P54.39c, D602)
         let mut infos = InfoCache::load(&lib.dir);
+        lib.offline = lib.folder.as_ref().is_some_and(|f| !f.is_dir());
+        for n in 0..lib.items.len() {
+            lib.items[n].at = lib.locate(&lib.items[n]);
+        }
         for it in &lib.items {
             if let Err(e) = lib.register(it, &mut infos) {
                 crate::applog::write(&format!("captures: {} not loaded: {e}", it.file));
@@ -531,28 +693,23 @@ impl Library {
     }
 
     fn register(&self, it: &Item, infos: &mut InfoCache) -> Result<(), String> {
-        let path = self.dir.join(&it.file);
+        let Some(path) = it.at.clone() else {
+            nam::unregister(it.id);
+            return Err("its file isn't there".into());
+        };
         nam::set_trim(it.id, it.trim.unwrap_or(0.0));
         // the gain ladder (P37.2): the captures of one TONE3000 tone and kind are settings of one unit
         if let (Some(tone), Some(gain)) = (it.tone_id, it.gain) {
-            let kind = match it.kind {
-                Kind::Nam => 0,
-                Kind::Pedal => 1,
-                Kind::Ir => 2,
-            };
-            nam::set_ladder(it.id, tone * 4 + kind, gain);
+            nam::set_ladder(it.id, tone * 8 + it.kind as u64, gain);
         }
         match it.kind {
-            Kind::Nam | Kind::Pedal => {
+            Kind::Nam | Kind::Pedal | Kind::Studio => {
                 let key = InfoCache::key(&path);
                 let info = nam::register_nam_file(it.id, &path, infos.get(&key))?;
                 infos.put(key, &info);
                 Ok(())
             }
-            Kind::Ir => {
-                let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-                nam::register_ir(it.id, &bytes).map(|_| ())
-            }
+            Kind::Ir | Kind::Space => nam::register_ir_file(it.id, &path),
         }
     }
 
@@ -564,11 +721,16 @@ impl Library {
     }
 
     fn save(&mut self) -> std::io::Result<()> {
+        REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(e) = self.locked() {
             return Err(std::io::Error::other(e));
         }
         std::fs::create_dir_all(&self.dir)?;
-        let v = json!({"next": self.next, "items": self.items.iter().map(Item::to_json).collect::<Vec<_>>()});
+        let mut v =
+            json!({"next": self.next, "items": self.items.iter().map(Item::to_json).collect::<Vec<_>>()});
+        if !self.hidden.is_empty() {
+            v["hidden"] = json!(self.hidden);
+        }
         qrs_library::paths::write_atomic(
             &self.dir.join("captures.json"),
             &serde_json::to_string_pretty(&v).unwrap_or_default(),
@@ -589,7 +751,7 @@ impl Library {
             .ok();
         if now.is_some() && now != self.stamp {
             let root = self.dir.parent().map(Path::to_path_buf).unwrap_or_default();
-            let l = Library::open(&root);
+            let l = Library::open_in(&root, self.folder.clone());
             if l.locked.is_some() && self.locked.is_none() {
                 // (held by another program for a moment: keep what's open, try again on the next change)
                 self.stamp = now;
@@ -640,7 +802,67 @@ impl Library {
     }
 
     pub fn of(&self, kind: Kind) -> impl Iterator<Item = &Item> {
-        self.items.iter().filter(move |i| i.kind == kind)
+        self.items
+            .iter()
+            .filter(move |i| i.kind == kind && i.at.is_some())
+    }
+
+    /// The captures that can be played now (their files are there).
+    pub fn here(&self) -> impl Iterator<Item = &Item> {
+        self.items.iter().filter(|i| i.at.is_some())
+    }
+
+    /// TONE3000's words and picture for every capture of a tone (`tone3000::fill`): whether any had use of them.
+    pub fn tell(&mut self, tone_id: u64, w: &Item) -> bool {
+        let mut any = false;
+        for i in self.items.iter_mut().filter(|i| i.tone_id == Some(tone_id)) {
+            for (to, from) in [
+                (&mut i.image, &w.image),
+                (&mut i.about, &w.about),
+                (&mut i.tone, &w.tone),
+                (&mut i.tags, &w.tags),
+            ] {
+                if to.is_none() && from.is_some() {
+                    to.clone_from(from);
+                    any = true;
+                }
+            }
+        }
+        if any {
+            let _ = self.save();
+        }
+        any
+    }
+
+    /// The player says what a capture is.
+    pub fn set_kind(&mut self, id: u32, kind: Kind) {
+        let Some(i) = self.items.iter_mut().find(|i| i.id == id) else {
+            return;
+        };
+        if i.kind.is_ir() != kind.is_ir() {
+            return;
+        }
+        i.kind = kind;
+        i.kind_set = true;
+        i.sorted = true;
+        // (levelled again as what it is now)
+        i.trim = None;
+        i.trim_v = 0;
+        let it = i.clone();
+        let mut infos = InfoCache::load(&self.dir);
+        infos.keep();
+        let _ = self.register(&it, &mut infos);
+        let _ = self.save();
+    }
+
+    /// How many of the folder's files were taken off the list; `unhide` lets the next look bring them back.
+    pub fn hidden(&self) -> usize {
+        self.hidden.len()
+    }
+
+    pub fn unhide(&mut self) {
+        self.hidden.clear();
+        let _ = self.save();
     }
 
     /// Add a file's bytes (checked first: a capture must parse and run, an IR decode), registered at once. `meta`
@@ -665,20 +887,26 @@ impl Library {
 
     /// A checked capture (registered under `id`) saved into the folder and the list.
     fn commit(&mut self, id: u32, kind: Kind, name: &str, bytes: &[u8], meta: Item) -> Result<Item, String> {
-        let ext = if kind == Kind::Ir { "wav" } else { "nam" };
+        let ext = if kind.is_ir() { "wav" } else { "nam" };
+        // in the player's folder (a tone in a folder of its own, with its notes) when there is one, else quickRS's own
+        let mine = self.tone_dir(&meta);
         let saved = || -> Result<String, String> {
-            std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
+            let dir = mine.as_ref().unwrap_or(&self.dir);
+            std::fs::create_dir_all(dir).map_err(|e| format!("couldn't make a folder for it: {e}"))?;
             // (a name no file has yet: a file copied in by hand may already be called "5 Foo.nam", P54.13)
-            let base = format!("{id} {}", safe(name));
+            let base = match mine {
+                Some(_) => safe(name),
+                None => format!("{id} {}", safe(name)),
+            };
             let mut file = format!("{base}.{ext}");
             let mut n = 2;
-            while self.dir.join(&file).exists()
-                || self.items.iter().any(|i| i.file.eq_ignore_ascii_case(&file))
+            while dir.join(&file).exists()
+                || (mine.is_none() && self.items.iter().any(|i| i.file.eq_ignore_ascii_case(&file)))
             {
                 file = format!("{base} {n}.{ext}");
                 n += 1;
             }
-            std::fs::write(self.dir.join(&file), bytes).map_err(|e| format!("couldn't save it: {e}"))?;
+            std::fs::write(dir.join(&file), bytes).map_err(|e| format!("couldn't save it: {e}"))?;
             Ok(file)
         };
         let file = match saved() {
@@ -689,15 +917,44 @@ impl Library {
             }
         };
         self.next = self.next.max(id + 1);
-        self.sums.insert(file.to_lowercase(), digest(bytes));
-        let it = Item {
+        let sum = digest(bytes);
+        let sum_hex = folder::hex(&sum);
+        self.hidden.retain(|h| *h != sum_hex);
+        let mut it = Item {
             id,
             kind,
             name: name.trim().to_string(),
-            file,
             added: now(),
+            sum: Some(sum_hex),
+            sorted: true,
             ..meta
         };
+        match (&mine, &self.folder) {
+            (Some(d), Some(f)) => {
+                let at = d.join(&file);
+                it.path = at.strip_prefix(f).ok().map(|p| {
+                    p.components()
+                        .map(|c| c.as_os_str().to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join("/")
+                });
+                it.at = Some(at);
+                let notes = d.join(folder::NOTES);
+                if it.tone.is_some() && it.tone_url.is_some() && !notes.exists() {
+                    let _ = std::fs::write(notes, it.notes().text());
+                }
+            }
+            _ => {
+                self.sums.insert(file.to_lowercase(), sum);
+                it.at = Some(self.dir.join(&file));
+                it.file = file;
+            }
+        }
+        // (played from its file, not kept whole in memory)
+        let mut infos = InfoCache::load(&self.dir);
+        infos.keep();
+        self.register(&it, &mut infos)?;
+        infos.save();
         self.items.push(it.clone());
         self.save().map_err(|e| format!("couldn't save the list: {e}"))?;
         Ok(it)
@@ -728,7 +985,10 @@ impl Library {
         let mut out = Vec::with_capacity(self.items.len());
         for i in &self.items {
             let key = i.file.to_lowercase();
-            if let Some(d) = self.sums.get(&key) {
+            if let Some(d) = i.sum.as_deref().and_then(unhex) {
+                out.push(d);
+            } else if i.file.is_empty() {
+            } else if let Some(d) = self.sums.get(&key) {
                 out.push(*d);
             } else if let Ok(b) = std::fs::read(self.dir.join(&i.file)) {
                 let d = digest(&b);
@@ -778,7 +1038,7 @@ impl Library {
             }
             let Ok(bytes) = std::fs::read(&f) else { continue };
             let d = digest(&bytes);
-            if have.contains(&d) {
+            if have.contains(&d) || self.hidden.contains(&folder::hex(&d)) {
                 rep.already += 1;
                 continue;
             }
@@ -796,6 +1056,9 @@ impl Library {
                         name,
                         file,
                         added: now(),
+                        sum: Some(folder::hex(&d)),
+                        sorted: true,
+                        at: Some(f.clone()),
                         ..meta
                     };
                     self.items.push(it.clone());
@@ -816,8 +1079,25 @@ impl Library {
     pub fn remove(&mut self, id: u32) {
         if let Some(i) = self.items.iter().position(|x| x.id == id) {
             let it = self.items.remove(i);
-            self.sums.remove(&it.file.to_lowercase());
-            let _ = std::fs::remove_file(self.dir.join(&it.file));
+            // (quickRS's own copy goes; a file in the player's folder is theirs: it only leaves the list)
+            if !it.file.is_empty() {
+                self.sums.remove(&it.file.to_lowercase());
+                let own = self.dir.join(&it.file);
+                let theirs = it
+                    .path
+                    .as_deref()
+                    .zip(self.folder.as_ref())
+                    .map(|(p, f)| f.join(p));
+                if it.path.is_none() || theirs.is_some_and(|t| t.is_file() && !folder::same_file(&own, &t)) {
+                    let _ = std::fs::remove_file(own);
+                }
+            }
+            if it.path.is_some()
+                && let Some(s) = it.sum
+                && !self.hidden.contains(&s)
+            {
+                self.hidden.push(s);
+            }
             nam::unregister(id);
             let _ = self.save();
         }
@@ -906,7 +1186,7 @@ fn own_number(p: &Path) -> Option<u32> {
 /// `id`, with what the file says filled into `meta` where it's empty.
 fn check(kind: Kind, id: u32, bytes: &[u8], mut meta: Item) -> Result<Item, String> {
     match kind {
-        Kind::Nam | Kind::Pedal => {
+        Kind::Nam | Kind::Pedal | Kind::Studio => {
             let json = std::str::from_utf8(bytes).map_err(|_| "not a NAM capture (not text)".to_string())?;
             let info = nam::register_nam(id, json)?;
             if meta.gear.is_none() {
@@ -919,36 +1199,25 @@ fn check(kind: Kind, id: u32, bytes: &[u8], mut meta: Item) -> Result<Item, Stri
                 meta.cab = info.includes_cab;
             }
         }
-        Kind::Ir => {
+        Kind::Ir | Kind::Space => {
             nam::register_ir(id, bytes)?;
         }
     }
     Ok(meta)
 }
 
-/// What a file is and what to call it: a .wav is an IR; a .nam is `as_` when given (not an IR), else a pedal when its
-/// metadata says so, else an amp; named by its metadata, else its file name (quickRS's own "12 " prefix taken off).
+/// What a file is (`folder::sort`; a .nam is `as_` when given) and what to call it: named by its metadata, else its file name (quickRS's own "12 " prefix taken off).
 fn kind_and_name(path: &Path, bytes: &[u8], as_: Option<Kind>) -> (Kind, String) {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-    let kind = if ext == "wav" {
-        Kind::Ir
-    } else if let Some(k) = as_.filter(|k| *k != Kind::Ir) {
-        k
-    } else if gear_type(bytes).as_deref() == Some("pedal") {
-        Kind::Pedal
-    } else {
-        Kind::Nam
+    let kind = match as_ {
+        Some(k) if !k.is_ir() && !is_wav(path) => k,
+        _ => folder::sort(is_wav(path), bytes, None),
     };
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("capture");
     let stem = match stem.split_once(' ') {
         Some((n, rest)) if !rest.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => rest,
         _ => stem,
     };
-    let name = if kind != Kind::Ir {
+    let name = if !kind.is_ir() {
         std::str::from_utf8(bytes)
             .ok()
             .and_then(|j| nam::inspect(j).ok())
@@ -959,6 +1228,24 @@ fn kind_and_name(path: &Path, bytes: &[u8], as_: Option<Kind>) -> (Kind, String)
         stem.to_string()
     };
     (kind, name)
+}
+
+/// A .wav (an impulse response) by its name.
+fn is_wav(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+}
+
+fn unhex(s: &str) -> Option<[u8; 32]> {
+    let mut out = [0u8; 32];
+    if s.len() != 64 || !s.is_ascii() {
+        return None;
+    }
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
 }
 
 fn digest(b: &[u8]) -> [u8; 32] {
@@ -1121,11 +1408,47 @@ pub fn blank(kind: Kind) -> Item {
         bass: false,
         trim: None,
         trim_v: 0,
+        path: None,
+        sum: None,
+        tone: None,
+        about: None,
+        tags: None,
+        image: None,
+        sorted: false,
+        kind_set: false,
+        at: None,
     }
 }
 
 static LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static ROOT: OnceLock<PathBuf> = OnceLock::new();
+static FOLDER: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// The player's NAM folder (config.json `nam_folder`), if one is picked.
+pub fn folder() -> Option<PathBuf> {
+    FOLDER.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn set_folder_from(config: &qrs_library::Config) {
+    let f = config
+        .get("nam_folder")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    *FOLDER.lock().unwrap_or_else(|e| e.into_inner()) = f;
+}
+
+/// The player picked their NAM folder (the caller keeps it in config.json): looked through at once, on a thread.
+pub fn set_folder(f: Option<PathBuf>) {
+    *FOLDER.lock().unwrap_or_else(|e| e.into_inner()) = f.clone();
+    with(|l| l.folder = f);
+    folder::look(true);
+}
+
+/// Delete quickRS's own copies of files that are in the player's folder (`folder::drop_copies`), on a thread.
+pub fn drop_copies() {
+    std::thread::spawn(|| folder::drop_copies(&mut |f| with(|l| f(l))));
+}
 
 /// Songs' tones are made of captures (config.json `nam_songs`, on unless set false; P33): else of our models.
 static SONGS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -1213,10 +1536,10 @@ pub fn heal_with(
         let near = board
             .blocks
             .get(i + 1)
-            .filter(|x| same(x))
+            .filter(|x| same(x) && !matches!(kind, BKind::Dynamics | BKind::Reverb))
             .map(|_| i + 1)
             .or_else(|| {
-                (kind != BKind::Drive && kind != BKind::Fuzz)
+                matches!(kind, BKind::Amp | BKind::Cab)
                     .then(|| board.blocks.iter().position(same))
                     .flatten()
             });
@@ -1226,6 +1549,11 @@ pub fn heal_with(
                 board.blocks[j].uid
             }
             None => {
+                // (studio gear and reverbs: nothing of ours is that unit, so the rest of the sound plays without it)
+                if matches!(kind, BKind::Dynamics | BKind::Reverb) {
+                    i += 1;
+                    continue;
+                }
                 let fallback = match kind {
                     BKind::Amp => "amp_clean",
                     BKind::Cab => "cab_1x12",
@@ -1290,6 +1618,7 @@ pub fn nam_of_board(board: qrs_audio::board::Board, part: &str) -> qrs_audio::bo
 pub fn init_quiet(data_root: &Path, config: &qrs_library::Config) {
     set_songs_use_nam(config.get("nam_songs").and_then(Value::as_bool).unwrap_or(true));
     set_reference(config);
+    set_folder_from(config);
     let _ = ROOT.set(data_root.to_path_buf());
 }
 
@@ -1300,6 +1629,7 @@ pub fn init(data_root: &Path, config: &qrs_library::Config) {
     }
     set_songs_use_nam(config.get("nam_songs").and_then(Value::as_bool).unwrap_or(true));
     set_reference(config);
+    set_folder_from(config);
     let _ = ROOT.set(data_root.to_path_buf());
     std::thread::spawn(|| {
         ready();
@@ -1308,6 +1638,8 @@ pub fn init(data_root: &Path, config: &qrs_library::Config) {
         if !rep.added.is_empty() || !rep.failed.is_empty() {
             crate::applog::write(&format!("captures: found in the folder: {}", rep.words()));
         }
+        // (the player's folder, on a thread of its own: files changed since)
+        folder::look(false);
         // (captures new to the library get their level trim, measured here: a few tenths of a second each)
         let n = crate::namcheck::calibrate(false);
         if n > 0 {
@@ -1324,29 +1656,39 @@ fn set_reference(config: &qrs_library::Config) {
     }
 }
 
-/// Look for new files (Settings › Tone › NAM captures, the captures dialog): captures.json read again (changed by
-/// hand, files put back), then files copied into the folder by hand joined to it (D314). Says what it found.
-pub fn reload() -> AddReport {
+/// Look for new files (the button): captures.json read again if it changed, files copied into quickRS's own folder
+/// taken in, and the player's folder looked through, on a thread (`folder::news` says what it found).
+pub fn look_again() {
     if !ON {
-        return AddReport::default();
+        return;
     }
-    let Some(root) = ROOT.get() else {
-        return AddReport::default();
-    };
-    let l = Library::open(root);
-    let rep = with(|x| {
-        *x = l;
-        x.adopt_loose()
+    std::thread::spawn(|| {
+        ready();
+        with(|l| {
+            l.sync();
+            l.adopt_loose();
+        });
+        folder::look(true);
     });
-    LOADED.store(true, std::sync::atomic::Ordering::Release);
-    rep
 }
 
 /// Add files and folders to the library (many at once: `Library::add_many`), their levels measured after on a
 /// thread; says what happened.
 pub fn add_files(paths: &[PathBuf], as_: Option<Kind>) -> AddReport {
     ready();
-    let rep = add_many_with(paths, as_, &mut |f| with(|l| f(l)));
+    // (files already in the player's folder are found there, not copied beside themselves)
+    let theirs = folder();
+    let (inside, outside): (Vec<PathBuf>, Vec<PathBuf>) = paths
+        .iter()
+        .cloned()
+        .partition(|p| theirs.as_ref().is_some_and(|f| p.starts_with(f)));
+    if !inside.is_empty() {
+        folder::look(true);
+        if outside.is_empty() {
+            return AddReport::default();
+        }
+    }
+    let rep = add_many_with(&outside, as_, &mut |f| with(|l| f(l)));
     if !rep.added.is_empty() {
         std::thread::spawn(|| crate::namcheck::calibrate(false));
     }
@@ -1371,8 +1713,9 @@ pub fn ready() {
     if LOADED.load(Ordering::Acquire) {
         return;
     }
-    let l = Library::open(root);
+    let l = Library::open_in(root, folder());
     with(|x| *x = l);
+    REV.fetch_add(1, Ordering::Relaxed);
     LOADED.store(true, Ordering::Release);
 }
 
@@ -1387,7 +1730,7 @@ pub fn name_of(id: u32) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use qrs_audio::board::{Block, Board, Kind as BKind};
 
@@ -1455,7 +1798,7 @@ mod tests {
         assert_eq!(ids(&b)[..2], [("pedal_nam", false), ("green", true)]);
     }
 
-    fn tiny() -> String {
+    pub(super) fn tiny() -> String {
         r#"{"version": "0.5.4", "architecture": "WaveNet", "sample_rate": 48000,
             "metadata": {"name": "Tiny Amp", "gear_make": "Test", "gear_model": "One", "gear_type": "amp"},
             "config": {"layers": [{"input_size": 1, "condition_size": 1, "channels": 1, "head_size": 1,
@@ -1589,7 +1932,7 @@ mod tests {
     /// and unregistered each other's captures (`files_copied_into_the_folder_are_found` saw its ids unregistered by
     /// another test's clean-up), so each test's ids are its own. The folder is new each time (no leftovers from an
     /// earlier run with the same process id).
-    fn test_root(name: &str, base: u32) -> PathBuf {
+    pub(super) fn test_root(name: &str, base: u32) -> PathBuf {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())

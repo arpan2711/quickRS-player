@@ -156,6 +156,7 @@ pub struct RoomView {
 impl RoomView {
     /// Open the room: the engine plays your board and hears the guitar.
     pub fn open(st: &mut AppState) -> RoomView {
+        crate::captures::folder::glance();
         let engine = st.audio.as_ref().map(|a| a.engine.clone());
         let mut rack = Rack::new(engine.clone());
         rack.board.pick = Some(Pick::Mine);
@@ -640,6 +641,24 @@ impl RoomView {
         );
     }
 
+    /// The page of all your captures (`browse`): on `kind`, or on what the open unit plays, for that unit.
+    pub(crate) fn browse_captures(&mut self, st: &mut AppState, kind: Option<crate::captures::Kind>) {
+        use crate::player::board::captures::{Dialog, kind_of};
+        let b = self.rack.board_now(st);
+        let open = self
+            .rack
+            .board
+            .sel
+            .and_then(|u| b.index_of(u))
+            .map(|i| b.blocks[i])
+            .filter(|x| x.def().file && kind.is_none_or(|k| k == kind_of(x)));
+        let kind = kind
+            .or(open.as_ref().map(kind_of))
+            .unwrap_or(crate::captures::Kind::Nam);
+        self.typing = None;
+        self.rack.board.captures = Some(Dialog::new(kind, open.map(|x| x.uid)));
+    }
+
     // -- keys ---------------------------------------------------------------------------------------------------------
 
     /// The room's keys (P54.24 moved them with the controls, D380): L the browser's Sounds, C its Gear, G back to the
@@ -647,6 +666,10 @@ impl RoomView {
     /// overlay), Esc ends the newest thing (typing, the info card, the tutorial, the add mode, a sound heard, the
     /// open unit) before it leaves the room. PgUp / PgDn are ◀ ▶.
     pub fn handle(&mut self, st: &mut AppState, ev: &Event) {
+        // the captures page takes every key while it's open (typing searches it)
+        if self.rack.captures_key(ev) {
+            return;
+        }
         // the info card takes the keys while it's open
         if self.info.is_some() {
             catalogue::info_handle(self, ev);
@@ -1346,10 +1369,8 @@ impl RoomView {
                 .show(self.rack.board.sel, inspector::Page::Unit(UnitPage::Back)),
             "silver" | "silver_empty" => {
                 let newest = |k| {
+                    crate::captures::ready();
                     crate::captures::with(|l| {
-                        if l.items.is_empty() {
-                            *l = crate::captures::Library::open(&st.data.root);
-                        }
                         l.of(k).max_by(|a, c| a.added.total_cmp(&c.added)).map(|i| i.id)
                     })
                     .unwrap_or(0)
@@ -1414,15 +1435,9 @@ impl RoomView {
                         let id = &w[5..];
                         let mut m = b(id);
                         if m.def().file {
-                            let kind = if m.def().kind == Kind::Cab {
-                                crate::captures::Kind::Ir
-                            } else {
-                                crate::captures::Kind::Nam
-                            };
+                            let kind = crate::player::board::captures::kind_of(&m);
+                            crate::captures::ready();
                             let newest = crate::captures::with(|l| {
-                                if l.items.is_empty() {
-                                    *l = crate::captures::Library::open(&st.data.root);
-                                }
                                 l.of(kind)
                                     .max_by(|a, c| a.added.total_cmp(&c.added))
                                     .map(|i| i.id)
@@ -1477,11 +1492,17 @@ impl RoomView {
                     }
                     self.browser.cat = c;
                     self.open_gear();
+                    // (QUICKRS_ROOM_CAPTURES=space: the captures page, on that tab; "=space:plate" searches it)
+                    if let Ok(k) = std::env::var("QUICKRS_ROOM_CAPTURES") {
+                        crate::captures::ready();
+                        let (k, q) = k.split_once(':').unwrap_or((&k, ""));
+                        let kind = crate::captures::Kind::ALL.into_iter().find(|x| x.key() == k);
+                        self.browse_captures(st, kind);
+                        self.rack.captures_key(&Event::Text(q.into()));
+                    }
                 } else if w == "info_capture" {
+                    crate::captures::ready();
                     let id = crate::captures::with(|l| {
-                        if l.items.is_empty() {
-                            *l = crate::captures::Library::open(&st.data.root);
-                        }
                         l.items
                             .iter()
                             .find(|i| i.skin.is_some())

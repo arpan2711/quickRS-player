@@ -1819,6 +1819,48 @@ pub static MODELS: &[ModelDef] = &[
         make: nam::cab_ir,
         file: true,
     },
+    ModelDef {
+        id: "studio_nam",
+        kind: Kind::Dynamics,
+        name: "NAM studio gear",
+        short: "NAM",
+        after: "a Neural Amp Modeler capture you load",
+        blurb: "Real studio gear captured with Neural Amp Modeler (a compressor, a preamp, a tape machine): put it \
+                before the amp or after the cab. Load a .nam file or pick one on TONE3000.",
+        colour: [58, 74, 98],
+        face: Face::Pedal,
+        knobs: &[
+            db("input", "Input", -18.0, 18.0, 0.0),
+            db("output", "Output", -18.0, 18.0, 0.0),
+            blend(100.0),
+            clean_low(),
+            LADDER,
+        ],
+        make: nam::studio_nam,
+        file: true,
+    },
+    ModelDef {
+        id: "space_ir",
+        kind: Kind::Reverb,
+        name: "IR reverb",
+        short: "IR",
+        after: "a real room's, plate's or echo's impulse response you load",
+        blurb: "A real room, plate, spring or tape echo, recorded as an impulse response (a .wav): turn up Mix for \
+                more of it.",
+        colour: [62, 88, 120],
+        face: Face::Pedal,
+        knobs: &[
+            pct("mix", "Mix", 25.0),
+            KnobDef {
+                log: false,
+                ..ms("predelay", "Pre-delay", 0.0, nam::PRE_DELAY_MS, 0.0)
+            },
+            hz("low_cut", "Low cut", 20.0, 600.0, 90.0),
+            hz("high_cut", "High cut", 1500.0, 20000.0, 9000.0),
+        ],
+        make: nam::space_ir,
+        file: true,
+    },
 ];
 
 /// The model with this id.
@@ -1982,7 +2024,7 @@ mod tests {
     #[test]
     fn the_catalogue_is_sound() {
         assert_eq!(ours(), 68);
-        assert_eq!(files().count(), 3);
+        assert_eq!(files().count(), 5);
         let mut ids = std::collections::HashSet::new();
         for m in MODELS.iter().filter(|m| !m.file) {
             assert!(ids.insert(m.id), "duplicate id {}", m.id);

@@ -52,6 +52,8 @@ pub fn model_words(id: &str) -> String {
         (_, "amp_nam") => "real amp, captured",
         (_, "pedal_nam") => "real pedal, captured",
         (_, "cab_ir") => "speaker box (IR)",
+        (_, "studio_nam") => "studio gear, captured",
+        (_, "space_ir") => "reverb or echo (IR)",
         (Kind::Amp, _) => return amp_words(id),
         (Kind::Cab, _) => {
             return match cab_size(id) {
@@ -268,14 +270,14 @@ pub(crate) fn hover(
 pub fn what_is(e: Entry) -> &'static str {
     let key = match e {
         Entry::Capture(id) => match crate::captures::with(|l| l.get(id).map(|i| i.kind)) {
-            Some(crate::captures::Kind::Ir) => "ir",
+            Some(k) if k.is_ir() => "ir",
             _ => "capture",
         },
         Entry::Model(m) => {
             let d = &MODELS[m];
             match d.id {
-                "amp_nam" | "pedal_nam" => "capture",
-                "cab_ir" => "ir",
+                "amp_nam" | "pedal_nam" | "studio_nam" => "capture",
+                "cab_ir" | "space_ir" => "ir",
                 "gate" => "gate",
                 _ => match d.family() {
                     Kind::Amp => "amp",

@@ -290,6 +290,10 @@ pub(crate) struct Env {
     pub open: Box<dyn Fn(&str) + Send>,
     pub add: Box<dyn Fn(Kind, &str, &[u8], Item) -> Result<Item, String> + Send>,
     pub measure: Box<dyn Fn() + Send>,
+    /// Keep a tone's picture (its id, the bytes): what goes in `Item::image`.
+    pub picture: Box<dyn Fn(u64, &[u8]) -> Option<String> + Send>,
+    /// The words and pictures of tones already in the library that lack them, with this sign-in (`fill`).
+    pub fill: Box<dyn Fn(&str, &str) + Send>,
     pub wait: Duration,
 }
 
@@ -305,9 +309,173 @@ impl Env {
                     crate::applog::write(&format!("captures: {n} level trims measured"));
                 }
             }),
+            picture: Box::new(keep_picture),
+            fill: Box::new(fill),
             wait: WAIT,
         }
     }
+}
+
+fn keep_picture(tone_id: u64, bytes: &[u8]) -> Option<String> {
+    let dir = super::with(|l| l.dir().to_path_buf());
+    super::Library::keep_picture(&dir, tone_id, bytes)
+}
+
+// -- the words and pictures of captures you have -------------------------------------------------------------------
+
+/// Between two tones asked for (the free tier allows 100 requests a minute; a tone is up to two).
+const FILL_GAP: Duration = Duration::from_millis(1300);
+
+/// Getting the words and pictures of captures you have: where it is.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Filling {
+    #[default]
+    Idle,
+    /// Waiting for the sign-in in the browser.
+    InBrowser,
+    /// So many of so many tones read.
+    Going(usize, usize),
+    /// So many tones got their picture or words.
+    Done(usize),
+    Failed(String),
+}
+
+fn filling_cell() -> &'static Mutex<Filling> {
+    static F: Mutex<Filling> = Mutex::new(Filling::Idle);
+    &F
+}
+
+pub fn filling() -> Filling {
+    filling_cell().lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn set_filling(f: Filling) {
+    *filling_cell().lock().unwrap_or_else(|e| e.into_inner()) = f;
+}
+
+/// Tones asked about this session (one TONE3000 has no picture of isn't asked for again and again).
+fn asked() -> std::sync::MutexGuard<'static, std::collections::HashSet<u64>> {
+    static H: std::sync::OnceLock<Mutex<std::collections::HashSet<u64>>> = std::sync::OnceLock::new();
+    H.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// The tones in the library that lack a picture or a description (only those: nothing you don't have is asked for).
+pub fn lacking() -> Vec<u64> {
+    let mut v: Vec<u64> = super::with(|l| {
+        l.here()
+            .filter(|i| i.image.is_none() || i.about.is_none())
+            .filter_map(|i| i.tone_id)
+            .collect()
+    });
+    v.sort_unstable();
+    v.dedup();
+    let seen = asked();
+    v.retain(|t| !seen.contains(t));
+    v
+}
+
+fn fill(api: &str, token: &str) {
+    let todo = lacking();
+    let mut got = 0;
+    for (n, id) in todo.iter().enumerate() {
+        set_filling(Filling::Going(n, todo.len()));
+        if n > 0 {
+            std::thread::sleep(FILL_GAP);
+        }
+        let tone = match get_json(api, &format!("{api}/tones/{id}"), token) {
+            Ok(t) => t,
+            // (a tone taken down since: the others may still be there)
+            Err(End::Failed(Why::Site, e)) => {
+                crate::applog::write(&format!("tone3000: words of tone {id}: {e}"));
+                asked().insert(*id);
+                continue;
+            }
+            Err(_) => {
+                set_filling(Filling::Failed(
+                    "TONE3000 couldn't be reached. Try again later.".into(),
+                ));
+                return;
+            }
+        };
+        asked().insert(*id);
+        let mut words = super::blank(Kind::Nam);
+        words_of(&tone, &mut words);
+        words.image = picture_of(api, &tone, token, &|b| keep_picture(*id, b));
+        got += super::with(|l| l.tell(*id, &words)) as usize;
+    }
+    super::REV.fetch_add(1, Ordering::Relaxed);
+    set_filling(Filling::Done(got));
+}
+
+/// Sign in on TONE3000 (nothing is picked there) and get the pictures and words of the captures you have.
+pub fn start_fill(client_id: String) {
+    if matches!(filling(), Filling::InBrowser | Filling::Going(..)) {
+        return;
+    }
+    set_filling(Filling::InBrowser);
+    std::thread::spawn(move || {
+        let env = Env::real();
+        let s = Shared::new(Phase::InBrowser, env.wait);
+        match sign_in(&client_id, "", &env, &s) {
+            Ok((token, _)) => fill(&env.api, &token),
+            Err(End::Cancelled(_)) => set_filling(Filling::Idle),
+            Err(End::Failed(_, e)) => {
+                crate::applog::write(&format!("tone3000: {e}"));
+                set_filling(Filling::Failed(e));
+            }
+        }
+    });
+}
+
+/// A tone's first picture, downloaded and kept (None: it has none, or it didn't come; a pick goes on without).
+fn picture_of(
+    api: &str,
+    tone: &Value,
+    token: &str,
+    keep: &dyn Fn(&[u8]) -> Option<String>,
+) -> Option<String> {
+    let first = tone.get("images")?.as_array()?.first()?;
+    let url = first
+        .as_str()
+        .or_else(|| first.get("url").and_then(Value::as_str))?
+        .to_string();
+    // (https only, or the API's own host: a test's)
+    if !url.starts_with("https://") && !token_ok(api, &url) {
+        return None;
+    }
+    let mut req = agent().get(&url);
+    if token_ok(api, &url) {
+        req = req.header("Authorization", format!("Bearer {token}"));
+    }
+    let r = req.call().ok().filter(|r| r.status().as_u16() == 200)?;
+    let mut out = Vec::new();
+    r.into_body()
+        .into_with_config()
+        .limit(super::pictures::MAX_BYTES)
+        .reader()
+        .read_to_end(&mut out)
+        .ok()?;
+    keep(&out)
+}
+
+/// A tone's words into an item: its title, description, makes and tags.
+fn words_of(tone: &Value, it: &mut Item) {
+    let s = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+    };
+    it.tone = s(tone.get("title"));
+    it.about = s(tone.get("description"));
+    let mut tags = Vec::new();
+    for k in ["makes", "tags"] {
+        for t in tone.get(k).and_then(Value::as_array).into_iter().flatten() {
+            tags.extend(s(t.get("name").or(Some(t))));
+        }
+    }
+    it.tags = (!tags.is_empty()).then(|| tags.join(", "));
 }
 
 /// Open TONE3000's picker in the browser and wait for the tone on a thread. `unit`: the suggestion it was picked for
@@ -320,7 +488,8 @@ pub(crate) fn start_with(client_id: String, kind: Kind, unit: Option<&'static Un
     let s = Shared::new(Phase::InBrowser, env.wait);
     let sh = s.clone();
     std::thread::spawn(move || {
-        let end = match run(&client_id, kind, unit, &env, &sh) {
+        let mut signed_in = None;
+        let end = match run(&client_id, kind, unit, &env, &sh, &mut signed_in) {
             Ok(it) => {
                 sh.set(Phase::Measuring(Box::new(it.clone())));
                 (env.measure)();
@@ -332,7 +501,12 @@ pub(crate) fn start_with(client_id: String, kind: Kind, unit: Option<&'static Un
                 Phase::Failed(why, e)
             }
         };
+        let done = matches!(end, Phase::Done(_));
         sh.set(end);
+        // (while signed in: the pictures and words of the captures already here)
+        if done && let Some(token) = signed_in {
+            (env.fill)(&env.api, &token);
+        }
     });
     Pick { s }
 }
@@ -347,7 +521,14 @@ fn fail(why: Why, e: impl Into<String>) -> End {
     End::Failed(why, e.into())
 }
 
-fn run(client_id: &str, kind: Kind, unit: Option<&'static Unit>, env: &Env, s: &Shared) -> Result<Item, End> {
+/// Sign in on TONE3000's page in the browser, with `more` on its address (what to pick there, if anything): the
+/// token, and what the page sent back.
+fn sign_in(
+    client_id: &str,
+    more: &str,
+    env: &Env,
+    s: &Shared,
+) -> Result<(String, Vec<(String, String)>), End> {
     let api = env.api.as_str();
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| fail(Why::Other, format!("couldn't listen for the browser: {e}")))?;
@@ -359,17 +540,12 @@ fn run(client_id: &str, kind: Kind, unit: Option<&'static Unit>, env: &Env, s: &
     let verifier = b64url(&random(32));
     let challenge = b64url(&Sha256::digest(verifier.as_bytes()));
     let state = b64url(&random(16));
-    let mut url = format!(
+    let url = format!(
         "{api}/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&code_challenge={challenge}\
-         &code_challenge_method=S256&state={state}&prompt=select_tone&preview=true",
+         &code_challenge_method=S256&state={state}{more}",
         enc(client_id),
         enc(&redirect),
     );
-    url.push_str(match kind {
-        Kind::Nam => "&format=nam&gears=amp_amp-cab",
-        Kind::Pedal => "&format=nam&gears=pedal",
-        Kind::Ir => "&format=ir",
-    });
     (env.open)(&url);
     let q = match wait_for_callback(&listener, &s.cancel, env.wait).map_err(|e| fail(Why::Network, e))? {
         Wait::Got(q) => q,
@@ -404,14 +580,42 @@ fn run(client_id: &str, kind: Kind, unit: Option<&'static Unit>, env: &Env, s: &
         return Err(End::Cancelled(true));
     }
     let code = get("code").ok_or_else(|| fail(Why::Site, "TONE3000 sent no code back"))?;
-    let tone_id: u64 = get("tone_id")
-        .and_then(|t| t.parse().ok())
-        .ok_or_else(|| fail(Why::Site, "no tone was picked"))?;
     if s.cancelled() {
         return Err(End::Cancelled(false));
     }
     s.set(Phase::SigningIn);
     let token = exchange(api, client_id, &code, &verifier, &redirect)?;
+    Ok((token, q))
+}
+
+fn run(
+    client_id: &str,
+    kind: Kind,
+    unit: Option<&'static Unit>,
+    env: &Env,
+    s: &Shared,
+    signed_in: &mut Option<String>,
+) -> Result<Item, End> {
+    let api = env.api.as_str();
+    let shelf = match kind {
+        Kind::Nam => "&format=nam&gears=amp_amp-cab",
+        Kind::Pedal => "&format=nam&gears=pedal",
+        Kind::Studio => "&format=nam&gears=outboard",
+        Kind::Ir => "&format=ir",
+        Kind::Space => "&format=ir&gears=space",
+    };
+    let (token, q) = sign_in(
+        client_id,
+        &format!("&prompt=select_tone&preview=true{shelf}"),
+        env,
+        s,
+    )?;
+    *signed_in = Some(token.clone());
+    let tone_id: u64 = q
+        .iter()
+        .find(|(k, _)| k == "tone_id")
+        .and_then(|(_, t)| t.parse().ok())
+        .ok_or_else(|| fail(Why::Site, "no tone was picked"))?;
     s.set(Phase::Reading);
     let tone = get_json(api, &format!("{api}/tones/{tone_id}"), &token)?;
     let title = tone
@@ -468,7 +672,9 @@ fn run(client_id: &str, kind: Kind, unit: Option<&'static Unit>, env: &Env, s: &
         .filter(|m| m.get("model_url").and_then(Value::as_str).is_some())
         .collect();
     order.sort_by_key(|m| rank(m));
-    let meta = meta_of(&tone, kind, unit);
+    let mut meta = meta_of(&tone, kind, unit);
+    meta.image = picture_of(api, &tone, &token, &|b| (env.picture)(tone_id, b));
+    let gear = tone.get("gear").and_then(Value::as_str);
     let mut last_err = String::from("no file to download");
     for (n, m) in order.iter().enumerate() {
         if s.cancelled() {
@@ -493,6 +699,12 @@ fn run(client_id: &str, kind: Kind, unit: Option<&'static Unit>, env: &Env, s: &
         let bytes = download(file_url, token_ok(api, file_url).then_some(token.as_str()), s)?;
         let mut it = meta.clone();
         it.size = size.filter(|s| s != "custom");
+        // (what it is, by TONE3000's own word or by ear: a reverb picked among the cabs is a reverb)
+        let kind = match unit {
+            Some(_) => kind,
+            None if kind.is_ir() || gear.is_some() => super::folder::sort(kind.is_ir(), &bytes, gear),
+            None => kind,
+        };
         match (env.add)(kind, &name, &bytes, it) {
             Ok(it) => return Ok(it),
             Err(e) => last_err = e,
@@ -521,6 +733,7 @@ fn meta_of(tone: &Value, kind: Kind, unit: Option<&Unit>) -> Item {
         it.cab = gear.as_deref().map(|g| g == "amp-cab" || g == "full-rig");
     }
     it.gear = None;
+    words_of(tone, &mut it);
     // (picked for a suggestion: it stands in for that unit, for the songs that use it)
     if let Some(u) = unit
         && u.kind == kind
@@ -1078,8 +1291,11 @@ mod tests {
                     (
                         200,
                         "application/json",
-                        br#"{"id":42,"title":"Plexi Crunch","license":"cc-by","gear":"amp","user":{"username":"jo"}}"#
-                            .to_vec(),
+                        format!(
+                            r#"{{"id":42,"title":"Plexi Crunch","license":"cc-by","gear":"amp","user":{{"username":"jo"}},
+                                "description":"At the edge.","tags":[{{"name":"rock"}}],"images":["{base}/photo.png"]}}"#
+                        )
+                        .into_bytes(),
                     )
                 } else if target.starts_with("/api/v1/models") {
                     if target.contains("architecture=2") {
@@ -1098,6 +1314,8 @@ mod tests {
                     }
                 } else if target.starts_with("/files/1.nam") {
                     (200, "application/octet-stream", f.file.clone())
+                } else if target == "/photo.png" {
+                    (200, "image/png", b"photo".to_vec())
                 } else {
                     (404, "text/plain", Vec::new())
                 };
@@ -1152,6 +1370,8 @@ mod tests {
                 }
             }),
             measure: Box::new(move || measured.store(true, Ordering::Relaxed)),
+            picture: Box::new(|id, b| (b == b"photo").then(|| format!("@t{id}.jpg"))),
+            fill: Box::new(|_, _| {}),
             wait,
         }
     }
@@ -1210,6 +1430,9 @@ mod tests {
         };
         assert_eq!(it.name, "Plexi Crunch");
         assert_eq!(it.source, "tone3000");
+        assert_eq!(it.about.as_deref(), Some("At the edge."));
+        assert_eq!(it.tags.as_deref(), Some("rock"));
+        assert_eq!(it.image.as_deref(), Some("@t42.jpg"));
         assert_eq!(it.size.as_deref(), Some("standard"));
         assert_eq!(
             it.skin.as_deref(),

@@ -711,7 +711,7 @@ pub struct PageRects {
     pub browser: Rect,
 }
 
-pub fn page_rects(body: Rect, notice: bool, folded: bool) -> PageRects {
+pub fn page_rects(body: Rect, notice: bool, folded: bool, scenes_used: bool) -> PageRects {
     let gap = px(12.0);
     let mut top = body.min.y;
     let notice = notice.then(|| {
@@ -723,7 +723,12 @@ pub fn page_rects(body: Rect, notice: bool, folded: bool) -> PageRects {
     let chain_h = (body.height() * 0.22).clamp(px(if short { 112.0 } else { 136.0 }), px(176.0));
     let band = Rect::from_min_size(pos2(body.min.x, top), vec2(body.width(), chain_h));
     // (the scenes: two by two at the band's right end, as wide as their names want up to a quarter of the band)
-    let sw = (band.width() * 0.24).clamp(px(196.0), px(360.0));
+    // (none made yet: four small numbers, and the room goes to the chain)
+    let sw = if scenes_used {
+        (band.width() * 0.24).clamp(px(196.0), px(360.0))
+    } else {
+        px(132.0)
+    };
     let scenes = Rect::from_min_max(pos2(band.max.x - sw, band.min.y), band.max);
     let chain = Rect::from_min_max(band.min, pos2(scenes.min.x - gap, band.max.y));
     let mid = Rect::from_min_max(pos2(body.min.x, band.max.y + gap), body.max);
@@ -746,7 +751,11 @@ pub fn page(room: &mut RoomView, ui: &Ui, st: &mut AppState, body: Rect) {
     room.spots.clear();
     room.rig_ui.qspots.clear();
     let notice = modeller_wanted(room, st);
-    let pr = page_rects(body, notice, room.browser.folded);
+    let scenes_used = room.state.scenes[1..].iter().any(Option::is_some)
+        || room.state.scene != 0
+        || room.state.names.iter().any(|n| !n.trim().is_empty())
+        || matches!(room.typing, Some(super::Typing::Scene(_)));
+    let pr = page_rects(body, notice, room.browser.folded, scenes_used);
     if let Some(n) = pr.notice {
         modeller_warning(room, ui, st, n);
     }
@@ -1435,7 +1444,7 @@ pub fn unit_rects(r: Rect, blk: &Block, list: bool) -> (Rect, Option<Rect>) {
 #[cfg(test)]
 pub fn unit_face_rect(b: &Block, w: f32, h: f32) -> Rect {
     let (_, body, _) = super::room_rects(Rect::from_min_size(Pos2::ZERO, vec2(w, h)));
-    let insp = page_rects(body, false, false).insp;
+    let insp = page_rects(body, false, false, true).insp;
     let base = Rect::from_min_max(
         pos2(insp.min.x, insp.min.y + px(super::inspector::UNIT_TOP - 42.0)),
         insp.max,

@@ -329,7 +329,7 @@ pub fn run(out: &Path) -> anyhow::Result<()> {
     let _ = writeln!(
         md,
         "\n## NAM (songs use NAM: {}; the data folder's captures)\n\nLibrary: {} amp captures ({} with their cab, {} \
-         without, {} not saying), {} pedal captures, {} IRs; {} files not loadable.\n",
+         without, {} not saying), {} pedal captures, {} cab IRs; {} files not loadable.\n",
         captures::songs_use_nam(),
         n(CKind::Nam),
         cab_meta(Some(true)),
