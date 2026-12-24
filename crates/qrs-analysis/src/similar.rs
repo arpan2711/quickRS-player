@@ -226,11 +226,6 @@ pub fn bar_similarity_transposed(a: &Fingerprint, b: &Fingerprint) -> (f64, i32)
     best
 }
 
-/// The rhythm alone (positions, not pitches).
-pub fn rhythm_similarity(a: &Fingerprint, b: &Fingerprint) -> f64 {
-    match_bars(a, b, None).score
-}
-
 /// Two stretches compared bar by bar.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StretchCompare {
@@ -824,7 +819,6 @@ mod tests {
         assert!((s - 1.0).abs() < 1e-9);
         assert_eq!(shift, 5);
         assert_eq!(bar_similarity_transposed(&b.prints[0], &b.prints[8]).1, 7);
-        assert!((rhythm_similarity(&b.prints[0], &b.prints[8]) - 1.0).abs() < 1e-9);
         let labels: Vec<String> = b.labels().iter().map(BarLabel::text).collect();
         assert_eq!(
             labels,

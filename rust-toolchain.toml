@@ -1,3 +1,6 @@
+# Pinned (P54.1, D200): a new stable can bring clippy lints that break the `-D warnings` gate, or change codegen
+# between the Windows and Mac builds. Bump on purpose (and say so in DECISIONS). The minimum that builds is the
+# workspace's rust-version (1.95: egui/eframe 0.36 need it).
 [toolchain]
-channel = "stable"
+channel = "1.99.0"
 components = ["rustfmt", "clippy"]

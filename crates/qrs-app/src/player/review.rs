@@ -2,7 +2,8 @@
 //! were missed, in the song's own parts. The part is cut into ideas (qrs-analysis `parts`: a riff or phrase that
 //! repeats, with every place it plays, and the stretches that play once, cut at the charter's marks); each idea's
 //! places are scored from the run's judged notes. The page (the results card's Review, or E) lists the ideas that
-//! lost a note or more, each once however often it plays ("Riff B, 4 bars, plays 6 times"), with its worst time
+//! lost a note or more, the costliest first (P54.9), each once however often it plays ("Riff B, 4 bars, plays 6
+//! times", and what it cost of the run), with its worst time
 //! as a small tab; above, a few lines on the run, and the song's bars as a map with a lane of its parts (a click
 //! anywhere opens that part there). An idea opens looped at its worst time (every tool of the player still there)
 //! with a strip over the tab: which one, its passes and best, the next one, back to the list. Each run's end is
@@ -22,7 +23,8 @@ use qrs_ui::theme::{fmt_time, t};
 use qrs_ui::units::{pixels, px, to_px};
 use qrs_ui::widgets::{ButtonStyle, button, interact};
 
-use super::{LOOP_LEAD_IN, PlayerView, button_w, ipos, ipx, mid, mid_y, snap};
+use super::rules::RangeFrom;
+use super::{PlayerView, button_w, ipos, ipx, mid, mid_y, snap};
 use crate::library::{caps, txt};
 
 /// A part that lost this much in the run (a miss is 1, a late or early note half) is listed.
@@ -177,7 +179,7 @@ fn letter(i: usize) -> String {
 }
 
 /// The bars of a run, its parts (from `ideas`, in song order, each bar in one place of one) and the parts listed
-/// (indices: the ones that lost BAD_PART or more, at most MAX_SPOTS of the worst, in song order), from its judged
+/// (indices: the ones that lost BAD_PART or more, at most MAX_SPOTS of the worst, the costliest first), from its judged
 /// notes (chart seconds), the part's bars (start, end, number) and its sections (start, end, label).
 pub fn analyse(
     notes: &[(f64, Judgement)],
@@ -372,10 +374,11 @@ pub fn analyse(
             }
         }
     }
+    // the costliest first (P54.9, D266: the write-up names the one that costs the most, so it's the first row; in
+    // song order the summary said "Riff F" while the list started at Riff A), the earlier of equals first
     let mut order: Vec<usize> = (0..parts.len()).filter(|&i| parts[i].loss >= BAD_PART).collect();
     order.sort_by(|&a, &b| parts[b].loss.total_cmp(&parts[a].loss).then(a.cmp(&b)));
     order.truncate(MAX_SPOTS);
-    order.sort_unstable();
     (bars, parts, order)
 }
 
@@ -472,6 +475,31 @@ impl Review {
         let lost: f64 = self.list.iter().map(|&i| self.parts[i].loss).sum();
         ((self.hit as f64 + 0.5 * self.half() as f64 + lost) / self.judged as f64).min(1.0)
     }
+
+    /// In short, for Home (P34.6): the parts listed, the worst ("Breakdown riff, bars 41–44", or for one that
+    /// repeats "Main riff, plays 6×"), the potential.
+    pub fn gist(&self) -> super::history::Gist {
+        let worst = self
+            .list
+            .first()
+            .map(|&w| {
+                let p = &self.parts[w];
+                let bars = &p.place().bars;
+                if p.repeats() {
+                    format!("{}, plays {}×", p.name, p.places.len())
+                } else if p.name.contains(bars.as_str()) {
+                    p.name.clone()
+                } else {
+                    format!("{}, {bars}", p.name)
+                }
+            })
+            .unwrap_or_default();
+        super::history::Gist {
+            spots: self.list.len(),
+            worst,
+            potential: self.potential(),
+        }
+    }
 }
 
 /// A few lines on the run (experimental, owner request): how it went, what cost the most, how the repeats went,
@@ -493,10 +521,8 @@ pub fn write_up(r: &Review) -> String {
         .to_string(),
     );
     let lost = r.lost();
-    if let Some(&w) = r
-        .list
-        .iter()
-        .max_by(|&&a, &&b| r.parts[a].loss.total_cmp(&r.parts[b].loss))
+    // (the list's first row: the costliest, the earlier of equals, as the gist and the list have it)
+    if let Some(&w) = r.list.first()
         && lost > 0.0
     {
         let p = &r.parts[w];
@@ -596,7 +622,7 @@ fn acc_color(a: f64) -> Color32 {
     if a >= CLEAN {
         th.hit
     } else if a >= 0.6 {
-        th.late
+        th.warn
     } else {
         th.miss
     }
@@ -649,26 +675,38 @@ fn mini_tab(p: &egui::Painter, rect: Rect, place: &Place, bars: &[Bar], n_string
     }
     // fret numbers on knock-outs of the screen's colour (a dot only where two would touch)
     let st = Style::new(10.0, 800, th.text);
-    let mut last_x = vec![f32::NEG_INFINITY; n];
+    let mut right = vec![f32::NEG_INFINITY; n];
     for m in &place.marks {
         let x = x_of(m.t);
         // (string 0 is the lowest: drawn at the bottom, as the tab does)
         let row = (n - 1).saturating_sub(m.string.max(0) as usize).min(n - 1);
         let y = inner.min.y + row as f32 * gap;
         let c = judged_color(m.judged);
+        let kind = m.judged.map(super::tab::judge_kind).unwrap_or("");
         let label = m.fret.to_string();
         let w = text::width(p.ctx(), &label, st);
-        if x - last_x[row] >= w + px(1.0) {
-            p.rect_filled(
-                Rect::from_center_size(pos2(x, y), vec2(w + px(3.0), gap.min(px(11.0)))),
-                px(2.0),
-                th.screen,
-            );
+        if label_fits(x, w, &mut right[row], px(6.5)) {
+            let chip = Rect::from_center_size(pos2(x, y), vec2(w + px(3.0), gap.min(px(11.0))));
+            p.rect_filled(chip, px(2.0), th.screen);
             txt(p, &label, pos2(x, y), 10.0, c, 800, Align2::CENTER_CENTER, None);
-            last_x[row] = x;
+            // the judgement's shape too, not only its colour (D240)
+            paint::judge_mark(p, chip, kind, c);
         } else {
-            paint::dot(p, pos2(x, y), px(2.0), c);
+            paint::judge_dot(p, pos2(x, y), px(2.0), kind, c);
         }
+    }
+}
+
+/// A mini tab's note at `x`, its label `w` wide: whether the label clears the last label on its string (`right`,
+/// its right edge) by `gap`, so a narrow fret after a wide one (10 then 8) doesn't read as one number; else a dot
+/// stands for it (a dot fits between labels, so it doesn't move `right`: in a dense run every other note keeps
+/// its number).
+fn label_fits(x: f32, w: f32, right: &mut f32, gap: f32) -> bool {
+    if x - w / 2.0 >= *right + gap {
+        *right = x + w / 2.0;
+        true
+    } else {
+        false
     }
 }
 
@@ -689,7 +727,7 @@ impl PlayerView {
     }
 
     /// The key of this song's part in reviews.json.
-    fn history_key(&self) -> String {
+    pub(super) fn history_key(&self) -> String {
         format!("{}|{}", self.sid, self.part_name)
     }
 
@@ -705,28 +743,31 @@ impl PlayerView {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0.0, |d| d.as_secs_f64());
         let got: f64 = notes.iter().map(|(_, j)| j.points() as f64 / 100.0).sum();
+        self.review = self.review_from(&notes);
         let run = super::history::SavedRun {
             at,
             acc: got / notes.len() as f64,
-            notes: notes.clone(),
+            notes,
+            gist: self.review.as_ref().map(Review::gist),
         };
         match super::history::save(&self.reviews_path, &self.history_key(), run) {
             Ok(runs) => {
                 self.runs = runs;
-                self.review = self.review_from(&notes);
+                self.runs_for = self.history_key();
                 if let Some(r) = self.review.as_mut() {
                     r.which = Some(0);
                 }
             }
             Err(e) => {
+                // (reviews.json locked at start: never saved over, and said so, as progress.json does: D592)
                 crate::applog::write(&format!("review: couldn't save the run: {e}"));
-                self.review = self.review_from(&notes);
+                self.say_for(format!("This run's review isn't kept: {e}"), "", 6.0);
             }
         }
     }
 
     /// The saved run `k` (newest first) as the review, the page up.
-    fn pick_run(&mut self, k: usize) {
+    pub(super) fn pick_run(&mut self, k: usize) {
         let Some(run) = self.runs.get(k).cloned() else {
             return;
         };
@@ -807,6 +848,7 @@ impl PlayerView {
         Some(r)
     }
 
+    #[cfg(feature = "shots")]
     /// Screenshot mode: a run judged with four rough stretches (the rest hit, a late note now and then), its review
     /// up; or its second spot looped, two passes played (and in continuous mode, nine).
     pub(super) fn stage_review(&mut self, what: &str) {
@@ -879,8 +921,10 @@ impl PlayerView {
                         at: now - ago,
                         acc,
                         notes: notes.clone(),
+                        gist: None,
                     })
                     .to_vec();
+                self.runs_for = self.history_key();
                 if let Some(r) = self.review.as_mut() {
                     r.which = Some(0);
                     r.menu = true;
@@ -908,13 +952,17 @@ impl PlayerView {
     }
 
     /// E (or the results card's Review): the page, made from what was played if there's no review yet.
-    pub(super) fn show_review(&mut self) {
+    pub(crate) fn show_review(&mut self) {
+        if !self.review_may_open() {
+            return;
+        }
         if self.review.as_ref().is_some_and(|r| r.part_key != self.part_key) {
             self.review = None; // (another part: its own notes)
         }
         if self.review.is_none() {
             // the newest saved run first; without any, what's been played
             self.runs = super::history::load(&self.reviews_path, &self.history_key());
+            self.runs_for = self.history_key();
             if self.runs.is_empty() {
                 self.make_review();
             } else {
@@ -935,12 +983,17 @@ impl PlayerView {
         {
             r.key = k;
         }
+        self.review_opening();
         self.hold();
     }
 
     /// Practise part `i` (in `parts`) at its place `place` (or the one it's at): those bars looped, from a little
     /// before.
     pub(super) fn practise_part(&mut self, i: usize, place: Option<usize>) {
+        if self.review.as_ref().is_none_or(|r| r.parts.get(i).is_none()) {
+            return;
+        }
+        self.spot_entering();
         let Some(r) = self.review.as_mut() else { return };
         let Some(s) = r.parts.get_mut(i) else { return };
         if let Some(k) = place {
@@ -964,32 +1017,34 @@ impl PlayerView {
         }
         self.summary_dismissed = true; // (back on the song: the results card stays closed)
         self.backdrop.clear();
-        self.tab.sel = None;
-        self.loop_a = Some(a);
-        self.loop_b = Some(b);
-        self.loop_passes = 0;
-        self.loop_acc = None;
+        self.set_range(a, b, RangeFrom::Spot);
         let playing = self.transport.playing();
-        self.seek((a - LOOP_LEAD_IN).max(0.0));
+        self.seek_lead_in(a);
         if !playing {
             // (stopped: a count-in; playing, the song just jumps there and plays on)
-            self.countdown_until =
-                Some(std::time::Instant::now() + std::time::Duration::from_secs_f32(super::COUNTDOWN));
+            self.count_in();
         }
         self.say_for(head, title, 2.5);
     }
 
-    /// Leave the part: the loop off, the review kept.
+    /// The page's "Play the whole song": no range, from the top, counted in.
+    pub(super) fn whole_song(&mut self) {
+        self.review_return = None;
+        self.close_review();
+        self.clear_range();
+        self.summary_dismissed = true;
+        self.seek(0.0);
+        self.count_in();
+    }
+
+    /// Leave the part: your range back (or none), the review kept.
     fn leave_spot(&mut self) {
-        if let Some(r) = self.review.as_mut() {
-            r.current = None;
+        self.spot_left();
+        if self.range().is_some() {
+            self.say("Back to your loop", "");
+        } else {
+            self.say("Loop cleared", "");
         }
-        self.loop_a = None;
-        self.loop_b = None;
-        self.loop_passes = 0;
-        self.loop_acc = None;
-        self.continuous = false;
-        self.say("Loop cleared", "");
     }
 
     /// A loop pass ended: the part's practice so far.
@@ -1022,6 +1077,7 @@ impl PlayerView {
                 }
             }
             "review:close" => self.close_review(),
+            "review:whole" => self.whole_song(),
             "review:menu" => {
                 if let Some(r) = self.review.as_mut() {
                     r.menu = !r.menu;
@@ -1045,7 +1101,9 @@ impl PlayerView {
                 self.practise_part(i, None);
             }
             _ => {
-                if let Some(k) = name
+                if let Some(k) = super::footer_keys::parse_recent(name) {
+                    self.open_recent(k);
+                } else if let Some(k) = name
                     .strip_prefix("review:run:")
                     .and_then(|s| s.parse::<usize>().ok())
                 {
@@ -1071,11 +1129,15 @@ impl PlayerView {
     }
 
     fn close_review(&mut self) {
+        let was_open = self.review_open();
         if let Some(r) = self.review.as_mut() {
             r.open = false;
         }
         if !self.summary_up() {
             self.backdrop.clear();
+        }
+        if was_open {
+            self.review_closed(); // (back where the song was, playing again if it was)
         }
     }
 
@@ -1088,6 +1150,11 @@ impl PlayerView {
             return false;
         };
         let n = r.list.len();
+        if let Event::Key { key, modifiers, .. } = ev
+            && (matches!(key, Key::Equals | Key::Plus) || (*key == Key::C && modifiers.shift))
+        {
+            return false; // (the speed keys and the count-in key work over the page: D120)
+        }
         match ev {
             Event::MouseWheel { unit, delta, .. } => {
                 let notches = crate::library::wheel_notches(*unit, delta.y);
@@ -1317,6 +1384,8 @@ impl PlayerView {
         let ww = snap(rx - wx);
         let wst = Style::new(13.0, 600, th.text);
         let mut wy = snap(y + px(24.0));
+        // (a line's step follows the text size: a fixed 17 ran the lines into each other at 125%, P54.15)
+        let step = px(17.0).max(text::line_height(&ctx, wst) + px(2.0));
         for line in text::wrap(&ctx, &r.write_up, wst, ww).into_iter().take(4) {
             txt(
                 &p,
@@ -1328,7 +1397,7 @@ impl PlayerView {
                 Align2::LEFT_TOP,
                 None,
             );
-            wy = snap(wy + px(17.0));
+            wy = snap(wy + step);
         }
         y = snap(y.max(wy - px(24.0)) + px(62.0) + px(12.0)).max(snap(wy + px(12.0)));
         // the map: a column per bar, coloured by how it went; the listed parts numbered over it; under it a lane of
@@ -1584,7 +1653,25 @@ impl PlayerView {
                 Align2::RIGHT_CENTER,
                 None,
             );
-            let stat_x = ar.min.x.min(pr.min.x - px(20.0)) - px(16.0);
+            // what it cost of the run (the list's order, and the write-up's "costs the most": P54.9)
+            let lost = r.lost();
+            let cost_x = if lost > 0.0 {
+                txt(
+                    &lp,
+                    &format!("costs {}%", (s.loss / lost * 100.0).round() as i64),
+                    pos2(ar.min.x - px(12.0), cy - px(8.0)),
+                    12.0,
+                    th.caption,
+                    700,
+                    Align2::RIGHT_CENTER,
+                    None,
+                )
+                .min
+                .x
+            } else {
+                ar.min.x
+            };
+            let stat_x = cost_x.min(pr.min.x - px(20.0)) - px(16.0);
             // the name, its shape, where its worst time is
             let text_w = px(250.0).min((stat_x - x) * 0.42);
             if s.repeats() {
@@ -1783,17 +1870,7 @@ impl PlayerView {
         }
         for a in acts {
             if a == "review:whole" {
-                self.close_review();
-                self.loop_a = None;
-                self.loop_b = None;
-                self.continuous = false;
-                if let Some(r) = self.review.as_mut() {
-                    r.current = None;
-                }
-                self.summary_dismissed = true;
-                self.seek(0.0);
-                self.countdown_until =
-                    Some(std::time::Instant::now() + std::time::Duration::from_secs_f32(super::COUNTDOWN));
+                self.whole_song();
             } else {
                 self.review_act(&a);
             }
@@ -1909,24 +1986,41 @@ impl PlayerView {
                 ipos(bx0 + k as f32 * (btn + px(6.0)), cy - btn / 2.0),
                 Vec2::splat(btn),
             );
-            let resp = button(
-                ui,
-                r,
-                ("review-strip", k),
-                "",
-                "",
-                ButtonStyle {
-                    icon: Some(icon),
-                    primary: act == "continuous" && self.continuous,
-                    size: 13.0,
-                    r: Some(11.0),
-                    ..Default::default()
-                },
-            );
+            // (P38.1, D151: continuous is the practice mode, so its key is amber glass, breathing until it's on)
+            let resp = if act == "continuous" {
+                let t_now = ctx.input(|i| i.time);
+                super::footer_keys::continuous_key(ui, r, ("review-strip", k), self.continuous, t_now)
+            } else {
+                button(
+                    ui,
+                    r,
+                    ("review-strip", k),
+                    "",
+                    "",
+                    ButtonStyle {
+                        icon: Some(icon),
+                        size: 13.0,
+                        r: Some(11.0),
+                        ..Default::default()
+                    },
+                )
+            };
             if resp.hovered() {
+                let (label, key) = match (act, self.continuous) {
+                    ("continuous", false) => (
+                        "Continuous practice: the loop plays on without stopping, every pass scored"
+                            .to_string(),
+                        "O".to_string(),
+                    ),
+                    ("continuous", true) => (
+                        "Continuous practice is on, every pass scored: click to stop".to_string(),
+                        "O".to_string(),
+                    ),
+                    _ => (tip.to_string(), String::new()),
+                };
                 self.tip = Some((
-                    tip.to_string(),
-                    String::new(),
+                    label,
+                    key,
                     pos2(r.center().x, r.min.y - px(8.0)),
                     Align2::CENTER_BOTTOM,
                 ));
@@ -1965,6 +2059,17 @@ fn self_tip(p: &egui::Painter, label: &str, key: &str, at: egui::Pos2, area: Rec
 mod tests {
     use super::*;
     use Judgement::{Hit, Late, Miss};
+
+    #[test]
+    fn a_narrow_fret_after_a_wide_one_waits_for_room() {
+        // "10" (12 wide) at 100, then "8" (6 wide): its centre 9 on would clear a 6-wide label, not the 10
+        let mut right = f32::NEG_INFINITY;
+        assert!(label_fits(100.0, 12.0, &mut right, 2.0));
+        assert!(!label_fits(109.0, 6.0, &mut right, 2.0));
+        // clear of the 10 (the dot between doesn't count), a number again; then too close to that one
+        assert!(label_fits(111.0, 6.0, &mut right, 2.0));
+        assert!(!label_fits(116.0, 6.0, &mut right, 2.0));
+    }
 
     /// Bars of 2 s from 0, numbered from 1.
     fn bars(n: usize) -> Vec<(f64, f64, i32)> {
@@ -2032,7 +2137,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_worst_parts_are_listed_in_song_order() {
+    fn only_the_worst_parts_are_listed_costliest_first() {
         let mut per = Vec::new();
         let mut ideas = Vec::new();
         for i in 0..10 {
@@ -2042,7 +2147,12 @@ mod tests {
         let r = Review::new("lead", &run(&per), &bars(10), &ideas, &[]);
         assert_eq!(r.list.len(), MAX_SPOTS);
         assert_eq!(r.more, 2);
-        assert!(r.list.windows(2).all(|w| w[0] < w[1]));
+        // the costliest first, the earlier of equals first; the write-up names the first row
+        assert!(r.list.windows(2).all(|w| r.parts[w[0]].loss > r.parts[w[1]].loss
+            || (r.parts[w[0]].loss == r.parts[w[1]].loss && w[0] < w[1])));
+        let first = &r.parts[r.list[0]];
+        assert!(r.write_up.contains(&format!("{} ", first.name)), "{}", r.write_up);
+        assert_eq!(r.gist().worst.split(',').next(), Some(first.name.as_str()));
     }
 
     #[test]
@@ -2066,6 +2176,25 @@ mod tests {
         assert!(r.write_up.contains("Main riff costs the most"), "{}", r.write_up);
         assert!(r.write_up.contains("plays 4 times"));
         assert!(r.write_up.ends_with("you'd be at 100%."));
+    }
+
+    #[test]
+    fn the_gist_names_the_worst_part() {
+        let per = [OK, OK, BAD, BAD, OK, OK, OK, OK];
+        let r = Review::new("lead", &run(&per), &bars(8), &[idea(2, &[0, 2, 4, 6])], &[]);
+        let g = r.gist();
+        assert_eq!((g.spots, g.worst.as_str()), (1, "Main riff, plays 4×"));
+        assert!((g.potential - 1.0).abs() < 1e-9);
+        // a part that plays once: its name and bars; one named by its bars isn't said twice
+        let ideas = [idea(2, &[0]), idea(2, &[2])];
+        let per = [OK, OK, BAD, ONE];
+        let solo = [(4.0, 8.0, "Solo".to_string())];
+        let r = Review::new("lead", &run(&per), &bars(4), &ideas, &solo);
+        assert_eq!(r.gist().worst, "Solo, bars 3–4");
+        let r = Review::new("lead", &run(&per), &bars(4), &ideas, &[]);
+        assert_eq!(r.gist().worst, "bars 3–4");
+        let r = Review::new("lead", &run(&[OK; 4]), &bars(4), &ideas, &[]);
+        assert_eq!((r.gist().spots, r.gist().worst.as_str()), (0, ""));
     }
 
     #[test]

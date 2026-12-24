@@ -1,5 +1,5 @@
-//! The note widget's heat strip (P25, new in quickRS; D65, D68), in the drawer under the chord strip: two necks, all
-//! 24 frets, where the notes just played are. Each note lights up where it's played and fades over `FADE` seconds,
+//! The quickRS Widget's heat strip (P25, new in quickRS; D65, D68), the All view's last: two necks (the widget's one
+//! `Neck`: 12 frets following the newest note, or all 24, P54.25), where the notes just played are. Each note lights up where it's played and fades over `FADE` seconds,
 //! from a hot red through ultraviolet to a deep blue, so a fast lick lights a trail across the neck that fades in the
 //! order it was played. TAB: the open song's chart, every note and chord note as it passes the now-line (paused, the
 //! trail holds still). YOU: always on, song or not, a best guess from the sound: a single note goes where the hand
@@ -9,36 +9,19 @@
 use std::collections::VecDeque;
 
 use eframe::egui;
-use egui::{Align2, Color32, Pos2, Rect, Stroke, pos2};
+use egui::{Align2, Color32, Pos2, Rect, Stroke};
 use qrs_formats::model::Arrangement;
 use qrs_ui::raster::mix;
 use qrs_ui::text::Style;
 
-use super::chords::DRAWER_H;
-use super::pil_text;
-use super::{DIM, FG, FRET, FRET_NUMBERS, H, INLAY, NUT, NUT_W, PAD, STRING, SUB};
+use super::layout::StripBox;
+use super::neck::Neck;
+use super::{pal, pil_text};
 
-/// The strip's height (points, under the chord strip).
-pub const HEAT_H: f32 = 200.0;
 /// How long a note glows after it's played (seconds of playing), from full to nothing.
 pub const FADE: f64 = 2.5;
 /// A rise in the input's level this many times over is a pluck (a note played again on the same fret).
 const PLUCK: f32 = 1.8;
-
-/// The heat strip's box in the drawer, in the widget's points, for a window `w` wide.
-pub fn strip_rect(w: f32) -> Rect {
-    Rect::from_min_max(
-        pos2(PAD, H + DRAWER_H - 4.0),
-        pos2(w - PAD, H + DRAWER_H + HEAT_H - PAD),
-    )
-}
-
-/// A neck's board in the strip: 0 the tab's, 1 yours; right of its name, over its fret numbers.
-pub fn board_rect(w: f32, row: usize) -> Rect {
-    let b = strip_rect(w);
-    let y = b.min.y + 30.0 + row as f32 * 82.0;
-    Rect::from_min_max(pos2(b.min.x + 140.0, y), pos2(b.max.x - 14.0, y + 60.0))
-}
 
 /// Where notes landed in the last `FADE` seconds: (when, string, fret), oldest first.
 #[derive(Default)]
@@ -77,6 +60,15 @@ impl Heat {
             }
         }
         g
+    }
+
+    /// The fret of the note played last (an open string's 0 left out), still glowing at `now`.
+    pub fn newest(&self, now: f64) -> Option<(f64, i32)> {
+        self.hits
+            .iter()
+            .rev()
+            .find(|h| h.2 > 0 && now - h.0 < FADE)
+            .map(|h| (h.0, h.2))
     }
 
     /// The notes still glowing at `now`.
@@ -133,6 +125,9 @@ pub struct HeatStrip {
     last_note: Option<i32>,
     last_level: f32,
     last_shape: Option<Vec<i32>>,
+    /// Strings the neck has under the chart's (a 5-string bass's low B under a 4-string part, P53.1): the chart's
+    /// string `s` is the neck's `s + off`.
+    pub off: usize,
 }
 
 impl Default for HeatStrip {
@@ -148,6 +143,7 @@ impl Default for HeatStrip {
             last_note: None,
             last_level: 0.0,
             last_shape: None,
+            off: 0,
         }
     }
 }
@@ -192,8 +188,11 @@ impl HeatStrip {
     }
 
     fn add_tab(&mut self, t: f64, s: i32, f: i32, n: usize) {
-        if s >= 0 && (s as usize) < n && f >= 0 {
-            self.tab.add(t, s as usize, f);
+        let Ok(s) = usize::try_from(s).map(|s| s + self.off) else {
+            return;
+        };
+        if s < n && f >= 0 {
+            self.tab.add(t, s, f);
         }
     }
 
@@ -235,6 +234,27 @@ impl HeatStrip {
         self.you.keep(t);
     }
 
+    /// The newest note on either neck (what a following neck follows, D401).
+    pub fn newest(&self) -> Option<i32> {
+        match (self.tab.newest(self.played), self.you.newest(self.heard)) {
+            (Some(a), Some(b)) => Some(if a.0 - self.played > b.0 - self.heard {
+                a.1
+            } else {
+                b.1
+            }),
+            (a, b) => a.or(b).map(|x| x.1),
+        }
+    }
+
+    /// The notes lit, for a folded strip: "TAB 12  ·  YOU 10 notes lit".
+    pub fn summary(&self) -> String {
+        format!(
+            "TAB {}  \u{b7}  YOU {} notes lit",
+            self.tab.lit(self.played),
+            self.you.lit(self.heard)
+        )
+    }
+
     pub fn reset(&mut self) {
         self.tab.clear();
         self.you.clear();
@@ -242,6 +262,7 @@ impl HeatStrip {
         self.last_shape = None;
     }
 
+    #[cfg(any(test, feature = "shots"))]
     /// Screenshot mode: a run up an A minor pentatonic box at the fifth fret, the last notes just played (the first
     /// ones fading), and you a little behind it.
     pub fn stage(&mut self, strings: &[i32]) {
@@ -271,17 +292,18 @@ impl HeatStrip {
         }
     }
 
-    /// The strip over its sunken box (the background has it): each neck's name, how many notes, and its map.
-    pub fn draw(&self, p: &egui::Painter, u: f32, at: impl Fn(f32, f32) -> Pos2, w: f32, strings: &[i32]) {
-        let bx = strip_rect(w);
+    /// The strip's two rows over its sunken box (the background has it): each neck's name, how many notes, and its
+    /// map (`neck` lays a neck on a board: the widget's span and fret window).
+    pub fn draw(
+        &self,
+        p: &egui::Painter,
+        u: f32,
+        at: &impl Fn(f32, f32) -> Pos2,
+        sb: &StripBox,
+        strings: &[i32],
+        neck: &dyn Fn(Rect) -> Neck,
+    ) {
         let st = |size: f32, weight: u16, color: Color32| Style::new(size * u, weight, color);
-        pil_text(
-            p,
-            "fading over a few seconds",
-            at(bx.max.x - 14.0, bx.min.y + 8.0),
-            Align2::RIGHT_TOP,
-            st(11.0, 500, SUB),
-        );
         let tab_says = match self.song {
             None => "no song open",
             Some(false) => "paused",
@@ -292,31 +314,31 @@ impl HeatStrip {
             ("YOU", &self.you, self.heard, "best guess, by ear"),
         ];
         for (row, (name, heat, now, says)) in rows.into_iter().enumerate() {
-            let board = board_rect(w, row);
-            let x = bx.min.x + 14.0;
+            let board = sb.board(row);
+            let x = sb.x();
             pil_text(
                 p,
                 name,
-                at(x, board.min.y + 2.0),
+                at(x, board.min.y),
                 Align2::LEFT_TOP,
-                st(18.0, 800, FG),
+                st(15.0, 800, pal().fg),
             );
             let n = heat.lit(now);
             pil_text(
                 p,
                 &format!("{n} note{} lit", if n == 1 { "" } else { "s" }),
-                at(x, board.min.y + 28.0),
+                at(x, board.min.y + 22.0),
                 Align2::LEFT_TOP,
-                st(10.0, 600, SUB),
+                st(11.0, 600, pal().sub),
             );
             pil_text(
                 p,
                 says,
-                at(x, board.min.y + 43.0),
+                at(x, board.min.y + 39.0),
                 Align2::LEFT_TOP,
-                st(9.0, 500, DIM),
+                st(9.0, 500, pal().dim),
             );
-            draw_map(p, u, &at, board, strings, &heat.grid(strings.len(), now));
+            draw_map(p, u, at, &neck(board), strings, &heat.grid(strings.len(), now));
         }
     }
 }
@@ -339,77 +361,34 @@ pub fn heat_color(t: f32) -> Color32 {
     mix(a.1, b.1, (t - a.0) / (b.0 - a.0))
 }
 
-/// A neck, nut to fret 24 (as the scale box lays it out, low string at the bottom), each spot played a cell in its
-/// glow's colour, fading out (and shrinking a little) as the glow does; the open strings in the column left of the
-/// nut.
+/// A neck, each spot played a cell in its glow's colour, fading out (and shrinking a little) as the glow does; the
+/// open strings in the column left of the nut.
 fn draw_map(
     p: &egui::Painter,
     u: f32,
     at: &impl Fn(f32, f32) -> Pos2,
-    board: Rect,
+    neck: &Neck,
     strings: &[i32],
     grid: &[[f32; 25]],
 ) {
-    let n = strings.len().max(1);
-    let x0 = board.min.x + NUT_W;
-    let fw = (board.width() - NUT_W - 2.0) / 24.0;
-    let m = 6.0;
-    let gap = (board.height() - 2.0 * m) / (n - 1).max(1) as f32;
-    let sy = |s: usize| board.min.y + m + (n - 1 - s) as f32 * gap;
-    let fx = |f: i32| {
-        if f == 0 {
-            board.min.x + NUT_W / 2.0
-        } else {
-            x0 + (f as f32 - 0.5) * fw
-        }
-    };
-    let mid = (board.min.y + board.max.y) / 2.0;
-    for f in FRET_NUMBERS {
-        let dots: &[f32] = if f % 12 == 0 { &[-1.0, 1.0] } else { &[0.0] };
-        for d in dots {
-            p.circle_filled(at(fx(f), mid + d * gap), 2.0 * u, INLAY);
-        }
-        pil_text(
-            p,
-            &f.to_string(),
-            at(fx(f), board.max.y + 2.0),
-            Align2::CENTER_TOP,
-            Style::new(8.0 * u, 700, DIM),
-        );
-    }
-    for f in 1..=24 {
-        let x = x0 + f as f32 * fw;
-        p.line_segment(
-            [at(x, board.min.y + 3.0), at(x, board.max.y - 3.0)],
-            Stroke::new(u, FRET),
-        );
-    }
-    p.rect_filled(
-        Rect::from_min_max(at(x0 - 3.0, board.min.y + 3.0), at(x0, board.max.y - 3.0)),
-        u,
-        NUT,
-    );
-    for s in 0..n {
-        let thick = [1.6, 1.4, 1.2, 1.0, 0.9, 0.8][s.min(5)];
-        p.line_segment(
-            [at(x0, sy(s)), at(board.max.x - 3.0, sy(s))],
-            Stroke::new(thick * u, STRING),
-        );
-    }
-    let (cw, ch) = (fw * 0.84, (gap * 0.8).min(11.0));
+    neck.draw(p, u, at, true, &|_, _| false);
+    let n = strings.len().min(neck.n);
+    let (cw, ch) = (neck.fw() * 0.84, (neck.gap() * 0.8).min(11.0));
     for (s, row) in grid.iter().enumerate().take(n) {
         for (f, &t) in row.iter().enumerate() {
-            if t <= 0.0 {
+            if t <= 0.0 || !neck.shows(f as i32) {
                 continue;
             }
-            let c = pos2(fx(f as i32), sy(s));
-            let r = Rect::from_center_size(at(c.x, c.y), egui::vec2(cw, ch) * u);
+            let c = at(neck.fx(f as i32), neck.sy(s));
+            let w = if f == 0 { cw.min(14.0) } else { cw };
+            let r = Rect::from_center_size(c, egui::vec2(w, ch) * u);
             let r = r.shrink((1.0 - t) * 1.5 * u);
-            p.rect_filled(r, 3.0 * u, heat_color(t).gamma_multiply(0.2 + 0.8 * t));
+            let painter = neck.painter(p, at, f as i32);
+            painter.rect_filled(r, 3.0 * u, heat_color(t).gamma_multiply(0.2 + 0.8 * t));
             // just played: a bright edge
             if t > 0.85 {
                 let edge = Color32::from_rgb(0xff, 0xd0, 0xd8).gamma_multiply((t - 0.85) / 0.15);
-                p.rect_stroke(r, 3.0 * u, Stroke::new(u, edge), egui::StrokeKind::Inside);
+                painter.rect_stroke(r, 3.0 * u, Stroke::new(u, edge), egui::StrokeKind::Inside);
             }
         }
     }
@@ -510,6 +489,27 @@ mod tests {
         assert_eq!(hs.tab.len(), 0);
     }
 
+    /// P53.1: a 4-string bass part on a 5-string's neck: the chart's strings over the added low B.
+    #[test]
+    fn a_part_on_more_strings_keeps_its_own() {
+        let arr = Arrangement {
+            notes: vec![Note::new(1.0, 0, 3)],
+            ..Default::default()
+        };
+        let mut hs = HeatStrip {
+            off: 1,
+            ..Default::default()
+        };
+        hs.song(Some((&arr, 0.5, true)), 0.05, 5);
+        hs.song(Some((&arr, 1.2, true)), 0.05, 5);
+        let g = hs.tab.grid(5, hs.played);
+        assert!(g[1][3] > 0.9 && g[0][3] == 0.0, "the E string, not the low B");
+        // (a string past the neck's is left out)
+        hs.add_tab(hs.played, 4, 1, 5);
+        hs.add_tab(hs.played, -1, 1, 5);
+        assert_eq!(hs.tab.len(), 1);
+    }
+
     #[test]
     fn you_count_each_note_and_chord_once() {
         let mut hs = HeatStrip::default();
@@ -541,14 +541,15 @@ mod tests {
         assert!(red(heat_color(0.1)) < red(heat_color(0.6)) && red(heat_color(0.6)) < red(heat_color(1.0)));
     }
 
+    /// D401: a following HEAT neck goes to the newest note (not an open string's).
     #[test]
-    fn the_strip_fits_under_the_chords() {
-        let w = super::super::width(false, true);
-        let s = strip_rect(w);
-        assert!(s.min.y > super::super::chords::strip_rect(w).max.y);
-        assert!(s.max.y < H + DRAWER_H + HEAT_H);
-        let (a, b) = (board_rect(w, 0), board_rect(w, 1));
-        assert!(a.max.y + 14.0 < b.min.y, "room for the first neck's numbers");
-        assert!(b.max.y + 12.0 < s.max.y, "and the second's");
+    fn the_newest_note_is_followed() {
+        let mut hs = HeatStrip::default();
+        assert_eq!(hs.newest(), None);
+        hs.listen(0.0, Some(57), Some(57), None, 0.05, &E); // A3: the G string's 2nd
+        assert_eq!(hs.newest(), Some(2));
+        hs.listen(0.1, Some(64), Some(64), None, 0.05, &E); // E4: open, left out
+        assert_eq!(hs.newest(), Some(2));
+        assert!(hs.summary().contains("YOU 2"));
     }
 }

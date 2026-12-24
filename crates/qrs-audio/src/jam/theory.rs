@@ -233,23 +233,6 @@ pub fn parse_chord(s: &str) -> Option<Chord> {
 
 const ROMAN: [&str; 7] = ["i", "ii", "iii", "iv", "v", "vi", "vii"];
 
-/// The diatonic triad on scale degree `degree` (0-based) of the key (pentatonics use their parent scale).
-pub fn diatonic_triad(root: u8, scale: Scale, degree: usize) -> Chord {
-    let iv = scale.heptatonic().intervals();
-    let at = |k: usize| iv[k % 7] as i32 + 12 * (k / 7) as i32;
-    let r = at(degree);
-    let third = at(degree + 2) - r;
-    let fifth = at(degree + 4) - r;
-    let quality = match (third, fifth) {
-        (4, 7) => Quality::Major,
-        (3, 7) => Quality::Minor,
-        (3, 6) => Quality::Dim,
-        (4, 8) => Quality::Aug,
-        _ => Quality::Major,
-    };
-    Chord::new(((root as i32 + r) % 12) as u8, quality)
-}
-
 /// A Roman numeral in the key: "vi", "IV", "bVII", "V7", "ii°", "#iv".
 pub fn parse_roman(s: &str, root: u8, scale: Scale) -> Option<Chord> {
     let s = s.trim();
@@ -443,7 +426,6 @@ mod tests {
         assert_eq!(parse_chord("Bbm").unwrap().name(), "Bbm");
         assert_eq!(parse_chord("Bdim").unwrap().quality, Quality::Dim);
         assert!(parse_progression("Am H7", a, Scale::Major).is_err());
-        assert_eq!(diatonic_triad(c, Scale::Major, 6).name(), "Bdim");
         assert_eq!(parse_roman("V7", a, Scale::HarmonicMinor).unwrap().name(), "E7");
     }
 

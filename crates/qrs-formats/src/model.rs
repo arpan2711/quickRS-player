@@ -1,7 +1,7 @@
 //! Format-independent note chart model. Port of rsplay/model.py.
 //!
 //! Every reader (SNG, XML, feedpak) produces an `Arrangement` holding the chart at one difficulty.
-//! Strings are numbered as in Rocksmith: 0 is the lowest-pitched string (low E on guitar). Times are seconds.
+//! Strings are numbered as in RS: 0 is the lowest-pitched string (low E on guitar). Times are seconds.
 
 use serde_json::{Map, Value, json};
 
@@ -111,8 +111,79 @@ pub const GUITAR_OPEN_MIDI: [i32; 6] = [40, 45, 50, 55, 59, 64];
 /// E1 A1 D2 G2 (+ B, E for the unused upper strings)
 pub const BASS_OPEN_MIDI: [i32; 6] = [28, 33, 38, 43, 47, 52];
 
+/// The fret a chart note sounds at, counted from the nut (P54.14). RS charts number fretted notes from the nut and
+/// write an open string under a capo as 0, so only an open string moves: it sounds the capo's fret. (Checked on the
+/// owner's 129 capo parts: none has a note between the nut and the capo; Wonderwall's capo 2 rhythm uses 0, 4, 5.)
+pub fn sounding_fret(capo: i32, fret: i32) -> i32 {
+    if fret == 0 { capo.max(0) } else { fret }
+}
+
+/// The chart fret for a fret counted from the nut (P54.14, `sounding_fret` turned round): the capo's own fret is the
+/// open string under it. Frets behind the capo stay as they are (they can't be played with it on).
+pub fn chart_fret(capo: i32, from_nut: i32) -> i32 {
+    if capo > 0 && from_nut == capo { 0 } else { from_nut }
+}
+
 pub fn note_name(midi: i32) -> &'static str {
     NOTE_NAMES[midi.rem_euclid(12) as usize]
+}
+
+const NOTE_NAMES_LOWER: [&str; 12] = ["c", "c#", "d", "eb", "e", "f", "f#", "g", "ab", "a", "bb", "b"];
+const NOTE_NAMES_FLAT: [&str; 12] = ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"];
+const NOTE_NAMES_SHARP: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+const NOTE_NAMES_FLAT_LOWER: [&str; 12] = ["c", "db", "d", "eb", "e", "f", "gb", "g", "ab", "a", "bb", "b"];
+const NOTE_NAMES_SHARP_LOWER: [&str; 12] = ["c", "c#", "d", "d#", "e", "f", "f#", "g", "g#", "a", "a#", "b"];
+
+/// The open strings' names (MIDI notes, low to high) spelled as one tuning (P53.3): all flats when the low string
+/// is a flat ("Eb Ab Db Gb Bb Eb", as the staff's tuning note writes it), all sharps when it is a sharp ("C# G# C#
+/// F# A# D#"); with a natural low string, [`note_name`]'s usual names. (The chart JSON keeps `string_names`.)
+pub fn open_names(midis: &[i32]) -> Vec<&'static str> {
+    let low = midis.first().map(|&m| note_name(m)).unwrap_or("");
+    let table = if low.ends_with('b') {
+        &NOTE_NAMES_FLAT
+    } else if low.ends_with('#') {
+        &NOTE_NAMES_SHARP
+    } else {
+        &NOTE_NAMES
+    };
+    midis.iter().map(|&m| table[m.rem_euclid(12) as usize]).collect()
+}
+
+/// Whether a tuning is spelled in flats (P54.9): its low string is a flat ("Eb Standard", "Drop Db" is "C#" in
+/// [`note_name`]'s names, so it stays sharp, as RS names it). Note and chord names shown with the song follow it.
+pub fn prefers_flats(opens: &[i32]) -> bool {
+    opens.first().is_some_and(|&m| note_name(m).ends_with('b'))
+}
+
+/// A note's name in a tuning's spelling: all flats with `flats` ("Db", "Gb"), else [`note_name`]'s.
+pub fn note_name_in(midi: i32, flats: bool) -> &'static str {
+    let table = if flats { &NOTE_NAMES_FLAT } else { &NOTE_NAMES };
+    table[midi.rem_euclid(12) as usize]
+}
+
+/// A note's name with its octave ("Db3"), in the spelling of a name from [`open_names`].
+pub fn spelled_label(name: &str, midi: i32) -> String {
+    format!("{name}{}", midi.div_euclid(12) - 1)
+}
+
+/// The strings' names as shown, low to high: a guitar's top string in lower case ("E A D G B e"), as tab books
+/// write it. Bass names stay as they are.
+pub fn string_labels(names: &[&'static str], is_bass: bool) -> Vec<&'static str> {
+    let mut out = names.to_vec();
+    if !is_bass && out.len() >= 6 {
+        let last = out.len() - 1;
+        for (up, low) in [
+            (&NOTE_NAMES, &NOTE_NAMES_LOWER),
+            (&NOTE_NAMES_FLAT, &NOTE_NAMES_FLAT_LOWER),
+            (&NOTE_NAMES_SHARP, &NOTE_NAMES_SHARP_LOWER),
+        ] {
+            if let Some(i) = up.iter().position(|n| *n == out[last]) {
+                out[last] = low[i];
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// Python's `round(x, 3)` as a JSON number.
@@ -130,10 +201,16 @@ pub struct Note {
     pub techniques: Techs,
     pub slide_to: i32,
     pub slide_unpitch_to: i32,
-    /// Maximum bend, in half steps (Rocksmith's and feedpak's unit).
+    /// Maximum bend, in half steps (RS's and feedpak's unit).
     pub bend: f64,
     /// Bend curve (time, step) when the source has one.
     pub bend_curve: Vec<(f64, f64)>,
+    /// The fretting finger the chart gives a single note (SNG `leftHand`, XML `leftHand`, feedpak `fg`): 1 index ..
+    /// 4 pinky, 0 thumb; -1 when it gives none (most charts: RS authored it on some lead parts only).
+    pub finger: i32,
+    /// RS prints this note's fret number on the highway (the SNG's "numbered" flag, feedpak `rs_num` from the
+    /// converter). Sources without it leave every note false; the highway then numbers by its own rule.
+    pub numbered: bool,
 }
 
 impl Note {
@@ -148,6 +225,8 @@ impl Note {
             slide_unpitch_to: -1,
             bend: 0.0,
             bend_curve: Vec::new(),
+            finger: -1,
+            numbered: false,
         }
     }
 
@@ -191,7 +270,7 @@ pub struct Chord {
     pub frets: Vec<i32>,
     /// 1-4 = index..pinky, 0 = thumb, -1 = none.
     pub fingers: Vec<i32>,
-    /// A repeat of the chord before it (SNG high-density bit, feedpak `hd`, XML `highDensity`): Rocksmith draws it
+    /// A repeat of the chord before it (SNG high-density bit, feedpak `hd`, XML `highDensity`): RS draws it
     /// as an empty frame, the shape not shown again.
     pub high_density: bool,
 }
@@ -260,7 +339,65 @@ pub struct Section {
     pub end: f64,
 }
 
-/// A tone change in the chart (Rocksmith's Tone_A..D, feedpak `tones.changes`).
+/// What a stretch of a part is, as RS's DNA marks it (the SNG's DNA records, XML `dna_*` events, feedpak
+/// `rocksmith.dna`): the section menu and the tab name it in plain words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Dna {
+    None,
+    Solo,
+    Riff,
+    Chords,
+}
+
+impl Dna {
+    /// From the SNG id (0 none, 1 solo, 2 riff, 3 chords).
+    pub fn from_id(id: i32) -> Dna {
+        match id {
+            1 => Dna::Solo,
+            2 => Dna::Riff,
+            3 => Dna::Chords,
+            _ => Dna::None,
+        }
+    }
+    pub fn id(self) -> i32 {
+        match self {
+            Dna::None => 0,
+            Dna::Solo => 1,
+            Dna::Riff => 2,
+            Dna::Chords => 3,
+        }
+    }
+    /// From an XML event code (`dna_solo`, `dna_riff`, `dna_chord`, `dna_none`) or a feedpak name.
+    pub fn from_code(code: &str) -> Option<Dna> {
+        match code.trim().to_lowercase().trim_start_matches("dna_") {
+            "none" => Some(Dna::None),
+            "solo" => Some(Dna::Solo),
+            "riff" => Some(Dna::Riff),
+            "chord" | "chords" => Some(Dna::Chords),
+            _ => None,
+        }
+    }
+    /// The feedpak name ("none", "solo", "riff", "chords").
+    pub fn code(self) -> &'static str {
+        match self {
+            Dna::None => "none",
+            Dna::Solo => "solo",
+            Dna::Riff => "riff",
+            Dna::Chords => "chords",
+        }
+    }
+    /// The plain word shown beside a section's name ("Solo", "Riff", "Chords").
+    pub fn word(self) -> &'static str {
+        match self {
+            Dna::None => "",
+            Dna::Solo => "Solo",
+            Dna::Riff => "Riff",
+            Dna::Chords => "Chords",
+        }
+    }
+}
+
+/// A tone change in the chart (RS's Tone_A..D, feedpak `tones.changes`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToneChange {
     pub time: f64,
@@ -293,7 +430,7 @@ pub struct Arrangement {
     /// Semitone offsets per string.
     pub tuning: Vec<i32>,
     pub capo: i32,
-    /// Cents off concert pitch (feedpak `centOffset`, Rocksmith's A440 offset).
+    /// Cents off concert pitch (feedpak `centOffset`, RS's A440 offset).
     pub cent_offset: f64,
     pub song_length: f64,
     pub is_bass: bool,
@@ -310,16 +447,26 @@ pub struct Arrangement {
     pub handshapes: Vec<HandShape>,
     pub anchors: Vec<Anchor>,
     pub tones: Vec<ToneChange>,
-    /// The tone the part starts on (Rocksmith's Tone_Base, feedpak `tones.base`).
+    /// The tone the part starts on (RS's Tone_Base, feedpak `tones.base`).
     pub base_tone: String,
     /// Each tone's rig (amp, cab, pedals, racks), for the pedalboard.
     pub rig: Vec<crate::rig::RigTone>,
-    /// Rocksmith's DynamicVisualDensity, one per difficulty level, easiest first: how far ahead the highway shows
+    /// RS's DynamicVisualDensity, one per difficulty level, easiest first: how far ahead the highway shows
     /// notes (lower = notes come faster). Empty when the song doesn't say (see `visual_density_at`).
     pub visual_density: Vec<f32>,
     /// Where each phrase iteration starts (SNG / XML phraseIterations, feedpak `phrases[].start_time`), sorted:
-    /// Rocksmith's camera frames the hand positions from the current phrase's start.
+    /// RS's camera frames the hand positions from the current phrase's start.
     pub phrases: Vec<f64>,
+    /// RS's DNA: from each time on, what the part plays (solo, riff, chords, none), sorted by time. Empty when the
+    /// source doesn't say.
+    pub dna: Vec<(f64, Dna)>,
+    /// RS's events as charted (SNG / XML `events`, feedpak `rocksmith.events`): (time, code), e.g. the crowd's
+    /// B0/B1, e0..e2, E3, E13, D3 (P54.29, `stage::crowd_events`). DNA and tone events are read into `dna` / `tones`
+    /// and a feedpak doesn't carry them here.
+    pub events: Vec<(f64, String)>,
+    /// The song's light show (psarc `songs/arr/<key>_showlights.xml`, feedpak `showlights.json`; P54.29). Empty
+    /// when the file has none.
+    pub showlights: Vec<crate::stage::ShowLight>,
 }
 
 /// Anchors in time order, each ending where the next starts at the latest. A level's anchor runs to that level's next
@@ -344,14 +491,14 @@ pub(crate) fn sorted_times(times: impl IntoIterator<Item = f64>) -> Vec<f64> {
     v
 }
 
-/// Rocksmith's highway density at the easiest level, and a song's own full-difficulty value when it gives none.
+/// RS's highway density at the easiest level, and a song's own full-difficulty value when it gives none.
 pub const VISUAL_DENSITY_EASIEST: f32 = 5.0;
 pub const VISUAL_DENSITY_DEFAULT: f32 = 1.3;
 
 impl Arrangement {
     /// The highway's density at a difficulty (0..1 of the ladder; 1 = the full chart): the song's own value for that
-    /// level, else Rocksmith's ladder, 5.0 at the easiest falling geometrically to 1.3 at full difficulty
-    /// (as the Rocksmith toolkit fills it: `5 * (end / 5) ^ (level / max)`).
+    /// level, else RS's ladder, 5.0 at the easiest falling geometrically to 1.3 at full difficulty
+    /// (as the RS toolkit fills it: `5 * (end / 5) ^ (level / max)`).
     pub fn visual_density_at(&self, mastery: f64) -> f32 {
         let m = mastery.clamp(0.0, 1.0);
         if !self.visual_density.is_empty() {
@@ -361,6 +508,33 @@ impl Arrangement {
         let (a, b) = (VISUAL_DENSITY_EASIEST as f64, VISUAL_DENSITY_DEFAULT as f64);
         let v = a * (b / a).powf(m);
         ((v * 10.0).round() / 10.0) as f32
+    }
+
+    /// What a section mostly is, by the DNA spans over it (the kind covering at least half of it); a section named
+    /// "solo" is a solo whatever the DNA says. None when the chart has no DNA, or the section is mostly "none".
+    pub fn section_kind(&self, s: &Section) -> Option<Dna> {
+        if s.name.trim().to_lowercase().starts_with("solo") {
+            return Some(Dna::Solo);
+        }
+        let (a, b) = (s.start, s.end.max(s.start));
+        if self.dna.is_empty() || b - a <= 0.0 {
+            return None;
+        }
+        let mut share = [0.0f64; 4];
+        for (k, &(t, kind)) in self.dna.iter().enumerate() {
+            let end = self.dna.get(k + 1).map_or(f64::INFINITY, |d| d.0);
+            let over = end.min(b) - t.max(a);
+            if over > 0.0 {
+                share[kind.id() as usize] += over;
+            }
+        }
+        let (best, len) = share
+            .iter()
+            .enumerate()
+            .skip(1)
+            .max_by(|x, y| x.1.total_cmp(y.1))
+            .map(|(i, v)| (i, *v))?;
+        (len >= 0.5 * (b - a)).then(|| Dna::from_id(best as i32))
     }
 
     pub fn new(name: &str) -> Arrangement {
@@ -397,6 +571,41 @@ impl Arrangement {
         v
     }
 
+    /// The fret a note of this part sounds at, from the nut (an open string under the capo: the capo's fret).
+    pub fn sounding_fret(&self, fret: i32) -> i32 {
+        sounding_fret(self.capo, fret)
+    }
+
+    /// Play the part without a capo (P54.14, D270): every open string under the capo becomes the capo's fret, in the
+    /// notes, the chords' shapes and the hand shapes, and the capo goes. Fretted notes already count from the nut, so
+    /// they stay; every note still sounds the same. Returns the capo taken off (0: there was none).
+    pub fn drop_capo(&mut self) -> i32 {
+        let capo = self.capo.max(0);
+        if capo == 0 {
+            return 0;
+        }
+        let up = |f: &mut i32| {
+            if *f == 0 {
+                *f = capo;
+            }
+        };
+        for n in self
+            .notes
+            .iter_mut()
+            .chain(self.chords.iter_mut().flat_map(|c| c.notes.iter_mut()))
+        {
+            up(&mut n.fret);
+        }
+        for c in &mut self.chords {
+            c.frets.iter_mut().for_each(up);
+        }
+        for h in &mut self.handshapes {
+            h.frets.iter_mut().for_each(up);
+        }
+        self.capo = 0;
+        capo
+    }
+
     pub fn open_string_midi(&self) -> Vec<i32> {
         let base = if self.is_bass {
             BASS_OPEN_MIDI
@@ -412,6 +621,11 @@ impl Arrangement {
 
     pub fn string_names(&self) -> Vec<&'static str> {
         self.open_string_midi().into_iter().map(note_name).collect()
+    }
+
+    /// [`string_labels`]: the names to show ("E A D G B e"), spelled as one tuning ([`open_names`]).
+    pub fn string_labels(&self) -> Vec<&'static str> {
+        string_labels(&open_names(&self.open_string_midi()), self.is_bass)
     }
 
     pub fn tuning_name(&self) -> String {
@@ -463,6 +677,51 @@ pub fn tuning_name(tuning: &[i32], is_bass: bool) -> String {
 mod tests {
     use super::*;
 
+    /// P54.14: an open string under a capo sounds the capo's fret; fretted notes count from the nut.
+    #[test]
+    fn capo_frets() {
+        assert_eq!(sounding_fret(2, 0), 2);
+        assert_eq!(sounding_fret(2, 4), 4);
+        assert_eq!(sounding_fret(0, 0), 0);
+        assert_eq!(chart_fret(2, 2), 0);
+        assert_eq!(chart_fret(2, 5), 5);
+        assert_eq!(chart_fret(0, 0), 0);
+        let mut a = Arrangement::new("Rhythm");
+        a.capo = 2;
+        a.notes = vec![Note::new(0.0, 0, 0), Note::new(1.0, 1, 4)];
+        let mut ch = Chord {
+            time: 2.0,
+            chord_id: 0,
+            name: "Em".into(),
+            notes: vec![Note::new(2.0, 0, 0), Note::new(2.0, 1, 4)],
+            techniques: Techs::NONE,
+            sustain: 0.0,
+            frets: vec![0, 4, 4, 0, 0, 0],
+            fingers: vec![-1, 2, 3, -1, -1, -1],
+            high_density: false,
+        };
+        ch.frets[5] = -1;
+        a.chords = vec![ch];
+        let before: Vec<i32> = a
+            .notes
+            .iter()
+            .map(|n| a.open_string_midi()[n.string as usize] + a.sounding_fret(n.fret))
+            .collect();
+        assert_eq!(a.drop_capo(), 2);
+        assert_eq!(a.capo, 0);
+        let after: Vec<i32> = a
+            .notes
+            .iter()
+            .map(|n| a.open_string_midi()[n.string as usize] + a.sounding_fret(n.fret))
+            .collect();
+        assert_eq!(before, after, "the notes sound the same without the capo");
+        assert_eq!(a.notes[0].fret, 2);
+        assert_eq!(a.notes[1].fret, 4);
+        assert_eq!(a.chords[0].frets, vec![2, 4, 4, 2, 2, -1]);
+        assert_eq!(a.chords[0].notes[0].fret, 2);
+        assert_eq!(a.drop_capo(), 0, "once is enough");
+    }
+
     #[test]
     fn stitched_anchors_end_at_the_next_start() {
         let a = |start: f64, end: f64, fret: i32| Anchor {
@@ -476,6 +735,37 @@ mod tests {
         anchors_end_at_next(&mut v);
         let got: Vec<(f64, f64)> = v.iter().map(|x| (x.start, x.end)).collect();
         assert_eq!(got, vec![(16.8, 20.0), (20.0, 30.0), (30.0, 40.0)]);
+    }
+
+    #[test]
+    fn a_guitars_top_string_is_lower_case() {
+        assert_eq!(
+            string_labels(&["E", "A", "D", "G", "B", "E"], false).concat(),
+            "EADGBe"
+        );
+        assert_eq!(
+            string_labels(&["D", "A", "D", "G", "B", "E"], false).concat(),
+            "DADGBe"
+        );
+        assert_eq!(
+            string_labels(&["Eb", "Ab", "Db", "Gb", "Bb", "Eb"], false).join(" "),
+            "Eb Ab Db Gb Bb eb"
+        );
+        assert_eq!(string_labels(&["E", "A", "D", "G"], true).concat(), "EADG");
+    }
+
+    #[test]
+    fn a_flat_tuning_is_spelled_in_flats() {
+        let eb: Vec<i32> = GUITAR_OPEN_MIDI.iter().map(|m| m - 1).collect();
+        assert_eq!(open_names(&eb).join(" "), "Eb Ab Db Gb Bb Eb");
+        assert_eq!(
+            string_labels(&open_names(&eb), false).join(" "),
+            "Eb Ab Db Gb Bb eb"
+        );
+        let drop_cs = [37, 44, 49, 54, 58, 63];
+        assert_eq!(open_names(&drop_cs).join(" "), "C# G# C# F# A# D#");
+        assert_eq!(open_names(&GUITAR_OPEN_MIDI).join(" "), "E A D G B E");
+        assert_eq!(spelled_label("Db", 49), "Db3");
     }
 
     #[test]

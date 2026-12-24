@@ -276,23 +276,6 @@ impl ToneSpec {
             _ => None,
         }
     }
-
-    /// The Python app's tone names ("as is", "clean", "crunch", "lead", "custom").
-    pub fn from_python(name: &str, custom: Option<&serde_json::Value>) -> ToneSpec {
-        match name {
-            "clean" => ToneSpec::Preset {
-                preset: Preset::Clean,
-            },
-            "crunch" => ToneSpec::Preset {
-                preset: Preset::Crunch,
-            },
-            "lead" => ToneSpec::Preset { preset: Preset::Lead },
-            "custom" => ToneSpec::Custom {
-                params: custom.map(ToneParams::from_json).unwrap_or_default(),
-            },
-            _ => ToneSpec::AsIs,
-        }
-    }
 }
 
 /// The running amp sim.
@@ -547,17 +530,10 @@ mod tests {
     }
 
     #[test]
-    fn python_names_and_custom_values_carry_over() {
+    fn custom_values_carry_over_and_specs_serialise() {
         let custom =
             serde_json::json!({"gate": -56.0, "drive": 10.0, "reverb": 0.12, "volume": 3.0, "bogus": 1});
-        let s = ToneSpec::from_python("custom", Some(&custom));
-        let ToneSpec::Custom { params } = s else { panic!() };
-        assert_eq!(params.volume, 3.0);
-        assert_eq!(ToneSpec::from_python("as is", None), ToneSpec::AsIs);
-        assert_eq!(
-            ToneSpec::from_python("lead", None),
-            ToneSpec::Preset { preset: Preset::Lead }
-        );
+        assert_eq!(ToneParams::from_json(&custom).volume, 3.0);
         let j = serde_json::to_string(&ToneSpec::Preset {
             preset: Preset::Crunch,
         })

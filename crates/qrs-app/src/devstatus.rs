@@ -93,7 +93,8 @@ impl DevStatus {
             let _ = audio.events();
             return Vec::new();
         }
-        if self.known.is_none() {
+        // (the devices as first listed: not before the device manager has listed them, D233)
+        if self.known.is_none() && audio.ready() {
             self.known = Some(audio.ranked_inputs().into_iter().map(|r| r.device.id).collect());
         }
         let mut out = Vec::new();
@@ -106,11 +107,11 @@ impl DevStatus {
             }
             match ev {
                 AudioEvent::Engine(Event::InputLost(m)) => out.push((
-                    "Guitar input lost".into(),
+                    "Input lost".into(),
                     format!("  ·  {}  ·  reconnecting…", short(&m)),
                 )),
                 AudioEvent::Engine(Event::InputBack(n)) => {
-                    out.push((format!("Guitar back: {n}"), String::new()))
+                    out.push((format!("Input back: {n}"), String::new()))
                 }
                 AudioEvent::Engine(Event::OutputLost(m)) => out.push((
                     "Sound device lost".into(),
@@ -122,8 +123,8 @@ impl DevStatus {
                 AudioEvent::Engine(Event::Changed) => {}
                 AudioEvent::Switched { input, output } => out.push((
                     match input {
-                        Some(i) => format!("Guitar input: {i}"),
-                        None => "No guitar input".into(),
+                        Some(i) => format!("Input: {i}"),
+                        None => "No input".into(),
                     },
                     output.map(|o| format!("  ·  sound: {o}")).unwrap_or_default(),
                 )),
@@ -131,7 +132,7 @@ impl DevStatus {
                     if c < 0 {
                         "Listening to every input channel".into()
                     } else {
-                        format!("Found your guitar on channel {}", c + 1)
+                        format!("Found your instrument on channel {}", c + 1)
                     },
                     String::new(),
                 )),
@@ -144,8 +145,10 @@ impl DevStatus {
     /// Something was plugged in or out: offer a new guitar input if you'd picked another device.
     fn devices_changed(&mut self, audio: &Audio) {
         let ranked = audio.ranked_inputs();
-        let before = self.known.take().unwrap_or_default();
+        let before = self.known.take();
         self.known = Some(ranked.iter().map(|r| r.device.id.clone()).collect());
+        // (the first listing isn't something plugged in)
+        let Some(before) = before else { return };
         // an offer turned down can come back the next time the device is plugged in
         self.dismissed
             .retain(|d| ranked.iter().any(|r| r.device.id == *d));
@@ -177,24 +180,35 @@ impl DevStatus {
         }
     }
 
+    #[cfg(feature = "shots")]
     /// Screenshot mode: an offer and a notice as they'd look when a guitar is plugged in.
     pub fn stage(&mut self, label: &str, what: &str) {
+        // (an ASIO driver on Windows; the system's audio elsewhere, P54.42)
+        let backend = if cfg!(windows) {
+            qrs_audio::backend::Backend::Asio
+        } else {
+            qrs_audio::backend::Backend::System
+        };
         self.offer = Some(Offer {
             pref: DevicePref {
-                backend: qrs_audio::backend::Backend::Asio,
+                backend,
                 id: label.into(),
                 name: label.into(),
             },
             id: DeviceId {
-                backend: qrs_audio::backend::Backend::Asio,
+                backend,
                 id: label.into(),
             },
-            label: format!("{label} (ASIO)"),
+            label: if cfg!(windows) {
+                format!("{label} (ASIO)")
+            } else {
+                label.to_string()
+            },
             what: what.into(),
             since: Instant::now(),
         });
         self.notice(
-            "Guitar input lost".into(),
+            "Input lost".into(),
             "  ·  Line (NUX Audio): unplugged  ·  reconnecting…".into(),
         );
     }
@@ -242,11 +256,11 @@ impl DevStatus {
         }
         let Some(o) = &self.offer else { return };
         ctx.request_repaint_after(Duration::from_millis(500));
-        paint::floating(&p, card, Some(22.0));
+        paint::floating_opaque(&p, card, Some(22.0));
         let x = card.min.x + pad;
         text::caps(
             &p,
-            "GUITAR PLUGGED IN",
+            "INPUT PLUGGED IN",
             pos2(x, card.min.y + pad),
             11.0,
             th.caption,
@@ -304,7 +318,7 @@ impl DevStatus {
             st.config
                 .set("audio", serde_json::to_value(&prefs).unwrap_or_default());
             st.save_config();
-            self.notice(format!("Guitar input: {}", o.label), String::new());
+            self.notice(format!("Input: {}", o.label), String::new());
         }
     }
 }

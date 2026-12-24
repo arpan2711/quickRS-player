@@ -1,6 +1,6 @@
 //! The guided guitar setup, drawn in Settings > Audio (P23.8, owner request; new code, no Python source). Eight
 //! steps on the Audio page's own pieces: the input (its device list and channel meters), the output (and hearing
-//! the guitar), a level check in words, the kind of input (D33), Calibrate (P23.10: Rocksmith's way, knobs up and
+//! the guitar), a level check in words, the kind of input (D33), Calibrate (P23.10: RS's way, knobs up and
 //! the hardest strumming you can do), the settings it recommends as sliders to adjust while you play, a note check
 //! (the tuner's pitch reading) and a summary. Back, Skip and Next on every step; Enter, Backspace, S and Esc as keys,
 //! digits for a step's choices. Everything it sets is saved per input as the Audio page saves it (`input_cal`,
@@ -8,6 +8,7 @@
 //!
 //! The Audio page's own Calibrate runs the same two steps (Calibrate, then the settings) on their own.
 
+use crate::calibrate::db;
 use std::time::Instant;
 
 use eframe::egui;
@@ -21,6 +22,7 @@ use qrs_ui::units::px;
 use qrs_ui::widgets::{self, ButtonStyle, interact};
 
 use super::audio::{device_status, input_rows, level_meter, output_rows, status_line};
+use super::fastout;
 use super::{SettingsView, centre_y, line_h, snap};
 use crate::calibrate::{self, InputCal, Kind, Outcome, Phase, Run, Verdict};
 use crate::guitar_setup::{self as gs, Flow, Level, LevelWatch, Mark, Step};
@@ -31,7 +33,7 @@ use crate::state::AppState;
 pub(super) struct Guide {
     pub flow: Flow,
     watch: LevelWatch,
-    listen: Listen,
+    pub listen: Listen,
     /// The open strings heard in the note check, and whether any note was.
     heard: [bool; 6],
     any_note: bool,
@@ -39,7 +41,7 @@ pub(super) struct Guide {
     /// What the level check last said (not "play your guitar"), for the summary.
     level: Option<Level>,
     /// Screenshots: a level, a calibration and notes made up for the step shown.
-    staged: bool,
+    pub staged: bool,
     /// The Audio page's Calibrate: only Calibrate and the settings.
     only_cal: bool,
     /// Screenshots: the calibration the sliders show.
@@ -49,6 +51,16 @@ pub(super) struct Guide {
     /// Run inside the first-time setup's guitar page (P23.14): Close closes the setup, Back from the first step and
     /// Finish go back to it (`SettingsView::guide_exit`).
     pub embedded: bool,
+    /// The timing step's tool (P36.2): its runs and results (a run stops when the guide goes).
+    pub timing: super::timing_tool::TimingTool,
+    /// Settings > Timing's Calibrate timing: the timing step on its own.
+    pub only_timing: bool,
+    /// A Real Tone Cable's run (D231): its steps (`guitar_setup::CABLE_STEPS`) and its own "nothing heard" words.
+    pub cable: bool,
+    /// Screenshots: the turbo offer's answer (nothing is saved).
+    turbo_staged: Option<bool>,
+    /// The note check's tuning with no song open (`guitar_setup::TUNINGS`, P54.39d).
+    tuning: usize,
 }
 
 /// How a guide run inside the first-time setup was left.
@@ -64,8 +76,20 @@ pub(super) enum GuideExit {
 
 /// The steps the Audio page's Calibrate shows.
 const CAL_STEPS: [Step; 2] = [Step::Calibrate, Step::Settings];
+/// Settings > Timing's Calibrate timing.
+const TIMING_STEPS: [Step; 1] = [Step::Timing];
 
 impl Guide {
+    /// Screenshots: Calibrate and the play-along passed by with Next (no calibration, so both are left to do).
+    pub(super) fn stage_left(&mut self) {
+        for s in [Step::Calibrate, Step::Timing] {
+            self.flow.marks[s.index()] = Mark::Skipped;
+        }
+        if let Some(c) = &mut self.staged_cal {
+            c.peak_db = None;
+        }
+    }
+
     pub fn new(step: Step, staged: bool, only_cal: bool) -> Guide {
         let mut g = Guide {
             flow: Flow::at(step),
@@ -80,7 +104,15 @@ impl Guide {
             staged_cal: None,
             pluck_at: None,
             embedded: false,
+            timing: Default::default(),
+            only_timing: false,
+            cable: false,
+            turbo_staged: None,
+            tuning: 0,
         };
+        if only_cal {
+            g.flow.only(&CAL_STEPS);
+        }
         if staged {
             let steps = g.steps();
             for s in steps.iter().take_while(|s| **s != step) {
@@ -109,7 +141,7 @@ impl Guide {
 
     /// The steps this run walks through.
     fn steps(&self) -> &'static [Step] {
-        if self.only_cal { &CAL_STEPS } else { &Step::ALL }
+        self.flow.steps
     }
 
     /// Where `step` is among them (0-based), and how many there are.
@@ -146,12 +178,40 @@ fn staged_cal() -> InputCal {
     staged_outcome().cal.unwrap_or_default()
 }
 
+/// The first-time setup's "change it later" line under one part of "Your instrument" (its timing part lives on
+/// Settings > Timing, the rest on Sound).
+fn guide_later(step: Step) -> String {
+    if step == Step::Timing {
+        crate::setup::Page::Latency.later()
+    } else {
+        crate::setup::Page::Guitar.later()
+    }
+}
+
 fn lin(db: f32) -> f32 {
     10f32.powf(db / 20.0)
 }
 
-fn db(v: f32) -> f32 {
-    20.0 * v.max(1e-7).log10()
+/// Whether the guitar input listening now is RS's Real Tone Cable (D231: its setup skips what it has no choice in).
+pub(super) fn real_tone_cable(st: &AppState) -> bool {
+    st.audio
+        .as_ref()
+        .and_then(|a| a.plan().input)
+        .is_some_and(|i| qrs_audio::devices::rank::is_real_tone_cable(&i.device))
+}
+
+/// "Nothing heard" for a Real Tone Cable: no interface, gain knob or channel to check (the beginner's report).
+const CABLE_NOTHING: &str = "Is the guitar's volume knob up and the cable pushed all the way into the guitar? \
+                             Unplug the cable's USB end and plug it in again (another USB port if that doesn't \
+                             help), then try again.";
+
+/// A calibration's advice, worded for a Real Tone Cable when it heard nothing.
+fn advice_for(o: &Outcome, cable: bool) -> String {
+    if cable && o.verdict == Verdict::Nothing {
+        CABLE_NOTHING.into()
+    } else {
+        o.advice.clone()
+    }
 }
 
 /// The words for a kind of input, as the setup offers them: (label, one line on what it is and does).
@@ -159,7 +219,7 @@ fn kind_rows(guess: Kind) -> [(String, String); 4] {
     let guess_word = match guess {
         Kind::Mic => "a microphone",
         Kind::Modeller => "an amp modeller",
-        _ => "a guitar straight in",
+        _ => "an instrument straight in",
     };
     [
         (
@@ -167,16 +227,18 @@ fn kind_rows(guess: Kind) -> [(String, String); 4] {
             format!("quickRS decides from the device's name and kind: it looks like {guess_word}."),
         ),
         (
-            "Guitar straight in".into(),
-            "A guitar cable into an audio interface, or a Real Tone Cable. The pedalboard gives it its tone.".into(),
+            "Instrument straight in (guitar or bass DI)".into(),
+            "A guitar or bass cable into an audio interface, a Real Tone Cable, or a bass's DI out. The rig (amps \
+             and pedals) gives it its tone."
+                .into(),
         ),
         (
             "Amp modeller or processed".into(),
-            "A modeller, multi-effects or an amp's line out. Heard as it comes in, no pedalboard.".into(),
+            "A modeller, multi-effects or an amp's line out. Heard as it comes in, no rig.".into(),
         ),
         (
             "Microphone".into(),
-            "A mic in front of an acoustic guitar or an amp. Heard as it is; plucks count over the room's noise."
+            "A mic in front of an acoustic instrument or an amp. Heard as it is; notes count over the room's noise."
                 .into(),
         ),
     ]
@@ -188,13 +250,13 @@ const KINDS: [Kind; 4] = [Kind::Auto, Kind::Dry, Kind::Modeller, Kind::Mic];
 fn kind_name(k: Kind, guess: Kind) -> String {
     match k {
         Kind::Auto => format!("Automatic ({})", kind_name(guess, Kind::Dry).to_lowercase()),
-        Kind::Dry => "Guitar straight in".into(),
+        Kind::Dry => "Instrument straight in".into(),
         Kind::Modeller => "Amp modeller or processed".into(),
         Kind::Mic => "Microphone".into(),
     }
 }
 
-/// The trim's and the pluck threshold's words under their sliders.
+/// The input boost's (the trim's) and the note sensitivity's (the pluck threshold's) words under their sliders.
 fn trim_words(c: &InputCal) -> String {
     let rec = match c.rec_trim_db {
         Some(r) if (r - c.trim_db).abs() >= 0.05 => format!("Recommended {r:+.1} dB. "),
@@ -203,11 +265,11 @@ fn trim_words(c: &InputCal) -> String {
     };
     match c.peak_db {
         Some(pk) => format!(
-            "{rec}Your hardest strum goes into the tones at {:.0} dB; they're voiced for {:.0}.",
+            "{rec}Your hardest playing goes into the amps at {:.0} dB; they're voiced for {:.0}.",
             pk + c.trim_db,
             calibrate::TARGET_DB
         ),
-        None => format!("{rec}How loud your guitar goes into the tones. Calibrate sets it for you."),
+        None => format!("{rec}How loud your instrument goes into the amps. Calibrate sets it for you."),
     }
 }
 
@@ -220,17 +282,17 @@ fn pluck_words(c: &InputCal, mic: bool) -> String {
     };
     match (c.floor_db, c.soft_db) {
         (Some(f), Some(s)) => format!(
-            "{rec}A pluck counts from {o:.0} dB: over the noise ({f:.0}), under soft playing (about {s:.0})."
+            "{rec}A note counts from {o:.0} dB: over the noise ({f:.0}), under soft playing (about {s:.0})."
         ),
-        (Some(f), None) => format!("{rec}A pluck counts from {o:.0} dB, over the noise ({f:.0})."),
+        (Some(f), None) => format!("{rec}A note counts from {o:.0} dB, over the noise ({f:.0})."),
         _ => format!(
-            "{rec}A pluck counts from {o:.0} dB (the default for a {}).",
-            if mic { "microphone" } else { "guitar input" }
+            "{rec}A note counts from {o:.0} dB (the default for a {}).",
+            if mic { "microphone" } else { "cable input" }
         ),
     }
 }
 
-/// A step's line under its heading.
+/// A step's line under its heading, written for a guitar (`Instrument::say` words it for a bass).
 fn intro(step: Step, only_cal: bool) -> &'static str {
     match step {
         Step::Input => {
@@ -238,16 +300,16 @@ fn intro(step: Step, only_cal: bool) -> &'static str {
              or play to a microphone. Automatic picks the best input it finds; pick yours if it chose wrong."
         }
         Step::Output => {
-            "Where the song and your guitar play: speakers or headphones. Automatic follows the computer's default \
-             output."
+            "Where the song and your guitar play: speakers or headphones. Automatic uses your audio interface when \
+             it has an output (plug headphones into it), otherwise the computer's own."
         }
         Step::Level => "Play your guitar and watch the meter: it says what to change, if anything.",
         Step::Kind => {
-            "This decides whether quickRS gives your guitar its tone (the pedalboard) or plays it as it comes in."
+            "This decides whether quickRS gives your guitar its tone (the rig: amps and pedals) or plays it as it comes in."
         }
         Step::Calibrate => {
-            "As in Rocksmith: quickRS listens to your loudest playing and sets the level from it, so nothing clips \
-             and soft notes still count. About 10 seconds."
+            "quickRS listens to your loudest playing and sets the level from it, so nothing clips and soft notes \
+             still count. About 10 seconds."
         }
         Step::Settings if only_cal => {
             "What calibration recommends for this input. Play and watch the meters; move a slider if you like."
@@ -255,7 +317,14 @@ fn intro(step: Step, only_cal: bool) -> &'static str {
         Step::Settings => {
             "What calibration recommends. Play and watch the meters; move a slider if you like, or keep going."
         }
-        Step::Notes => "Play the open strings, one at a time. Each lights up when quickRS hears it.",
+        Step::Notes => {
+            "Play the open strings, one at a time: each lights up when quickRS hears it. Next you'll play a short \
+             tune, which checks the rest."
+        }
+        Step::Timing => {
+            "Play this along with the click. quickRS checks it hears every note and measures how late your notes \
+             reach it, then sets your timing. About 20 seconds."
+        }
         Step::Done => "Saved for this input: plug in another and set it up the same way.",
     }
 }
@@ -267,6 +336,18 @@ impl SettingsView {
         self.cal_run = None;
         self.cal_out = (staged && step != Step::Calibrate).then(staged_outcome);
         self.scroll = 0.0;
+    }
+
+    /// A Real Tone Cable is the input (D231): the setup walks the cable's steps (no input, output or kind to pick).
+    pub(super) fn guide_for_cable(&mut self, cable: bool) {
+        if let Some(g) = &mut self.setup
+            && cable
+            && !g.only_cal
+            && !g.only_timing
+        {
+            g.flow.only(&gs::CABLE_STEPS);
+            g.cable = true;
+        }
     }
 
     /// The setup inside the first-time setup's guitar page (P23.14).
@@ -291,6 +372,27 @@ impl SettingsView {
         self.scroll = 0.0;
     }
 
+    /// Settings > Timing's Calibrate timing: the timing step on its own (`staged`: "", "measure", "screenmeasure",
+    /// "result" for the screenshots).
+    pub(super) fn open_timing_guide(&mut self, staged: Option<&str>) {
+        let mut g = Guide::new(Step::Timing, staged.is_some(), false);
+        g.only_timing = true;
+        g.flow.only(&TIMING_STEPS);
+        g.timing = super::timing_tool::TimingTool::staged(staged.unwrap_or(""));
+        self.setup = Some(g);
+        self.cal_run = None;
+        self.cal_out = None;
+        self.scroll = 0.0;
+    }
+
+    /// Screenshots: the guide's timing step in a state ("measure", "screenmeasure", "result").
+    pub(super) fn open_staged_timing(&mut self, what: &str) {
+        self.open_guide(Step::Timing, true);
+        if let Some(g) = &mut self.setup {
+            g.timing = super::timing_tool::TimingTool::staged(what);
+        }
+    }
+
     /// Screenshots: calibrating, held mid-strum.
     pub(super) fn open_staged_measure(&mut self, only_cal: bool) {
         self.setup = Some(Guide::new(Step::Calibrate, true, only_cal));
@@ -306,11 +408,83 @@ impl SettingsView {
         let last = g.last(step);
         let only_cal = g.only_cal;
         let Event::Key {
-            key, pressed: true, ..
+            key,
+            pressed: true,
+            modifiers,
+            ..
         } = ev
         else {
             return matches!(ev, Event::MouseWheel { .. });
         };
+        if step == Step::Timing && !g.timing.advanced {
+            // (the play-along, P38.4: Enter plays the tune until it has set the timing, L listens first, A the click
+            // tool; , . the delay as on the click tool's page)
+            let ms = if modifiers.shift { 1 } else { 5 };
+            let busy = g.timing.play.busy();
+            let done = g.timing.play.outcome.as_ref().is_some_and(|o| o.ok());
+            let act = match key {
+                Key::Escape if busy => Some("pa:stop".to_string()),
+                Key::Escape => Some("setup:close".into()),
+                Key::Enter if g.timing.play.running() => None,
+                Key::Enter if !done => Some("pa:play".into()),
+                Key::Enter | Key::ArrowRight => Some(if last {
+                    "setup:finish".into()
+                } else {
+                    "setup:next".into()
+                }),
+                Key::ArrowLeft | Key::Backspace if !busy => Some("setup:back".into()),
+                Key::S if !last && !busy => Some("setup:skip".into()),
+                Key::L => Some("pa:listen".into()),
+                Key::P if !g.timing.play.running() => Some("pa:play".into()),
+                Key::A => Some("pa:advanced".into()),
+                Key::Comma => Some(format!("ms:input_offset:{ms}")),
+                Key::Period => Some(format!("ms:input_offset:-{ms}")),
+                Key::M => Some("monitor".into()),
+                _ => None,
+            };
+            if let Some(a) = act {
+                self.acts.push(a);
+            }
+            return true;
+        }
+        if step == Step::Timing {
+            // (the Advanced fine-tuning fold open, P38.4: Enter is still Next; 1 Your timing, 2 Screen timing, P
+            // plays along, A rolls it up; , . make
+            // the delay shorter / longer (`input_offset` up / down, D132) and ; ' move the Screen, 5 ms a press,
+            // Shift 1 ms)
+            let ms = if modifiers.shift { 1 } else { 5 };
+            let running = g.timing.running();
+            let act = match key {
+                Key::Escape if running => Some("tcal:stop".to_string()),
+                Key::Escape => Some("setup:close".into()),
+                Key::Enter if running => None,
+                Key::Enter | Key::ArrowRight => Some(if last {
+                    "setup:finish".into()
+                } else {
+                    "setup:next".into()
+                }),
+                Key::ArrowLeft | Key::Backspace if !running => Some("setup:back".into()),
+                Key::S if !last && !only_cal && !running => Some("setup:skip".into()),
+                Key::Num1 if !running => Some("tcal:guitar".into()),
+                Key::Num2 if !running => Some("tcal:screen".into()),
+                Key::P => Some(if running {
+                    "tcal:stop".into()
+                } else {
+                    "tcal:along".into()
+                }),
+                Key::A if !running => Some("pa:advanced".into()),
+                Key::Comma => Some(format!("ms:input_offset:{ms}")),
+                Key::Period => Some(format!("ms:input_offset:-{ms}")),
+                Key::Semicolon => Some(format!("ms:display_offset:-{ms}")),
+                Key::Quote => Some(format!("ms:display_offset:{ms}")),
+                Key::M => Some("monitor".into()),
+                _ => None,
+            };
+            if let Some(a) = act {
+                self.acts.push(a);
+            }
+            return true;
+        }
         let digit = match key {
             Key::Num1 => Some(0),
             Key::Num2 => Some(1),
@@ -344,6 +518,10 @@ impl SettingsView {
                 "cal:start".into()
             }),
             Key::C if step == Step::Settings => Some("setup:again".into()),
+            Key::K if step == Step::Calibrate && !running => Some("cal:keep".into()),
+            Key::D if step == Step::Output => Some("band:toggle".into()),
+            Key::Num9 if step == Step::Output => Some("vol:-0.1".into()),
+            Key::Num0 if step == Step::Output => Some("vol:0.1".into()),
             Key::Minus if sliders => Some("trimstep:-0.5".into()),
             Key::Equals | Key::Plus if sliders => Some("trimstep:0.5".into()),
             Key::Comma if sliders => Some("pluckstep:1".into()),
@@ -363,16 +541,36 @@ impl SettingsView {
         true
     }
 
-    /// Back, Skip, Next, Finish, Close, Calibrate again and the Practice page (from the summary).
+    /// Back, Skip, Next, Finish, Close, Calibrate again and the Timing page (from the summary).
     pub(super) fn guide_act(&mut self, st: &mut AppState, arg: &str) {
         if arg == "open" {
             self.open_guide(Step::Input, false);
+            self.guide_for_cable(real_tone_cable(st));
             return;
         }
         if arg == "calibrate" {
             self.open_cal_guide(Step::Calibrate, false);
             return;
         }
+        if arg == "timing" {
+            self.open_timing_guide(None);
+            return;
+        }
+        if let Some(ans) = arg.strip_prefix("turbo_") {
+            return self.turbo_act(st, ans);
+        }
+        // Next on a Calibrate that didn't run or a play-along that measured nothing: left to do (P54.39d, D610)
+        let passed = arg == "next"
+            && self.setup.as_ref().is_some_and(|g| {
+                !g.staged && !g.only_cal && matches!(g.flow.step, Step::Calibrate | Step::Timing)
+            })
+            && self.setup.as_ref().is_some_and(|g| {
+                gs::passed_by(
+                    g.flow.step,
+                    self.shown_cal(st).peak_db.is_some(),
+                    super::timing_tool::summary(st).is_some(),
+                )
+            });
         let Some(g) = &mut self.setup else { return };
         let was = g.flow.step;
         let steps = g.steps();
@@ -389,6 +587,7 @@ impl SettingsView {
                 gs::record(&mut st.config, "done");
                 st.save_config();
             }
+            self.guide_flow = Some(g.flow.clone());
             self.setup = None;
             self.cal_run = None;
             self.guide_exit = Some(e);
@@ -402,8 +601,13 @@ impl SettingsView {
                     return self.guide_act(st, "finish");
                 }
             }
-            "next" => g.flow.next(),
+            "next" => g.flow.next_or_skip(passed),
             "skip" => g.flow.skip(),
+            "goto_timing" => g.flow.step = Step::Timing,
+            t if t.starts_with("tuning_") => {
+                g.tuning = t["tuning_".len()..].parse().unwrap_or(0);
+                g.heard = [false; 6];
+            }
             "back" if g.only_cal => {
                 if i > 0 {
                     g.flow.step = steps[i - 1];
@@ -424,8 +628,13 @@ impl SettingsView {
             }
             "finish" => {
                 let only_cal = g.only_cal;
+                let only_timing = g.only_timing;
                 self.setup = None;
                 self.cal_run = None;
+                if only_timing {
+                    self.say("Timing saved");
+                    return;
+                }
                 if only_cal {
                     self.say(match calibrate::current_input(st) {
                         Some((_, name)) => format!("Saved for {name}"),
@@ -436,14 +645,14 @@ impl SettingsView {
                 gs::record(&mut st.config, "done");
                 st.save_config();
                 self.say(match calibrate::current_input(st) {
-                    Some((_, name)) => format!("Your guitar is set up: saved for {name}"),
+                    Some((_, name)) => format!("Your {} is set up: saved for {name}", st.instrument().noun()),
                     None => "Setup done".into(),
                 });
                 return;
             }
             "practice" => {
                 self.setup = None;
-                self.show("practice");
+                self.show("timing");
                 return;
             }
             _ => return,
@@ -459,18 +668,23 @@ impl SettingsView {
                 g.heard = [false; 6];
                 g.any_note = false;
             }
+            if matches!(was, Step::Timing | Step::Notes | Step::Output) {
+                g.timing.stop();
+            }
         }
     }
 
     /// The setup in the Audio page's place: the step's heading, its body, and Back / Skip / Next at the bottom.
     /// Returns the bottom of the body (it fits the panel: nothing scrolls).
     pub(super) fn draw_guide(&mut self, ui: &mut Ui, st: &mut AppState, body: Rect) -> f32 {
+        let strings = self.check_strings(st);
         let th = t();
         let p = ui.painter().clone();
         let ctx = ui.ctx().clone();
         let finished = self.feed_calibration(st, &ctx);
         let engine = st.audio.as_ref().map(|a| a.engine.clone());
         let input = calibrate::current_input(st);
+        let inst = st.instrument();
         let Some(g) = &mut self.setup else {
             return body.min.y;
         };
@@ -499,7 +713,7 @@ impl SettingsView {
             && let Some(m) = g.listen.midi
         {
             g.any_note = true;
-            if let Some(s) = gs::open_string(m) {
+            if let Some(s) = gs::open_string_of(&strings.midi, m) {
                 g.heard[s] = true;
             }
         }
@@ -512,6 +726,10 @@ impl SettingsView {
             g.level = Some(verdict);
         }
         let flow = g.flow.clone();
+        // (the play-along before it has set the timing: Enter is its Play it, so Next doesn't say Enter too, P54.13)
+        let play_first = step == Step::Timing
+            && !g.timing.advanced
+            && !g.timing.play.outcome.as_ref().is_some_and(|o| o.ok());
         let staged = g.staged;
         let only_cal = g.only_cal;
         let embedded = g.embedded;
@@ -524,17 +742,22 @@ impl SettingsView {
         let mut y = body.min.y;
         let cr = text::caps(
             &p,
-            &format!(
-                "{}  ·  STEP {} OF {n}",
-                if only_cal {
-                    "CALIBRATE YOUR INPUT"
-                } else if embedded {
-                    "YOUR GUITAR"
-                } else {
-                    "SET UP YOUR GUITAR"
-                },
-                si + 1
-            ),
+            &if g.only_timing {
+                "CALIBRATE TIMING  ·  ABOUT 30 SECONDS".to_string()
+            } else {
+                format!(
+                    "{} {} OF {n}",
+                    if only_cal {
+                        "CALIBRATE YOUR INPUT  \u{b7}  STEP".to_string()
+                    } else if embedded {
+                        // (inside the first-time setup, its own step "Your instrument": these are its parts)
+                        format!("YOUR {}  \u{b7}  PART", inst.noun_upper())
+                    } else {
+                        format!("SET UP YOUR {}  \u{b7}  STEP", inst.noun_upper())
+                    },
+                    si + 1
+                )
+            },
             pos2(x, y),
             12.0,
             th.caption,
@@ -542,14 +765,14 @@ impl SettingsView {
             None,
         );
         let dot_gap = px(22.0);
-        for (i, s) in steps.iter().enumerate() {
+        for (i, s) in steps.iter().enumerate().filter(|_| n > 1) {
             let c = pos2(x + w - px(8.0) - (n - 1 - i) as f32 * dot_gap, centre_y(cr));
             if *s == step {
                 paint::led(&p, c, 10.0, th.accent);
             } else {
                 match flow.mark(*s) {
                     Mark::Done => paint::dot(&p, c, px(4.5), th.hit),
-                    Mark::Skipped => paint::dot(&p, c, px(4.5), th.late),
+                    Mark::Skipped => paint::dot(&p, c, px(4.5), th.warn),
                     Mark::Todo => paint::dot(&p, c, px(4.5), th.track),
                 }
             }
@@ -559,10 +782,16 @@ impl SettingsView {
         y = cr.max.y + px(10.0);
         let tr = text::draw(
             &p,
-            if only_cal && step == Step::Calibrate {
-                "Calibrate your input"
+            &if only_cal && step == Step::Calibrate {
+                "Check your input's level".to_string()
+            } else if step == Step::Done {
+                // (not "All set" above "not calibrated yet" when parts were skipped, P54.13)
+                // (and not when Calibrate or the play-along were passed by with Next, P54.39d)
+                // (and the count is the "Left to do" line's, under it: 0.6.0's QA saw "8 parts left" over two)
+                gs::done_title(self.left_to_do(st).iter().filter(|l| **l).count())
+                    .unwrap_or_else(|| inst.say(step.title()))
             } else {
-                step.title()
+                inst.say(step.title())
             },
             pos2(x, y),
             Align2::LEFT_TOP,
@@ -571,7 +800,10 @@ impl SettingsView {
         );
         y = tr.max.y + px(6.0);
         let ist = Style::new(14.0, 500, th.text_2);
-        for line in text::wrap(&ctx, intro(step, only_cal), ist, w).iter().take(2) {
+        for line in text::wrap(&ctx, &inst.say(intro(step, only_cal)), ist, w)
+            .iter()
+            .take(2)
+        {
             y = text::draw(&p, line, pos2(x, y), Align2::LEFT_TOP, ist, None)
                 .max
                 .y;
@@ -605,14 +837,14 @@ impl SettingsView {
         if last {
             buttons.push((
                 if only_cal { "Done" } else { "Finish" },
-                "Enter",
+                if play_first { "" } else { "Enter" },
                 "setup:finish",
-                true,
+                !play_first,
                 true,
             ));
         } else {
-            let primary =
-                !(step == Step::Calibrate && (start_first || running || staged && self.cal_out.is_none()));
+            let primary = !play_first
+                && !(step == Step::Calibrate && (start_first || running || staged && self.cal_out.is_none()));
             buttons.push((
                 "Next",
                 if primary { "Enter" } else { "" },
@@ -636,7 +868,7 @@ impl SettingsView {
             let lx = x + cw + px(18.0);
             text::draw(
                 &p,
-                &crate::setup::Page::Guitar.later(),
+                &guide_later(step),
                 pos2(lx, fy + bh / 2.0),
                 Align2::LEFT_CENTER,
                 Style::new(13.0, 500, th.caption),
@@ -651,14 +883,18 @@ impl SettingsView {
             Step::Kind => self.guide_kind(ui, st, area),
             Step::Calibrate => self.guide_calibrate(ui, st, area, peak, staged),
             Step::Settings => self.guide_settings(ui, st, area, (peak, level), staged),
-            Step::Notes => self.guide_notes(ui, area),
+            Step::Notes => {
+                // (the note check's "notes on a click" is the next step's play-along now, P38.4)
+                self.guide_notes(ui, area, &strings);
+            }
+            Step::Timing => self.guide_timing(ui, st, area),
             Step::Done => self.guide_done(ui, st, area, (peak, level)),
         }
         body.max.y
     }
 
     /// Two cards side by side in `area` (`left`'s share of the width), `h` high; returns their rects.
-    fn two_cards(&self, p: &egui::Painter, area: Rect, h: f32) -> (Rect, Rect) {
+    pub(super) fn two_cards(&self, p: &egui::Painter, area: Rect, h: f32) -> (Rect, Rect) {
         let gap = px(24.0);
         let cw = snap((area.width() - gap) / 2.0);
         let a = Rect::from_min_size(area.min, vec2(cw, h));
@@ -694,7 +930,7 @@ impl SettingsView {
         let (a, b) = self.two_cards(&p, area, left_h.max(right_h).min(area.height()));
         let yy = self.heading(
             &p,
-            "GUITAR INPUT",
+            &st.instrument().say("GUITAR INPUT"),
             a.min.x + pad,
             a.min.y + pad,
             Some(a.max.x - pad),
@@ -727,8 +963,10 @@ impl SettingsView {
         let yy = self.draw_channel(ui, st, b.min.x + pad, yy, b.width() - 2.0 * pad) + px(16.0);
         super::caption_lines(
             &p,
-            "Automatic listens to every channel and picks the one your guitar is on from the first clear notes. \
-             On a two-input interface, pick the input your cable is in.",
+            &st.instrument().say(
+                "Automatic listens to every channel and picks the one your guitar is on from the first clear \
+                 notes. On a two-input interface, pick the input your cable is in.",
+            ),
             b.min.x + pad,
             yy,
             b.width() - 2.0 * pad,
@@ -758,7 +996,8 @@ impl SettingsView {
             + slider_h
             + px(20.0)
             + 3.0 * line_h(&ctx, 13.0)
-            + pad;
+            + pad
+            + Self::h_balance(&ctx);
         let (a, b) = self.two_cards(&p, area, left_h.max(right_h).min(area.height()));
         let yy = self.heading(
             &p,
@@ -783,9 +1022,26 @@ impl SettingsView {
             stat.0,
             &stat.1,
         );
+        // (P36.6) a wireless or TV output adds a delay quickRS can't see
+        let out_name = st
+            .audio
+            .as_ref()
+            .and_then(|au| au.engine.status().output.map(|o| o.device_name))
+            .unwrap_or_default();
+        if crate::timing_cal::slow_output(&out_name) {
+            super::caption_lines(
+                &p,
+                "Bluetooth and HDMI add about 150-250 ms that quickRS can't see: use wired, or run the Timing step.",
+                a.min.x + pad + px(4.0),
+                yy + lh + px(14.0) + line_h(&ctx, 13.0) + px(6.0),
+                a.width() - 2.0 * pad - px(4.0),
+                12.0,
+                2,
+            );
+        }
         let mut yy = self.heading(
             &p,
-            "HEARING YOUR GUITAR",
+            &st.instrument().say("HEARING YOUR GUITAR"),
             b.min.x + pad,
             b.min.y + pad,
             None,
@@ -796,16 +1052,17 @@ impl SettingsView {
         let engine = st.audio.as_ref().map(|a| a.engine.clone());
         let monitor = engine.as_ref().is_some_and(|e| e.monitor());
         let mic = st.mic_input();
+        let inst = st.instrument();
         yy += self.switch_row(
             ui,
             bx,
             yy,
             bw,
-            "Hear guitar",
-            if mic {
-                "a microphone: off at first, it can feed back"
+            &inst.say("Hear guitar"),
+            &if mic {
+                "a microphone: off at first, it can feed back".to_string()
             } else {
-                "play your guitar through the app"
+                inst.say("play your guitar through the app")
             },
             monitor,
             "monitor",
@@ -819,7 +1076,7 @@ impl SettingsView {
             bx,
             yy,
             bw,
-            "Guitar volume",
+            &inst.say("Guitar volume"),
             &format!("{}%", (gvol * 100.0).round() as i64),
             gvol / 2.0,
             "gvol",
@@ -827,8 +1084,10 @@ impl SettingsView {
         ) + px(20.0);
         let lines = text::wrap(
             &ctx,
-            "Through an amp modeller with its own speaker or headphones, you may want Hear guitar off: you'd hear \
-             it twice.",
+            &inst.say(
+                "Through an amp modeller with its own speaker or headphones, you may want Hear guitar off: you'd \
+                 hear it twice.",
+            ),
             Style::new(13.0, 500, th.caption),
             bw,
         );
@@ -844,6 +1103,7 @@ impl SettingsView {
             .max
             .y;
         }
+        self.draw_balance(ui, st, bx, yy, bw);
     }
 
     fn guide_level(&mut self, ui: &mut Ui, st: &mut AppState, area: Rect, verdict: Level, peak: f32) {
@@ -857,8 +1117,22 @@ impl SettingsView {
             .map(|(id, _)| calibrate::load(&st.config, id))
             .unwrap_or_default();
         let detail_st = Style::new(14.0, 500, th.text_2);
-        let (head, detail) = verdict.words();
-        let lines = text::wrap(&ctx, detail, detail_st, area.width() - 2.0 * pad - px(40.0));
+        let kind = match cal.kind {
+            Kind::Auto => input
+                .as_ref()
+                .map(|(_, n)| calibrate::auto_kind(st, n))
+                .unwrap_or(Kind::Dry),
+            k => k,
+        };
+        let (head, detail) = match verdict.words_for(kind) {
+            (h, _) if verdict == Level::Silent && self.setup.as_ref().is_some_and(|g| g.cable) => {
+                (h, CABLE_NOTHING)
+            }
+            w => w,
+        };
+        let inst = st.instrument();
+        let (head, detail) = (inst.say(head), inst.say(detail));
+        let lines = text::wrap(&ctx, &detail, detail_st, area.width() - 2.0 * pad - px(40.0));
         // (room for the longest advice, three lines, so the card doesn't jump as the verdict changes)
         let ch = pad
             + hh
@@ -874,7 +1148,7 @@ impl SettingsView {
         let (x, wd) = (card.min.x + pad, card.width() - 2.0 * pad);
         let note = match &input {
             Some((_, name)) => name.clone(),
-            None => "no guitar input".into(),
+            None => "no input".into(),
         };
         let mut yy = self.heading(
             &p,
@@ -890,7 +1164,7 @@ impl SettingsView {
         yy = groove.max.y + px(6.0) + line_h(&ctx, 11.0) + px(22.0);
         let col = match verdict {
             Level::Good => th.hit,
-            Level::Hot | Level::Quiet => th.late,
+            Level::Hot | Level::Quiet => th.warn,
             Level::Clipping | Level::Silent | Level::NoInput => th.miss,
             Level::Waiting => th.text_2,
         };
@@ -901,7 +1175,7 @@ impl SettingsView {
         }
         text::draw(
             &p,
-            head,
+            &head,
             pos2(x + px(30.0), lc.y),
             Align2::LEFT_CENTER,
             Style::new(22.0, 800, if verdict == Level::Waiting { th.text } else { col }),
@@ -931,7 +1205,11 @@ impl SettingsView {
             .max
             .y;
         }
-        // the channels' meters: the one that moves is your guitar's
+        // the channels' meters: the one that moves is your guitar's (not for a Real Tone Cable: one channel, nothing
+        // to pick, P54.13)
+        if real_tone_cable(st) || self.setup.as_ref().is_some_and(|g| g.cable) {
+            return;
+        }
         let card2_h = pad + hh + px(76.0) + px(14.0) + 2.0 * line_h(&ctx, 13.0) + pad;
         let c2 = Rect::from_min_size(
             pos2(area.min.x, card.max.y + px(24.0)),
@@ -967,10 +1245,48 @@ impl SettingsView {
         let cur = KINDS.iter().position(|k| *k == cal.kind);
         let row_h = px(64.0);
         let list_h = 2.0 * px(8.0) + 4.0 * row_h + 3.0 * px(4.0);
-        let card_h = pad + Self::h_heading(&ctx) + list_h + px(16.0) + line_h(&ctx, 13.0) + pad;
+        // what it plays first (P36.6, the review's Bass section): Level, Calibrate, the note check and the timing
+        // step all follow it
+        // (not inside the first-time setup: its page before this one asked already, P54.13)
+        let ask_inst = !self.setup.as_ref().is_some_and(|g| g.embedded);
+        let inst_h = if ask_inst {
+            Self::h_heading(&ctx) + px(40.0) + pad
+        } else {
+            0.0
+        };
+        let card_h = pad + inst_h + Self::h_heading(&ctx) + list_h + px(16.0) + line_h(&ctx, 13.0) + pad;
         let card = Rect::from_min_size(area.min, vec2(area.width(), card_h.min(area.height())));
         paint::card(&p, card, 24.0, false);
         let (x, wd) = (card.min.x + pad, card.width() - 2.0 * pad);
+        if ask_inst {
+            use qrs_analysis::instrument::Instrument;
+            let iy = self.heading(
+                &p,
+                "IT PLAYS",
+                x,
+                card.min.y + pad,
+                Some(card.max.x - pad),
+                match cal.instrument {
+                    Instrument::Bass5 => "read down to the low B; songs open on their bass part",
+                    Instrument::Bass => "read down to the low E; songs open on their bass part",
+                    Instrument::Guitar => "a bass reads lower and opens songs on their bass part",
+                },
+                "",
+            );
+            let labels = ["Guitar", "Bass", "5-string bass"];
+            let sel = Instrument::ALL.iter().position(|i| *i == cal.instrument);
+            let seg = Rect::from_min_size(pos2(x, iy), vec2(px(380.0).min(wd), px(40.0)));
+            let mut so = widgets::Segmented::new(&labels, sel);
+            so.size = 13.0;
+            so.pad = 4.0;
+            so.r = 14.0;
+            so.inner_r = 10.0;
+            let (_, clicked) = widgets::segmented(ui, seg, "setup-instrument", &so);
+            if let Some(i) = clicked {
+                self.acts.push(format!("calinst:{}", Instrument::ALL[i].key()));
+            }
+        }
+        let card = Rect::from_min_max(pos2(card.min.x, card.min.y + inst_h), card.max);
         let yy = self.heading(
             &p,
             "THIS INPUT IS",
@@ -992,7 +1308,7 @@ impl SettingsView {
         }
         text::draw(
             &p,
-            "Saved for this input; it's also in Settings > Audio input / output > Input level.",
+            "Saved for this input; it's also in Settings > Sound > Input level.",
             pos2(x, yy + h + px(16.0)),
             Align2::LEFT_TOP,
             Style::new(13.0, 500, th.caption),
@@ -1079,17 +1395,59 @@ impl SettingsView {
             );
             ry += px(30.0);
             let ast = Style::new(14.0, 500, th.text_2);
-            for line in text::wrap(&ctx, &o.advice, ast, rw - px(28.0)).iter().take(3) {
+            let cable = self.setup.as_ref().is_some_and(|g| g.cable);
+            for line in text::wrap(&ctx, &advice_for(o, cable), ast, rw - px(28.0))
+                .iter()
+                .take(3)
+            {
                 ry = text::draw(&p, line, pos2(rx + px(28.0), ry), Align2::LEFT_TOP, ast, None)
                     .max
                     .y;
             }
+            // (the hardware can't always be turned down: keep it anyway, P36.3)
+            if o.cal.is_some() && o.verdict != Verdict::Nothing {
+                let kl = "Keep these settings anyway";
+                let kw = widgets::button_width(&ctx, kl, "K", 13.0, false);
+                self.button(
+                    ui,
+                    Rect::from_min_size(pos2(rx + px(28.0), ry), vec2(kw, px(36.0))),
+                    kl,
+                    "K",
+                    "cal:keep",
+                    ButtonStyle {
+                        size: 13.0,
+                        r: Some(12.0),
+                        ..Default::default()
+                    },
+                );
+                ry += px(36.0) + px(12.0);
+            }
             ry += px(16.0);
         }
+        // (what to do for the kind of input and the instrument, P36.6)
+        let bass = st.instrument().is_bass();
+        let kind = match self.shown_cal(st).kind {
+            Kind::Auto => calibrate::auto_kind(st, name),
+            k => k,
+        };
+        let first = match kind {
+            Kind::Modeller => {
+                "Set the modeller's sound and main volume as you play, and its USB level so the meter peaks in \
+                 the green."
+            }
+            Kind::Mic => "Put the microphone 20-30 cm from the 12th fret, or in front of your amp.",
+            _ if bass => "Turn your bass's volume knobs all the way up.",
+            _ => "Turn your guitar's volume and tone knobs all the way up.",
+        };
+        let go = if bass {
+            "When it says Go, pluck the open strings as hard as you play, again and again, until the bar fills."
+        } else {
+            "When it says Go, strum as hard as you can on all strings, again and again, until the bar fills."
+        };
         let items = [
-            "Turn your guitar's volume and tone knobs all the way up.",
+            first,
             "Take your hands off the strings: it listens to the quiet for 2 seconds.",
-            "When it says Go, strum as hard as you can on all strings, again and again, until the bar fills.",
+            go,
         ];
         let ist = Style::new(15.0, 600, th.text);
         let lh = line_h(&ctx, 15.0);
@@ -1139,7 +1497,7 @@ impl SettingsView {
         let note = match (&self.cal_out, cal.peak_db) {
             (Some(o), _) if !o.verdict.retry() => format!("Done: {}", o.verdict.head().to_lowercase()),
             (_, Some(pk)) => format!(
-                "Calibrated before: peaks at {pk:.0} dB, trim {:+.1} dB.",
+                "Calibrated before: peaks at {pk:.0} dB, input boost {:+.1} dB.",
                 cal.trim_db
             ),
             _ => "About 10 seconds. C starts it, or cancels it while it runs.".into(),
@@ -1254,7 +1612,7 @@ impl SettingsView {
         // the live meter, with the loudest so far
         let cr = text::caps(
             &p,
-            "YOUR GUITAR, AS IT COMES IN",
+            "YOUR INSTRUMENT, AS IT COMES IN",
             pos2(x, yy),
             12.0,
             th.caption,
@@ -1313,36 +1671,66 @@ impl SettingsView {
             return;
         };
         let cal = self.shown_cal(st);
-        let bottom = self.cal_heard_card(ui, area, &cal, &name);
-        let rest = Rect::from_min_max(pos2(area.min.x, bottom + px(24.0)), area.max);
+        // (simple first, P38.4: in the guided setup the sliders are an Advanced fold, rolled up; the Audio page's
+        // own Calibrate is there for them, so they stay out)
+        let only_cal = self.setup.as_ref().is_some_and(|g| g.only_cal);
+        // (with the fold open, the numbers' tiles make room for the sliders and meters: nothing scrolls, P53.5)
+        let tiles = only_cal || !self.folds.is_open("setup-levels");
+        let bottom = self.cal_heard_card(ui, area, &cal, &name, tiles);
+        let mut top = bottom + px(24.0);
+        if !only_cal {
+            let (fh, open) = self.fold(
+                ui,
+                area.min.x,
+                top,
+                area.width(),
+                "setup-levels",
+                "Advanced: input boost and note sensitivity",
+                "What calibration set, as sliders to adjust while you play. Most people leave them.",
+            );
+            if !open {
+                return;
+            }
+            top += fh + px(12.0);
+        }
+        let rest = Rect::from_min_max(pos2(area.min.x, top), area.max);
         self.cal_sliders_card(ui, rest, &cal, st.mic_input(), meters, true);
     }
 
     /// What calibration heard: its verdict and advice, Calibrate again, and the numbers. Returns the card's bottom.
-    fn cal_heard_card(&mut self, ui: &mut Ui, area: Rect, cal: &InputCal, name: &str) -> f32 {
+    /// (`show_tiles` false leaves the numbers out, for room.)
+    fn cal_heard_card(
+        &mut self,
+        ui: &mut Ui,
+        area: Rect,
+        cal: &InputCal,
+        name: &str,
+        show_tiles: bool,
+    ) -> f32 {
         let th = t();
         let p = ui.painter().clone();
         let ctx = ui.ctx().clone();
         let pad = px(20.0);
+        let cable = self.setup.as_ref().is_some_and(|g| g.cable);
         let (head, advice, col): (String, String, _) = match &self.cal_out {
             Some(o) => (
                 o.verdict.head().into(),
-                o.advice.clone(),
+                advice_for(o, cable),
                 match o.verdict {
                     Verdict::Good => th.hit,
-                    Verdict::Hot | Verdict::Hum | Verdict::Noisy => th.late,
+                    Verdict::Hot | Verdict::Hum | Verdict::Noisy => th.warn,
                     _ => th.miss,
                 },
             ),
             None if cal.peak_db.is_some() => (
                 "Calibrated before".into(),
-                "Calibrate again after changing the interface's gain or the guitar.".into(),
+                "Calibrate again after changing the interface's gain or the instrument.".into(),
                 th.hit,
             ),
             None => (
                 "Not calibrated yet".into(),
                 "These are the defaults. Calibrate sets them from your playing.".into(),
-                th.late,
+                th.warn,
             ),
         };
         // the numbers: from this run, else from the last one kept
@@ -1352,7 +1740,9 @@ impl SettingsView {
             .filter(|o| o.cal.is_some())
             .map(|o| &o.found);
         let mut tiles: Vec<(&str, String)> = Vec::new();
-        if let Some(f) = found {
+        if !show_tiles {
+            // (none: the card stays short)
+        } else if let Some(f) = found {
             tiles.push(("LOUDEST PLAYING", format!("{:.0} dB", f.loud_db)));
             tiles.push(("SOFT PLAYING", format!("about {:.0} dB", f.soft_db)));
             tiles.push(("NOISE, HANDS OFF", format!("{:.0} dB", f.floor_db)));
@@ -1472,14 +1862,26 @@ impl SettingsView {
         let slider_h = line_h(&ctx, 15.0) + px(16.0) + px(12.0) + px(14.0);
         let cst = Style::new(13.0, 500, th.caption);
         let meter_h = px(18.0) + line_h(&ctx, 12.0) + px(8.0) + px(18.0) + px(6.0) + line_h(&ctx, 11.0);
-        let ch = 2.0 * pad
-            + Self::h_heading(&ctx)
-            + slider_h
-            + if live {
-                px(8.0) + 2.0 * line_h(&ctx, 13.0) + meter_h
-            } else {
-                0.0
-            };
+        // the recommendation's words take two lines, one or none when the window is short (a 16:9 window has no
+        // height to spare: at 1920 x 1080 or 3080 x 1804 the meters ran out of the card, P37.4)
+        let ch_for = |lines: f32, live: bool| {
+            2.0 * pad
+                + Self::h_heading(&ctx)
+                + slider_h
+                + if live {
+                    px(8.0) + lines * line_h(&ctx, 13.0) + meter_h
+                } else {
+                    0.0
+                }
+        };
+        // (and when even the meters don't fit, the sliders alone: drawn past the card they ran under the guide's
+        // buttons, P53.5)
+        let live = live && ch_for(0.0, true) <= area.height();
+        let words_lines = [2usize, 1, 0]
+            .into_iter()
+            .find(|&n| ch_for(n as f32, live) <= area.height())
+            .unwrap_or(0);
+        let ch = ch_for(words_lines as f32, live);
         let card = Rect::from_min_size(area.min, vec2(area.width(), ch.min(area.height().max(px(120.0)))));
         paint::card(&p, card, 24.0, false);
         let (x, wd) = (card.min.x + pad, card.width() - 2.0 * pad);
@@ -1532,7 +1934,7 @@ impl SettingsView {
             x,
             yy,
             half,
-            "Trim",
+            "Input boost",
             &format!("{:+.1} dB", cal.trim_db),
             u,
             "trim",
@@ -1545,7 +1947,7 @@ impl SettingsView {
             px2,
             yy,
             half,
-            "Pluck sensitivity",
+            "Note sensitivity",
             &format!("{:.0} dB", db(onset)),
             calibrate::sensitivity_of(onset),
             "pluck",
@@ -1558,14 +1960,18 @@ impl SettingsView {
         let wy = yy + slider_h + px(8.0);
         for (cx, words) in [(x, trim_words(cal)), (px2, pluck_words(cal, mic))] {
             let mut ly = wy;
-            for line in text::wrap(&ctx, &words, cst, half).iter().take(2) {
+            // (cut at its last line with an ellipsis, P53.9: it stopped mid-sentence)
+            for line in text::wrap_max(&ctx, &words, cst, half, words_lines)
+                .iter()
+                .take(words_lines)
+            {
                 ly = text::draw(&p, line, pos2(cx, ly), Align2::LEFT_TOP, cst, None)
                     .max
                     .y;
             }
         }
         // the live meters: into the tones (after the trim), and the playing against the pluck threshold
-        let my = wy + 2.0 * line_h(&ctx, 13.0) + px(18.0);
+        let my = wy + words_lines as f32 * line_h(&ctx, 13.0) + px(18.0);
         let into = peak * lin(cal.trim_db);
         let cr = text::caps(
             &p,
@@ -1602,7 +2008,7 @@ impl SettingsView {
         };
         let cr2 = text::caps(
             &p,
-            "PLUCKS",
+            "NOTES HEARD",
             pos2(px2, my),
             12.0,
             th.caption,
@@ -1617,7 +2023,7 @@ impl SettingsView {
         }
         text::draw(
             &p,
-            if lit { "counts" } else { "a pluck lights it" },
+            if lit { "counts" } else { "a note lights it" },
             pos2(lc.x - px(16.0), lc.y),
             Align2::RIGHT_CENTER,
             Style::new(12.0, 700, if lit { th.hit } else { th.caption }),
@@ -1628,12 +2034,23 @@ impl SettingsView {
         card.max.y
     }
 
-    fn guide_notes(&mut self, ui: &mut Ui, area: Rect) {
+    /// The open strings the note check listens for: the open song's tuning and capo, else the one picked
+    /// (P54.39d, D611).
+    fn check_strings(&self, st: &AppState) -> gs::CheckStrings {
+        let pick = self.setup.as_ref().map_or(0, |g| g.tuning);
+        let song = st.song_tuning.as_ref().map(|(t, c, b)| (t.as_slice(), *c, *b));
+        gs::check_strings(st.instrument(), song, pick)
+    }
+
+    fn guide_notes(&mut self, ui: &mut Ui, area: Rect, strings: &gs::CheckStrings) -> f32 {
+        let (open, open_names) = (&strings.midi[..], &strings.names[..]);
         let th = t();
         let p = ui.painter().clone();
         let ctx = ui.ctx().clone();
         let pad = px(20.0);
-        let Some(g) = &self.setup else { return };
+        let Some(g) = &self.setup else {
+            return area.min.y;
+        };
         let ch = 2.0 * pad + Self::h_heading(&ctx) + px(200.0);
         let card = Rect::from_min_size(area.min, vec2(area.width(), area.height().min(ch)));
         paint::card(&p, card, 24.0, false);
@@ -1655,7 +2072,7 @@ impl SettingsView {
             Some(m) => {
                 let r = m.round();
                 let cents = ((m - r) * 100.0) as f32;
-                let col = if cents.abs() <= 10.0 { th.hit } else { th.late };
+                let col = if cents.abs() <= 10.0 { th.hit } else { th.warn };
                 text::draw(
                     &p,
                     &qrs_analysis::pitch::note_label(m),
@@ -1693,11 +2110,12 @@ impl SettingsView {
         let sx = screen.max.x + px(28.0);
         let sw = x + wd - sx;
         let gap = px(10.0);
-        let cw = snap((sw - 5.0 * gap) / 6.0);
+        // (a box per string the instrument has: 6, 5 with a 5-string's low B, or 4; P37.6a)
+        let cw = string_box_w(sw, gap, open.len());
         let count = g.heard.iter().filter(|h| **h).count();
         text::caps(
             &p,
-            "OPEN STRINGS, E STANDARD",
+            &strings.label,
             pos2(sx, yy),
             12.0,
             th.caption,
@@ -1705,10 +2123,10 @@ impl SettingsView {
             None,
         );
         let cy = yy + px(28.0);
-        for (i, name) in gs::OPEN_NAMES.iter().enumerate() {
+        for (i, name) in open_names.iter().enumerate() {
             let r = Rect::from_min_size(pos2(sx + i as f32 * (cw + gap), cy), vec2(cw, px(84.0)));
             let on = g.heard[i];
-            let now = midi.and_then(gs::open_string) == Some(i);
+            let now = midi.and_then(|m| gs::open_string_of(open, m)) == Some(i);
             if now {
                 paint::inset(&p, r, Some(16.0), 3.0, Fill::Base);
             } else {
@@ -1730,7 +2148,7 @@ impl SettingsView {
             );
             text::draw(
                 &p,
-                &qrs_analysis::pitch::note_label(gs::OPEN[i] as f64),
+                &qrs_analysis::pitch::note_label(open[i] as f64),
                 pos2(r.center().x, r.max.y - px(14.0)),
                 Align2::CENTER_CENTER,
                 Style::new(11.0, 600, th.caption),
@@ -1740,7 +2158,7 @@ impl SettingsView {
         let wy = cy + px(84.0) + px(22.0);
         text::draw(
             &p,
-            gs::notes_words(count, g.any_note),
+            gs::notes_words_of(count, open.len(), g.any_note),
             pos2(sx, wy),
             Align2::LEFT_TOP,
             Style::new(17.0, 800, if count >= 3 { th.hit } else { th.text }),
@@ -1748,18 +2166,42 @@ impl SettingsView {
         );
         let cst = Style::new(13.0, 500, th.caption);
         let mut ly = wy + px(30.0);
-        for line in text::wrap(
-            &ctx,
-            "Tuned another way? Any note you play shows on the left; only E standard lights the strings. The Tuner \
-             tile in a song listens the same way.",
-            cst,
-            sw,
-        )
-        .iter()
-        .take(3)
-        {
-            ly = text::draw(&p, line, pos2(sx, ly), Align2::LEFT_TOP, cst, None).max.y;
+        // (the song open in the player sets the strings; with none, the tuning is picked here, P54.39d)
+        let words = if strings.from_song {
+            "The strings of the song that's open, capo included. Any note you play shows on the left."
+        } else {
+            let labels: Vec<&str> = gs::TUNINGS.iter().map(|t| t.0).collect();
+            let mut so = super::pages::seg_opts(&labels, g.tuning);
+            so.size = 13.0;
+            let segw = sw.min(px(380.0));
+            let so = widgets::fit_segmented(&ctx, segw, so, None);
+            let r = Rect::from_min_size(pos2(sx, ly), vec2(segw, px(32.0)));
+            let (_, clicked) = widgets::segmented(ui, r, "setup-tuning", &so);
+            if let Some(k) = clicked {
+                self.acts.push(format!("setup:tuning_{k}"));
+            }
+            ly += px(32.0) + px(8.0);
+            "Tuned another way? Pick it here. Any note you play shows on the left."
+        };
+        for line in text::wrap(&ctx, words, cst, sw).iter().take(2) {
+            ly = text::draw(&p, line, pos2(sx, ly), Align2::LEFT_TOP, cst, None)
+                .max
+                .y;
         }
+        card.max.y
+    }
+
+    /// What's left to do on the last part (P54.39d, D610): [Calibrate, the play-along], each when it was skipped or
+    /// passed by and still isn't done. The heading counts these, so it says what the "Left to do" line offers.
+    fn left_to_do(&self, st: &AppState) -> [bool; 2] {
+        let Some(g) = &self.setup else {
+            return [false; 2];
+        };
+        let skipped = |s: Step| g.flow.mark(s) == Mark::Skipped;
+        [
+            skipped(Step::Calibrate) && self.shown_cal(st).peak_db.is_none(),
+            skipped(Step::Timing) && super::timing_tool::summary(st).is_none(),
+        ]
     }
 
     fn guide_done(&mut self, ui: &mut Ui, st: &mut AppState, area: Rect, meters: (f32, f32)) {
@@ -1796,7 +2238,7 @@ impl SettingsView {
             match &in_name {
                 Some(n) if channel.is_empty() => n.clone(),
                 Some(n) => format!("{n}  ·  {channel}"),
-                None => "no guitar input".into(),
+                None => "no input".into(),
             },
         ));
         rows.push((
@@ -1824,10 +2266,10 @@ impl SettingsView {
         rows.push((Step::Kind, Some(true), kind_name(cal.kind, guess)));
         rows.push((
             Step::Calibrate,
-            cal.peak_db.map(|_| true),
+            cal.peak_db.map(|_| cal.calibrated() && cal.caveat().is_none()),
             match cal.peak_db {
                 Some(pk) => format!(
-                    "trim {:+.1} dB  ·  plucks from {:.0} dB  ·  peaks at {pk:.0} dB{}",
+                    "boost {:+.1} dB  ·  notes from {:.0} dB  ·  peaks at {pk:.0} dB{}",
                     cal.trim_db,
                     db(cal.onset_or_default(st.mic_input())),
                     if cal.is_recommended() {
@@ -1836,20 +2278,41 @@ impl SettingsView {
                         "  ·  set by hand"
                     }
                 ),
-                None => "not calibrated (Calibrate any time in Settings > Audio input / output)".into(),
+                None if skipped(Step::Calibrate) => "skipped: Settings > Sound > Check level any time".into(),
+                None => "not calibrated yet (Check level any time in Settings > Sound)".into(),
             },
         ));
         rows.push((
             Step::Notes,
             (heard > 0 || g.any_note).then_some(true),
             if heard > 0 {
-                format!("{heard} of 6 open strings heard")
+                format!(
+                    "{heard} of {} open strings heard",
+                    gs::open_strings(st.instrument()).0.len()
+                )
             } else if g.any_note {
                 "notes heard".into()
             } else if skipped(Step::Notes) {
                 "skipped".into()
             } else {
                 "not checked".into()
+            },
+        ));
+        // timing (P36.6): what the tool set, and on what
+        let timing = super::timing_tool::summary(st);
+        rows.push((
+            Step::Timing,
+            match &timing {
+                Some(_) => Some(true),
+                None if skipped(Step::Timing) => Some(false),
+                None => None,
+            },
+            match timing {
+                Some(s) => s,
+                None if skipped(Step::Timing) => {
+                    "skipped: Settings > Timing > Calibrate timing any time".into()
+                }
+                None => "not measured".into(),
             },
         ));
         let row_h = px(34.0);
@@ -1868,7 +2331,7 @@ impl SettingsView {
             let c = pos2(x + px(8.0), cy);
             match ok {
                 Some(true) => paint::led(&p, c, 9.0, th.hit),
-                Some(false) => paint::led(&p, c, 9.0, th.late),
+                Some(false) => paint::led(&p, c, 9.0, th.warn),
                 None => paint::dot(&p, c, px(4.0), th.unlit),
             }
             text::draw(
@@ -1888,10 +2351,67 @@ impl SettingsView {
                 Some(wd - lw),
             );
         }
-        // the calibration's sliders, to change them here too (with their meters when there's room)
+        // what's left, offered here (P54.39d, D610): a Calibrate or play-along passed by, a key to do it now
+        let mut top = card.max.y + px(24.0);
+        let [cal_left, time_left] = self.left_to_do(st);
+        if cal_left || time_left {
+            let lst = Style::new(14.0, 600, th.text_2);
+            let lr = text::draw(
+                &p,
+                "Left to do:",
+                pos2(area.min.x, top + px(20.0)),
+                Align2::LEFT_CENTER,
+                lst,
+                None,
+            );
+            let mut bx = lr.max.x + px(14.0);
+            let keys: [(bool, &str, &str); 2] = [
+                (cal_left, "Calibrate now", "setup:again"),
+                (time_left, "Play along now", "setup:goto_timing"),
+            ];
+            for (_, label, act) in keys.into_iter().filter(|k| k.0) {
+                let bw = widgets::button_width(&ctx, label, "", 14.0, false);
+                let r = Rect::from_min_size(pos2(bx, top), vec2(bw, px(40.0)));
+                self.button(
+                    ui,
+                    r,
+                    label,
+                    "",
+                    act,
+                    ButtonStyle {
+                        size: 14.0,
+                        r: Some(14.0),
+                        plain: true,
+                        ..Default::default()
+                    },
+                );
+                bx = r.max.x + px(10.0);
+            }
+            top += px(40.0) + px(20.0);
+        }
+        // turbo, offered after the timing (P54.23, D371): what it would save, what it trades, Try it / No thanks
+        let offer = self.turbo_offer(st);
+        if offer != fastout::Offer::Hidden {
+            top = self.turbo_card(ui, Rect::from_min_max(pos2(area.min.x, top), area.max), offer) + px(20.0);
+        }
+        // the calibration's sliders, to change them here too: an Advanced fold, rolled up, as on the settings part
+        // (P54.13: a beginner's "All set" showed dB sliders)
         let mic = st.mic_input();
-        let rest = Rect::from_min_max(pos2(area.min.x, card.max.y + px(24.0)), area.max);
-        let below = self.cal_sliders_card(ui, rest, &cal, mic, meters, false);
+        let (fh, open) = self.fold(
+            ui,
+            area.min.x,
+            top,
+            area.width(),
+            "setup-levels",
+            "Advanced: input boost and note sensitivity",
+            "What calibration set, as sliders to adjust while you play. Most people leave them.",
+        );
+        let below = if open {
+            let rest = Rect::from_min_max(pos2(area.min.x, top + fh + px(12.0)), area.max);
+            self.cal_sliders_card(ui, rest, &cal, mic, meters, false)
+        } else {
+            top + fh
+        };
         // timing: the settings that exist for it (not inside the first-time setup: its pages go on from here)
         if embedded {
             return;
@@ -1902,20 +2422,25 @@ impl SettingsView {
         }
         paint::card(&p, t_card, 24.0, false);
         let yy = self.heading(&p, "TIMING", x, t_card.min.y + pad, None, "", "");
-        let bw = widgets::button_width(&ctx, "Practice settings", "", 14.0, false).max(px(170.0));
+        let bw = widgets::button_width(&ctx, "Timing settings", "", 14.0, false).max(px(170.0));
         let cst = Style::new(13.0, 500, th.text_2);
         let mut ly = yy;
         for line in text::wrap(
             &ctx,
-            "If your hits show as late or early in a song, Settings > Practice > Guitar timing moves them (Ctrl+, \
-             and Ctrl+.). Crackles: raise the Buffer on the Audio page.",
+            &format!(
+                "Changed devices, or notes still late or early in a song? Settings > Timing > Calibrate timing \
+                 measures it again, and {} delay there moves them by hand. Crackles: raise the Buffer there.",
+                st.instrument().noun_cap()
+            ),
             cst,
             wd - bw - px(32.0),
         )
         .iter()
         .take(3)
         {
-            ly = text::draw(&p, line, pos2(x, ly), Align2::LEFT_TOP, cst, None).max.y;
+            ly = text::draw(&p, line, pos2(x, ly), Align2::LEFT_TOP, cst, None)
+                .max
+                .y;
         }
         let _ = ly;
         self.button(
@@ -1927,7 +2452,7 @@ impl SettingsView {
                 ),
                 vec2(bw, px(46.0)),
             ),
-            "Practice settings",
+            "Timing settings",
             "",
             "setup:practice",
             ButtonStyle {
@@ -1937,6 +2462,135 @@ impl SettingsView {
             },
         );
     }
+}
+
+impl SettingsView {
+    /// The turbo offer on the summary (screenshots: made-up figures; nothing saved).
+    fn turbo_offer(&self, st: &AppState) -> fastout::Offer {
+        let Some(g) = &self.setup else {
+            return fastout::Offer::Hidden;
+        };
+        if g.staged {
+            return match g.turbo_staged {
+                Some(true) => fastout::Offer::On { now_ms: 12.0 },
+                Some(false) => fastout::Offer::Hidden,
+                None => fastout::offer(cfg!(windows), false, &fastout::STAGED_SIDES, None),
+            };
+        }
+        let on = st.audio.as_ref().is_some_and(|a| a.prefs().exclusive);
+        fastout::offer(
+            cfg!(windows),
+            on,
+            &fastout::sides(st),
+            fastout::answered(&st.config),
+        )
+    }
+
+    /// Try it ("yes"), No thanks ("no"), Turn it off ("off"): saved with the answer, so No thanks is never asked
+    /// again and a tried turbo shows what it does.
+    fn turbo_act(&mut self, st: &mut AppState, ans: &str) {
+        let Some(g) = &mut self.setup else { return };
+        let on = ans == "yes";
+        if g.staged {
+            g.turbo_staged = Some(on);
+            return;
+        }
+        st.config.set(fastout::OFFER_KEY, if on { "yes" } else { "no" });
+        st.save_config();
+        if ans == "no" {
+            return;
+        }
+        match fastout::apply_on(st, on) {
+            Ok(m) if m.is_empty() => {}
+            Ok(m) => self.say(m),
+            Err(e) => self.say(e),
+        }
+    }
+
+    /// The offer's card in `area`'s top: the TURBO pill, the line, what it trades, its buttons at the right.
+    /// Returns its bottom.
+    fn turbo_card(&mut self, ui: &Ui, area: Rect, offer: fastout::Offer) -> f32 {
+        let Some((line, trade, buttons)) = fastout::offer_words(offer) else {
+            return area.min.y;
+        };
+        let th = t();
+        let p = ui.painter().clone();
+        let ctx = ui.ctx().clone();
+        let pad = px(20.0);
+        let bh = px(40.0);
+        let bst = ButtonStyle {
+            size: 13.0,
+            r: Some(12.0),
+            ..Default::default()
+        };
+        let bws: Vec<f32> = buttons
+            .iter()
+            .map(|(l, _, _)| widgets::button_width(&ctx, l, "", 13.0, false).max(px(96.0)))
+            .collect();
+        let btn_w = bws.iter().sum::<f32>() + px(10.0) * (bws.len().max(1) - 1) as f32;
+        let (x, w) = (area.min.x + pad, area.width() - 2.0 * pad);
+        let tw = w - btn_w - px(24.0);
+        let lst = Style::new(14.0, 700, th.text);
+        let cst = Style::new(12.0, 500, th.caption);
+        let pill_h = line_h(&ctx, 11.0) + px(4.0);
+        let lines = text::wrap(&ctx, &line, lst, tw);
+        let trade_lines = text::wrap(&ctx, trade, cst, tw);
+        let trade_lines = &trade_lines[..trade_lines.len().min(2)];
+        let words_h = pill_h
+            + px(8.0)
+            + lines.len() as f32 * line_h(&ctx, 14.0)
+            + px(4.0)
+            + trade_lines.len() as f32 * line_h(&ctx, 12.0);
+        let card = Rect::from_min_size(area.min, vec2(area.width(), 2.0 * pad + words_h.max(bh)));
+        // (no room: not offered on this window's size; Settings › Timing has the switch)
+        if card.max.y > area.max.y {
+            return area.min.y - px(20.0);
+        }
+        paint::card(&p, card, 24.0, false);
+        let mut y = card.min.y + pad;
+        let pr = fastout::turbo_pill(&p, pos2(x, y), Align2::LEFT_TOP, 16.0);
+        text::draw(
+            &p,
+            "optional",
+            pos2(pr.max.x + px(10.0), centre_y(pr)),
+            Align2::LEFT_CENTER,
+            Style::new(12.0, 500, th.caption),
+            None,
+        );
+        y = pr.max.y + px(8.0);
+        for l in &lines {
+            y = text::draw(&p, l, pos2(x, y), Align2::LEFT_TOP, lst, None).max.y;
+        }
+        y += px(4.0);
+        for l in trade_lines {
+            y = text::draw(&p, l, pos2(x, y), Align2::LEFT_TOP, cst, None).max.y;
+        }
+        let mut bx = x + w;
+        for ((label, act, primary), bw) in buttons.iter().zip(bws).rev() {
+            let r = Rect::from_min_size(pos2(bx - bw, centre_y(card) - bh / 2.0), vec2(bw, bh));
+            self.button(
+                ui,
+                r,
+                label,
+                "",
+                &format!("setup:{act}"),
+                ButtonStyle {
+                    primary: *primary,
+                    ..bst
+                },
+            );
+            bx = r.min.x - px(10.0);
+        }
+        card.max.y
+    }
+}
+
+/// The width of each open string's box in the note check: `n` boxes and their gaps across `w`, no wider than a
+/// guitar's six would be at twice the width (a 4-string's boxes don't sprawl).
+fn string_box_w(w: f32, gap: f32, n: usize) -> f32 {
+    let n = n.max(1) as f32;
+    let six = (w - 5.0 * gap) / 6.0;
+    snap(((w - (n - 1.0) * gap) / n).min(six * 1.5))
 }
 
 /// The playing's level (RMS, -60..0 dBFS) against the pluck threshold: the level filled (lit while over it), the
@@ -1986,13 +2640,13 @@ fn pluck_meter(p: &egui::Painter, groove: Rect, level: f32, onset: f32) {
     }
 }
 
-/// "No guitar input" in a step's place.
+/// "No input" in a step's place.
 fn no_input(p: &egui::Painter, area: Rect) {
     notice(
         p,
         area,
-        "No guitar input is listening",
-        "Go back to the first step and pick the input your guitar is plugged into.",
+        "No input is listening",
+        "Go back to the first step and pick the input your instrument is plugged into.",
     );
 }
 
@@ -2016,7 +2670,7 @@ fn notice(p: &egui::Painter, area: Rect, title: &str, body: &str) {
         title,
         pos2(card.min.x + px(24.0), card.min.y + px(28.0)),
         Align2::LEFT_TOP,
-        Style::new(18.0, 800, th.late),
+        Style::new(18.0, 800, th.warn),
         None,
     );
     text::draw(
@@ -2106,4 +2760,36 @@ fn choice_rows(
         );
     }
     (h, clicked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// P37.6a: the open-strings boxes fill the row for 6, 5 or 4 strings (no empty slots), each as wide as the
+    /// row allows, a 4-string's no wider than 1.5 of a guitar's.
+    #[test]
+    fn the_string_boxes_fit_the_string_count() {
+        let (w, gap) = (600.0, 10.0);
+        for inst in qrs_analysis::instrument::Instrument::ALL {
+            let n = gs::open_strings(inst).0.len();
+            assert_eq!(n, inst.open_strings().len());
+            let cw = string_box_w(w, gap, n);
+            let used = n as f32 * cw + (n - 1) as f32 * gap;
+            assert!(used <= w + 1.0, "{inst:?}: {used}");
+            if n >= 5 {
+                assert!(used >= w - n as f32, "{inst:?} fills the row: {used}");
+            }
+        }
+        let six = string_box_w(w, gap, 6);
+        assert!(string_box_w(w, gap, 4) <= six * 1.5 + 1.0);
+        assert!(string_box_w(w, gap, 5) > six);
+    }
+
+    /// P53.5: inside the first-time setup, the timing part points at Settings > Timing, the others at Sound.
+    #[test]
+    fn each_part_names_its_own_settings_page() {
+        assert!(guide_later(Step::Timing).ends_with("Settings › Timing."));
+        assert!(guide_later(Step::Calibrate).ends_with("Settings › Sound."));
+    }
 }

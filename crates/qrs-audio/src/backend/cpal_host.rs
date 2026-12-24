@@ -267,6 +267,12 @@ fn block_guess(cfg: &cpal::StreamConfig) -> usize {
     }
 }
 
+/// Samples (all channels) a callback buffer may need: the stream's largest block times its channels, so
+/// converting a block never grows a Vec on the audio thread (an 8- to 20-channel ASIO output passes 16384).
+fn sample_cap(cfg: &cpal::StreamConfig) -> usize {
+    block_guess(cfg).max(8192) * cfg.channels.max(1) as usize
+}
+
 fn info_of(
     backend: Backend,
     id: &str,
@@ -315,12 +321,15 @@ fn to_f32(data: &cpal::Data, out: &mut Vec<f32>) {
     }
 }
 
-/// Write f32 into a cpal buffer of any sample type.
+/// Write f32 into a cpal buffer of any sample type; any of the buffer past `src` is silence (never last block's).
 fn from_f32(src: &[f32], data: &mut cpal::Data) {
     fn conv<T: cpal::SizedSample + FromSample<f32>>(src: &[f32], dst: Option<&mut [T]>) {
         if let Some(dst) = dst {
             for (d, s) in dst.iter_mut().zip(src) {
                 *d = T::from_sample(*s);
+            }
+            for d in dst.iter_mut().skip(src.len()) {
+                *d = T::EQUILIBRIUM;
             }
         }
     }
@@ -342,9 +351,10 @@ fn capture_ns(info: &cpal::InputCallbackInfo) -> u64 {
     now_ns().saturating_sub(t.callback.duration_since(t.capture).as_nanos() as u64)
 }
 
-fn playback_ns(info: &cpal::OutputCallbackInfo) -> u64 {
+/// When this output block will be heard: now plus the delay the device reports, steadied (`SteadyLag`, P51.4).
+fn playback_ns(info: &cpal::OutputCallbackInfo, lag: &mut crate::clock::SteadyLag) -> u64 {
     let t = info.timestamp();
-    now_ns() + t.playback.duration_since(t.callback).as_nanos() as u64
+    now_ns() + lag.delay(t.playback.duration_since(t.callback).as_nanos() as u64)
 }
 
 /// What a stream thread builds: an input, an output, or both (duplex). (Sent once per stream: size is fine.)
@@ -432,7 +442,7 @@ pub fn open(
                     Side::Input(mut s) => {
                         let (cfg, fmt) = inc.ok_or("no input config")?;
                         let ch = cfg.channels as usize;
-                        let mut buf = Vec::with_capacity(16384);
+                        let mut buf = Vec::with_capacity(sample_cap(&cfg));
                         streams.push(
                             dev.build_input_stream_raw(
                                 cfg,
@@ -450,14 +460,15 @@ pub fn open(
                     Side::Output(mut s) => {
                         let (cfg, fmt) = outc.ok_or("no output config")?;
                         let ch = cfg.channels as usize;
-                        let mut buf = vec![0.0f32; 16384];
+                        let mut buf = vec![0.0f32; sample_cap(&cfg)];
+                        let mut lag = crate::clock::SteadyLag::default();
                         streams.push(
                             dev.build_output_stream_raw(
                                 cfg,
                                 fmt,
                                 move |data: &mut cpal::Data, info| {
                                     let n = data.len().min(buf.len());
-                                    s.process(&mut buf[..n], ch, playback_ns(info));
+                                    s.process(&mut buf[..n], ch, playback_ns(info, &mut lag));
                                     from_f32(&buf[..n], data);
                                 },
                                 on_err(f_out),
@@ -471,9 +482,11 @@ pub fn open(
                         let (ocfg, ofmt) = outc.ok_or("no output config")?;
                         let (ich, och) = (icfg.channels as usize, ocfg.channels as usize);
                         // both callbacks run on the driver's thread one after the other: the lock is never contended
-                        let shared = Arc::new(Mutex::new((d, Vec::<f32>::with_capacity(16384), 0u64)));
+                        // sized for the larger block of the two, so neither callback grows a Vec
+                        let block = block_guess(&icfg).max(block_guess(&ocfg)).max(8192);
+                        let shared = Arc::new(Mutex::new((d, Vec::<f32>::with_capacity(block * ich), 0u64)));
                         let s_in = shared.clone();
-                        let mut conv = Vec::with_capacity(16384);
+                        let mut conv = Vec::with_capacity(block * ich);
                         streams.push(
                             dev.build_input_stream_raw(
                                 icfg,
@@ -492,14 +505,15 @@ pub fn open(
                             )
                             .map_err(|e| e.to_string())?,
                         );
-                        let mut obuf = vec![0.0f32; 16384];
+                        let mut obuf = vec![0.0f32; block * och];
+                        let mut lag = crate::clock::SteadyLag::default();
                         streams.push(
                             dev.build_output_stream_raw(
                                 ocfg,
                                 ofmt,
                                 move |data: &mut cpal::Data, info| {
                                     let n = data.len().min(obuf.len());
-                                    let play = playback_ns(info);
+                                    let play = playback_ns(info, &mut lag);
                                     match shared.try_lock() {
                                         Some(mut g) => {
                                             let (d, pending, t) = &mut *g;
@@ -576,6 +590,32 @@ pub fn open(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A device buffer larger than ours gets silence past what was rendered, not the stale samples it held.
+    #[test]
+    fn the_tail_of_a_larger_device_buffer_is_silence() {
+        let mut dst = vec![0x55i16; 10];
+        let mut data =
+            unsafe { cpal::Data::from_parts(dst.as_mut_ptr().cast(), dst.len(), SampleFormat::I16) };
+        from_f32(&[0.5; 4], &mut data);
+        assert!(dst[..4].iter().all(|&v| v > 16000), "{dst:?}");
+        assert!(dst[4..].iter().all(|&v| v == 0), "{dst:?}");
+    }
+
+    #[test]
+    fn a_buffer_holds_every_channel_of_the_largest_block() {
+        let cfg = cpal::StreamConfig {
+            channels: 10,
+            sample_rate: 48000,
+            buffer_size: cpal::BufferSize::Fixed(2048),
+        };
+        assert!(sample_cap(&cfg) >= 10 * 2048);
+        let big = cpal::StreamConfig {
+            buffer_size: cpal::BufferSize::Fixed(16384),
+            ..cfg
+        };
+        assert_eq!(sample_cap(&big), 10 * 16384);
+    }
 
     #[test]
     fn a_glitch_never_ends_a_stream_a_lost_device_always_does() {

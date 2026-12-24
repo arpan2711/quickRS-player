@@ -2,9 +2,10 @@
 
     python tools/make_icon.py [--picks]      (Pillow and numpy; from ../rocksmith-player/tools/make_icon.py)
 
-Writes the graphite pick (the app icon) to assets/icons/rsplay.png, .ico and .icns, and the amber celluloid pick
-(kept for other uses) to assets/icons/rsplay-gold.png and .ico. --picks writes only the plain picks the sidebar
-shows (gold in the dark themes, graphite in Daylight): assets/icons/pick-gold.png and pick-graphite.png. The ring
+Writes the graphite pick (the app icon) to assets/icons/rsplay.png, .ico and .icns, plus rsplay-256.png (the window
+icon the programs embed, P54.4), and the amber celluloid pick (kept for other uses) to assets/icons/rsplay-gold.png
+and .ico. --picks writes only the plain picks the sidebar shows (gold in the dark themes, graphite in Daylight):
+assets/icons/pick-gold.webp and pick-graphite.webp (lossless). The ring
 lettering only reads from about 64 px up, so the .ico holds the lettered pick for 64 px and larger and the plain
 pick (grooves and dome, no text) for 16-48 px.
 
@@ -183,8 +184,9 @@ def save_ico(path: Path, lettered: Image.Image, plain: Image.Image) -> None:
 def main() -> None:
     if "--picks" in sys.argv[1:]:
         for fin, name in ((GOLD, "pick-gold"), (GRAPHITE, "pick-graphite")):
-            draw(fin, False).resize((256, 256), Image.LANCZOS).save(OUT / f"{name}.png")
-            print(f"wrote {OUT / name}.png")
+            pick = draw(fin, False).resize((256, 256), Image.LANCZOS)
+            pick.save(OUT / f"{name}.webp", lossless=True, quality=100, method=6, exact=True)
+            print(f"wrote {OUT / name}.webp")
         return
     for fin, name in ((GRAPHITE, "rsplay"), (GOLD, "rsplay-gold")):
         lettered, plain = draw(fin, True), draw(fin, False)
@@ -192,6 +194,7 @@ def main() -> None:
         save_ico(OUT / f"{name}.ico", lettered, plain)
         if name == "rsplay":
             lettered.save(OUT / f"{name}.icns")
+            lettered.resize((256, 256), Image.LANCZOS).save(OUT / f"{name}-256.png", optimize=True)
         print(f"wrote {OUT / name}.png and .ico")
 
 

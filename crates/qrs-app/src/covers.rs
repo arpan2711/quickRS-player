@@ -88,6 +88,9 @@ impl Covers {
         h: u32,
         r: u32,
     ) -> Option<TextureId> {
+        if no_art() {
+            return None;
+        }
         let sid = e.id();
         let (key, base) = match (size as f32 > BIG)
             .then(|| format!("{sid}@256"))
@@ -155,6 +158,13 @@ impl Covers {
         cv.notify_one();
         None
     }
+}
+
+/// QUICKRS_SHOT_NO_ART set (to anything but empty or 0): no cover is drawn, only the frame or the note icon, so
+/// pictures for the public docs show no record's artwork (P54.11, D330).
+fn no_art() -> bool {
+    static NO_ART: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NO_ART.get_or_init(|| std::env::var("QUICKRS_SHOT_NO_ART").is_ok_and(|v| !v.is_empty() && v != "0"))
 }
 
 /// `neu.blit_art(screen, covers.get(song, size), rect, r, frame)`: the frame, and `e`'s cover in it once it's read.

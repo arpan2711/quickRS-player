@@ -1,0 +1,5 @@
+[
+ {"name": "tolex", "w": 1536, "h": 1536, "seed": 41001, "prompt": "Flat top-down macro photograph of black textured vinyl amplifier covering filling the whole frame edge to edge, a fine pebbled leather-like grain with tiny irregular bumps, satin sheen, even soft diffuse studio light, no shadows, no objects, no edges, uniform seamless material sample, neutral colour, sharp focus across the frame."},
+ {"name": "grille", "w": 1536, "h": 1536, "seed": 41012, "prompt": "Flat top-down macro photograph of medium slate grey woven speaker grille cloth filling the whole frame, a tight even basket weave of thick matte threads, cool blue-grey tone, a faint thin silver fleck thread running through it, even soft diffuse light, no folds, no edges, uniform seamless fabric sample, sharp focus."},
+ {"name": "panel", "w": 1536, "h": 1536, "seed": 41003, "prompt": "Flat front-on macro photograph of a black anodised aluminium plate filling the whole frame, very fine horizontal brushing lines, deep graphite colour with a soft satin sheen, even soft diffuse studio light, no scratches, no screws, no edges, uniform seamless metal sample, sharp focus."}
+]

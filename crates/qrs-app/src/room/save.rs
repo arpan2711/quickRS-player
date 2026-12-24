@@ -11,7 +11,7 @@ use qrs_ui::units::px;
 use qrs_ui::widgets::interact;
 
 use super::draw::{self, KeyLook};
-use super::rigs::{self, COLOURS, Rig, SCENE_COLOURS, SCENE_NAMES, TAGS};
+use super::rigs::{self, COLOURS, Rig, SCENE_COLOURS, TAGS};
 use crate::ampbutton::rgb;
 use crate::pedalfaces as faces;
 use crate::state::AppState;
@@ -82,11 +82,11 @@ impl Sheet {
         let ctx = ui.ctx().clone();
         let mut act = Act::None;
         paint::dim(&p, area, Some(150));
-        let w = px(750.0).min(area.width() - px(40.0));
-        let h = px(712.0).min(area.height() - px(40.0));
-        let panel = Rect::from_center_size(area.center(), vec2(w, h));
+        let panel = panel_rect(area);
         // a click outside: nothing (it's a sheet, Esc or Cancel closes it)
         interact(ui, area, "room-save-back", Sense::click());
+        // (opaque: the room mustn't show through a dialog)
+        p.rect_filled(panel, px(24.0), t().base);
         paint::floating(&p, panel, Some(px(24.0)));
         let x0 = panel.min.x + px(30.0);
         let x1 = panel.max.x - px(30.0);
@@ -429,8 +429,8 @@ impl Sheet {
             wr.max.x - mx - px(28.0),
         );
         let mut sx = wr.min.x + px(16.0);
-        for (i, name) in SCENE_NAMES.iter().enumerate() {
-            let label = format!("{} {name}", i + 1);
+        for i in 0..rigs::SCENES {
+            let label = format!("{}", i + 1);
             let cw = draw::chip_w(&ctx, &label, false, 11.5) + px(18.0);
             let cr = Rect::from_min_size(pos2(sx, wr.max.y - px(36.0)), vec2(cw, px(26.0)));
             paint::inset(&p, cr, Some(px(9.0)), 1.5, Fill::Base);
@@ -499,4 +499,12 @@ pub fn tag_colour(tag: &str) -> Color32 {
         "bass" => rgb([0xb9, 0xa6, 0x84]),
         _ => rgb([0x9a, 0xa0, 0xaa]),
     }
+}
+
+/// The sheet's panel in the room's `area` (the tutorial's save step lights it: under its backdrop the sheet's name
+/// field and Save key took no clicks, 0.6.0 QA).
+pub fn panel_rect(area: Rect) -> Rect {
+    let w = px(750.0).min(area.width() - px(40.0));
+    let h = px(712.0).min(area.height() - px(40.0));
+    Rect::from_center_size(area.center(), vec2(w, h))
 }
