@@ -3,11 +3,15 @@
 # Safe for pull requests from forks: `pull_request` (not `pull_request_target`), a read-only token, no secrets, no
 # write step; every action pinned to a commit SHA (the tag it was in the comment; bump on purpose, as release-mac.yml).
 # ASIO is on in the Windows build: bindgen needs libclang (the runner's LLVM) and asio-sys downloads the ASIO SDK
-# from steinberg.net during the build.
+# from steinberg.net during the build. That address always serves Steinberg's latest SDK, and asio-sys refuses a zip
+# it hasn't been checked with (issue #26, D702), so the SDK folder is cached: a run on main fills the cache that every
+# pull request can read, and a new Steinberg release only matters once that cache is gone (unused for 7 days).
 name: ci
 
 on:
   pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -47,6 +51,18 @@ jobs:
           done
           echo "no libclang.dll on the runner" >&2; exit 1
 
+      # asio-sys keeps the SDK in <temp>\asio_sdk (Rust's temp_dir() is .NET's GetTempPath(): both read TMP first)
+      - name: ASIO SDK folder
+        shell: pwsh
+        run: '"ASIO_SDK_DIR=$([System.IO.Path]::GetTempPath())asio_sdk" >> $env:GITHUB_ENV'
+
+      - name: ASIO SDK from the cache
+        id: asio-sdk
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ env.ASIO_SDK_DIR }}
+          key: asio-sdk-v1
+
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
 
       - name: Format
@@ -54,6 +70,15 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # (saved even if a later step fails, unless the cache already had it; a missing folder is only a warning.
+      # hashFiles() can't test it: it only sees files inside the workspace)
+      - name: ASIO SDK into the cache
+        if: always() && steps.asio-sdk.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ env.ASIO_SDK_DIR }}
+          key: asio-sdk-v1
 
       - name: Test
         run: cargo test --workspace --no-fail-fast
