@@ -12,7 +12,7 @@ curl https://sh.rustup.rs -sSf | sh          # Rust; then open a new Terminal wi
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 ```
 
-Full Xcode works too, but isn't needed. The repo's `rust-toolchain.toml` picks stable Rust (1.90 or later) and
+Full Xcode works too, but isn't needed. The repo's `rust-toolchain.toml` pins the Rust version (1.99.0; 1.95 is the oldest that builds) and
 installs rustfmt and clippy. Nothing from Homebrew is required.
 
 ## Get the source
@@ -26,7 +26,9 @@ cd quickRS-player
 
 ```sh
 export LIBCLANG_PATH="$(xcode-select -p)/usr/lib"    # bindgen (the time stretcher's C++ binding) needs libclang
-cargo test --workspace                                # about 480 tests; a few minutes the first time
+# with full Xcode it's in the toolchain instead:
+#   export LIBCLANG_PATH="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+cargo test --workspace                                # about 1,200 tests; a few minutes the first time
 cargo run --release -p qrs-app                        # starts quickRS
 ```
 
@@ -44,7 +46,7 @@ It finds libclang by itself, builds both architectures, joins them with `lipo`, 
 
 | File | What it is |
 |---|---|
-| `quickRS.app` | the app; `quickrs-cli` and `quickrs-convert` are inside `Contents/MacOS` |
+| `quickRS.app` | the app (the converter is in it: Settings > Library); `quickrs-cli` is inside `Contents/MacOS` |
 | `quickRS-<ver>-macos-universal.zip` | the app zipped (the name the in-app updater looks for) |
 | `quickRS-<ver>-macos-universal.dmg` | the same app, to drag into Applications (`NO_DMG=1` skips it) |
 | `SHA256SUMS.txt` | checksums of the zip and the dmg |
@@ -54,7 +56,7 @@ It takes about 4 minutes on an M-series MacBook Air after the first build. `MACO
 
 The app is signed ad hoc (`codesign -s -`): fine on the Mac that built it. A copy downloaded from elsewhere is
 quarantined, so its first open goes through System Settings > Privacy & Security > *Open Anyway* (see
-README-macOS.txt). Notarizing needs a paid Apple developer account and isn't done.
+[INSTALL](INSTALL.md#macos)). Notarizing needs a paid Apple developer account and isn't done.
 
 ## Install your build
 
@@ -84,4 +86,4 @@ release's `SHA256SUMS.txt`.
 - **`libclang.dylib not found`**: install the Command Line Tools (`xcode-select --install`), or set
   `LIBCLANG_PATH` to a folder holding `libclang.dylib`.
 - **`can't find crate for std` for `x86_64-apple-darwin`**: `rustup target add x86_64-apple-darwin`.
-- **The guitar is silent**: the microphone permission (above), then Settings (F2) > Audio input / output.
+- **The guitar is silent**: the microphone permission (above), then Settings (F2) > Sound.

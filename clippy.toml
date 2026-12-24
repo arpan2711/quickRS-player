@@ -1,0 +1,6 @@
+# Fonts go to egui through qrs_ui::text (`install`, `add_font`): egui makes its font atlas again after either, and
+# the text caches must know, or cached text draws blank (D696).
+disallowed-methods = [
+    { path = "egui::Context::add_font", reason = "use qrs_ui::text::add_font (the text caches must know, D696)" },
+    { path = "egui::Context::set_fonts", reason = "use qrs_ui::text::install (the text caches must know, D696)" },
+]

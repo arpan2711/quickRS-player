@@ -358,8 +358,6 @@ version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2f3f79755c74fd155000314eb349864caa787c6592eace6c6882dad873d9c39"
 dependencies = [
- "async-fs",
- "async-net",
  "enumflags2",
  "futures-channel",
  "futures-util",
@@ -367,6 +365,7 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "serde_repr",
+ "tokio",
  "url",
  "wayland-backend",
  "wayland-client",
@@ -377,13 +376,12 @@ dependencies = [
 [[package]]
 name = "asio-sys"
 version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "477f1cf5b65679fc2e5422af426f87becba79d1cfa2cd77eff3433e36c8021b9"
 dependencies = [
  "bindgen 0.72.1",
  "cc",
  "num-derive",
  "num-traits",
+ "sha2",
  "walkdir",
 ]
 
@@ -426,17 +424,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "async-fs"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8034a681df4aed8b8edbd7fbe472401ecf009251c8b40556b304567052e294c5"
-dependencies = [
- "async-lock",
- "blocking",
- "futures-lite",
-]
-
-[[package]]
 name = "async-io"
 version = "2.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -463,17 +450,6 @@ dependencies = [
  "event-listener",
  "event-listener-strategy",
  "pin-project-lite",
-]
-
-[[package]]
-name = "async-net"
-version = "2.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b948000fad4873c1c9339d60f2623323a0cfd3816e5181033c6a5cb68b2accf7"
-dependencies = [
- "async-io",
- "blocking",
- "futures-lite",
 ]
 
 [[package]]
@@ -2592,9 +2568,9 @@ dependencies = [
 
 [[package]]
 name = "mio"
-version = "1.2.5"
+version = "1.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20521a903f02b0a573cd6840e9d0a5a0cc043d361fe924092cd70f8556cc9c4a"
+checksum = "1788edb87fdc09c7e26304471e2f5be8cdefb1b6930d6e3985fc02ff53bf86ee"
 dependencies = [
  "libc",
  "log",
@@ -2647,6 +2623,15 @@ dependencies = [
  "hashbrown 0.17.1",
  "indexmap",
  "rustc-hash 1.1.0",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nam-rs"
+version = "0.4.0"
+dependencies = [
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 
@@ -2818,6 +2803,7 @@ checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
 dependencies = [
  "bitflags 2.13.2",
  "block2 0.6.2",
+ "libc",
  "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-core-graphics",
@@ -3491,7 +3477,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "qrs-analysis"
-version = "0.3.0"
+version = "0.6.0"
 dependencies = [
  "qrs-formats",
  "realfft",
@@ -3500,15 +3486,18 @@ dependencies = [
 
 [[package]]
 name = "qrs-app"
-version = "0.3.0"
+version = "0.6.0"
 dependencies = [
  "android_logger",
  "anyhow",
  "chrono",
  "eframe",
+ "flate2",
+ "getrandom 0.3.4",
  "image",
  "jni 0.21.1",
  "log",
+ "objc2-app-kit 0.3.2",
  "qrs-analysis",
  "qrs-audio",
  "qrs-formats",
@@ -3516,24 +3505,30 @@ dependencies = [
  "qrs-ui",
  "raw-window-handle",
  "rfd",
+ "ring",
+ "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "tiny-skia 0.12.0",
  "ureq",
  "windows",
  "winit",
  "winresource",
+ "zbus",
  "zip",
 ]
 
 [[package]]
 name = "qrs-audio"
-version = "0.3.0"
+version = "0.6.0"
 dependencies = [
+ "asio-sys",
  "cpal",
  "crossbeam-channel",
  "lewton",
  "log",
+ "nam-rs",
  "parking_lot",
  "qrs-analysis",
  "qrs-formats",
@@ -3544,14 +3539,13 @@ dependencies = [
  "serde_json",
  "signalsmith-stretch",
  "symphonia",
- "thiserror 2.0.21",
  "windows",
  "windows-core",
 ]
 
 [[package]]
 name = "qrs-cli"
-version = "0.3.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3560,6 +3554,7 @@ dependencies = [
  "qrs-formats",
  "qrs-library",
  "realfft",
+ "ring",
  "rtrb",
  "serde",
  "serde_json",
@@ -3567,29 +3562,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "qrs-convert"
-version = "0.3.0"
-dependencies = [
- "eframe",
- "image",
- "qrs-formats",
- "qrs-library",
- "qrs-ui",
- "rfd",
- "winit",
- "winresource",
-]
-
-[[package]]
 name = "qrs-formats"
-version = "0.3.0"
+version = "0.6.0"
 dependencies = [
  "aes",
  "flate2",
  "md-5",
  "qrs-formats",
  "roxmltree",
- "serde",
  "serde_json",
  "serde_norway",
  "tempfile",
@@ -3598,7 +3578,7 @@ dependencies = [
 
 [[package]]
 name = "qrs-library"
-version = "0.3.0"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "directories",
@@ -3606,15 +3586,19 @@ dependencies = [
  "qrs-formats",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
+ "windows",
  "zip",
 ]
 
 [[package]]
 name = "qrs-ui"
-version = "0.3.0"
+version = "0.6.0"
 dependencies = [
  "egui",
  "harfrust",
+ "image",
  "serde_json",
  "skrifa",
  "tiny-skia 0.12.0",
@@ -4284,6 +4268,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "socket2"
+version = "0.6.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "spirv"
 version = "0.4.0+sdk-1.4.341.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4338,9 +4332,7 @@ dependencies = [
  "symphonia-bundle-flac",
  "symphonia-bundle-mp3",
  "symphonia-codec-pcm",
- "symphonia-codec-vorbis",
  "symphonia-core",
- "symphonia-format-ogg",
  "symphonia-format-riff",
  "symphonia-metadata",
 ]
@@ -4379,17 +4371,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "symphonia-codec-vorbis"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73d90b4fcf796137cc683c538282804ff9629f8ad9dbfd881fcbba331ac4e986"
-dependencies = [
- "log",
- "symphonia-common",
- "symphonia-core",
-]
-
-[[package]]
 name = "symphonia-common"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4412,18 +4393,6 @@ dependencies = [
  "log",
  "num-complex",
  "smallvec",
-]
-
-[[package]]
-name = "symphonia-format-ogg"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b5495e7f7e3c7035328d82b6d6e377eef289bb0c4105bdeb557fc93a833f994"
-dependencies = [
- "log",
- "symphonia-common",
- "symphonia-core",
- "symphonia-metadata",
 ]
 
 [[package]]
@@ -4633,7 +4602,14 @@ version = "1.53.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce3335fa71841cda333a58d7615b03901380ecf09d59b3296d21f8bbac0dde4e"
 dependencies = [
+ "bytes",
+ "libc",
+ "mio",
  "pin-project-lite",
+ "signal-hook-registry",
+ "socket2",
+ "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5926,6 +5902,7 @@ dependencies = [
  "rustix 1.1.5",
  "serde",
  "serde_repr",
+ "tokio",
  "tracing",
  "uds_windows",
  "uuid",

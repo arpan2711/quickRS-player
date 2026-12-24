@@ -21,12 +21,13 @@ pub fn since_start_ms() -> u128 {
 
 /// Log to `<cache>/quickrs.log` from now on, panics included.
 pub fn init(cache: PathBuf) {
+    // (once: main starts it, and AppState again)
+    if PATH.get().is_some() {
+        return;
+    }
     let path = cache.join("quickrs.log");
     let _ = std::fs::create_dir_all(&cache);
-    // keep it small: start afresh when it has grown past 1 MB
-    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1 << 20) {
-        let _ = std::fs::remove_file(&path);
-    }
+    rotate(&path, 1 << 20);
     let _ = PATH.set(path);
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -34,6 +35,46 @@ pub fn init(cache: PathBuf) {
         write(&format!("panic: {info}\n{bt}"));
         default(info);
     }));
+    write(&format!(
+        "quickRS {} started on {}",
+        env!("CARGO_PKG_VERSION"),
+        system()
+    ));
+}
+
+/// Keep it small: past `max` bytes it becomes `quickrs.log.1` (replacing the one before), so the panic you want
+/// after the fact is still there (P54.39c, D603: it was deleted outright).
+fn rotate(path: &std::path::Path, max: u64) {
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > max) {
+        let mut old = path.as_os_str().to_owned();
+        old.push(".1");
+        let _ = std::fs::remove_file(&old);
+        if std::fs::rename(path, &old).is_err() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// The system, for a tester's report (P28.3): the OS and, on Linux, the distro, the desktop and Wayland or X11.
+fn system() -> String {
+    let mut s = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
+    if cfg!(target_os = "linux") {
+        let distro = std::fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|t| {
+                t.lines()
+                    .find_map(|l| l.strip_prefix("PRETTY_NAME="))
+                    .map(|v| v.trim_matches('"').to_string())
+            })
+            .unwrap_or_else(|| "unknown distro".into());
+        let var = |k: &str| std::env::var(k).unwrap_or_else(|_| "?".into());
+        s += &format!(
+            " ({distro}; desktop {}, session {})",
+            var("XDG_CURRENT_DESKTOP"),
+            var("XDG_SESSION_TYPE")
+        );
+    }
+    s
 }
 
 /// Where the log is (none before `init`).
@@ -46,5 +87,26 @@ pub fn write(msg: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
         let _ = writeln!(f, "{now}  {msg}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_full_log_is_kept_as_log_1() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("quickrs.log");
+        std::fs::write(&p, "first").unwrap();
+        super::rotate(&p, 3);
+        std::fs::write(&p, "second").unwrap();
+        super::rotate(&p, 3);
+        assert!(!p.exists());
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("quickrs.log.1")).unwrap(),
+            "second"
+        );
+        std::fs::write(&p, "ok").unwrap();
+        super::rotate(&p, 3);
+        assert!(p.is_file(), "small: left alone");
     }
 }

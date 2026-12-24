@@ -36,6 +36,10 @@ fn tube_counts(id: &str) -> (usize, usize) {
         "amp_tweed" => (2, 2),
         "amp_chime" => (3, 4),
         "amp_modern" => (5, 4),
+        "amp_cali" => (5, 4),
+        "amp_snake" => (5, 4),
+        "amp_tangerine" => (4, 2),
+        "amp_surrey" => (4, 4),
         "amp_bass" => (3, 6),
         _ => (3, 4),
     }
@@ -719,7 +723,7 @@ impl Rack {
         let g = &mut self.board.glow;
         *g += (target - *g) * 0.25;
         if (target - *g).abs() > 0.01 {
-            ui.ctx().request_repaint();
+            crate::repaint::request_moving(ui.ctx());
         } else {
             *g = target;
         }
@@ -766,7 +770,10 @@ impl Rack {
             self.board_commit(st);
             return hov;
         }
-        let mine = self.board.drag.is_some_and(|d| d.uid == blk.uid && d.knob == k);
+        let mine = self
+            .board
+            .drag
+            .is_some_and(|d| d.tag == "back" && d.uid == blk.uid && d.knob == k);
         if resp.is_pointer_button_down_on()
             && !mine
             && let Some(pos) = resp.interact_pointer_pos()
@@ -779,6 +786,7 @@ impl Rack {
                 self.set_knob(st, blk.uid, k, kd.from_u(u0));
             }
             self.board.drag = Some(KnobDrag {
+                tag: "back",
                 uid: blk.uid,
                 knob: k,
                 start: pos,
@@ -788,11 +796,12 @@ impl Rack {
             });
         }
         if let Some(d) = self.board.drag
+            && d.tag == "back"
             && d.uid == blk.uid
             && d.knob == k
         {
-            if resp.is_pointer_button_down_on() || resp.dragged() {
-                if let Some(pos) = resp.interact_pointer_pos() {
+            if ctx.input(|i| i.pointer.any_down()) {
+                if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
                     let moved = if d.across {
                         pos.x - d.start.x
                     } else {
@@ -1031,18 +1040,22 @@ impl Rack {
             title(xs[col], kd.label);
             let size = (ctl_h - px(28.0)).min(ws[col] * 0.5).clamp(px(30.0), px(56.0));
             let c = pos2(xs[col] + ws[col] / 2.0, ctl_top + size / 2.0 + px(4.0));
-            kn::knob(
+            let hit = Rect::from_center_size(c, Vec2::splat(size + px(14.0)));
+            let hov = self.back_drag(ui, st, blk, k, hit, None);
+            if hov {
+                hot = Some(k);
+            }
+            // (the dark themes' baked knobs show hover and a hold)
+            let held = self.board.drag.is_some_and(|d| d.uid == blk.uid && d.knob == k);
+            kn::knob_in(
                 &p,
                 c,
                 size,
                 kd.to_u(blk.v[k]),
                 Scale::default(),
                 Some(KnobStyle::Chrome),
+                qrs_ui::glass::State::of(hov, held),
             );
-            let hit = Rect::from_center_size(c, Vec2::splat(size + px(14.0)));
-            if self.back_drag(ui, st, blk, k, hit, None) {
-                hot = Some(k);
-            }
             value_pill(pos2(c.x, c.y + size / 2.0 + px(14.0)), &kd.text(blk.v[k]));
             let ls = Style::new(10.0, 700, th.caption);
             if !lo.is_empty() {
@@ -1111,7 +1124,7 @@ impl Rack {
             };
             value_pill(
                 pos2(
-                    tx.clamp(xs[1] + px(40.0), xs[1] + ws[1] - px(40.0)),
+                    tx.min(xs[1] + ws[1] - px(40.0)).max(xs[1] + px(40.0)),
                     cy - px(22.0),
                 ),
                 &format!("{} \u{b7} {word}", kd.text(blk.v[k])),
@@ -1145,15 +1158,26 @@ impl Rack {
             let k = kt;
             let own = gi::tip(def.id, "tubes").map(|t| t.sweet.0.round() as usize);
             title(xs[2], "Power tubes");
+            // (beside the title while there's room: then "own: EL34", else not at all; P54.35)
             if let Some(o) = own.and_then(|o| catalog::TUBES.get(o)) {
-                text::draw(
-                    &p,
-                    &format!("the amp's own: {o}"),
-                    pos2(xs[2] + ws[2], inner.min.y + px(10.0)),
-                    Align2::RIGHT_CENTER,
-                    Style::new(10.5, 700, th.caption),
-                    None,
-                );
+                let os = Style::new(10.5, 700, th.caption);
+                let room =
+                    ws[2] - text::width(&ctx, "Power tubes", Style::new(14.0, 800, th.text)) - px(12.0);
+                let long = format!("the amp's own: {o}");
+                let short = format!("own: {o}");
+                if let Some(w) = [long, short]
+                    .into_iter()
+                    .find(|w| text::width(&ctx, w, os) <= room)
+                {
+                    text::draw(
+                        &p,
+                        &w,
+                        pos2(xs[2] + ws[2], inner.min.y + px(10.0)),
+                        Align2::RIGHT_CENTER,
+                        os,
+                        None,
+                    );
+                }
             }
             let n = catalog::TUBES.len();
             let rows_h = inner.max.y - ctl_top;

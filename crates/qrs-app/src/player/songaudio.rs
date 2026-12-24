@@ -143,12 +143,15 @@ impl PlayerView {
 
     /// The open strings' names with the pitch shift.
     pub(super) fn sounding_string_names(&self) -> Vec<&'static str> {
-        self.chart
+        let opens: Vec<i32> = self
+            .chart
             .arr
             .open_string_midi()
             .into_iter()
-            .map(|m| qrs_formats::model::note_name(m + self.mixer.pitch))
-            .collect()
+            .map(|m| m + self.mixer.pitch)
+            .collect();
+        let names = qrs_formats::model::open_names(&opens);
+        qrs_formats::model::string_labels(&names, self.chart.arr.is_bass)
     }
 
     /// A fresh scorer for the chart, expecting the shifted pitch.
@@ -219,6 +222,18 @@ impl PlayerView {
                     "solo" => {
                         m.solo = !m.solo;
                         format!("{name} solo {}", if m.solo { "on" } else { "off" })
+                    }
+                    "set" => {
+                        // the controls' level slider: stem:set:<i>:<gain>
+                        let Some(g) = it.next().and_then(|s| s.parse::<f32>().ok()) else {
+                            return;
+                        };
+                        let g = (g * 10.0).round().clamp(0.0, MAX_GAIN * 10.0) / 10.0;
+                        if (g - m.gain).abs() < 1e-4 {
+                            return;
+                        }
+                        m.gain = g;
+                        format!("{name} {}%", (m.gain * 100.0).round() as i64)
                     }
                     "up" | "down" => {
                         let d = if kind == "up" { GAIN_STEP } else { -GAIN_STEP };

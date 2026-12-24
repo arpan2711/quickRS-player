@@ -30,7 +30,7 @@ use qrs_ui::theme::t;
 use qrs_ui::units::px;
 use qrs_ui::widgets::{ButtonStyle, button, button_width, interact};
 
-use super::{COUNTDOWN, Chart, LOOP_LEAD_IN, PlayerReq, PlayerView};
+use super::{Chart, PlayerReq, PlayerView};
 use crate::library::{caps, txt};
 use crate::state::AppState;
 
@@ -153,14 +153,14 @@ pub fn phrase_of(chart: &Chart, riff: &Riff) -> Vec<Target> {
         if n.techniques.has(Techs::FRET_HAND_MUTE) {
             continue;
         }
-        let Some(open) = chart.opens.get(n.string as usize) else {
+        let Some(midi) = chart.midi_at(n.string, n.fret) else {
             continue;
         };
         out.push(Target {
             t: n.time,
             string: n.string,
             fret: n.fret,
-            midi: open + n.fret,
+            midi,
             sus: n.sustain,
         });
         if riff.phrase > 0 && out.len() == riff.phrase {
@@ -178,10 +178,12 @@ pub fn stretch_spots(chart: &Chart, riff: &Riff) -> Vec<(i32, i32)> {
         if g.t >= riff.end - 0.01 {
             break;
         }
-        if g.tech.has(Techs::FRET_HAND_MUTE) || g.fret < 0 || out.contains(&(g.string, g.fret)) {
+        // (on the neck where it sounds: an open string under a capo at the capo's fret, P54.14)
+        let f = chart.arr.sounding_fret(g.fret);
+        if g.tech.has(Techs::FRET_HAND_MUTE) || g.fret < 0 || out.contains(&(g.string, f)) {
             continue;
         }
-        out.push((g.string, g.fret));
+        out.push((g.string, f));
     }
     out
 }
@@ -655,8 +657,8 @@ impl PlayerView {
         let Some(a) = self.coach.as_ref().map(|c| c.riff.start) else {
             return;
         };
-        self.seek((a - LOOP_LEAD_IN).max(0.0));
-        self.countdown_until = Some(Instant::now() + Duration::from_secs_f32(COUNTDOWN));
+        self.seek_lead_in(a);
+        self.count_in();
         self.run_scored = false;
     }
 
@@ -706,7 +708,7 @@ impl PlayerView {
             Step::Listen => {
                 self.set_ear(ear);
                 self.coach_speed(1.0);
-                self.seek((a - LOOP_LEAD_IN).max(0.0));
+                self.seek_lead_in(a);
                 self.transport.play();
                 let passes = self.loop_passes;
                 if let Some(c) = self.coach.as_mut() {
@@ -735,7 +737,7 @@ impl PlayerView {
                 // (the take starts with its key: practise.rs)
                 self.set_ear(false);
                 self.coach_speed(play_speed);
-                self.seek((a - LOOP_LEAD_IN).max(0.0));
+                self.seek_lead_in(a);
             }
             Step::Page(i) => self.page_enter(i),
             Step::Jam => {
@@ -750,7 +752,7 @@ impl PlayerView {
             Step::See | Step::Run => {
                 self.set_ear(false);
                 self.coach_speed(1.0);
-                self.seek((a - LOOP_LEAD_IN).max(0.0));
+                self.seek_lead_in(a);
             }
             Step::Check | Step::Done => {
                 self.set_ear(false);
@@ -1303,10 +1305,14 @@ impl PlayerView {
     pub(super) fn coach_tick(&mut self, st: &mut AppState) {
         let tuner = self.tuner_midi;
         let passes = self.loop_passes;
-        let opens = self.sounding_opens();
+        // (the Tuner tile's strings: a bass's 4 or 5, P37.6a)
+        let opens = self.tuner_targets().1;
         let mut hear = false;
         let Some(c) = self.coach.as_mut() else { return };
         if c.tuner {
+            if c.tuned.len() != opens.len() {
+                c.tuned = vec![false; opens.len()];
+            }
             // the open string nearest what's heard, held in tune for a moment
             match near_open(tuner, &opens) {
                 Some((s, cents)) if cents.abs() <= IN_TUNE => match c.tune_hold {
@@ -1693,7 +1699,7 @@ fn shot_scale(chart: &Chart, a: f64, b: f64) -> (String, String, Vec<(i32, i32)>
         .iter()
         .take_while(|g| g.t < b)
         .find(|g| g.fret >= 0)
-        .and_then(|g| chart.opens.get(g.string as usize).map(|o| o + g.fret))
+        .and_then(|g| chart.midi_at(g.string, g.fret))
         .unwrap_or(45);
     let low = chart.opens.first().copied().unwrap_or(40);
     let mut f = (first - low).rem_euclid(12);
@@ -2024,8 +2030,10 @@ impl PlayerView {
                 }
                 Step::Record => {
                     let (yy, bar) = self.draw_take(ui, &p, c, x, y, w, row(2.0) - px(10.0));
-                    if let Some(t0) = bar {
-                        acts.push(format!("take:bar:{t0}"));
+                    match bar {
+                        Some(super::take::TakeClick::Bar(t0)) => acts.push(format!("take:bar:{t0}")),
+                        Some(super::take::TakeClick::DoIt) => acts.push("take:doit".into()),
+                        None => {}
                     }
                     if !take_card {
                         self.draw_how(&p, c, x, yy + px(10.0), w, row(2.0) - px(10.0));
@@ -2301,12 +2309,21 @@ impl PlayerView {
     }
 
     /// The tuner: a box for each open string (lit once heard in tune), and a needle for the one you're playing.
+    /// The strings are the Tuner tile's (`tuner_targets`, P37.6a): a bass's four or five, a guitar's part's.
     fn draw_tune(&self, p: &egui::Painter, c: &Coach, x: f32, y: f32, w: f32) {
         let th = t();
-        let n = self.chart.opens.len().max(1);
+        let opens = self.tuner_targets().1;
+        let n = opens.len().max(1);
         let gap = px(6.0);
         let bw = (w - (n - 1) as f32 * gap) / n as f32;
-        let names: Vec<String> = (0..n).map(|s| self.string_name(s as i32)).collect();
+        let names: Vec<String> = if opens == self.chart.opens {
+            (0..n).map(|s| self.string_name(s as i32)).collect()
+        } else {
+            opens
+                .iter()
+                .map(|&m| qrs_analysis::pitch::note_label(m as f64))
+                .collect()
+        };
         for s in 0..n {
             let r = Rect::from_min_size(pos2(x + s as f32 * (bw + gap), y), vec2(bw, px(46.0)));
             let ok = c.tuned.get(s).copied().unwrap_or(false);
@@ -2344,10 +2361,10 @@ impl PlayerView {
             0.0,
             th.tick,
         );
-        let label = match near_open(self.tuner_midi, &self.chart.opens) {
+        let label = match near_open(self.tuner_midi, &opens) {
             Some((s, cents)) => {
                 let k = (cents / 50.0).clamp(-1.0, 1.0) as f32;
-                let col = if cents.abs() <= IN_TUNE { th.hit } else { th.late };
+                let col = if cents.abs() <= IN_TUNE { th.hit } else { th.warn };
                 paint::led(
                     p,
                     pos2(mid + k * (w / 2.0 - px(8.0)), track.center().y),
@@ -2367,7 +2384,7 @@ impl PlayerView {
                     }
                 )
             }
-            None if !self.has_input() => "No guitar input: Settings (F2) > Audio input / output".into(),
+            None if !self.has_input() => "No input: Settings (F2) > Audio input / output".into(),
             None => "Play an open string".into(),
         };
         txt(
@@ -2475,7 +2492,7 @@ impl PlayerView {
                 th.text_2,
             ),
             Some(None) if !self.has_input() => (
-                "No guitar input to judge: Settings (F2) > Audio input / output, or skip".into(),
+                "No input to judge: Settings (F2) > Audio input / output, or skip".into(),
                 th.miss,
             ),
             Some(None) => ("Play every note of it on a pass".into(), th.text_2),
@@ -2516,7 +2533,7 @@ impl PlayerView {
                     .strings
                     .iter()
                     .zip(&g.midis)
-                    .map(|(&s, &m)| (s, m - self.chart.opens.get(s as usize).copied().unwrap_or(m)))
+                    .map(|(&s, &m)| (s, self.chart.fret_for(s, m)))
                     .collect();
                 let chord = self
                     .chart
@@ -2546,7 +2563,7 @@ impl PlayerView {
             }
             None if self.countdown_until.is_some() => ("Get ready…".into(), String::new(), th.text_2),
             None if !self.has_input() => (
-                "No guitar input".into(),
+                "No input".into(),
                 "Settings (F2) > Audio input / output: the song can't wait for you".into(),
                 th.miss,
             ),
@@ -2760,7 +2777,7 @@ impl PlayerView {
             p.circle_filled(at, rad, fill);
             if due == Some(i) {
                 let pulse = 0.5 + 0.5 * (now * 5.0).sin();
-                p.ctx().request_repaint();
+                crate::repaint::request_moving(p.ctx());
                 p.circle_stroke(
                     at,
                     rad + px(3.0) + pulse * px(2.0),
@@ -2817,7 +2834,7 @@ impl PlayerView {
         item(&mut xx, "scale", &|at| {
             // (an edge: ivory on a light card)
             p.circle_filled(at, px(5.0), th.key_white);
-            p.circle_stroke(at, px(5.0), Stroke::new(px(1.0), th.caption));
+            p.circle_stroke(at, px(5.0), Stroke::new(qrs_ui::units::px_line(1.0), th.caption));
         });
         item(&mut xx, "the stretch's notes", &|at| {
             p.circle_stroke(at, px(5.0), Stroke::new(px(2.0), th.hit));
@@ -2894,7 +2911,7 @@ impl PlayerView {
             _ if unclear => ("Didn't catch that one: pick it clearly".into(), th.caption),
             (_, Some(d)) if !self.has_input() => (
                 format!(
-                    "Next is {}  ·  no guitar input: Settings (F2) > Audio input / output",
+                    "Next is {}  ·  no input: Settings (F2) > Audio input / output",
                     qrs_analysis::pitch::note_label(d as f64)
                 ),
                 th.miss,
@@ -2959,7 +2976,7 @@ impl PlayerView {
                 if self.has_input() {
                     "of your notes in the scale: play!".to_string()
                 } else {
-                    "no guitar input: Settings (F2) > Audio input / output".to_string()
+                    "no input: Settings (F2) > Audio input / output".to_string()
                 }
             } else {
                 format!("of your {} notes in the scale", c.jam_all)
@@ -3147,7 +3164,7 @@ impl PlayerView {
                 Some(if k > 0 { Icon::Up } else { Icon::Down }),
                 "Right note, wrong octave".into(),
                 format!("go {} an octave", if k > 0 { "up" } else { "down" }),
-                th.late,
+                th.warn,
             ),
             None if unclear => (
                 None,
@@ -3191,9 +3208,7 @@ impl PlayerView {
         let you = match (fresh, self.tuner_text.is_empty()) {
             (Some((m, _, _)), _) => format!("you played {}", qrs_analysis::pitch::note_label(m)),
             (None, false) => format!("you: {}", self.tuner_text),
-            (None, true) if !self.has_input() => {
-                "no guitar input: Settings (F2) > Audio input / output".into()
-            }
+            (None, true) if !self.has_input() => "no input: Settings (F2) > Audio input / output".into(),
             (None, true) => String::new(),
         };
         if !you.is_empty() {

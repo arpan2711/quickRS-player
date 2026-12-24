@@ -1,6 +1,6 @@
 [package]
 name = "qrs-formats"
-description = "Rocksmith 2014 psarc/sng/xml and feedpak song formats, chart model, tab rendering"
+description = "RS2014 psarc/sng/xml and feedpak song formats, chart model, tab rendering"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,7 +14,6 @@ workspace = true
 testutil = []
 
 [dependencies]
-serde.workspace = true
 serde_json.workspace = true
 aes.workspace = true
 flate2.workspace = true

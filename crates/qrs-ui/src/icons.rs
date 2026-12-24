@@ -53,6 +53,14 @@ pub enum Icon {
     Highway,
     /// Invert the strings: an arrow up beside an arrow down.
     Invert,
+    /// The highway's background (Live, the stage pictures, Plain, Light): an eye.
+    Eye,
+    /// A random pick (new in quickRS, P37.10): two arrows crossing, as a music player's shuffle.
+    Shuffle,
+    /// Standard notation on the tab page (P44.1): a staff's five lines with a note on them.
+    Staff,
+    /// Every keyboard shortcut (P54.13): a keyboard's outline with two rows of keys and a space bar.
+    Keyboard,
 }
 
 impl Icon {
@@ -95,6 +103,9 @@ impl Icon {
             "shrink" => Icon::Shrink,
             "highway" => Icon::Highway,
             "invert" => Icon::Invert,
+            "eye" => Icon::Eye,
+            "shuffle" => Icon::Shuffle,
+            "keyboard" => Icon::Keyboard,
             _ => return None,
         })
     }
@@ -204,6 +215,21 @@ pub fn icon_image(icon: Icon, size: u32, color: Color32) -> crate::raster::Image
             p.circle(11.0, 11.0, 7.0, iu(2.0));
             p.stroke(&[(16.7, 16.7), (21.0, 21.0)], 2.0);
         }
+        Icon::Keyboard => {
+            p.rect(2.0, 6.0, 20.0, 13.0, iu(2.0), iu(2.5));
+            for x in [6.0, 9.5, 13.0, 16.5] {
+                p.rect(x - 0.9, 9.0, 2.2, 2.2, 0, 0);
+                p.rect(x + 0.9, 12.2, 2.2, 2.2, 0, 0);
+            }
+            p.stroke(&[(8.0, 16.4), (16.0, 16.4)], 1.9);
+        }
+        Icon::Staff => {
+            for y in [5.0, 9.0, 13.0, 17.0, 21.0] {
+                p.stroke(&[(2.0, y), (22.0, y)], 1.2);
+            }
+            p.circle(10.0, 15.0, 3.2, 0);
+            p.stroke(&[(12.9, 15.0), (12.9, 3.0)], 2.0);
+        }
         Icon::Music => {
             p.stroke(&[(9.0, 18.0), (9.0, 5.0), (21.0, 3.0), (21.0, 16.0)], 2.0);
             p.circle(6.0, 18.0, 3.0, iu(2.0));
@@ -269,16 +295,19 @@ pub fn icon_image(icon: Icon, size: u32, color: Color32) -> crate::raster::Image
             }
         }
         Icon::Restart => {
+            // the owner's pick (mock-up 1, 2026-11-03): a circle open at the top right, run clockwise, a solid head at
+            // the top pointing on round, the tail end rounded
             p.arc(
-                4.0,
-                4.0,
-                16.0,
-                16.0,
-                (-60.0f64).to_radians(),
-                200.0f64.to_radians(),
-                iu(2.4),
+                4.5,
+                4.5,
+                15.0,
+                15.0,
+                90.0f64.to_radians(),
+                390.0f64.to_radians(),
+                iu(2.6),
             );
-            p.polygon(&[(3.0, 5.0), (9.5, 5.5), (4.5, 11.0)], 0);
+            p.polygon(&[(17.2, 4.5), (11.2, 0.0), (11.2, 9.0)], 0);
+            p.circle(18.5, 8.25, 1.3, 0);
         }
         Icon::Expand => {
             p.stroke(&[(14.0, 4.0), (20.0, 4.0), (20.0, 10.0)], 2.4);
@@ -368,13 +397,40 @@ pub fn icon_image(icon: Icon, size: u32, color: Color32) -> crate::raster::Image
             p.stroke(&[(16.0, 4.0), (16.0, 20.0)], 2.2);
             p.stroke(&[(12.5, 16.5), (16.0, 20.0), (19.5, 16.5)], 2.2);
         }
+        Icon::Eye => {
+            // the lids as two arcs meeting at the corners, and a solid iris
+            for side in [-1.0, 1.0] {
+                let lid: Vec<(f64, f64)> = (0..=24)
+                    .map(|i| {
+                        let u = i as f64 / 24.0;
+                        (2.5 + 19.0 * u, 12.0 + side * 6.8 * (PI * u).sin())
+                    })
+                    .collect();
+                p.stroke(&lid, 2.0);
+            }
+            p.circle(12.0, 12.0, 3.4, 0);
+        }
+        Icon::Shuffle => {
+            // two lines swapping places on an S-curve, each with its arrowhead at the right
+            for (y0, y1) in [(6.5, 17.5), (17.5, 6.5)] {
+                let mut pts = vec![(2.5, y0)];
+                pts.extend((0..=16).map(|i| {
+                    let u = i as f64 / 16.0;
+                    (7.0 + 9.0 * u, y0 + (y1 - y0) * u * u * (3.0 - 2.0 * u))
+                }));
+                pts.push((20.5, y1));
+                p.stroke(&pts, 2.1);
+                p.stroke(&[(17.0, y1 - 3.5), (20.5, y1), (17.0, y1 + 3.5)], 2.1);
+            }
+        }
     }
     p.s.smoothscale(size, size).image()
 }
 
-/// The icon's size in pixels: `max(6, px(size))`.
+/// The icon's size in pixels: `max(6, px(size))`, and never over 1024 (an infinite or huge size, e.g. from a division
+/// by a `px` that rounded to 0, made an icon of i32::MAX pixels square and aborted the app: 0.6.0's Linux QA).
 fn icon_px(size: f32, s: f64) -> i32 {
-    pxr(size, s).max(6)
+    pxr(size, s).clamp(6, 1024)
 }
 
 /// Draw a cached icon with its centre at (cx, cy) whole pixels, as `surf.get_rect(center=...)` places it.
@@ -424,6 +480,18 @@ pub fn ink_icon(p: &Painter, ic: Icon, center: Pos2, size: f32, color: Color32, 
 mod tests {
     use super::*;
 
+    /// An infinite or huge size makes a bounded icon, not one of i32::MAX pixels (0.6.0's Linux QA's abort).
+    #[test]
+    fn icon_size_is_bounded() {
+        assert_eq!(icon_px(f32::INFINITY, 1.0), 1024);
+        assert_eq!(icon_px(f32::NAN, 1.0), 6);
+        assert_eq!(icon_px(1.0e9, 1.5), 1024);
+        assert_eq!(icon_px(22.0, 1.0), 22);
+        assert_eq!(icon_px(2.0, 1.0), 6);
+        let img = icon_image(Icon::Music, icon_px(f32::INFINITY, 1.0) as u32, Color32::WHITE);
+        assert_eq!((img.w, img.h), (1024, 1024));
+    }
+
     const ALL: [(Icon, &str); 30] = [
         (Icon::Play, "play"),
         (Icon::Pause, "pause"),
@@ -464,7 +532,7 @@ mod tests {
         }
         // quickRS's own (no rsplay.neu dump to compare with, so not in ALL)
         assert_eq!(Icon::from_name("lesson"), Some(Icon::Lesson));
-        for n in ["width", "height", "rows", "shrink"] {
+        for n in ["width", "height", "rows", "shrink", "eye"] {
             assert!(Icon::from_name(n).is_some());
         }
         let img = icon_image(Icon::Lesson, 16, Color32::WHITE);

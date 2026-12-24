@@ -4,11 +4,14 @@
 //! scratch folder (a config.json with library_dirs, and a copy of userdata.json) so nothing of yours changes; no
 //! sound device is opened. QUICKRS_SHOTS (comma-separated parts of names) takes only some of the shots.
 //!
-//! QUICKRS_SHOT_SEQ="t0:t1:fps" renders each shot as a frame sequence instead: the song held at t0, t0 + 1/fps, ...
+//! QUICKRS_SHOT_SEQ="t0:t1:fps" (or a list "t1,t2,...") renders each shot as a frame sequence instead: the song held at t0, t0 + 1/fps, ...
 //! t1 (`shotclock`, never the wall clock), one PNG a frame (`frame_00000.png` for a single shot, else
 //! `<name>_00000.png`). With it, a name in QUICKRS_SHOTS that matches a shot exactly takes only that shot, and
 //! QUICKRS_SHOT_JUDGE=hit|late|early|miss judges each note so as it reaches the now-line. `tools/hwclip.py` runs one
 //! and puts it beside a reference video.
+//!
+//! Each shot (not a sequence's frames) also gets `<name>.layout.json`, the layout checker's report on the frame captured
+//! (`layoutcheck`, P54.15): overlapping or cut text, stretched art, text under the floor.
 
 use std::path::PathBuf;
 
@@ -32,14 +35,13 @@ pub enum Page {
     Settings(&'static str),
     /// Home with a device notice and the "Use this guitar?" offer.
     DeviceOffer,
-    /// The player with the MG-300 tile first (the simulated pedal), and with its big view open.
-    PlayerMg300,
-    Mg300View,
     /// The player with the Pedalboard tile first (on the pedalboard tone), and with its big view open (P14).
     PlayerBoard,
     BoardView,
-    /// Home with the note widget drawn on it (its own window otherwise).
-    NoteWidget,
+    /// Home with the quickRS Widget drawn on it (its own window otherwise), staged (`notewidget::Stage::from_name`):
+    /// "neck", "all" (naming Am7, P24.3), "hold_one", "hold_four" (P52.4), "note", "first", "short", "large",
+    /// "agree", "whole" (P54.25).
+    NoteWidget(&'static str),
     /// Home with the first-time setup over it on a page (P23.14; `FirstSetup::staged`): "look", "guitar",
     /// "guitar_<step>" (a step of the guitar setup inside it), "latency", "widget", "folders", "done".
     Setup(&'static str),
@@ -49,6 +51,10 @@ pub enum Page {
     Lib(&'static str),
     /// The player in a state (see `PlayerView::prepare_shot`).
     PlayerAt(&'static str),
+    /// Home with the "run the setup again?" card of a start after an update (P37.15).
+    HomeNew,
+    /// Home with something standing in the way of playing (no guitar input: the hero's warning, P54.13).
+    HomeWarning,
     /// Home with the AMP ROOM button staged: "play" (a level and a note), "hot" (clipping), "hover" (P22.1).
     HomeAmp(&'static str),
     /// The amp room (P22.2-P22.3): "rig", "sounds", "save", "editor", "jam"; recording (P23.9): "rec",
@@ -65,8 +71,6 @@ impl Page {
                 | Page::PlayerSelection
                 | Page::Results
                 | Page::Settings(_)
-                | Page::PlayerMg300
-                | Page::Mg300View
                 | Page::PlayerBoard
                 | Page::BoardView
                 | Page::PlayerAt(_)
@@ -116,8 +120,8 @@ pub struct Shots {
     frames: u32,
     waiting: bool,
     resize_tries: u32,
-    /// QUICKRS_SHOT_SEQ: (t0, t1, fps), and the frame being captured while one runs.
-    seq: Option<(f64, f64, f64)>,
+    /// QUICKRS_SHOT_SEQ: the frames' song times, and the frame being captured while one runs.
+    seq: Option<Vec<f64>>,
     seq_k: Option<u64>,
 }
 
@@ -135,7 +139,7 @@ impl Shots {
         }
         // the Python app's shots (tools/parity/py_shots.py), in its order and with its names, then quickRS's own
         let mid = ThemeName::Midnight;
-        let py: [(&str, Page); 36] = [
+        let py: [(&str, Page); 35] = [
             ("00_home", Page::Home),
             ("01_library", Page::Library),
             ("02_library_selected", Page::LibrarySelected),
@@ -148,7 +152,6 @@ impl Shots {
             ("10_player", Page::Player),
             ("11_player_guitar_neck", Page::PlayerAt("neck")),
             ("12_tiles_tuner_lyrics", Page::PlayerAt("tuner_lyrics")),
-            ("12b_tiles_mg300", Page::PlayerMg300),
             ("12d_tile_hover", Page::PlayerAt("tile_hover")),
             ("12c_tiles_scrolled", Page::PlayerAt("tiles_scrolled")),
             ("13_selection_loop", Page::PlayerSelection),
@@ -160,7 +163,7 @@ impl Shots {
             ("13g_zoom", Page::PlayerAt("zoom")),
             ("13h_back_tip", Page::PlayerAt("back_tip")),
             ("14_controls", Page::PlayerControls),
-            ("14b_controls_more", Page::PlayerAt("controls_more")),
+            ("14b_controls_sound", Page::PlayerAt("controls_sound")),
             ("15_paused", Page::PlayerAt("paused")),
             ("16_toast", Page::PlayerAt("toast")),
             ("17_slowing_down", Page::PlayerAt("slowing")),
@@ -173,7 +176,97 @@ impl Shots {
             ("31_results_practice", Page::PlayerAt("results_practice")),
             ("32_no_audio", Page::PlayerAt("no_audio")),
         ];
-        let own: [(&str, Page, ThemeName); 62] = [
+        let own: [(&str, Page, ThemeName); 161] = [
+            // sight reading on the tab page (P44.1): notation over the tab, and notation only
+            ("13p_tab_both", Page::PlayerAt("tab_both"), mid),
+            ("13p_tab_staff", Page::PlayerAt("tab_staff"), mid),
+            // the tuner's faces (P48.3), one launch for all five
+            ("12f_tuner_arc", Page::PlayerAt("tuner_face_arc"), mid),
+            ("12f_tuner_needle", Page::PlayerAt("tuner_face_needle"), mid),
+            ("12f_tuner_strobe", Page::PlayerAt("tuner_face_strobe"), mid),
+            ("12f_tuner_pedal", Page::PlayerAt("tuner_face_pedal"), mid),
+            ("12f_tuner_digital", Page::PlayerAt("tuner_face_digital"), mid),
+            ("20_settings_display_end", Page::Settings("display_end"), mid),
+            // the highway's streak readout (D144): x4 on a 60-note streak, and Daylight
+            ("13o_highway_streak", Page::PlayerAt("highway_streak"), mid),
+            (
+                "13o_highway_streak-daylight",
+                Page::PlayerAt("highway_streak"),
+                ThemeName::Daylight,
+            ),
+            // the highway's techniques (P37.6d): the notes ahead given one family each, to judge how they read
+            ("13m_highway_bends", Page::PlayerAt("hwtech_bends"), mid),
+            ("13m_highway_slides", Page::PlayerAt("hwtech_slides"), mid),
+            ("13m_highway_mutes", Page::PlayerAt("hwtech_mutes"), mid),
+            ("13m_highway_harmonics", Page::PlayerAt("hwtech_harmonics"), mid),
+            ("13m_highway_tremolo", Page::PlayerAt("hwtech_tremolo"), mid),
+            ("13m_highway_slap", Page::PlayerAt("hwtech_slap"), mid),
+            ("13m_highway_taps", Page::PlayerAt("hwtech_taps"), mid),
+            // the note size (D143): further, and closer
+            ("13n_highway_size85", Page::PlayerAt("highway_size85"), mid),
+            ("13n_highway_size150", Page::PlayerAt("highway_size150"), mid),
+            ("13n_highway_size180", Page::PlayerAt("highway_size180"), mid),
+            // the lamps' row centred under the tab (P37.11): a loop's and ear mode's chips (P54.6), and no mode on
+            ("37d_lamps_row", Page::PlayerAt("lamps"), mid),
+            ("37e_chips_none", Page::PlayerAt("chips_none"), mid),
+            // the row's three keys (P54.26): all on, and note by note's and rec's under the pointer
+            ("37f_row_keys_on", Page::PlayerAt("keys_on"), mid),
+            ("37g_nbn_key_hover", Page::PlayerAt("nbn_hover"), mid),
+            ("37h_rec_key_hover", Page::PlayerAt("rec_hover"), mid),
+            (
+                "37d_lamps_row-daylight",
+                Page::PlayerAt("lamps"),
+                ThemeName::Daylight,
+            ),
+            // the footer's restart and review keys (P37.8), hovered, and the review key's menu
+            ("37_restart_hover", Page::PlayerAt("restart_hover"), mid),
+            ("37b_review_key_menu", Page::PlayerAt("review_key"), mid),
+            ("37c_review_key_none", Page::PlayerAt("review_key_none"), mid),
+            (
+                "37_restart_hover-daylight",
+                Page::PlayerAt("restart_hover"),
+                ThemeName::Daylight,
+            ),
+            (
+                "37b_review_key_menu-daylight",
+                Page::PlayerAt("review_key"),
+                ThemeName::Daylight,
+            ),
+            (
+                "37c_review_key_none-daylight",
+                Page::PlayerAt("review_key_none"),
+                ThemeName::Daylight,
+            ),
+            // the controls' View tab (P35.1; Practise is 14_controls, Sound 14b), and the three in Daylight
+            ("14c_controls_view", Page::PlayerAt("controls_view"), mid),
+            ("14_controls-daylight", Page::PlayerControls, ThemeName::Daylight),
+            (
+                "14b_controls_sound-daylight",
+                Page::PlayerAt("controls_sound"),
+                ThemeName::Daylight,
+            ),
+            (
+                "14c_controls_view-daylight",
+                Page::PlayerAt("controls_view"),
+                ThemeName::Daylight,
+            ),
+            (
+                "14c_controls_view-graphite",
+                Page::PlayerAt("controls_view"),
+                ThemeName::Graphite,
+            ),
+            // the run's review (P29.1)
+            ("33_review", Page::PlayerAt("review"), mid),
+            ("34_review_spot", Page::PlayerAt("review_spot"), mid),
+            ("35_review_continuous", Page::PlayerAt("review_continuous"), mid),
+            ("36_review_history", Page::PlayerAt("review_history"), mid),
+            // the library with no songs: its card and Add a folder (P54.7)
+            ("01e_library_empty", Page::Lib("empty"), mid),
+            (
+                "01e_library_empty-daylight",
+                Page::Lib("empty"),
+                ThemeName::Daylight,
+            ),
             // setup (P20.2): Settings > Library's folders and keys
             ("91_settings_library_folders", Page::Settings("library"), mid),
             ("91b_settings_library_keys", Page::Settings("library_keys"), mid),
@@ -184,12 +277,72 @@ impl Shots {
             ),
             ("20b_settings_input_level", Page::Settings("audio_level"), mid),
             ("20d_settings_low_latency", Page::Settings("audio_lowlat"), mid),
+            // (issue #1: All devices open, where an ASIO driver left out is said; QUICKRS_ASIO_CRASH=<driver> shows one)
+            ("20f_settings_all_devices", Page::Settings("audio_devices"), mid),
             ("20c_settings_updates", Page::Settings("updates"), mid),
+            // the settings redesign (P35, D92): the new pages, and each in Daylight
+            ("20_settings_timing", Page::Settings("timing"), mid),
+            // (P54.5: Display's More looks open, where the Custom tone's knobs were: the amp room edits tones)
+            ("20e_settings_display_more", Page::Settings("display_more"), mid),
+            ("20_settings_about", Page::Settings("about"), mid),
+            // (release 0.6.0: About at its end, YOUR DATA · BACKUPS, for the public docs' updates picture)
+            ("20d_settings_about_end", Page::Settings("about_end"), mid),
+            // P52.3: the note widget's settings (a card on Display since P54.5)
+            ("20g_settings_widget", Page::Settings("widget"), mid),
+            (
+                "20_settings_sound-daylight",
+                Page::Settings("sound"),
+                ThemeName::Daylight,
+            ),
+            (
+                "20_settings_timing-daylight",
+                Page::Settings("timing"),
+                ThemeName::Daylight,
+            ),
+            (
+                "20_settings_tone-daylight",
+                Page::Settings("tone"),
+                ThemeName::Daylight,
+            ),
+            (
+                "20_settings_display-daylight",
+                Page::Settings("display"),
+                ThemeName::Daylight,
+            ),
+            (
+                "20_settings_library-daylight",
+                Page::Settings("library"),
+                ThemeName::Daylight,
+            ),
+            (
+                "20_settings_about-daylight",
+                Page::Settings("about"),
+                ThemeName::Daylight,
+            ),
             ("18_indicators", Page::PlayerAt("indicators"), mid),
             ("19_shortcuts", Page::PlayerAt("shortcuts"), mid),
+            // finding the selection (P54.18): the hint over a bar, the right-click menu on a bar, on the selection,
+            // on the seek bar
+            ("13s_tab_hint", Page::PlayerAt("tab_hint"), mid),
+            ("13s_tab_menu", Page::PlayerAt("tab_menu"), mid),
+            ("13s_tab_menu_sel", Page::PlayerAt("tab_menu_sel"), mid),
+            ("13s_seek_menu", Page::PlayerAt("seek_menu"), mid),
+            (
+                "13s_tab_menu-daylight",
+                Page::PlayerAt("tab_menu"),
+                ThemeName::Daylight,
+            ),
+            (
+                "13s_tab_hint-daylight",
+                Page::PlayerAt("tab_hint"),
+                ThemeName::Daylight,
+            ),
             ("13h_tab_tools", Page::PlayerAt("tab_tools"), mid),
             ("13h_tab_tools_hover", Page::PlayerAt("tab_tools_hover"), mid),
+            ("13h_part_hover", Page::PlayerAt("part_hover"), mid),
             ("13h_tab_tools_rolled", Page::PlayerAt("tab_tools_rolled"), mid),
+            // the toolbar's Tab size key open: zoom, bar width, string spacing in its card (P54.6)
+            ("13h_tab_size_pop", Page::PlayerAt("tab_size_pop"), mid),
             (
                 "13h_tab_tools-daylight",
                 Page::PlayerAt("tab_tools"),
@@ -203,9 +356,26 @@ impl Shots {
             ("13i_tab_full", Page::PlayerAt("tab_full"), mid),
             ("13j_tab_compact", Page::PlayerAt("tab_compact"), mid),
             ("13k_tab_shape", Page::PlayerAt("tab_shape"), mid),
+            // bars the same width (P54.27, D457), with the staff over the tab too
+            ("13m_tab_even", Page::PlayerAt("tab_even"), mid),
+            (
+                "13m_tab_even-daylight",
+                Page::PlayerAt("tab_even"),
+                ThemeName::Daylight,
+            ),
+            (
+                "13m_tab_even-graphite",
+                Page::PlayerAt("tab_even"),
+                ThemeName::Graphite,
+            ),
+            ("13m_tab_even_both", Page::PlayerAt("tab_even_both"), mid),
             ("13l_highway", Page::PlayerAt("highway"), mid),
+            ("13l_highway_size_pop", Page::PlayerAt("highway_size_pop"), mid),
             ("13l_highway_inverted", Page::PlayerAt("highway_invert"), mid),
             ("13l_highway_full", Page::PlayerAt("highway_full"), mid),
+            // the keys' row lit over the highway (P54.34: its light clear of the highway's foot)
+            ("13l_highway_keys_on", Page::PlayerAt("highway_keys_on"), mid),
+            ("12e_tuner_edit", Page::PlayerAt("tuner_edit"), mid),
             (
                 "13l_highway-daylight",
                 Page::PlayerAt("highway"),
@@ -219,6 +389,31 @@ impl Shots {
             ("72b_board_sounds", Page::PlayerAt("board_sounds"), mid),
             ("04_search", Page::Search, mid),
             ("42_saved_licks", Page::Lib("licks"), mid),
+            // the rank badges and the Random keys (P37.10)
+            ("50_library_ranks", Page::Lib("best"), mid),
+            ("51_library_difficulty", Page::Lib("difficulty"), mid),
+            ("51b_library_easy", Page::Lib("easy"), mid),
+            (
+                "50_library_ranks-daylight",
+                Page::Lib("best"),
+                ThemeName::Daylight,
+            ),
+            ("50b_library_playlist", Page::Lib("playlist"), mid),
+            // P54.20: the sidebar scrolled midway (every group open): the thumb, no arrows past the well
+            ("50e_library_side_mid", Page::Lib("side_mid"), mid),
+            // P54.20: a word and the key cap after it in a toast (clicked) and a key's flash (pressed)
+            ("16b_toast_key", Page::PlayerAt("toast_key"), mid),
+            ("16c_flash_key", Page::PlayerAt("flash_key"), mid),
+            (
+                "50c_library_favourites-daylight",
+                Page::Lib("fav"),
+                ThemeName::Daylight,
+            ),
+            (
+                "50d_saved_licks-daylight",
+                Page::Lib("licks"),
+                ThemeName::Daylight,
+            ),
             ("43_lessons", Page::Lib("lessons"), mid),
             ("44_ear_mode", Page::PlayerAt("ear"), mid),
             ("49_note_by_note", Page::PlayerAt("nbn"), mid),
@@ -237,10 +432,24 @@ impl Shots {
                 Page::PlayerAt("coach_notes"),
                 ThemeName::Daylight,
             ),
-            ("12e_mg300_view", Page::Mg300View, mid),
             ("40_device_offer", Page::DeviceOffer, mid),
-            ("41_note_widget", Page::NoteWidget, mid),
+            ("41_note_widget", Page::NoteWidget("neck"), mid),
+            ("41b_note_widget_chords", Page::NoteWidget("all"), mid),
+            ("41c_note_widget_hold_one", Page::NoteWidget("hold_one"), mid),
+            ("41d_note_widget_hold_four", Page::NoteWidget("hold_four"), mid),
+            ("41e_note_widget_note_view", Page::NoteWidget("note"), mid),
+            ("41f_note_widget_all_view", Page::NoteWidget("first"), mid),
+            ("41g_note_widget_all_view_720", Page::NoteWidget("short"), mid),
+            ("41h_note_widget_large_text", Page::NoteWidget("large"), mid),
+            ("41i_note_widget_hold_agree", Page::NoteWidget("agree"), mid),
+            ("41j_note_widget_whole_view", Page::NoteWidget("whole"), mid),
             ("00_home-daylight", Page::Home, ThemeName::Daylight),
+            ("00x_home_warning", Page::HomeWarning, mid),
+            (
+                "00x_home_warning-daylight",
+                Page::HomeWarning,
+                ThemeName::Daylight,
+            ),
             (
                 "02_library_selected-graphite",
                 Page::LibrarySelected,
@@ -262,6 +471,25 @@ impl Shots {
                 ThemeName::Graphite,
             ),
             ("95c_room_rec_saved", Page::Room("rec_saved"), ThemeName::Graphite),
+            // the room as one screen (P37.1): a capture as the silver unit, an empty one, the gear drawer, a bass
+            // input, a modeller input, the room in a song's context, song tone explained; Daylight
+            ("94ra_room_unit_silver", Page::Room("silver"), ThemeName::Graphite),
+            (
+                "94rb_room_no_capture",
+                Page::Room("silver_empty"),
+                ThemeName::Graphite,
+            ),
+            ("94rc_room_gear", Page::Room("gear"), ThemeName::Graphite),
+            ("94rd_room_bass", Page::Room("bass"), ThemeName::Graphite),
+            ("94re_room_modeller", Page::Room("modeller"), ThemeName::Graphite),
+            ("94rf_room_song", Page::PlayerAt("room_song"), mid),
+            ("94rg_room_song_explained", Page::PlayerAt("room_explain"), mid),
+            ("94rh_room-daylight", Page::Room("rig"), ThemeName::Daylight),
+            (
+                "94ri_room_silver-daylight",
+                Page::Room("silver"),
+                ThemeName::Daylight,
+            ),
             ("96_player_recording", Page::PlayerAt("recording"), mid),
             ("96b_player_rec_paused", Page::PlayerAt("rec_paused"), mid),
             ("96c_player_rec_saved", Page::PlayerAt("rec_saved"), mid),
@@ -319,6 +547,253 @@ impl Shots {
                 pointer: None,
             });
         }
+        // the Shapes tile (P54.30): RS's shapes, quickRS's, and a part with no RS shapes (RS greyed); every theme;
+        // and its panel over the full-screen tab and highway
+        let shapes: [(&str, Page); 5] = [
+            ("12s_shapes_rs", Page::PlayerAt("shapes_rs")),
+            ("12s_shapes_quickrs", Page::PlayerAt("shapes_quickrs")),
+            ("12s_shapes_no_rs", Page::PlayerAt("shapes_no_rs")),
+            ("12s_shapes_panel_tab", Page::PlayerAt("shapes_panel_tab")),
+            ("12s_shapes_panel_hw", Page::PlayerAt("shapes_panel_hw")),
+        ];
+        for th in [mid, ThemeName::Daylight, ThemeName::Graphite] {
+            for (name, page) in shapes {
+                plan.push(Shot {
+                    name: if th == mid {
+                        name.to_string()
+                    } else {
+                        format!("{name}-{}", th.key())
+                    },
+                    theme: th,
+                    page,
+                    pointer: None,
+                });
+            }
+        }
+        // Settings > Tone > NAM captures (P37.15, P54.16): not set up (its setup, each step), set up (the management
+        // page); every theme
+        if crate::captures::ON {
+            let nam: [(&str, Page); 8] = [
+                ("20n_settings_nam", Page::Settings("nam_about")),
+                ("20n_settings_nam_get", Page::Settings("nam_get")),
+                ("20n_settings_nam_songs", Page::Settings("nam_songs")),
+                ("20n_settings_nam_songs_yes", Page::Settings("nam_songs_yes")),
+                ("20n_settings_nam_done", Page::Settings("nam_done")),
+                ("20n_settings_nam_manage", Page::Settings("nam_manage")),
+                ("20n_settings_nam_manage_open", Page::Settings("nam_manage_open")),
+                ("20n_settings_nam_manage_low", Page::Settings("nam_manage_low")),
+            ];
+            for th in [mid, ThemeName::Daylight, ThemeName::Graphite] {
+                for (name, page) in nam {
+                    plan.push(Shot {
+                        name: if th == mid {
+                            name.to_string()
+                        } else {
+                            format!("{name}-{}", th.key())
+                        },
+                        theme: th,
+                        page,
+                        pointer: None,
+                    });
+                }
+            }
+        }
+        // TONE3000 downloads you can see (P38.3): waiting, coming in (a queue), measuring and done, failed; the
+        // room's badge, folded and opened
+        if crate::captures::ON {
+            let dl: [(&str, Page); 7] = [
+                ("20t_downloads_waiting", Page::Settings("nam_manage")),
+                ("20t_downloads_rows", Page::Settings("nam_manage_low")),
+                ("20t_downloads_progress", Page::Settings("nam_manage")),
+                ("20t_downloads_done", Page::Home),
+                ("20t_downloads_failed", Page::Settings("nam_manage")),
+                ("20t_downloads_room", Page::Room("rig")),
+                ("20t_downloads_room_open", Page::Room("rig")),
+            ];
+            for th in [mid, ThemeName::Daylight] {
+                for (name, page) in dl {
+                    plan.push(Shot {
+                        name: if th == mid {
+                            name.to_string()
+                        } else {
+                            format!("{name}-{}", th.key())
+                        },
+                        theme: th,
+                        page,
+                        pointer: None,
+                    });
+                }
+            }
+        }
+        // P54.33: the full screens' dock: the score, the Shapes panel and the Teacher (P54.28); open, folded, the tab
+        // scrolled so its cursor's row is low (the dock goes up); every theme
+        for th in [mid, ThemeName::Daylight, ThemeName::Graphite] {
+            for name in [
+                "dock_tab",
+                "dock_tab_folded",
+                "dock_tab_scrolled",
+                "dock_hw",
+                "dock_hw_folded",
+            ] {
+                plan.push(Shot {
+                    name: if th == mid {
+                        format!("13u_{name}")
+                    } else {
+                        format!("13u_{name}-{}", th.key())
+                    },
+                    theme: th,
+                    page: Page::PlayerAt(name),
+                    pointer: None,
+                });
+            }
+        }
+        // P54.44: the full-screen tab scrolled up a step at a time, the rows being read coming down to the floating
+        // cards until they go up out of the way
+        for k in 1..=4 {
+            plan.push(Shot {
+                name: format!("13u_dock_tab_move{k}"),
+                theme: mid,
+                page: Page::PlayerAt(
+                    [
+                        "dock_tab_move1",
+                        "dock_tab_move2",
+                        "dock_tab_move3",
+                        "dock_tab_move4",
+                    ][k - 1],
+                ),
+                pointer: None,
+            });
+        }
+        // P54.37 (layout A): the player's views in every theme: the tab, compact, Both, the highway, the full screen,
+        // the tiles and the controls, lyrics under the tab, recording
+        for th in [mid, ThemeName::Daylight, ThemeName::Graphite] {
+            for (name, page) in [
+                ("99a_player", Page::Player),
+                ("99a_tab_compact", Page::PlayerAt("tab_compact")),
+                ("99a_tab_both", Page::PlayerAt("tab_both")),
+                ("99a_highway", Page::PlayerAt("highway")),
+                ("99a_tab_full", Page::PlayerAt("tab_full")),
+                ("99a_controls", Page::PlayerControls),
+                ("99a_tiles_lyrics", Page::PlayerAt("tuner_lyrics")),
+                ("99a_lyrics_tab", Page::PlayerAt("lyrics_tab")),
+                ("99a_recording", Page::PlayerAt("recording")),
+                ("99a_loop", Page::PlayerSelection),
+            ] {
+                plan.push(Shot {
+                    name: format!("{name}-{}", th.key()),
+                    theme: th,
+                    page,
+                    pointer: None,
+                });
+            }
+        }
+        // P54.21: the lyric line under the tab, both and the staff; the full-screen tab's score open and folded; the
+        // highway's looks at their ends (soft notes, darker, no glow; bright, lighter, full glow); the highway's lyric band;
+        // every theme
+        for th in [mid, ThemeName::Daylight, ThemeName::Graphite] {
+            for (name, at) in [
+                ("13t_lyrics_tab", "lyrics_tab"),
+                ("13t_lyrics_both", "lyrics_both"),
+                ("13t_lyrics_staff", "lyrics_staff"),
+                ("13t_tab_full_score", "tab_full_score"),
+                ("13t_tab_full_folded", "tab_full_folded"),
+                ("13t_hwlook_soft", "hwlook_soft"),
+                ("13t_hwlook_bright", "hwlook_bright"),
+                // the highway's lyric band, in the window and the full screen (with its score)
+                ("13t_hw_lyrics", "hw_lyrics"),
+                ("13t_hw_lyrics_full", "hw_lyrics_full"),
+            ] {
+                plan.push(Shot {
+                    name: if th == mid {
+                        name.to_string()
+                    } else {
+                        format!("{name}-{}", th.key())
+                    },
+                    theme: th,
+                    page: Page::PlayerAt(at),
+                    pointer: None,
+                });
+            }
+        }
+        // P54.28: the Teacher tile with a song part-way up and on a chart with one level; its panel on the
+        // full-screen tab and highway, open and folded; every theme
+        for th in [mid, ThemeName::Daylight, ThemeName::Graphite] {
+            for (name, at) in [
+                ("13u_teacher", "teacher"),
+                ("13u_teacher_one", "teacher_one"),
+                ("13u_tab_full_teacher", "tab_full_teacher"),
+                ("13u_tab_full_teacher_folded", "tab_full_teacher_folded"),
+                ("13u_hw_full_teacher", "hw_full_teacher"),
+                ("13u_hw_full_teacher_folded", "hw_full_teacher_folded"),
+            ] {
+                plan.push(Shot {
+                    name: if th == mid {
+                        name.to_string()
+                    } else {
+                        format!("{name}-{}", th.key())
+                    },
+                    theme: th,
+                    page: Page::PlayerAt(at),
+                    pointer: None,
+                });
+            }
+        }
+        // P54.29: every background (Midnight), the light highway and RS's stage data in every theme, Display's
+        // highway card with From the song's file open
+        for b in crate::player::Backdrop::ALL {
+            plan.push(Shot {
+                name: format!("13u_hwbg_{}", b.key()),
+                theme: mid,
+                page: Page::PlayerAt(Box::leak(format!("hwbg_{}", b.key()).into_boxed_str())),
+                pointer: None,
+            });
+        }
+        for th in [mid, ThemeName::Daylight, ThemeName::Graphite] {
+            let tail = if th == mid {
+                String::new()
+            } else {
+                format!("-{}", th.key())
+            };
+            for (name, at) in [
+                ("13u_hwbg_light", "hwbg_light"),
+                ("13u_hwbg_light_full", "hwbg_light_full"),
+                ("13v_hwstage_lights", "hwstage_lights"),
+                ("13v_hwstage_crowd", "hwstage_crowd"),
+                ("13v_hwstage_tones", "hwstage_tones"),
+                ("13v_hwstage_sections", "hwstage_sections"),
+                ("13v_hwstage_beats", "hwstage_beats"),
+                ("13v_hwstage_all", "hwstage_all"),
+                ("13v_hwstage_all_light", "hwstage_all_light"),
+            ] {
+                if th == mid && name == "13u_hwbg_light" {
+                    continue; // (made above with the other backgrounds)
+                }
+                plan.push(Shot {
+                    name: format!("{name}{tail}"),
+                    theme: th,
+                    page: Page::PlayerAt(at),
+                    pointer: None,
+                });
+            }
+            plan.push(Shot {
+                name: format!("20h_settings_display_hw{tail}"),
+                theme: th,
+                page: Page::Settings("display_hw"),
+                pointer: None,
+            });
+        }
+        for th in [mid, ThemeName::Daylight] {
+            plan.push(Shot {
+                name: if th == mid {
+                    "00w_home_whats_new".to_string()
+                } else {
+                    format!("00w_home_whats_new-{}", th.key())
+                },
+                theme: th,
+                page: Page::HomeNew,
+                pointer: None,
+            });
+        }
         // the guided guitar setup (P23.8): each step in Settings > Audio, and the first-run prompt, in every theme;
         // the calibration's instructions, measuring and settings, in the setup and on their own (P23.10)
         for th in [mid, ThemeName::Daylight, ThemeName::Graphite] {
@@ -335,11 +810,25 @@ impl Shots {
                 ("95e", "setup_calibrate"),
                 ("95e2", "setup_measure"),
                 ("95e3", "setup_settings"),
+                ("95e4", "setup_settingsfold"),
                 ("95f", "setup_notes"),
+                // (the play-along, P38.4: fresh, listening, playing, its result; the fold open)
+                ("95h", "setup_timing"),
+                ("95h0a", "setup_playlisten"),
+                ("95h0b", "setup_playing"),
+                ("95h0c", "setup_playresult"),
+                ("95h1", "setup_timingclicks"),
+                ("95h2", "setup_timingmeasure"),
+                ("95h2b", "setup_timingscreen"),
+                ("95h3", "setup_timingresult"),
                 ("95g", "setup_done"),
+                ("95g2", "setup_doneleft"),
                 ("97", "calibrate_calibrate"),
                 ("97b", "calibrate_measure"),
                 ("97c", "calibrate_settings"),
+                ("97d", "timingtool_fresh"),
+                ("97d2", "timingtool_result"),
+                ("97d3", "timingtool_playresult"),
             ] {
                 plan.push(Shot {
                     name: format!("{k}_{step}{tail}"),
@@ -349,7 +838,28 @@ impl Shots {
                 });
             }
         }
-        // the first-time setup (P23.14): every page, and the guitar setup's steps inside it, in every theme
+        // Settings › Library's converter (P54.31): idle, running and done (made up), in every theme
+        for th in [mid, ThemeName::Daylight, ThemeName::Graphite] {
+            let tail = if th == mid {
+                String::new()
+            } else {
+                format!("-{}", th.key())
+            };
+            for (k, what) in [
+                ("92", "library_convert"),
+                ("92b", "library_convert_running"),
+                ("92c", "library_convert_done"),
+            ] {
+                plan.push(Shot {
+                    name: format!("{k}_settings_{}{tail}", what.trim_start_matches("library_")),
+                    theme: th,
+                    page: Page::Settings(what),
+                    pointer: None,
+                });
+            }
+        }
+        // the first-time setup (P23.14; three steps and the extras since P54.8): every page, and the guitar setup's
+        // steps inside it, in every theme
         for th in [mid, ThemeName::Daylight, ThemeName::Graphite] {
             let tail = if th == mid {
                 String::new()
@@ -358,15 +868,24 @@ impl Shots {
             };
             for (k, what) in [
                 ("90", "look"),
+                ("90a", "folders"),
+                ("90a2", "folders_keys"),
+                ("90a3", "folders_convert"),
                 ("90b", "guitar"),
+                ("90b2", "guitar_cable"),
                 ("90c", "guitar_input"),
                 ("90d", "guitar_calibrate"),
+                ("90e1", "guitar_timing"),
                 ("90e", "guitar_done"),
+                ("90e3", "nam"),
+                ("90e4", "nam_yes"),
                 ("90f", "latency"),
                 ("90g", "widget"),
-                ("90h", "folders"),
                 ("90i", "done"),
             ] {
+                if what.starts_with("nam") && !crate::captures::ON {
+                    continue;
+                }
                 if what == "latency" && !cfg!(windows) {
                     continue;
                 }
@@ -399,6 +918,110 @@ impl Shots {
                     name: format!("{name}{tail}"),
                     theme: th,
                     page,
+                    pointer: None,
+                });
+            }
+        }
+        // the amp room polish (P37.13): its states in every theme; QUICKRS_ROOM_UNITS=1 adds the open unit of every
+        // model (64 shots a theme, so not by default)
+        for th in [mid, ThemeName::Graphite, ThemeName::Daylight] {
+            let tail = format!("-{}", th.key());
+            for what in [
+                "rig",
+                "scenes",
+                "empty",
+                "ab",
+                "gate",
+                "silver",
+                "gear",
+                "bass",
+                "cab",
+                "sounds",
+                "catalogue",
+                "catalogue_amps",
+                "catalogue_search",
+                "catalogue_captures",
+                "info",
+                "info_capture",
+                // P54.24: the redesign's states: the knob panel's tabs and pages, the browser's add mode, folded,
+                // a first visit, the tutorial's steps and menu
+                "whole",
+                "editor",
+                "unit_info",
+                "unit_starts",
+                "slot",
+                "swap",
+                "folded",
+                "first",
+                "tutorial_menu",
+                "tutorial_1",
+                "tutorial_2",
+                "tutorial_3",
+                "tutorial_4",
+                "tutorial_5",
+                "tutorial_5b",
+                "tutorial_6",
+                "tutorial_7",
+                "tutorial_8",
+                "tour_1",
+                "tour_3",
+                "tour_5",
+            ] {
+                plan.push(Shot {
+                    name: format!("38_room_{what}{tail}"),
+                    theme: th,
+                    page: Page::Room(what),
+                    pointer: None,
+                });
+            }
+            if std::env::var("QUICKRS_ROOM_UNITS").is_ok() {
+                for m in qrs_audio::board::catalog::MODELS {
+                    let what: &'static str = Box::leak(format!("unit:{}", m.id).into_boxed_str());
+                    plan.push(Shot {
+                        name: format!("38_unit_{}{tail}", m.id),
+                        theme: th,
+                        page: Page::Room(what),
+                        pointer: None,
+                    });
+                }
+            }
+        }
+        // the score tile on a streak (P37.7): each tier, in every theme
+        for th in [mid, ThemeName::Daylight, ThemeName::Graphite] {
+            let tail = if th == mid {
+                String::new()
+            } else {
+                format!("-{}", th.key())
+            };
+            for what in [
+                "streak_10",
+                "streak_20",
+                "streak_50",
+                "streak_100",
+                "streak_200",
+                "streak_500",
+                "streak_1000",
+            ] {
+                plan.push(Shot {
+                    name: format!("37_{what}{tail}"),
+                    theme: th,
+                    page: Page::PlayerAt(what),
+                    pointer: None,
+                });
+            }
+        }
+        // the quickRS Widget in every stage (P54.25), in every theme
+        let widget: Vec<(String, Page)> = plan
+            .iter()
+            .filter(|s| matches!(s.page, Page::NoteWidget(_)))
+            .map(|s| (s.name.clone(), s.page))
+            .collect();
+        for th in [ThemeName::Daylight, ThemeName::Graphite] {
+            for (name, page) in &widget {
+                plan.push(Shot {
+                    name: format!("{name}-{}", th.key()),
+                    theme: th,
+                    page: *page,
                     pointer: None,
                 });
             }
@@ -492,6 +1115,7 @@ impl Shots {
             }
         }
         let _ = std::fs::create_dir_all(&dir);
+        crate::layoutcheck::turn_on();
         Shots {
             dir,
             target,
@@ -516,8 +1140,10 @@ impl Shots {
 
     /// Put the sequence's clock on frame k and ask for it to be captured (the next frame drawn, which reads it).
     fn seq_frame(&mut self, ctx: &egui::Context, k: u64) {
-        let Some((t0, _, fps)) = self.seq else { return };
-        crate::shotclock::set(Some(t0 + k as f64 / fps));
+        let Some(&t) = self.seq.as_ref().and_then(|s| s.get(k as usize)) else {
+            return;
+        };
+        crate::shotclock::set(Some(t));
         self.seq_k = Some(k);
         ctx.send_viewport_cmd(ViewportCommand::Screenshot(UserData::new(self.frame_name(k))));
         self.waiting = true;
@@ -569,8 +1195,8 @@ impl Shots {
                     None => eprintln!("{}: bad image", path.display()),
                 }
                 // a sequence: on to its next frame until the last
-                if let (Some(k), Some((t0, t1, fps))) = (self.seq_k, self.seq)
-                    && k + 1 < crate::shotclock::frame_count(t0, t1, fps)
+                if let (Some(k), Some(seq)) = (self.seq_k, &self.seq)
+                    && ((k + 1) as usize) < seq.len()
                 {
                     self.seq_frame(ctx, k + 1);
                     continue;
@@ -602,9 +1228,10 @@ impl Shots {
                 self.seq_frame(ctx, 0);
                 return;
             }
-            ctx.send_viewport_cmd(ViewportCommand::Screenshot(UserData::new(
-                self.plan[self.i].name.clone(),
-            )));
+            let name = self.plan[self.i].name.clone();
+            // the layout checker reads this frame's paint lists, the one captured (P54.15, D280)
+            crate::layoutcheck::check(ctx, &self.dir.join(format!("{name}.layout.json")));
+            ctx.send_viewport_cmd(ViewportCommand::Screenshot(UserData::new(name)));
             self.waiting = true;
         }
     }

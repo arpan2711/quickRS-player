@@ -54,11 +54,21 @@ pub fn note_token(n: &Note) -> String {
     format!("{prefix}{core}{suffix}")
 }
 
+/// An RS section name in plain words: "noguitar" -> "No guitar", "postvs" -> "Post-verse", "chorus2" -> "Chorus 2"
+/// (P54.10: the charts' short names, as RS's own menus spell them out).
 pub fn section_name(name: &str) -> String {
-    let fixed = match name.to_lowercase().as_str() {
+    let lower = name.trim().to_lowercase();
+    // a number run on at the end ("chorus2", "solo 3") is set apart
+    let stem = lower.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end();
+    let digits = lower[stem.len()..].trim();
+    let fixed = match stem {
         "noguitar" => Some("No guitar"),
         "prechorus" => Some("Pre-chorus"),
         "postchorus" => Some("Post-chorus"),
+        "preverse" | "prevs" => Some("Pre-verse"),
+        "postverse" | "postvs" => Some("Post-verse"),
+        "prebridge" | "prebrdg" => Some("Pre-bridge"),
+        "postbridge" | "postbrdg" => Some("Post-bridge"),
         "modverse" => Some("Verse (mod)"),
         "modchorus" => Some("Chorus (mod)"),
         "modbridge" => Some("Bridge (mod)"),
@@ -67,18 +77,25 @@ pub fn section_name(name: &str) -> String {
         "fadeout" => Some("Fade out"),
         _ => None,
     };
-    match fixed {
+    let base = match fixed {
         Some(f) => f.to_string(),
+        None if !digits.is_empty() && !stem.is_empty() => capitalize(stem.replace('_', " ").trim()),
         None => {
             let c = capitalize(name.replace('_', " ").trim());
             if c.is_empty() { "Section".into() } else { c }
         }
+    };
+    if digits.is_empty() || stem.is_empty() {
+        base
+    } else {
+        format!("{base} {digits}")
     }
 }
 
 pub fn section_label(s: &Section) -> String {
     let name = section_name(&s.name);
-    if s.number > 1 {
+    // (a name with its own number, "chorus2", keeps that one)
+    if s.number > 1 && !s.name.trim().ends_with(|c: char| c.is_ascii_digit()) {
         format!("{name} {}", s.number)
     } else {
         name
@@ -549,6 +566,32 @@ mod tests {
         for (note, token) in cases {
             assert_eq!(note_token(&note), token);
         }
+    }
+
+    #[test]
+    fn section_names_in_plain_words() {
+        let sec = |name: &str, number: i32| Section {
+            name: name.into(),
+            number,
+            start: 0.0,
+            end: 1.0,
+        };
+        for (name, want) in [
+            ("noguitar", "No guitar"),
+            ("postvs", "Post-verse"),
+            ("prebrdg", "Pre-bridge"),
+            ("chorus2", "Chorus 2"),
+            ("solo 3", "Solo 3"),
+            ("prechorus2", "Pre-chorus 2"),
+            ("riff", "Riff"),
+            ("tapping_part", "Tapping part"),
+            ("", "Section"),
+        ] {
+            assert_eq!(section_name(name), want, "{name}");
+        }
+        assert_eq!(section_label(&sec("verse", 3)), "Verse 3");
+        // a name with its own number keeps it
+        assert_eq!(section_label(&sec("solo2", 2)), "Solo 2");
     }
 
     #[test]

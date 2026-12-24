@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use eframe::egui;
 use egui::{ColorImage, TextureHandle, TextureId, TextureOptions};
 
-const GOLD: &[u8] = include_bytes!("../../../assets/icons/pick-gold.png");
-const GRAPHITE: &[u8] = include_bytes!("../../../assets/icons/pick-graphite.png");
+const GOLD: &[u8] = include_bytes!("../../../assets/icons/pick-gold.webp");
+const GRAPHITE: &[u8] = include_bytes!("../../../assets/icons/pick-graphite.webp");
 
 thread_local! {
     static PICKS: RefCell<HashMap<&'static str, Option<TextureHandle>>> = RefCell::new(HashMap::new());

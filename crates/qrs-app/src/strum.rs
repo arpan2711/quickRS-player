@@ -629,6 +629,9 @@ impl StrumView {
                 slot,
                 group: NoteGroup {
                     t: 0.0,
+                    bends: vec![0; midis.len()],
+                    end: 0.0,
+                    moves: false,
                     strings: (0..6).filter(|&s| sh[s] >= 0).map(|s| s as i32).collect(),
                     midis,
                     muted: false,

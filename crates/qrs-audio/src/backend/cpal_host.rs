@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample as _, SampleFormat};
@@ -35,6 +35,38 @@ pub fn host(id: Option<cpal::HostId>) -> Result<cpal::Host, String> {
     match id {
         Some(h) => cpal::host_from_id(h).map_err(|e| e.to_string()),
         None => Ok(cpal::default_host()),
+    }
+}
+
+/// Which stream errors end a stream (P28.3). A buffer under- or overrun never does: a glitch, and cpal carries on
+/// past it (on Linux the sound server has them now and then). On Linux cpal's ALSA stream keeps running after any
+/// error but "device not available", so the rest end it only when they keep coming (more than `BURST` in
+/// `WINDOW`); elsewhere every other error ends it, as before.
+#[derive(Default)]
+struct Tally {
+    since: Option<Instant>,
+    count: u32,
+}
+
+impl Tally {
+    const BURST: u32 = 20;
+    const WINDOW: Duration = Duration::from_secs(2);
+
+    fn ends_stream(&mut self, kind: cpal::ErrorKind, now: Instant) -> bool {
+        use cpal::ErrorKind as K;
+        match kind {
+            K::Xrun | K::RealtimeDenied => false,
+            K::DeviceNotAvailable | K::StreamInvalidated => true,
+            _ if !cfg!(target_os = "linux") => true,
+            _ => {
+                if self.since.is_none_or(|t| now.duration_since(t) > Self::WINDOW) {
+                    self.since = Some(now);
+                    self.count = 0;
+                }
+                self.count += 1;
+                self.count > Self::BURST
+            }
+        }
     }
 }
 
@@ -121,6 +153,26 @@ fn linux_hardware(key: &str, hw: &mut Hardware) {
     }
 }
 
+/// Linux (P28.3), with plain ALSA (no PipeWire or PulseAudio running): it lists every plugin and pseudo-device (null, which records silence; jack, which reports at
+/// length that it isn't running; rate converters, up- and down-mixers, each card's front/surround/dmix/dsnoop...).
+/// Besides the system default (the desktop's sound server, PipeWire or PulseAudio), only one entry per real card is
+/// kept: its `plughw:` device (the card itself, with ALSA's format conversion), its ALSA name as the id.
+fn alsa_card(d: &cpal::Device) -> Option<String> {
+    let id = d.description().ok()?.driver()?.to_string();
+    id.starts_with("plughw:CARD=").then_some(id)
+}
+
+/// Whether this is Linux's plain ALSA (the fallback when no sound server is running).
+fn is_alsa(h: &cpal::Host) -> bool {
+    #[cfg(target_os = "linux")]
+    return h.id() == cpal::HostId::Alsa;
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = h;
+        false
+    }
+}
+
 /// Devices of a host. With `defaults_only`, just the two "System default" entries.
 pub fn enumerate(host_id: Option<cpal::HostId>, backend: Backend, defaults_only: bool) -> Vec<DeviceInfo> {
     let mut out = Vec::new();
@@ -164,7 +216,15 @@ pub fn enumerate(host_id: Option<cpal::HostId>, backend: Backend, defaults_only:
     let Ok(devices) = h.devices() else { return out };
     let first = out.len();
     for d in devices {
-        let name = device_name(&d);
+        let mut name = device_name(&d);
+        let mut id = device_key(&d);
+        // (PipeWire / PulseAudio lists real devices only, each once: nothing to leave out)
+        if cfg!(target_os = "linux") && is_alsa(&h) {
+            // (a card straight, not through the desktop's sound server: "direct")
+            let Some(card) = alsa_card(&d) else { continue };
+            name = format!("{name} (direct)");
+            id = card;
+        }
         if name.is_empty() {
             continue;
         }
@@ -174,10 +234,7 @@ pub fn enumerate(host_id: Option<cpal::HostId>, backend: Backend, defaults_only:
             continue;
         }
         out.push(DeviceInfo {
-            id: DeviceId {
-                backend,
-                id: device_key(&d),
-            },
+            id: DeviceId { backend, id },
             name,
             input_channels: inp.as_ref().map(|c| c.channels()).unwrap_or(0),
             output_channels: outp.as_ref().map(|c| c.channels()).unwrap_or(0),
@@ -235,6 +292,7 @@ fn find_device(h: &cpal::Host, id: &str, input: bool) -> Option<cpal::Device> {
             let pos = devices
                 .iter()
                 .position(|d| device_key(d) == key)
+                .or_else(|| devices.iter().position(|d| alsa_card(d).as_deref() == Some(key)))
                 .or_else(|| devices.iter().position(|d| device_name(d) == key))
                 .or_else(|| {
                     devices.iter().position(|d| {
@@ -354,6 +412,12 @@ fn block_guess(cfg: &cpal::StreamConfig) -> usize {
     }
 }
 
+/// Samples (all channels) a callback buffer may need: the stream's largest block times its channels, so
+/// converting a block never grows a Vec on the audio thread (an 8- to 20-channel ASIO output passes 16384).
+fn sample_cap(cfg: &cpal::StreamConfig) -> usize {
+    block_guess(cfg).max(8192) * cfg.channels.max(1) as usize
+}
+
 fn info_of(
     backend: Backend,
     id: &str,
@@ -402,12 +466,15 @@ fn to_f32(data: &cpal::Data, out: &mut Vec<f32>) {
     }
 }
 
-/// Write f32 into a cpal buffer of any sample type.
+/// Write f32 into a cpal buffer of any sample type; any of the buffer past `src` is silence (never last block's).
 fn from_f32(src: &[f32], data: &mut cpal::Data) {
     fn conv<T: cpal::SizedSample + FromSample<f32>>(src: &[f32], dst: Option<&mut [T]>) {
         if let Some(dst) = dst {
             for (d, s) in dst.iter_mut().zip(src) {
                 *d = T::from_sample(*s);
+            }
+            for d in dst.iter_mut().skip(src.len()) {
+                *d = T::EQUILIBRIUM;
             }
         }
     }
@@ -429,9 +496,10 @@ fn capture_ns(info: &cpal::InputCallbackInfo) -> u64 {
     now_ns().saturating_sub(t.callback.duration_since(t.capture).as_nanos() as u64)
 }
 
-fn playback_ns(info: &cpal::OutputCallbackInfo) -> u64 {
+/// When this output block will be heard: now plus the delay the device reports, steadied (`SteadyLag`, P51.4).
+fn playback_ns(info: &cpal::OutputCallbackInfo, lag: &mut crate::clock::SteadyLag) -> u64 {
     let t = info.timestamp();
-    now_ns() + t.playback.duration_since(t.callback).as_nanos() as u64
+    now_ns() + lag.delay(t.playback.duration_since(t.callback).as_nanos() as u64)
 }
 
 /// What a stream thread builds: an input, an output, or both (duplex). (Sent once per stream: size is fine.)
@@ -511,7 +579,14 @@ pub fn open(
             let Ok(side) = side_rx.recv() else { return };
             let f_in = fail2.clone();
             let f_out = fail2.clone();
-            let on_err = move |f: Failure| move |e: cpal::Error| f.fail(e.to_string());
+            let on_err = move |f: Failure| {
+                let mut tally = Tally::default();
+                move |e: cpal::Error| {
+                    if tally.ends_stream(e.kind(), Instant::now()) {
+                        f.fail(e.to_string());
+                    }
+                }
+            };
             let timeout = Some(Duration::from_secs(5));
             let mut streams = Vec::new();
             let result = (|| -> Result<Option<u32>, String> {
@@ -519,7 +594,7 @@ pub fn open(
                     Side::Input(mut s) => {
                         let (cfg, fmt) = inc.ok_or("no input config")?;
                         let ch = cfg.channels as usize;
-                        let mut buf = Vec::with_capacity(16384);
+                        let mut buf = Vec::with_capacity(sample_cap(&cfg));
                         streams.push(
                             dev.build_input_stream_raw(
                                 cfg,
@@ -537,14 +612,15 @@ pub fn open(
                     Side::Output(mut s) => {
                         let (cfg, fmt) = outc.ok_or("no output config")?;
                         let ch = cfg.channels as usize;
-                        let mut buf = vec![0.0f32; 16384];
+                        let mut buf = vec![0.0f32; sample_cap(&cfg)];
+                        let mut lag = crate::clock::SteadyLag::default();
                         streams.push(
                             dev.build_output_stream_raw(
                                 cfg,
                                 fmt,
                                 move |data: &mut cpal::Data, info| {
                                     let n = data.len().min(buf.len());
-                                    s.process(&mut buf[..n], ch, playback_ns(info));
+                                    s.process(&mut buf[..n], ch, playback_ns(info, &mut lag));
                                     from_f32(&buf[..n], data);
                                 },
                                 on_err(f_out),
@@ -558,9 +634,11 @@ pub fn open(
                         let (ocfg, ofmt) = outc.ok_or("no output config")?;
                         let (ich, och) = (icfg.channels as usize, ocfg.channels as usize);
                         // both callbacks run on the driver's thread one after the other: the lock is never contended
-                        let shared = Arc::new(Mutex::new((d, Vec::<f32>::with_capacity(16384), 0u64)));
+                        // sized for the larger block of the two, so neither callback grows a Vec
+                        let block = block_guess(&icfg).max(block_guess(&ocfg)).max(8192);
+                        let shared = Arc::new(Mutex::new((d, Vec::<f32>::with_capacity(block * ich), 0u64)));
                         let s_in = shared.clone();
-                        let mut conv = Vec::with_capacity(16384);
+                        let mut conv = Vec::with_capacity(block * ich);
                         streams.push(
                             dev.build_input_stream_raw(
                                 icfg,
@@ -579,14 +657,15 @@ pub fn open(
                             )
                             .map_err(|e| e.to_string())?,
                         );
-                        let mut obuf = vec![0.0f32; 16384];
+                        let mut obuf = vec![0.0f32; block * och];
+                        let mut lag = crate::clock::SteadyLag::default();
                         streams.push(
                             dev.build_output_stream_raw(
                                 ocfg,
                                 ofmt,
                                 move |data: &mut cpal::Data, info| {
                                     let n = data.len().min(obuf.len());
-                                    let play = playback_ns(info);
+                                    let play = playback_ns(info, &mut lag);
                                     match shared.try_lock() {
                                         Some(mut g) => {
                                             let (d, pending, t) = &mut *g;
@@ -658,4 +737,69 @@ pub fn open(
         thread: Some(thread),
         failure,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A device buffer larger than ours gets silence past what was rendered, not the stale samples it held.
+    #[test]
+    fn the_tail_of_a_larger_device_buffer_is_silence() {
+        let mut dst = vec![0x55i16; 10];
+        let mut data =
+            unsafe { cpal::Data::from_parts(dst.as_mut_ptr().cast(), dst.len(), SampleFormat::I16) };
+        from_f32(&[0.5; 4], &mut data);
+        assert!(dst[..4].iter().all(|&v| v > 16000), "{dst:?}");
+        assert!(dst[4..].iter().all(|&v| v == 0), "{dst:?}");
+    }
+
+    #[test]
+    fn a_buffer_holds_every_channel_of_the_largest_block() {
+        let cfg = cpal::StreamConfig {
+            channels: 10,
+            sample_rate: 48000,
+            buffer_size: cpal::BufferSize::Fixed(2048),
+        };
+        assert!(sample_cap(&cfg) >= 10 * 2048);
+        let big = cpal::StreamConfig {
+            buffer_size: cpal::BufferSize::Fixed(16384),
+            ..cfg
+        };
+        assert_eq!(sample_cap(&big), 10 * 16384);
+    }
+
+    #[test]
+    fn a_glitch_never_ends_a_stream_a_lost_device_always_does() {
+        use cpal::ErrorKind as K;
+        let mut t = Tally::default();
+        let now = Instant::now();
+        for _ in 0..100 {
+            assert!(!t.ends_stream(K::Xrun, now));
+        }
+        assert!(t.ends_stream(K::DeviceNotAvailable, now));
+        assert!(t.ends_stream(K::StreamInvalidated, now));
+    }
+
+    #[test]
+    fn other_errors_end_it_on_linux_only_when_they_keep_coming() {
+        use cpal::ErrorKind as K;
+        let mut t = Tally::default();
+        let t0 = Instant::now();
+        if !cfg!(target_os = "linux") {
+            assert!(t.ends_stream(K::BackendError, t0));
+            return;
+        }
+        // one now and then: carried on past
+        for k in 0..50 {
+            assert!(!t.ends_stream(K::BackendError, t0 + Duration::from_secs(3 * k)));
+        }
+        // a burst: the stream is gone
+        let t1 = t0 + Duration::from_secs(1000);
+        let ended = (0..=Tally::BURST)
+            .map(|_| t.ends_stream(K::BackendError, t1))
+            .collect::<Vec<_>>();
+        assert!(!ended[..Tally::BURST as usize].iter().any(|&e| e));
+        assert!(ended[Tally::BURST as usize]);
+    }
 }

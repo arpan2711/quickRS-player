@@ -13,7 +13,7 @@ use std::sync::Arc;
 use qrs_formats::feedpak::StemInfo;
 use qrs_formats::song_audio::{EncodedAudio, StemAudio};
 
-use crate::decode::{DecodeError, Pcm, SongBuffer, decode, to_song_buffer};
+use crate::decode::{DecodeError, Pcm, SongBuffer, to_song_buffer};
 
 /// Gain steps the mixer goes up and down in, and its ceiling.
 pub const GAIN_STEP: f32 = 0.1;
@@ -106,7 +106,7 @@ impl StemSet {
         stems: Vec<StemAudio>,
         full: Option<EncodedAudio>,
     ) -> Result<StemSet, DecodeError> {
-        let one = |a: &EncodedAudio| decode(a).and_then(|pcm| to_song_buffer(pcm, rate));
+        let one = |a: &EncodedAudio| crate::decode::decode_song(a, rate); // (D636)
         let (decoded, full) = std::thread::scope(|s| {
             let hs: Vec<_> = stems.iter().map(|st| s.spawn(|| one(&st.audio))).collect();
             let fh = full.as_ref().map(|f| s.spawn(|| one(f)));

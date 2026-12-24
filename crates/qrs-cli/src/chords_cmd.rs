@@ -50,15 +50,19 @@ pub struct Args {
     /// with --take and no .json beside it: the chart time of the WAV's first sample
     #[arg(long)]
     pub start: Option<f64>,
+    /// with --take: a null test. Every charted pitch is moved this many semitones (1: a fret off, 5: a string
+    /// over), so what the player played is now wrong, and every note or chord still credited is a false accept
+    #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
+    pub transpose: i32,
 }
 
-const RATE: u32 = 48000;
+pub(crate) const RATE: u32 = 48000;
 const OPENS: [i32; 6] = [40, 45, 50, 55, 59, 64];
 
 /// A chord shape: (string, fret), low string first.
-type Shape = Vec<(i32, i32)>;
+pub(crate) type Shape = Vec<(i32, i32)>;
 
-fn shape(frets: &str) -> Shape {
+pub(crate) fn shape(frets: &str) -> Shape {
     // "x32010": low E first
     frets
         .chars()
@@ -67,7 +71,7 @@ fn shape(frets: &str) -> Shape {
         .collect()
 }
 
-fn shape_wide(frets: &[i32]) -> Shape {
+pub(crate) fn shape_wide(frets: &[i32]) -> Shape {
     frets
         .iter()
         .enumerate()
@@ -115,21 +119,53 @@ fn midi_of(s: i32, f: i32) -> i32 {
     OPENS[s as usize] + f
 }
 
-/// How one strum is played.
-#[derive(Clone, Debug)]
-struct Strum {
-    /// When it starts (seconds in the take).
-    at: f64,
-    /// (string, fret) struck, in the order struck.
-    notes: Vec<(i32, i32)>,
-    /// Seconds from the first string to the last.
-    spread: f64,
-    palm: bool,
-    /// A fret-hand muted "chk": strings damped, no pitch.
-    dead: bool,
+/// A run of strums on the synth for the chord-name bench: each shape strummed twice (down, up; or `sloppy`, the
+/// strings a hurried strum catches) every `gap` seconds. The take and each first strum's time and (string, fret)s.
+pub(crate) fn strummed(
+    shapes: &[Vec<i32>],
+    gap: f64,
+    sloppy: bool,
+    seed: u64,
+) -> (Vec<f32>, Vec<(f64, Shape)>) {
+    let mut r = Rand(Rng::new(seed));
+    let mut strums = Vec::new();
+    let mut at = Vec::new();
+    for (i, frets) in shapes.iter().enumerate() {
+        let want = shape_wide(frets);
+        let t = 1.0 + i as f64 * gap;
+        for (k, dir) in [Dir::Down, Dir::Up].into_iter().enumerate() {
+            let keep = if sloppy {
+                partial_keep(want.len(), &mut r)
+            } else {
+                want.len()
+            };
+            let s = strum_of(&want, keep, t + k as f64 * gap / 2.0, dir, false, &mut r);
+            if k == 0 {
+                at.push((t, s.notes.clone()));
+            }
+            strums.push(s);
+        }
+        let _ = i;
+    }
+    let len = 1.0 + shapes.len() as f64 * gap + 1.0;
+    (render(&strums, len, &mut r, false), at)
 }
 
-struct Rand(Rng);
+/// How one strum is played.
+#[derive(Clone, Debug)]
+pub(crate) struct Strum {
+    /// When it starts (seconds in the take).
+    pub(crate) at: f64,
+    /// (string, fret) struck, in the order struck.
+    pub(crate) notes: Vec<(i32, i32)>,
+    /// Seconds from the first string to the last.
+    pub(crate) spread: f64,
+    pub(crate) palm: bool,
+    /// A fret-hand muted "chk": strings damped, no pitch.
+    pub(crate) dead: bool,
+}
+
+pub(crate) struct Rand(pub(crate) Rng);
 impl Rand {
     fn u(&mut self) -> f64 {
         self.0.uniform()
@@ -153,7 +189,7 @@ impl Rand {
 }
 
 /// The take: every strum's strings, each cut by the next strike on its string or damped when the shape lets it go.
-fn render(strums: &[Strum], len: f64, r: &mut Rand, let_ring: bool) -> Vec<f32> {
+pub(crate) fn render(strums: &[Strum], len: f64, r: &mut Rand, let_ring: bool) -> Vec<f32> {
     let n = (len * RATE as f64) as usize;
     let mut x = vec![0.0f32; n];
     struct Ev {
@@ -258,14 +294,14 @@ fn render(strums: &[Strum], len: f64, r: &mut Rand, let_ring: bool) -> Vec<f32> 
 }
 
 /// One chord of a case: what the chart wants, what's played, whether it should count.
-struct Item {
-    t: f64,
-    want: Shape,
+pub(crate) struct Item {
+    pub(crate) t: f64,
+    pub(crate) want: Shape,
     /// The strum (None: nothing played).
-    play: Option<Strum>,
+    pub(crate) play: Option<Strum>,
     /// Counted in the case's numbers (others set the scene).
-    judged: bool,
-    palm: bool,
+    pub(crate) judged: bool,
+    pub(crate) palm: bool,
 }
 
 struct Case {
@@ -676,7 +712,7 @@ fn negative_cases(r: &mut Rand, n: usize, sets: &Sets) -> Vec<Case> {
         }
     }
     cases.push(mk("previous chord again", items, false));
-    // informative: one string a fret off (Rocksmith lets that pass; so may we)
+    // informative: one string a fret off (RS lets that pass; so may we)
     let items = run(r, n, (0.5, 0.9), |r, _, t| {
         let want = r.pick(&sets.all).clone();
         let mut wrong = want.clone();
@@ -760,7 +796,7 @@ fn distinct_neighbours(mut items: Vec<Item>, sets: &Sets, r: &mut Rand) -> Vec<I
 }
 
 /// The chart of a case: each item's chord (palm-muted ones flagged).
-fn chart(items: &[Item]) -> Arrangement {
+pub(crate) fn chart(items: &[Item]) -> Arrangement {
     let mut a = Arrangement::new("Rhythm");
     for it in items {
         let tech = if it.palm { Techs::PALM_MUTE } else { Techs::NONE };
@@ -828,7 +864,21 @@ impl SampleSource for Rec<'_> {
 
 /// Score a take live: the pluck detector in 128-sample blocks, the scorer every 10 ms. Returns each group's
 /// judgement and the plucks found.
-fn score(arr: &Arrangement, x: &[f32], oracle: Option<Vec<u64>>) -> (Vec<Option<Judgement>>, Vec<u64>) {
+pub(crate) fn score(
+    arr: &Arrangement,
+    x: &[f32],
+    oracle: Option<Vec<u64>>,
+) -> (Vec<Option<Judgement>>, Vec<u64>) {
+    score_moved(arr, x, oracle, 0)
+}
+
+/// `score` with every expected pitch moved `semitones` (`Scorer::transpose`): a null test of `--transpose`.
+fn score_moved(
+    arr: &Arrangement,
+    x: &[f32],
+    oracle: Option<Vec<u64>>,
+    semitones: i32,
+) -> (Vec<Option<Judgement>>, Vec<u64>) {
     let mut plucks = Vec::new();
     if let Some(o) = oracle {
         plucks = o;
@@ -839,6 +889,7 @@ fn score(arr: &Arrangement, x: &[f32], oracle: Option<Vec<u64>>) -> (Vec<Option<
         }
     }
     let mut s = Scorer::new(arr);
+    s.transpose(semitones);
     let step = (0.01 * RATE as f64) as usize;
     let mut fed = 0;
     let mut now = 0;
@@ -868,7 +919,7 @@ fn score(arr: &Arrangement, x: &[f32], oracle: Option<Vec<u64>>) -> (Vec<Option<
 }
 
 /// Why a chord wasn't heard (or was): the scorer's tests at the best pluck in its window.
-fn why(arr: &Arrangement, x: &[f32], plucks: &[u64], gi: usize) -> String {
+pub(crate) fn why(arr: &Arrangement, x: &[f32], plucks: &[u64], gi: usize) -> String {
     let groups = detect::build_groups(arr);
     let g = &groups[gi];
     let mut sp = qrs_analysis::spectrum::Spectra::new();
@@ -1125,6 +1176,9 @@ pub fn run_bench(song: Option<Arrangement>, args: &Args) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Seconds either side of a group in which the chart playing one of its moved pitches leaves it out of a null test.
+const NULL_NEAR: f64 = 0.5;
+
 /// A real take scored the way the app scores it live, on the chart's own times. Twice: with the plucks the input's
 /// detector finds, and with a pluck put at every chart group's time (as if every strum were found right on time), so
 /// a miss can be told apart as "the strum wasn't heard" or "the chord test said no".
@@ -1164,15 +1218,32 @@ fn run_take(arr: &Arrangement, path: &std::path::Path, args: &Args) -> anyhow::R
         if peak > 0.98 { " (clipping)" } else { "" }
     );
     let groups = detect::build_groups(arr);
-    let inside: Vec<usize> = (0..groups.len())
+    let mut inside: Vec<usize> = (0..groups.len())
         .filter(|&i| groups[i].t >= from + 0.2 && groups[i].t <= to - 0.3)
         .collect();
-    let (live, plucks) = score(arr, &y, None);
+    if args.transpose != 0 {
+        // a moved pitch that a chart note nearby really has is played, not wrong (a chromatic run's next note is
+        // the one before moved a fret): only the groups none of whose moved pitches the chart has within 0.5 s count
+        let d = args.transpose;
+        let all = inside.len();
+        inside.retain(|&i| {
+            !groups.iter().any(|o| {
+                (o.t - groups[i].t).abs() <= NULL_NEAR
+                    && groups[i].midis.iter().any(|m| o.midis.contains(&(m + d)))
+            })
+        });
+        println!(
+            "null test: every charted pitch moved {d:+} semitones, so each note or chord credited below is a false \
+             accept ({} of {all} groups; the rest have a moved pitch the chart plays within {NULL_NEAR} s)",
+            inside.len()
+        );
+    }
+    let (live, plucks) = score_moved(arr, &y, None, args.transpose);
     let oracle: Vec<u64> = inside
         .iter()
         .map(|&i| (groups[i].t * RATE as f64) as u64)
         .collect();
-    let (ideal, _) = score(arr, &y, Some(oracle));
+    let (ideal, _) = score_moved(arr, &y, Some(oracle), args.transpose);
     let counted = |st: &Option<Judgement>| !matches!(st, Some(Judgement::Miss) | None);
     let name = |t: f64| {
         arr.chords
@@ -1201,6 +1272,37 @@ fn run_take(arr: &Arrangement, path: &std::path::Path, args: &Args) -> anyhow::R
             100.0 * b as f64 / n
         );
     }
+    // repeated strikes (the same shape again within 0.25 s of the group before) against the rest, and for the
+    // misses which stage lost them: no pluck found near the chart time, a pluck whose sound the test refused, or
+    // a pluck whose sound passes the test but the pairing gave elsewhere.
+    {
+        let is_repeat = |i: usize| i > 0 && groups[i].t - groups[i - 1].t <= 0.25;
+        let near60 = |i: usize| {
+            plucks
+                .iter()
+                .any(|&p| (p as f64 / RATE as f64 - groups[i].t).abs() < 0.06)
+        };
+        for (label, rep) in [("first strikes", false), ("repeat strikes", true)] {
+            let ids: Vec<usize> = inside
+                .iter()
+                .copied()
+                .filter(|&i| groups[i].midis.len() >= 2 && is_repeat(i) == rep)
+                .collect();
+            if ids.is_empty() {
+                continue;
+            }
+            let hit = ids.iter().filter(|&&i| counted(&live[i])).count();
+            let lost: Vec<usize> = ids.iter().copied().filter(|&i| !counted(&live[i])).collect();
+            let no_pluck = lost.iter().filter(|&&i| !near60(i)).count();
+            let refused = lost.iter().filter(|&&i| near60(i) && !counted(&ideal[i])).count();
+            println!(
+                "chord {label}: {} | live {hit} ({:.0}%) | lost: {no_pluck} no pluck within 60 ms, {refused} sound refused, {} paired elsewhere",
+                ids.len(),
+                100.0 * hit as f64 / ids.len() as f64,
+                lost.len() - no_pluck - refused
+            );
+        }
+    }
     let near = inside
         .iter()
         .filter(|&&i| {
@@ -1214,7 +1316,7 @@ fn run_take(arr: &Arrangement, path: &std::path::Path, args: &Args) -> anyhow::R
         plucks.iter().filter(|&&p| p as f64 / RATE as f64 >= from).count(),
         inside.len()
     );
-    if args.why {
+    if args.why && args.transpose == 0 {
         for &i in &inside {
             if counted(&live[i]) {
                 continue;
@@ -1242,7 +1344,7 @@ fn run_take(arr: &Arrangement, path: &std::path::Path, args: &Args) -> anyhow::R
 }
 
 /// Linear resampling (enough for the scorer's spectra).
-fn resample(x: &[f32], from: u32, to: u32) -> Vec<f32> {
+pub(crate) fn resample(x: &[f32], from: u32, to: u32) -> Vec<f32> {
     let n = (x.len() as f64 * to as f64 / from as f64) as usize;
     (0..n)
         .map(|i| {

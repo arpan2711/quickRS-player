@@ -5,20 +5,53 @@
 //! New here: ear mode (H), for a lesson's riff the coach in the console (coach.rs), and note by note (W,
 //! notebynote.rs: the song waits at each note until you play it).
 
+mod arcade;
 pub mod board;
+#[cfg(feature = "lessons")]
 pub mod coach;
-mod controls;
+mod continuous;
+pub(crate) mod controls;
+pub(crate) mod dd;
+mod dock;
+mod footer_keys;
 pub(crate) mod gearinfo;
 mod highway;
+pub mod hints;
+pub use highway::{Backdrop, GEM_SIZES, HW_SHADE, LOOK_STEPS, NoteColours, STAGE_KEYS, gem_from, preview};
+/// The highway's note size from config, for Settings' Reset Display (D143; its one home is the Highway key's card, D441).
+pub mod highway_size {
+    pub use super::highway::size_from;
+}
+pub(crate) mod history;
 mod hud;
+mod marks;
 mod notebynote;
+mod pick;
+mod playclock;
+#[cfg(feature = "lessons")]
 mod practise;
+pub(crate) mod progress;
+mod review;
+mod rules;
+mod runstats;
+#[cfg(test)]
+mod scenarios;
+mod shapes_tile;
+#[cfg(feature = "shots")]
+pub use shapes_tile::SOURCE as SHAPES_SOURCE;
+mod sizepop;
 mod songaudio;
 mod songsynth;
 mod tab;
 mod take;
+mod teacher;
+#[cfg(feature = "lessons")]
 mod theory;
 pub mod tiles;
+pub(crate) mod transport_art;
+mod transport_room;
+pub mod tuner_face;
+mod tuning;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -36,7 +69,7 @@ use qrs_formats::rhythm::{Options, Rhythm, for_arrangement};
 use qrs_formats::{Arrangement, Techs};
 use qrs_library::SongEntry;
 use qrs_ui::icons::{self, Icon};
-use qrs_ui::keys::{CapOn, Gem, keycap};
+use qrs_ui::keys::{CapOn, keycap};
 use qrs_ui::knobs::{self, KnobStyle, Scale};
 use qrs_ui::paint::{self, Fill};
 use qrs_ui::text::{self, Style};
@@ -48,6 +81,7 @@ use crate::home::{fmt_when, group_digits};
 use crate::library::{caps, txt};
 use crate::state::AppState;
 use crate::transport::{Source, Transport};
+use runstats::{STATS_H, draw_run_stats, summary_line};
 pub use tab::{TabAct, TabCtx, TabView};
 
 /// Seconds played before the loop start on each pass.
@@ -55,17 +89,26 @@ pub const LOOP_LEAD_IN: f64 = 1.5;
 /// A jump to a section (the sections list, PgUp / PgDn) lands this long before it.
 pub const SECTION_LEAD_IN: f64 = 1.0;
 pub const COUNTDOWN: f32 = 3.0;
-pub const LEVEL_UP_ACCURACY: f64 = 0.9;
 pub const SPEEDS: [f64; 24] = [
     0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95, 1.0, 1.05, 1.1, 1.15,
     1.2, 1.25, 1.3, 1.4, 1.5,
 ];
+/// config.json: the lyric line under the tab's notes (P54.21, D351; Controls › View), and the score panel beside the
+/// full-screen tab shown or folded (P54.21, D355).
+pub const TAB_LYRICS: &str = "tab_lyrics";
+#[cfg(feature = "shots")]
+pub const TAB_FULL_SCORE: &str = "tab_full_score";
+/// Config: bars the same width on the tab (P54.27, D457; off: each bar as wide as its notes need).
+pub const TAB_EVEN: &str = "tab_even";
+/// config.json: the notes a level below full leaves out, drawn faded on the tab (P54.39b, D579; on by default).
+pub const TAB_FADED: &str = "tab_full_faded";
+/// config.json: the PDF prints the chart as levelled now instead of every note (P54.39b, D580; off by default).
+pub const PDF_LEVELLED: &str = "pdf_as_levelled";
+/// config.json: the highway's lyric band, RS's karaoke line over the stage (P54.21, D356-D357; on by default).
+pub const HW_LYRICS: &str = "hw_lyrics";
 /// Scale-1 pixels of mouse travel per step of a practice knob, and for a volume knob's whole range.
 const DIAL_STEP: f32 = 14.0;
 const DIAL_TRAVEL: f32 = 160.0;
-const ZOOM_HUD: f32 = 1.4;
-/// Seconds the tab's toolbar stays open without the pointer on it before it rolls up into its icon.
-const TOOLS_IDLE: f32 = 3.0;
 /// How far the tab's bars can be widened or narrowed, and its strings spread or closed up, on top of the zoom.
 const WIDTH_K: (f32, f32) = (0.5, 2.5);
 const HEIGHT_K: (f32, f32) = (0.6, 1.8);
@@ -156,12 +199,9 @@ fn r_key(ctrl: bool, shift: bool) -> &'static str {
     }
 }
 
-/// `neu.keycap_width`: the label's width and `px(12)`.
+/// A key cap's width (size 11; one cap for a chord, P54.19).
 fn cap_w(ctx: &egui::Context, key: &str) -> f32 {
-    if key.is_empty() {
-        return 0.0;
-    }
-    text::width(ctx, key, Style::new(11.0, 700, Color32::WHITE)) + pxr(12.0)
+    qrs_ui::keys::keycap_width(ctx, key, 11.0)
 }
 
 /// `neu.button_width`.
@@ -191,6 +231,10 @@ pub struct Glyph {
     pub token: String,
     /// Its group in the scorer (for its green / orange / red).
     pub group: Option<usize>,
+    /// The fretting finger the chart gives (1 index .. 4 pinky, 0 thumb; -1 none: chord notes, most charts).
+    pub finger: i32,
+    /// RS shows its fret number on the highway (the chart's "numbered" flag).
+    pub numbered: bool,
 }
 
 /// One part at one difficulty, laid out for drawing.
@@ -217,10 +261,135 @@ pub struct Chart {
     pub shape_starts: Vec<f64>,
     pub shape_new: Vec<bool>,
     pub shape_picked: Vec<bool>,
+    /// The song's key at sounding pitch (P49.1: from all its parts when the player has them, `keyguess::parts_key`;
+    /// else this part's own, `keyguess::song_key`): the chord names as numbers go by it.
+    pub key: Option<qrs_analysis::keyguess::Key>,
+    /// Semitones the notation is written above sounding pitch (P49.1): a tuning that moves every string alike (Eb or
+    /// D standard) is written as fingered, as books do, with `tune_note` saying so; 0 for standard and drop tunings.
+    pub written_shift: i32,
+    /// The tuning note over the staff ("Tune down ½ step", "6 = D", both), empty for standard tuning.
+    pub tune_note: String,
+    /// Each chord's name as shown over the tab (P54.9, `chordname::shown_name`): the chart's, or from its notes.
+    pub chord_names: Vec<String>,
+}
+
+/// How a tuning is written (P49.1): (semitones written above sounding, the note over the staff). The offset most
+/// strings share (above the lowest) is taken out and named ("Tune down ½ step"); strings that differ from it are
+/// named by number and the note they're tuned to as written ("6 = D", a drop tuning).
+pub fn written_tuning(offsets: &[i32], n_strings: usize, open_midi: &[i32]) -> (i32, String) {
+    let n = n_strings.clamp(1, offsets.len().max(1));
+    let offs: Vec<i32> = (0..n).map(|i| offsets.get(i).copied().unwrap_or(0)).collect();
+    // the most common offset among the strings above the lowest (all of them for a 1-string chart)
+    let pool = if offs.len() > 1 { &offs[1..] } else { &offs[..] };
+    let common = pool
+        .iter()
+        .copied()
+        .max_by_key(|&o| (pool.iter().filter(|&&x| x == o).count(), -(o.abs())))
+        .unwrap_or(0);
+    let shift = if (-5..=2).contains(&common) { -common } else { 0 };
+    let mut parts: Vec<String> = Vec::new();
+    if shift != 0 {
+        let amount = match shift.abs() {
+            1 => "½ step".to_string(),
+            2 => "1 step".to_string(),
+            3 => "1½ steps".to_string(),
+            4 => "2 steps".to_string(),
+            k => format!("{k} semitones"),
+        };
+        // (and the strings it gives, low to high, as books print them: "Tune down ½ step: Eb Ab Db Gb Bb Eb")
+        const SOUND: [&str; 12] = ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"];
+        let strings: Vec<&str> = (0..n)
+            .map(|i| SOUND[open_midi.get(i).copied().unwrap_or(0).rem_euclid(12) as usize])
+            .collect();
+        parts.push(format!(
+            "Tune {} {amount}: {}",
+            if shift > 0 { "down" } else { "up" },
+            strings.join(" ")
+        ));
+    }
+    const NAMES: [&str; 12] = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"];
+    for (i, &o) in offs.iter().enumerate() {
+        if o + shift != 0 {
+            let written = open_midi.get(i).copied().unwrap_or(0) + shift;
+            parts.push(format!("{} = {}", n - i, NAMES[written.rem_euclid(12) as usize]));
+        }
+    }
+    (shift, parts.join(";  "))
+}
+
+/// Capo songs' frets written from the capo (P54.13, D424; config `frets_from_capo`, on by default): the tab, the
+/// highway's numbers and the chord tile's shape count from the capo (Wonderwall's Em7 "0 2 2 0 3 3", as every
+/// lesson writes it) and chords are named as the shape held, the sounding name after it. Positions, scoring, the
+/// synth and takes keep the chart's frets.
+static FROM_CAPO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_from_capo(on: bool) {
+    FROM_CAPO.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn from_capo() -> bool {
+    FROM_CAPO.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A chord's name as every screen shows it (P54.39b, D578: the tab, the highway, the Shapes tile and the chord tile
+/// all call this, so one chord has one name): `name` the chart's (or ""), `strings_frets` its held strings and chart
+/// frets (string index, fret; fret-hand mutes left out), `opens` the open strings' MIDI, `capo` the chart's. Under a
+/// capo with frets counted from it, the shape's name (D424); otherwise `chordname::shown_name` on the sounding notes,
+/// which spells a flat tuning in flats (D264) and reads a sixth chord as one (D425), the chart's name included.
+pub fn chord_label(name: &str, strings_frets: &[(usize, i32)], opens: &[i32], capo: i32) -> String {
+    let midis: Vec<i32> = strings_frets
+        .iter()
+        .filter_map(|&(s, f)| Some(*opens.get(s)? + qrs_formats::model::sounding_fret(capo, f)))
+        .collect();
+    let flats = qrs_formats::model::prefers_flats(opens);
+    if from_capo() && capo > 0 {
+        let shape: Vec<i32> = midis.iter().map(|m| m - capo).collect();
+        let n = qrs_analysis::chordname::shown_name("", &shape, flats);
+        if !n.is_empty() {
+            return n;
+        }
+    }
+    qrs_analysis::chordname::shown_name(name, &midis, flats)
+}
+
+/// A chart chord's held strings and frets for `chord_label` (a fret-hand-muted note sounds no pitch).
+pub fn chord_frets(c: &qrs_formats::model::Chord) -> Vec<(usize, i32)> {
+    c.notes
+        .iter()
+        .filter(|n| !n.techniques.has(qrs_formats::Techs::FRET_HAND_MUTE) && n.string >= 0)
+        .map(|n| (n.string as usize, n.fret))
+        .collect()
+}
+
+/// The fret written for chart fret `f` under `capo` (counted from the capo when `from_capo`; an open string and
+/// a fret behind the capo stay as charted).
+pub fn shown_fret(capo: i32, f: i32) -> i32 {
+    if from_capo() && capo > 0 && f > capo {
+        f - capo
+    } else {
+        f
+    }
+}
+
+/// A note's tab token with its frets as written (`shown_fret`).
+fn shown_token(capo: i32, n: &Note) -> String {
+    if !from_capo() || capo <= 0 {
+        return note_token(n);
+    }
+    let mut m = n.clone();
+    m.fret = shown_fret(capo, n.fret);
+    if m.slide_to >= 0 {
+        m.slide_to = shown_fret(capo, n.slide_to);
+    }
+    if m.slide_unpitch_to >= 0 {
+        m.slide_unpitch_to = shown_fret(capo, n.slide_unpitch_to);
+    }
+    note_token(&m)
 }
 
 impl Chart {
     pub fn new(arr: Arrangement, audio_len: f64, nota: &Nota) -> Chart {
+        let capo = arr.capo;
         let slide = |n: &Note| {
             if n.slide_to >= 0 {
                 n.slide_to
@@ -240,8 +409,10 @@ impl Chart {
                 slide_to: slide(n),
                 bend: n.bend,
                 in_chord: false,
-                token: note_token(n),
+                token: shown_token(capo, n),
                 group: None,
+                finger: n.finger,
+                numbered: n.numbered,
             })
             .collect();
         let mut chords = arr.chords.clone();
@@ -260,8 +431,10 @@ impl Chart {
                     slide_to: slide(n),
                     bend: n.bend,
                     in_chord: true,
-                    token: note_token(&nn),
+                    token: shown_token(capo, &nn),
                     group: None,
+                    finger: -1,
+                    numbered: false,
                 });
             }
         }
@@ -269,7 +442,9 @@ impl Chart {
         let gtimes: Vec<f64> = glyphs.iter().map(|g| g.t).collect();
         let ctimes = chords.iter().map(|c| c.time).collect();
         let beats = arr.beats.clone();
-        let btimes = beats.iter().map(|b| b.time).collect();
+        let btimes: Vec<f64> = beats.iter().map(|b| b.time).collect();
+        // the delays' Sync plays at the song's tempo (P37.2)
+        qrs_audio::board::set_tempo(qrs_audio::board::tempo_of_beats(&btimes));
         let mut sections = arr.sections.clone();
         sections.sort_by(|a, b| a.start.total_cmp(&b.start));
         let length = arr
@@ -329,7 +504,10 @@ impl Chart {
             id: CHART_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             rhythm_id: 0,
             n_strings: arr.string_count(),
-            string_names: arr.string_names(),
+            string_names: arr.string_labels(),
+            key: qrs_analysis::keyguess::song_key(&arr),
+            written_shift: 0,
+            tune_note: String::new(),
             arr,
             glyphs,
             gtimes,
@@ -348,9 +526,60 @@ impl Chart {
             shape_starts,
             shape_new,
             shape_picked,
+            chord_names: Vec::new(),
         };
+        let capo = chart.arr.capo;
+        chart.chord_names = chart
+            .chords
+            .iter()
+            .map(|c| chord_label(&c.name, &chord_frets(c), &chart.opens, capo))
+            .collect();
+        chart.thin_chord_names();
         chart.build_rhythm(nota);
+        let (shift, note) = written_tuning(&chart.arr.tuning, chart.n_strings, &chart.opens);
+        chart.written_shift = shift;
+        chart.tune_note = note;
         chart
+    }
+
+    /// A chord whose notes all belong to the last chord named in the same bar isn't named again (P54.13, the
+    /// teacher's review: a name over every stab of a shuffle; one name stands for the bar's stabs).
+    fn thin_chord_names(&mut self) {
+        let bar = |t: f64| {
+            self.beats
+                .iter()
+                .filter(|b| b.time <= t + 1e-6 && b.is_downbeat())
+                .count()
+        };
+        let pcs = |c: &Chord| -> Vec<i32> {
+            let mut v: Vec<i32> = c
+                .notes
+                .iter()
+                .filter_map(|n| Some(self.opens.get(n.string as usize)? + n.fret))
+                .map(|m| m.rem_euclid(12))
+                .collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+        let mut last: Option<(usize, Vec<i32>)> = None;
+        let mut out = self.chord_names.clone();
+        for (i, c) in self.chords.iter().enumerate() {
+            if out.get(i).is_none_or(|n| n.is_empty()) {
+                continue;
+            }
+            let (b, p) = (bar(c.time), pcs(c));
+            if let Some((lb, lp)) = &last
+                && *lb == b
+                && !p.is_empty()
+                && p.iter().all(|x| lp.contains(x))
+            {
+                out[i] = String::new();
+                continue;
+            }
+            last = Some((b, p));
+        }
+        self.chord_names = out;
     }
 
     /// Rhythm notation for the tab view, from the chart's onsets and beat grid.
@@ -393,13 +622,28 @@ impl Chart {
         idx
     }
 
+    /// The pitch string `s` sounds at chart fret `f` (P54.14: an open string under the capo sounds the capo's fret).
+    pub fn midi_at(&self, s: i32, f: i32) -> Option<i32> {
+        let open = self.opens.get(usize::try_from(s).ok()?)?;
+        Some(open + qrs_formats::model::sounding_fret(self.arr.capo, f))
+    }
+
+    /// The chart fret where `midi` is on string `s` (P54.14: the capo's fret is the open string under it). (The
+    /// lessons' coach reads the note waited for with it; also the tests.)
+    #[cfg_attr(not(any(test, feature = "lessons")), allow(dead_code))]
+    pub fn fret_for(&self, s: i32, midi: i32) -> i32 {
+        let open = self.opens.get(s.max(0) as usize).copied().unwrap_or(midi);
+        qrs_formats::model::chart_fret(self.arr.capo, midi - open)
+    }
+
     pub fn synth_notes(&self) -> Vec<SynthNote> {
         self.glyphs
             .iter()
             .map(|g| SynthNote {
                 t: g.t,
                 string: g.string,
-                fret: g.fret,
+                // (the synth plays frets from the nut: an open string under the capo at the capo's fret, P54.14)
+                fret: self.arr.sounding_fret(g.fret),
                 sus: g.sus,
                 tech: g.tech,
                 slide_to: g.slide_to,
@@ -407,6 +651,26 @@ impl Chart {
                 in_chord: g.in_chord,
             })
             .collect()
+    }
+
+    /// A hash of what the synth plays (`synth_notes`): the synth guitar renders again when it changes (round-3
+    /// E3: a level change that leaves the note count and the song's level the same is still caught).
+    pub fn synth_hash(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for n in self.synth_notes() {
+            (
+                n.t.to_bits(),
+                n.string,
+                n.fret,
+                n.sus.to_bits(),
+                n.tech,
+                n.slide_to,
+            )
+                .hash(&mut h);
+            (n.bend.to_bits(), n.in_chord).hash(&mut h);
+        }
+        h.finish()
     }
 }
 
@@ -437,14 +701,21 @@ impl Nota {
     }
 }
 
+/// `quickrs --pdf ...` (P54.22): see `tab::print::cli`.
+pub fn tab_pdf_cli(argv: &[String]) -> anyhow::Result<()> {
+    tab::print::cli(argv)
+}
+
 /// What the player asks the app to do.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlayerReq {
     Library,
     Settings(&'static str),
     /// Back to the Lessons page (the coach's).
+    #[cfg(feature = "lessons")]
     Lessons,
     /// On to a lesson's riff (its song, with the coach).
+    #[cfg(feature = "lessons")]
     Riff {
         lesson: String,
         riff: String,
@@ -453,6 +724,8 @@ pub enum PlayerReq {
     Song {
         id: String,
     },
+    /// The amp room in this song's context (the Pedalboard tile's expand key, P37.1).
+    Room,
 }
 
 #[derive(Clone, Debug)]
@@ -488,24 +761,54 @@ pub struct PlayerView {
     pub part_name: String,
     pub chart: Chart,
     pub mastery: f64,
+    /// The part's difficulty ladder and its level per phrase (P54.28); None for a chart with one level.
+    pub(super) dd: Option<dd::DdState>,
     pub transport: Transport,
     pub audio_error: String,
     pub scorer: Scorer,
     states: Vec<Option<Judgement>>,
+    /// The scorer's own states last frame (not `states`, which a take's "your tab" paints over): what continuous
+    /// mode's game compares with to find the notes judged since.
+    judged_was: Vec<Option<Judgement>>,
     /// Ear mode (H, P13.1): the tab's notes hidden until you find them.
     pub ear: bool,
     /// For each of `chart.glyphs`: shown in ear mode (played right, or found in a lesson).
     pub revealed: Vec<bool>,
     /// A lesson's riff being learned (P13.5): the coach in the console.
+    #[cfg(feature = "lessons")]
     pub coach: Option<coach::Coach>,
     /// A take of a stretch (P17.11): recording, analysing, its report and "your tab".
     take: Option<take::Session>,
+    /// The last run's review (P29.1): its spots, and the one being practised.
+    review: Option<review::Review>,
+    /// This part's saved runs (newest first), as last read or written; and where they live.
+    runs: Vec<history::SavedRun>,
+    /// Whose runs `runs` are (the history key they were read for; the review key reads them once per part).
+    runs_for: String,
+    /// The footer's restart key and the review key's hit rect (P37.8), and whether the review key's menu is up.
+    restart_rect: Rect,
+    review_rect: Rect,
+    /// The note-by-note and rec keys' hit rects on the same row (P54.26; screenshot mode points at them).
+    nbn_rect: Rect,
+    rec_rect: Rect,
+    review_menu: bool,
+    reviews_path: std::path::PathBuf,
+    /// Time the song has played, for practice.jsonl (P54.39c).
+    clock: playclock::PlayClock,
+    /// Continuous mode (O, P29.2): the loop runs straight on, every pass scored.
+    continuous: bool,
+    /// Continuous mode's game (P29.3): multiplier, score, confetti.
+    arcade: arcade::Arcade,
+    /// Each loop's pass accuracies while the song is open (by `continuous::loop_key`).
+    pass_hist: std::collections::HashMap<(i64, i64), Vec<f64>>,
     /// Note by note (W, P15.3): the song stops at each note still to be played until you play it.
     pub nbn: bool,
     /// The note the song is stopped at, waiting for you.
     waiting: Option<notebynote::Waiting>,
-    /// The jewel lamp's light as drawn (0 off, 1 on, up to 2 breathing).
-    nbn_lit: f32,
+    /// The loop chip's bars ("bars 25-27") for the loop it was worked out for (P54.6).
+    loop_label: Option<((f64, f64), String)>,
+    /// The marks the part uses, for the highway's card (the chart they were found for).
+    part_marks: Option<(u64, Vec<marks::Mark>)>,
     pub tab: TabView,
     /// The 3D highway (D32), shown instead of the tab while `hw_on` (V).
     pub highway: highway::Highway,
@@ -518,11 +821,19 @@ pub struct PlayerView {
     pub loop_b: Option<f64>,
     loop_passes: u32,
     loop_acc: Option<f64>,
-    /// +: notes later than audio.
+    /// The loop seen last frame (its ends in ms): a new one picks up its kept ladder speed (P54.39b, D584).
+    loop_seen: Option<(i64, i64)>,
+    /// Chart sync (`av_offset`): +: notes later than audio (the picture and the scoring both).
     pub offset: f64,
-    /// +: count your playing as earlier.
+    /// Your hits (`input_offset`): +: count your playing later (a pluck heard at `st` counts at `st - offset +
+    /// input_offset`, `timing_cal::chart_pluck`).
     pub input_offset: f64,
+    /// Screen (`display_offset`, P36.1): +: draw the notes that much further on, for a screen that lags; the picture
+    /// only, never the scoring, seeking or loops (`draw_now`).
+    pub display_offset: f64,
     toast: Option<(String, String, Instant)>,
+    /// The tab's PDF being written (P54.22): where, and the writing thread's answer.
+    pdf_job: Option<(std::path::PathBuf, std::sync::mpsc::Receiver<Result<(), String>>)>,
     /// The keys of the press that made the toast (a keycap flash at the tab's foot), or none (a toast at its top).
     toast_keys: Vec<String>,
     /// The keys being handled, for the toast their action makes.
@@ -530,15 +841,36 @@ pub struct PlayerView {
     /// The Shortcuts sheet is up.
     shortcuts: bool,
     countdown_until: Option<Instant>,
+    /// Opened paused and not played yet: the first Play counts in (as opening a song does).
+    fresh: bool,
+    /// The count-in before playing (config `countdown`, D121): off, everything plays at once.
+    countdown_on: bool,
+    /// Where the practice range came from (rules.rs, D119).
+    range_from: Option<rules::RangeFrom>,
+    /// The review page's return: where the song was and whether it played (rules.rs).
+    review_return: Option<rules::ReviewReturn>,
+    /// Your range before a review spot replaced it (rules.rs).
+    range_before: Option<rules::RangeBefore>,
+    /// Chart time at the last frame (the loop goes round only when the song plays out of its end); none after a seek.
+    loop_prev: Option<f64>,
     pub lyrics: Vec<Line>,
     lyric_starts: Vec<f64>,
     pub lyrics_next: bool,
+    /// The Shapes tile's holds, worked out once a part (P54.30).
+    shapes: shapes_tile::ShapesTile,
+    /// The lyric line under the notes of the tab and staff (P54.21, D351; config.json `tab_lyrics`, on by default).
+    pub tab_lyrics: bool,
+    /// The notes a level leaves out, faded on the tab (`TAB_FADED`).
+    pub tab_faded: bool,
+    /// The PDF prints the chart as levelled now (`PDF_LEVELLED`).
+    pub pdf_levelled: bool,
+    /// The highway's lyric band (P54.21, D356; config.json `hw_lyrics`, on by default).
+    pub hw_lyrics: bool,
     pub show_controls: bool,
     ctrl_scroll: f32,
-    ctrl_target: Option<f32>,
     ctrl_max: f32,
-    ctrl_goto: Option<&'static str>,
-    group_y: std::collections::HashMap<&'static str, f32>,
+    /// The controls' difficulty slider while it's dragged: where it will go.
+    diff_preview: Option<f64>,
     panel_scroll: f32,
     panel_max: f32,
     panel_rect: Rect,
@@ -546,23 +878,78 @@ pub struct PlayerView {
     bar: Rect,
     dial_drag: Option<DialDrag>,
     dials: Vec<(Rect, &'static str)>,
-    tuning_choice: usize,
+    /// The tuner's strings set by hand (P48.1, owner: any note per string), low first; None: the song's.
+    pub(super) tuner_custom: Option<Vec<i32>>,
+    /// The tuner's string editor is open.
+    pub(super) tuner_edit: bool,
+    /// The string the tuner tunes to alone (a click on its key), however far off.
+    pub(super) tuner_lock: Option<usize>,
+    /// The song's key from all its parts (P49.1), kept for every part loaded later.
+    pub(super) song_key: Option<qrs_analysis::keyguess::Key>,
+    /// The tuner's face (P48.3; config `tuner_face`) and its moving parts.
+    pub(super) tuner_face: tuner_face::Face,
+    pub(super) tuner_anim: tuner_face::Anim,
     tuner_hist: VecDeque<f64>,
     pub tuner_midi: Option<f64>,
     tuner_seen: Instant,
+    /// What the input plays (P32): followed each frame; the scorer, the tuner and the pitch reading use it.
+    pub(super) instrument: qrs_analysis::instrument::Instrument,
+    inst_hinted: bool,
     pub tuner_text: String,
+    /// The tuner's tuning card (D136) hidden for this song (its ×).
+    retune_hidden: bool,
+    /// How far out of tune the guitar sounds while a song plays, and whether that's been said for this song.
+    drift: tuning::Drift,
+    drift_said: bool,
     tuner_at: Instant,
     zoom_at: Option<Instant>,
     /// Which of the tab's sizes the HUD shows (the zoom, the bars' width or the strings' spacing).
     zoom_what: ZoomWhat,
     /// The tab fills the screen (owner request): no header, transport or console; F or Esc to leave.
     pub tab_full: bool,
+    /// The score tile over the highway's full screen, last frame (it takes the pointer there, P47.1).
+    pub(super) hw_score_rect: Rect,
+    /// The full screens' docks of floating panels (P54.33): the tab's and the highway's.
+    pub(super) dock_tab: dock::Dock,
+    pub(super) dock_hw: dock::Dock,
+    #[cfg_attr(not(feature = "shots"), allow(dead_code))]
+    /// Screenshot mode: the shot folded panels of the docks (the next shot finds them open again).
+    dock_shot: bool,
+    /// The folded Shapes panel's words (the shape now), worked out before the dock (P54.33).
+    pub(super) shapes_pill: String,
+    /// Chord names as numbers in the part's key (config "chord_numerals"; the tab and the highway).
+    pub chord_numerals: bool,
+    /// The tab page: tab, standard notation, or both (config "tab_score", P44.1).
+    pub tab_score: tab::Score,
+    /// The transport's baked art (loaded on the first frame that draws it), the gem's light, and the last frame.
+    art: Option<std::rc::Rc<transport_art::Art>>,
+    gem_glow: transport_art::Glow,
+    art_at: Option<Instant>,
     /// Where the tab's toolbar is (as last drawn: open, rolled up or between).
     tools_rect: Rect,
-    /// When the toolbar was last in use (the pointer on it, a size changed): after TOOLS_IDLE it rolls up.
-    tools_active: Instant,
+    /// The full-screen tab's dock panels this frame (placed after the tab, painted after its toolbar: D681).
+    tab_dock_panels: Vec<dock::Panel>,
+    /// The acts a frame sent, kept for tests while Some (P54.37).
+    #[cfg(test)]
+    pub(super) frame_acts_seen: Option<Vec<String>>,
+    /// The keys' row's slots this frame (points; P54.37 tests: the row in the footer's label line).
+    pub(super) keys_row: Vec<Rect>,
+    /// The footer's label line this frame: where its left words end and the time starts (P54.37 tests).
+    pub(super) label_line: (f32, f32),
+    /// When the tab's floating toolbar was last used (P54.37): it stays solid for a moment after.
+    tab_tools_used: Option<Instant>,
+    /// The toolbar's size key this frame (`Rect::NOTHING` when no toolbar drew it) and whether its card is open
+    /// (P54.6, `sizepop`).
+    size_key: Rect,
+    size_pop: bool,
     tip: Option<(String, String, Pos2, Align2)>,
     sec_menu: Option<SecMenu>,
+    /// The right-click menu on the tab or the seek bar (P54.18, pick.rs), and the hint's state as config has it.
+    pick_menu: Option<pick::Menu>,
+    hint_saved: i64,
+    #[cfg_attr(not(feature = "shots"), allow(dead_code))]
+    /// Screenshot mode: the right-click menu to open once the tab is laid out ("bar", "sel", "seek").
+    shot_menu: Option<&'static str>,
     sec_jump: Option<usize>,
     sec_label: Option<Rect>,
     sec_panel: Option<Rect>,
@@ -574,8 +961,16 @@ pub struct PlayerView {
     /// The synth guitar playing the part in place of the song's (P23.11).
     song_synth: songsynth::SongSynth,
     pub nota: Nota,
-    pub auto_level: bool,
+    /// Capo songs played without the capo (P54.14, D270; config `play_without_capo`, off by default): the open strings
+    /// under it are shown, scored and heard at its fret.
+    pub no_capo: bool,
+    /// The capo taken off the part shown (`no_capo`; 0: none, or played with it).
+    pub capo_off: i32,
+    /// The run is whole so far: from the start at one speed and difficulty (what progress.json keeps, P54.9; the
+    /// high score also needs `at_max_settings`).
     run_scored: bool,
+    /// Bests at every speed and difficulty, the speed ladder, the click (P54.9).
+    practice: progress::Practice,
     recorded: bool,
     new_best: bool,
     /// The results card was closed (its x or Esc, P23.12): the song page stays as it is, any recording running,
@@ -588,12 +983,27 @@ pub struct PlayerView {
     tile_h: std::collections::HashMap<&'static str, f32>,
     /// The back key, as last drawn (screenshot mode points at it for its tooltip).
     back_rect: Rect,
+    /// The part pill (the song card's, P54.37; shots).
+    part_rect: Rect,
+    /// The song card at the top of the console column this frame (P54.37; tests).
+    pub(super) card_rect: Rect,
     /// Screenshot mode: the count-in held with this many seconds to go.
     countdown_hold: Option<f32>,
     /// Screenshot mode: a slow-down shown as this far prepared (the Python tool's engine stretch_progress).
     shot_stretch: Option<f64>,
+    #[cfg_attr(not(feature = "shots"), allow(dead_code))]
     /// Screenshot mode: the two earlier runs are in the user data; the run recorded by the results shot.
     shot_runs: bool,
+    /// Screenshot mode: the streak shown on the score tile (QUICKRS_SHOT_STREAK or a "streak_<n>" shot, P37.7).
+    shot_streak: Option<u32>,
+    /// Screenshot mode: the Teacher drawn as for a chart with one level (P54.28).
+    pub(super) shot_one_level: bool,
+    #[cfg_attr(not(feature = "shots"), allow(dead_code))]
+    /// Screenshot mode: the part as loaded while a shot shows it with techniques added (`shot_techs`).
+    shot_arr: Option<Arrangement>,
+    /// The score tile's streak effect (P37.7).
+    streak_fx: qrs_ui::streak::StreakFx,
+    #[cfg_attr(not(feature = "shots"), allow(dead_code))]
     shot_result: Option<(Option<usize>, bool)>,
     tiles_top: f32,
     well: Rect,
@@ -604,18 +1014,47 @@ pub struct PlayerView {
     acts: Vec<String>,
     /// The blurred player under the results card.
     backdrop: crate::backdrop::Backdrop,
-    /// The MG-300: its screen (the block shown lives there), the tile's little pedal, the big view.
-    #[cfg(feature = "nux")]
-    pub mg_lcd: crate::mg300::lcd::LcdView,
-    #[cfg(feature = "nux")]
-    pub mg_mini: crate::mg300::mini::MiniPedal,
-    #[cfg(feature = "nux")]
-    pub mg_view: crate::mg300::view::BigView,
     /// The Pedalboard tile and its big view (P14.3-P14.4).
     pub rack: board::Rack,
 }
 
+/// A bass part on a guitar, or a guitar part on a bass, says so once (P32.1; config.json `instrument_hints` keeps
+/// which were said).
+fn instrument_hint(st: &mut AppState, inst: qrs_analysis::instrument::Instrument, part_is_bass: bool) {
+    let (key, msg) = match (inst.is_bass(), part_is_bass) {
+        (false, true) => (
+            "guitar_on_bass",
+            "A bass part: play it on your guitar's low strings (scored an octave up too). Playing a bass? \
+             Settings > Sound > Instrument",
+        ),
+        (true, false) => (
+            "bass_on_guitar",
+            "A guitar part on your bass: notes count at pitch or an octave down. The bass part opens first when \
+             there is one",
+        ),
+        _ => return,
+    };
+    let mut said: Vec<serde_json::Value> = st
+        .config
+        .get("instrument_hints")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if said.iter().any(|v| v.as_str() == Some(key)) {
+        return;
+    }
+    said.push(serde_json::json!(key));
+    st.config.set("instrument_hints", serde_json::Value::Array(said));
+    st.save_config();
+    st.say(msg);
+}
+
 impl PlayerView {
+    /// The tab's (or highway's) well as last drawn: notices over the song centre on it, not the window (P37.4b).
+    pub fn well_rect(&self) -> Option<Rect> {
+        self.well.is_positive().then_some(self.well)
+    }
+
     pub fn new(st: &mut AppState, loaded: crate::loading::Loaded) -> PlayerView {
         let crate::loading::Loaded {
             g,
@@ -626,8 +1065,35 @@ impl PlayerView {
             song,
             stems,
             audio_error,
+            key: song_key,
+            ladder,
         } = loaded;
         let nota = Nota::from_config(st);
+        let no_capo = st.config.bool("play_without_capo", false);
+        let mut arr = arr;
+        // the part's levels, phrase by phrase (P54.28): kept from last time, else where a new song starts
+        let part_name = entry
+            .arrangements
+            .iter()
+            .find(|a| a.key == part)
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| arr.name.clone());
+        let (ids, sid) = (st.ids(g), entry.id());
+        let dd = ladder.map(|l| {
+            dd::DdState::open(
+                l,
+                arr.clone(),
+                &st.config,
+                &st.data.root.join("progress.json"),
+                &format!("{sid}|{part_name}"),
+                !st.userdata.top(&ids, &part_name).is_empty(),
+            )
+        });
+        if let Some(d) = &dd {
+            arr = d.arrangement();
+        }
+        let mastery = dd.as_ref().map_or(1.0, dd::DdState::charted_level);
+        let capo_off = if no_capo { arr.drop_capo() } else { 0 };
         let mut audio_error = audio_error;
         let transport = match (st.audio.as_ref().map(|a| a.engine.clone()), song) {
             (Some(e), Some(song)) => {
@@ -659,16 +1125,11 @@ impl PlayerView {
         if !audio_error.is_empty() {
             crate::applog::write(&format!("{}: no song audio: {audio_error}", entry.path));
         }
-        let part_name = entry
-            .arrangements
-            .iter()
-            .find(|a| a.key == part)
-            .map(|a| a.name.clone())
-            .unwrap_or_else(|| arr.name.clone());
-        let chart = Chart::new(arr, transport.duration(), &nota);
+        let mut chart = Chart::new(arr, transport.duration(), &nota);
+        if song_key.is_some() {
+            chart.key = song_key; // (P49.1: one key for the song, from all its parts)
+        }
         let scorer = Scorer::new(&chart.arr);
-        let ids = st.ids(g);
-        let sid = entry.id();
         let canonical = st.groups[g].canonical.clone();
         let saved_audio = st.userdata.song_audio(&sid);
         st.userdata.alias(&canonical, &sid);
@@ -685,23 +1146,29 @@ impl PlayerView {
             part_key: part,
             part_name,
             chart,
-            mastery: 1.0,
+            mastery,
+            dd,
             transport,
             audio_error,
             scorer,
             states: Vec::new(),
+            judged_was: Vec::new(),
             ear: false,
             revealed,
+            #[cfg(feature = "lessons")]
             coach: None,
             take: None,
             nbn: false,
             waiting: None,
-            nbn_lit: 0.0,
+            part_marks: None,
+            loop_label: None,
             tab: TabView::shaped(
                 (st.config.f64("tab_width", 1.0) as f32).clamp(WIDTH_K.0, WIDTH_K.1),
                 (st.config.f64("tab_height", 1.0) as f32).clamp(HEIGHT_K.0, HEIGHT_K.1),
                 st.config.bool("tab_compact", false),
-            ),
+            )
+            .with_even(st.config.bool(TAB_EVEN, false))
+            .with_hint(pick::Hint::from_config(st.config.i64(pick::HINT_KEY, 0))),
             synth: SynthPlayer::default(),
             sel_loop: st.config.bool("sel_loop", false),
             sel_slow: st.config.f64("sel_slow", 1.0),
@@ -709,23 +1176,35 @@ impl PlayerView {
             loop_a: None,
             loop_b: None,
             loop_passes: 0,
+            loop_seen: None,
             loop_acc: None,
             offset: st.config.f64("av_offset", 0.0),
             input_offset: st.config.f64("input_offset", 0.0),
+            display_offset: st.config.f64("display_offset", 0.0),
             toast: None,
+            pdf_job: None,
             toast_keys: Vec::new(),
             pressed: None,
             shortcuts: false,
-            countdown_until: Some(Instant::now() + Duration::from_secs_f32(COUNTDOWN)),
+            countdown_until: None,
+            fresh: false,
+            countdown_on: st.config.bool("countdown", true),
+            range_from: None,
+            review_return: None,
+            range_before: None,
+            loop_prev: None,
             lyrics,
             lyric_starts,
             lyrics_next: st.config.bool("lyrics_next", true),
+            shapes: Default::default(),
+            tab_lyrics: st.config.bool(TAB_LYRICS, true),
+            tab_faded: st.config.bool(TAB_FADED, true),
+            pdf_levelled: st.config.bool(PDF_LEVELLED, false),
+            hw_lyrics: st.config.bool(HW_LYRICS, true),
             show_controls: false,
             ctrl_scroll: 0.0,
-            ctrl_target: None,
             ctrl_max: 0.0,
-            ctrl_goto: None,
-            group_y: Default::default(),
+            diff_preview: None,
             panel_scroll: 0.0,
             panel_max: 0.0,
             panel_rect: Rect::NOTHING,
@@ -733,27 +1212,59 @@ impl PlayerView {
             bar: Rect::NOTHING,
             dial_drag: None,
             dials: Vec::new(),
-            tuning_choice: 0,
+            tuner_custom: None,
+            tuner_edit: false,
+            tuner_lock: None,
+            song_key,
+            tuner_face: tuner_face::Face::parse(&st.config.str("tuner_face", "")),
+            tuner_anim: Default::default(),
             tuner_hist: VecDeque::new(),
             tuner_midi: None,
             tuner_seen: Instant::now(),
+            instrument: qrs_analysis::instrument::Instrument::Guitar,
+            inst_hinted: false,
             tuner_text: String::new(),
+            retune_hidden: false,
+            drift: Default::default(),
+            drift_said: false,
             tuner_at: Instant::now(),
             zoom_at: None,
             zoom_what: ZoomWhat::Zoom,
             tab_full: st.config.bool("tab_full", false),
+            hw_score_rect: Rect::NOTHING,
+            dock_tab: dock::Dock::default(),
+            dock_hw: dock::Dock::default(),
+            dock_shot: false,
+            shapes_pill: String::new(),
+            chord_numerals: st.config.bool("chord_numerals", false),
+            tab_score: tab::Score::parse(&st.config.str("tab_score", "tab")),
+            art: None,
+            gem_glow: transport_art::Glow::default(),
+            art_at: None,
             highway: highway::Highway::new(
                 st.config.bool("hw_invert", false),
                 st.config.f64("hw_speed", highway::SPEED_DEFAULT as f64).max(0.0) as usize,
                 st.config
                     .f64("hw_camera", highway::CAMERA_DEFAULT as f64)
                     .max(0.0) as usize,
-            ),
+                highway::Backdrop::parse(&st.config.str("hw_backdrop", "live")),
+            )
+            .with_size(highway::size_from(&st.config)),
             hw_on: st.config.bool("view_highway", false),
             tools_rect: Rect::NOTHING,
-            tools_active: Instant::now(),
+            tab_dock_panels: Vec::new(),
+            tab_tools_used: None,
+            keys_row: Vec::new(),
+            label_line: (0.0, 0.0),
+            #[cfg(test)]
+            frame_acts_seen: None,
+            size_key: Rect::NOTHING,
+            size_pop: false,
             tip: None,
             sec_menu: None,
+            pick_menu: None,
+            hint_saved: st.config.i64(pick::HINT_KEY, 0),
+            shot_menu: None,
             sec_jump: None,
             sec_label: None,
             sec_panel: None,
@@ -763,20 +1274,41 @@ impl PlayerView {
             mixer: songaudio::Mixer::new(stems, &saved_audio),
             song_synth: songsynth::SongSynth::from_config(&st.config),
             nota,
-            auto_level: st.config.bool("auto_level", true),
+            no_capo,
+            capo_off,
             run_scored: true,
+            practice: progress::Practice::new(&st.data.root, &st.config),
             recorded: false,
             new_best: false,
             summary_dismissed: false,
+            review: None,
+            runs: Vec::new(),
+            runs_for: String::new(),
+            restart_rect: Rect::NOTHING,
+            review_rect: Rect::NOTHING,
+            nbn_rect: Rect::NOTHING,
+            rec_rect: Rect::NOTHING,
+            review_menu: false,
+            reviews_path: st.data.root.join("reviews.json"),
+            clock: Default::default(),
+            continuous: false,
+            arcade: Default::default(),
+            pass_hist: Default::default(),
             result_scored: false,
             result_rank: None,
             tile_drag: None,
             tile_rects: Default::default(),
             tile_h: Default::default(),
             back_rect: Rect::NOTHING,
+            part_rect: Rect::NOTHING,
+            card_rect: Rect::NOTHING,
             countdown_hold: None,
             shot_stretch: None,
             shot_runs: false,
+            shot_streak: None,
+            shot_one_level: false,
+            shot_arr: None,
+            streak_fx: Default::default(),
             shot_result: None,
             tiles_top: 0.0,
             well: Rect::NOTHING,
@@ -786,12 +1318,6 @@ impl PlayerView {
             reqs: Vec::new(),
             acts: Vec::new(),
             backdrop: Default::default(),
-            #[cfg(feature = "nux")]
-            mg_lcd: Default::default(),
-            #[cfg(feature = "nux")]
-            mg_mini: Default::default(),
-            #[cfg(feature = "nux")]
-            mg_view: Default::default(),
             rack: board::Rack::new(None),
         };
         p.relink_glyphs();
@@ -803,7 +1329,28 @@ impl PlayerView {
             p.scorer.transpose(p.mixer.pitch);
             p.restretch(1.0, true);
         }
+        p.count_in(); // (a song opens counting in, or playing at once with the count-in off)
+        if p.countdown_until.is_none()
+            && let Some(line) = p.capo_line()
+        {
+            p.say_for(line, "", 4.0); // (the count-in's card says it when there is one)
+        }
         p
+    }
+
+    /// The part's capo as charted (P54.14): on, or taken off (`capo_off`).
+    pub fn song_capo(&self) -> i32 {
+        self.chart.arr.capo.max(self.capo_off).max(0)
+    }
+
+    /// What a capo song asks of you before it starts (P54.14): "Put a capo on fret 2", or without it, where its open
+    /// strings went. None for a song without a capo.
+    pub fn capo_line(&self) -> Option<String> {
+        match (self.chart.arr.capo.max(0), self.capo_off) {
+            (0, 0) => None,
+            (0, off) => Some(format!("No capo: the open strings are played on fret {off}")),
+            (c, _) => Some(format!("Put a capo on fret {c}")),
+        }
     }
 
     fn stop_synth(&mut self) {
@@ -817,6 +1364,121 @@ impl PlayerView {
 
     fn has_input(&self) -> bool {
         self.engine().is_some_and(|e| e.status().input.is_some())
+    }
+
+    /// Controls › View's Export as PDF… (P54.22, D360-D363): where to save it (the system's dialog), then the whole
+    /// song as it's written now (Tab / Both / Notation, and whatever else the tab is drawing with) laid out here and
+    /// written on a thread; `poll_pdf` shows the Saved notice with Open.
+    /// The tab as the PDF prints it (P54.22, D362): the live tab's context, as `draw` builds it, with nothing of
+    /// playing. A field added there must be given here too, so it prints; the export row's label reads it too
+    /// (P54.27), so it names what this prints.
+    fn print_ctx(&self) -> TabCtx<'_> {
+        TabCtx {
+            chart: &self.chart,
+            states: &self.states,
+            now: self.draw_now(),
+            loop_ab: None,
+            synth_t: None,
+            synth_state: self.synth.state,
+            playing: false,
+            notation: self.nota.show,
+            snap: self.nota.snap,
+            beams: self.nota.beams,
+            sel_loop: self.sel_loop,
+            sel_slow: self.sel_slow,
+            sel_track: self.sel_track,
+            track_ok: false,
+            ear: None,
+            held: None,
+            numerals: self.chart.key.filter(|_| self.chord_numerals),
+            score: self.tab_score,
+            print: None,
+            lyrics: if self.tab_lyrics { &self.lyrics } else { &[] },
+            ghost: None,
+            levels: &[],
+        }
+    }
+
+    fn export_pdf(&mut self) {
+        if self.pdf_job.is_some() {
+            self.say("Still writing the PDF", "");
+            return;
+        }
+        // every note by default; as levelled now when asked (P54.39b, D580: a learner printed "the tab" and got
+        // a thinned one without knowing). The page header says which.
+        let levelled = self.dd_levelled();
+        let as_now = levelled.is_some() && self.pdf_levelled;
+        let full = if levelled.is_some() && !as_now {
+            self.dd_full_chart()
+        } else {
+            None
+        };
+        let mut meta = tab::print::Meta::of(&self.chart);
+        meta.level = match levelled {
+            None => String::new(),
+            Some(_) if !as_now => "Every note".to_string(),
+            Some(pc) => format!("Levelled to {pc}%, as played now"),
+        };
+        let Some(path) = crate::dialogs::save_pdf(&meta.file_name()) else {
+            return;
+        };
+        let ticks = if as_now { self.dd_ticks() } else { Vec::new() };
+        let mut live = self.print_ctx();
+        if let Some(c) = full.as_ref() {
+            live.chart = c;
+            live.states = &[];
+        }
+        live.levels = &ticks;
+        let job = tab::print::lay_out(
+            &live,
+            (
+                self.tab.width_k,
+                self.tab.height_k,
+                self.tab.compact,
+                self.tab.even,
+            ),
+            &meta,
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let to = path.clone();
+        let spawned = std::thread::Builder::new()
+            .name("qrs-tab-pdf".into())
+            .spawn(move || {
+                let bytes = job.render();
+                let _ = tx.send(qrs_library::paths::write_atomic(&to, &bytes).map_err(|e| e.to_string()));
+            });
+        if spawned.is_err() {
+            self.say("Couldn't write the PDF", "");
+            return;
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.say_for("Writing the PDF: ", name, 4.0);
+        self.pdf_job = Some((path, rx));
+    }
+
+    /// The PDF written (or not): the Saved notice, with Open.
+    fn poll_pdf(&mut self, st: &mut AppState) {
+        let Some((_, rx)) = &self.pdf_job else {
+            return;
+        };
+        let got = match rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(_) => Err("the writer stopped".into()),
+        };
+        let Some((path, _)) = self.pdf_job.take() else {
+            return;
+        };
+        match got {
+            Ok(()) => {
+                self.toast = None;
+                st.rec.show_saved(path);
+            }
+            Err(e) => self.say_for("Couldn't save the PDF: ", e, 6.0),
+        }
     }
 
     pub fn say(&mut self, text: impl Into<String>, tail: impl Into<String>) {
@@ -833,9 +1495,37 @@ impl PlayerView {
         ));
     }
 
-    /// Chart time at the now-line.
+    /// What moves on screen, for how soon the next frame comes (P54.39f, D632).
+    fn motion(&self) -> crate::repaint::Motion {
+        let moving = self.transport.playing()
+            || self.countdown_until.is_some()
+            || self.countdown_hold.is_some()
+            || self.synth.state != SynthState::Idle
+            || self.pending_speed.is_some()
+            || self.stretch.as_ref().is_some_and(|j| !j.done())
+            || self
+                .toast
+                .as_ref()
+                .is_some_and(|t| Instant::now() < t.2 + Duration::from_millis(400))
+            || self.take.as_ref().is_some_and(|t| t.recording());
+        let heard = self
+            .engine()
+            .is_some_and(|e| e.status().input.is_some() && e.meters().level > 0.002);
+        crate::repaint::Motion {
+            moving,
+            live: heard || self.tuner_midi.is_some() || self.waiting.is_some(),
+        }
+    }
+
+    /// Chart time at the now-line (what's heard: the scorer, seeking and loops go by it).
     pub fn now(&self) -> f64 {
         self.transport.position() - self.offset
+    }
+
+    /// Chart time the picture shows at the now-line: `now` plus the screen's lag (`display_offset`, P36.1), so on a
+    /// slow screen a note reaches the line as it's heard.
+    pub fn draw_now(&self) -> f64 {
+        crate::timing_cal::draw_now(self.transport.position(), self.offset, self.display_offset)
     }
 
     /// The section you're in (-1 before the first): after a jump to one, that one already during the second
@@ -853,8 +1543,10 @@ impl PlayerView {
     }
 
     pub fn seek(&mut self, time: f64) {
-        self.countdown_until = None;
+        // (a count-in running goes on from the new place: rules.rs)
         self.sec_jump = None;
+        self.loop_prev = None;
+        self.take_listen_stop(); // (listening back is over the take's own place)
         let time = time.clamp(0.0, self.transport.duration());
         self.transport.seek(time);
         self.nbn_release(true); // waiting at a note: play on from there
@@ -863,8 +1555,9 @@ impl PlayerView {
         if time - self.offset < self.chart.first_note - 0.5 {
             // back to the start: a fresh run
             self.restart_counters();
-            self.run_scored = self.at_max_settings();
+            self.run_scored = true; // (a whole run from here: P54.9 keeps it at any speed)
         }
+        self.dd_seeked(time - self.offset); // (levels waiting from here on show now, P54.28)
     }
 
     fn restart_counters(&mut self) {
@@ -892,6 +1585,27 @@ impl PlayerView {
     }
 
     /// A high score only counts at full difficulty and full speed (and not note by note).
+    /// The highway's streak readout (D144): the score tile's streak and heat (the same `streak_fx`, so the two agree
+    /// and cool together), the multiplier only when the run is scored.
+    fn streak_hud(&mut self, ctx: &egui::Context) -> highway::Hud {
+        let streak = self.shot_streak.unwrap_or(self.scorer.streak);
+        let clock = crate::shotclock::shot_now().unwrap_or_else(|| ctx.input(|i| i.time));
+        if self.shot_streak.is_some() {
+            self.streak_fx.snap(streak);
+        }
+        let heat = self.streak_fx.update(clock, streak);
+        let scored = self.run_scored && self.at_max_settings() && self.has_input();
+        highway::Hud {
+            streak,
+            mult: if scored {
+                qrs_analysis::detect::multiplier(streak)
+            } else {
+                0
+            },
+            heat: if self.has_input() { heat } else { 0.0 },
+        }
+    }
+
     fn at_max_settings(&self) -> bool {
         self.mastery >= 0.999 && (self.speed() - 1.0).abs() < 1e-6 && !self.nbn
     }
@@ -909,29 +1623,55 @@ impl PlayerView {
         self.speed().min(self.sel_slow)
     }
 
-    /// (Re)load the chart for a part at a difficulty, keeping the song playing. Fresh counters; if the run had
-    /// already started it becomes a practice run.
-    fn load_chart(&mut self, st: &AppState, key: &str, mastery: f64) -> bool {
+    /// (Re)load the chart for a part, keeping the song playing. Fresh counters; if the run had already started it
+    /// becomes a practice run. The same part again (the capo's switches) keeps its levels as they are on screen;
+    /// another part gets its own (kept from last time, else a new song's start; P54.28).
+    fn load_chart(&mut self, st: &AppState, key: &str) -> bool {
         let Some(info) = self.entry.arrangements.iter().find(|a| a.key == key).cloned() else {
             return false;
         };
-        let sk = (!self.entry.song_key.is_empty()).then_some(self.entry.song_key.as_str());
-        let arr = match qrs_formats::Package::open(&self.entry.path, &st.keys, sk)
-            .and_then(|mut p| p.load(Some(key), mastery))
-        {
-            Ok(a) => a,
-            Err(e) => {
-                self.say(format!("Couldn't load {}: {e}", info.name), "");
-                return false;
+        let mut arr = match self.dd.as_ref().filter(|_| key == self.part_key) {
+            Some(d) => d.arrangement(),
+            None => {
+                let sk = (!self.entry.song_key.is_empty()).then_some(self.entry.song_key.as_str());
+                let (full, ladder) = match qrs_formats::Package::open(&self.entry.path, &st.keys, sk)
+                    .and_then(|mut p| p.load_ladder(Some(key), 1.0))
+                {
+                    Ok(a) => a,
+                    Err(e) => {
+                        self.say(format!("Couldn't load {}: {e}", info.name), "");
+                        return false;
+                    }
+                };
+                self.dd_save(); // (the part going keeps its levels)
+                self.dd = ladder.map(|l| {
+                    dd::DdState::open(
+                        l,
+                        full.clone(),
+                        &st.config,
+                        &self.practice.path,
+                        &format!("{}|{}", self.sid, info.name),
+                        !st.userdata.top(&self.ids, &info.name).is_empty(),
+                    )
+                });
+                match &self.dd {
+                    Some(d) => d.arrangement(),
+                    None => full,
+                }
             }
         };
+        self.capo_off = if self.no_capo { arr.drop_capo() } else { 0 };
         self.part_key = key.to_string();
-        self.mastery = mastery;
+        self.mastery = self.dd.as_ref().map_or(1.0, dd::DdState::charted_level);
         self.part_name = info.name.clone();
         self.nbn_release(true); // the note waited at was the old chart's
         let started = self.started_playing();
         self.chart = Chart::new(arr, self.transport.duration(), &self.nota);
+        if self.song_key.is_some() {
+            self.chart.key = self.song_key;
+        }
         self.revealed = vec![false; self.chart.glyphs.len()];
+        #[cfg(feature = "lessons")]
         if let Some(c) = self.coach.as_mut() {
             // the item's notes as this part has them; the ones found stay found
             c.refit(&self.chart);
@@ -960,22 +1700,10 @@ impl PlayerView {
         true
     }
 
-    fn change_mastery(&mut self, st: &AppState, step: f64) {
-        let new = ((self.mastery + step).clamp(0.0, 1.0) * 100.0).round() / 100.0;
-        if (new - self.mastery).abs() < 1e-9 {
-            self.say(
-                if step > 0.0 {
-                    "Already at full difficulty"
-                } else {
-                    "Already at the easiest level"
-                },
-                "",
-            );
-            return;
-        }
-        let key = self.part_key.clone();
-        if self.load_chart(st, &key, new) {
-            self.say(format!("Difficulty {}%", (new * 100.0).round() as i64), "");
+    /// The song's level by hand, `step` of the ladder up or down (0.1: a tenth of every free phrase's; P54.28).
+    fn change_mastery(&mut self, step: f64) {
+        if !self.dd_set_song((step * 10.0).round() as i32, None) {
+            self.say("This chart has one level: every note shows", "");
         }
     }
 
@@ -989,6 +1717,15 @@ impl PlayerView {
             .min_by(|&a, &b| (SPEEDS[a] - cur).abs().total_cmp(&(SPEEDS[b] - cur).abs()))
             .unwrap_or(15) as i32;
         let new = SPEEDS[(i + step).clamp(0, SPEEDS.len() as i32 - 1) as usize];
+        self.set_speed_to(new);
+    }
+
+    /// The speed straight to `new` (one of `SPEEDS`: the controls' presets).
+    fn set_speed_to(&mut self, new: f64) {
+        if self.engine().is_none() {
+            self.say("Speed control needs the audio engine", "");
+            return;
+        }
         // applied after a short pause, so tapping three times builds one version
         self.pending_speed = Some(new);
         self.speed_at = Instant::now();
@@ -1035,8 +1772,7 @@ impl PlayerView {
             self.say(format!("Already playing {}", self.part_label(key)), "");
             return;
         }
-        let mastery = self.mastery;
-        if self.load_chart(st, key, mastery) {
+        if self.load_chart(st, key) {
             st.config.set("last_arrangement", self.part_name.to_lowercase());
             st.userdata.started(&self.sid, &self.part_name);
             self.say(
@@ -1051,6 +1787,7 @@ impl PlayerView {
             return;
         };
         self.sec_menu = None;
+        self.range_follows_section(i);
         self.seek(sec.start - SECTION_LEAD_IN);
         self.sec_jump = Some(i);
         self.say(section_label(&sec), "");
@@ -1215,7 +1952,7 @@ impl PlayerView {
         let Some((a, b)) = self.lick_range(from) else {
             self.say_for(
                 "Nothing to save: ",
-                "select bars (Ctrl-drag over the tab) or set a loop with [ and ]",
+                "select bars (drag across the tab) or set a loop with [ and ]",
                 3.0,
             );
             return;
@@ -1232,13 +1969,8 @@ impl PlayerView {
 
     /// Open on a saved lick: its stretch looped, the playhead at its start (the count-in still runs).
     pub fn set_lick_loop(&mut self, a: f64, b: f64, name: &str) {
-        let countdown = self.countdown_until;
         self.seek(a);
-        self.countdown_until = countdown;
-        self.loop_a = Some(a);
-        self.loop_b = Some(b);
-        self.loop_passes = 0;
-        self.loop_acc = None;
+        self.set_range(a, b, rules::RangeFrom::Lick);
         self.say_for(
             "Lick: ",
             format!("{name}  ·  looping {} – {}", fmt_time(a), fmt_time(b)),
@@ -1257,6 +1989,7 @@ impl PlayerView {
     }
 
     /// Show the note at chart time `t` on `string` (one found in a lesson).
+    #[cfg(feature = "lessons")]
     pub fn reveal_note(&mut self, t: f64, string: i32) {
         let i0 = self.chart.gtimes.partition_point(|&x| x < t - 0.002);
         for i in i0..self.chart.glyphs.len() {
@@ -1307,9 +2040,29 @@ impl PlayerView {
     /// Pick up changes made on the settings page.
     pub fn reload_settings(&mut self, st: &AppState) {
         self.lyrics_next = st.config.bool("lyrics_next", true);
-        self.auto_level = st.config.bool("auto_level", true);
+        self.tab_lyrics = st.config.bool(TAB_LYRICS, true);
+        self.hw_lyrics = st.config.bool(HW_LYRICS, true);
+        self.countdown_on = st.config.bool("countdown", true);
+        self.practice.ladder_on = dd::auto_on(&st.config);
+        if st.config.bool("frets_from_capo", true) != from_capo() {
+            set_from_capo(!from_capo());
+            let key = self.part_key.clone();
+            self.load_chart(st, &key);
+        }
+        if let Some(d) = self.dd.as_mut() {
+            d.engine.auto = dd::auto_on(&st.config);
+        }
+        self.practice.click_on = st.config.bool("song_click", false);
         self.offset = st.config.f64("av_offset", 0.0);
         self.input_offset = st.config.f64("input_offset", 0.0);
+        self.highway.backdrop = highway::Backdrop::parse(&st.config.str("hw_backdrop", "live"));
+        self.highway.size = highway::size_from(&st.config);
+        self.highway.colours = highway::NoteColours::parse(&st.config.str("hw_colours", "vivid"));
+        self.highway.gem = highway::gem_from(&st.config);
+        self.highway.tune = highway::Tune::from(&st.config);
+        self.highway.stage = highway::StageOpts::from(&st.config);
+        self.tuner_face = tuner_face::Face::parse(&st.config.str("tuner_face", ""));
+        self.display_offset = st.config.f64("display_offset", 0.0);
         let old = self.nota;
         self.nota = Nota::from_config(st);
         if old.rests != self.nota.rests || old.triplets != self.nota.triplets || old.snap != self.nota.snap {
@@ -1319,6 +2072,15 @@ impl PlayerView {
     }
 
     /// Skip the count-in and play (--play).
+    /// Open paused at the start (no count-in); the first Play counts in.
+    pub fn open_paused(&mut self) {
+        self.countdown_until = None;
+        if self.transport.playing() {
+            self.transport.pause(); // (opened with the count-in off: it had started)
+        }
+        self.fresh = true;
+    }
+
     pub fn start_now(&mut self) {
         self.countdown_until = None;
         if !self.transport.playing() {
@@ -1345,8 +2107,53 @@ impl PlayerView {
         self.tab.cancel_drags();
     }
 
+    /// Tab, notation and tab, or notation alone (S, the toolbar, Controls > View), kept in the config.
+    fn set_tab_score(&mut self, st: &mut AppState, to: tab::Score) {
+        self.tab_score = to;
+        st.config.set("tab_score", self.tab_score.key());
+        self.tab.jump = true;
+        let msg = match (self.tab_score, self.chart.rhythm.is_some()) {
+            (tab::Score::Tab, _) => "Tab".to_string(),
+            (sc, true) => sc.label().to_string(),
+            (sc, false) => format!("{}: this part has no beats to read the rhythm from", sc.label()),
+        };
+        self.say(msg, "S");
+    }
+
     pub fn act(&mut self, st: &mut AppState, name: &str) {
-        let pos = self.transport.position();
+        if name == "tab_pdf" {
+            self.export_pdf();
+            return;
+        }
+        if name.starts_with("review") && self.review_act(name) {
+            return;
+        }
+        if name.starts_with("dd_") && (self.dd_act(st, name) || self.teacher_act(name)) {
+            return;
+        }
+        // the tuner's tuning card (D136): the song shifted to this pitch
+        if let Some(to) = name.strip_prefix("pitch_to:").and_then(|v| v.parse::<i32>().ok()) {
+            if to == 0 {
+                self.change_pitch(st, 0);
+            } else if to != self.mixer.pitch {
+                self.change_pitch(st, to - self.mixer.pitch);
+            }
+            return;
+        }
+        let taken = self.act_panels(st, name)
+            || self.act_selection(st, name)
+            || self.act_transport(st, name)
+            || self.act_view(st, name)
+            || self.act_sections(name)
+            || self.act_practice(st, name)
+            || self.act_sound(st, name);
+        if !taken {
+            self.act_prefixed(st, name);
+        }
+    }
+
+    /// Pages and panels: the library, Settings, Controls, the practice card. (P54.13: `act` was one 729-line match.)
+    fn act_panels(&mut self, st: &mut AppState, name: &str) -> bool {
         match name {
             "library" => self.reqs.push(PlayerReq::Library),
             // the results card closed: the song page as it was, stopped at the end (a recording keeps running)
@@ -1354,10 +2161,6 @@ impl PlayerView {
                 self.summary_dismissed = true;
                 self.backdrop.clear();
             }
-            #[cfg(feature = "nux")]
-            "mg:open" => self.mg_view.open = true,
-            #[cfg(feature = "nux")]
-            "mg:close" => self.mg_view.close(),
             "settings" => self.reqs.push(PlayerReq::Settings("audio")),
             "controls" => {
                 self.show_controls = !self.show_controls;
@@ -1365,14 +2168,32 @@ impl PlayerView {
             }
             "practice" => {
                 self.show_controls = true;
+                #[cfg(feature = "lessons")]
                 if let Some(c) = self.coach.as_mut() {
                     c.show = false; // (the console's controls, not the coach)
                 }
-                let mut opened = controls::panel_open(st);
-                opened.insert("PRACTICE".into());
-                controls::set_panel_open(st, &opened);
-                self.ctrl_goto = Some("PRACTICE");
+                // (the header's SPEED knob: the Practise tab)
+                if controls::ctrl_tab(&st.config) != controls::CtrlTab::Practise {
+                    controls::set_ctrl_tab(&mut st.config, controls::CtrlTab::Practise);
+                    self.ctrl_scroll = 0.0;
+                }
             }
+            "settings:practice" => self.reqs.push(PlayerReq::Settings("practice")),
+            // Controls › Sound's low-latency switch (P54.20, D341): what Settings › Timing and the widget's pill do
+            controls::FASTOUT_ACT => {
+                let said = crate::settings::fastout::apply(st, crate::settings::fastout::Act::Toggle);
+                self.say(said.unwrap_or_else(|e| e), "");
+            }
+            "settings:display" => self.reqs.push(PlayerReq::Settings("display")),
+            "settings:library" => self.reqs.push(PlayerReq::Settings("library")),
+            _ => return false,
+        }
+        true
+    }
+
+    /// The tab's selection and licks: play it, loop it, hear it slowly, clear it, save it. (P54.13: `act` was one 729-line match.)
+    fn act_selection(&mut self, st: &mut AppState, name: &str) -> bool {
+        match name {
             "sel_play" => self.play_selection(true),
             "save_lick" => self.save_lick(st, None),
             "lick_sel" => self.save_lick(st, Some("sel")),
@@ -1431,16 +2252,28 @@ impl PlayerView {
                 );
             }
             "sel_clear" => {
+                // (the selection is the practice range: both go)
                 self.stop_synth();
-                self.tab.sel = None;
+                if self.range_from == Some(rules::RangeFrom::Selection) {
+                    self.clear_range();
+                } else {
+                    self.tab.sel = None;
+                }
             }
-            "play" if self.tab.sel.is_some() && self.coach.is_none() => {
-                // a Ctrl-selection is up: Space (and the play key) plays and stops it, as the song otherwise
-                self.play_selection(true);
-            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Playing: play / pause, seeking, note by note, restart, the count-in, the Shortcuts sheet. (P54.13: `act` was one 729-line match.)
+    fn act_transport(&mut self, st: &mut AppState, name: &str) -> bool {
+        let pos = self.transport.position();
+        match name {
             "play" => {
                 self.stop_synth();
-                if self.countdown_until.is_some() {
+                if std::mem::take(&mut self.fresh) && !self.transport.playing() && self.waiting.is_none() {
+                    self.count_in();
+                } else if self.countdown_until.is_some() {
                     self.countdown_until = None;
                     self.transport.play();
                 } else if self.transport.finished() {
@@ -1471,7 +2304,16 @@ impl PlayerView {
                 self.seek(pos - 5.0);
                 self.say("Rewind 5s", "");
             }
-            "start" => self.seek(0.0),
+            "start" => self.restart(),
+            "countdown" => self.toggle_countdown(st),
+            _ => return false,
+        }
+        true
+    }
+
+    /// The view: the tab's zoom and shape, compact rows, tab or highway, the highway's size, speed and camera, written as, chord names, the theme. (P54.13: `act` was one 729-line match.)
+    fn act_view(&mut self, st: &mut AppState, name: &str) -> bool {
+        match name {
             "zoom_in" => {
                 self.tab.zoom = (self.tab.zoom * 1.15).min(2.5);
                 self.zoom_at = Some(Instant::now());
@@ -1523,6 +2365,41 @@ impl PlayerView {
                 st.config.set("tab_height", 1.0);
                 self.say("Tab: bar width and string spacing reset", "");
             }
+            PDF_LEVELLED => {
+                self.pdf_levelled = !self.pdf_levelled;
+                st.config.set(PDF_LEVELLED, self.pdf_levelled);
+                self.say(
+                    if self.pdf_levelled {
+                        "PDF: the tab as you play it now (the levels' notes)"
+                    } else {
+                        "PDF: every note"
+                    },
+                    "",
+                );
+            }
+            TAB_FADED => {
+                self.tab_faded = !self.tab_faded;
+                st.config.set(TAB_FADED, self.tab_faded);
+                self.say(
+                    format!(
+                        "The notes the level leaves out, faded: {}",
+                        if self.tab_faded { "on" } else { "off" }
+                    ),
+                    "",
+                );
+            }
+            TAB_EVEN => {
+                self.tab.even = !self.tab.even;
+                st.config.set(TAB_EVEN, self.tab.even);
+                self.tab.jump = true;
+                self.say(
+                    format!(
+                        "Bars the same width: {}",
+                        if self.tab.even { "on" } else { "off" }
+                    ),
+                    "",
+                );
+            }
             "tab_compact" => {
                 self.tab.compact = !self.tab.compact;
                 st.config.set("tab_compact", self.tab.compact);
@@ -1537,11 +2414,11 @@ impl PlayerView {
                 st.config.set("view_highway", self.hw_on);
                 self.tab.jump = true;
                 if self.hw_on {
-                    let moves = self.highway.moves(&self.chart);
-                    self.say(
-                        format!("Highway: the camera moves {moves} times in this part"),
-                        "V",
-                    );
+                    let msg = match self.highway.moves(&self.chart) {
+                        Some(moves) => format!("Highway: the camera moves {moves} times in this part"),
+                        None => "Highway".to_string(),
+                    };
+                    self.say(msg, "V");
                 } else {
                     self.say("Tab", "V");
                 }
@@ -1557,6 +2434,24 @@ impl PlayerView {
                     self.say(format!("Note speed {}%", self.highway.speed_pct()), "");
                 }
             }
+            "hw_smaller" | "hw_bigger" | "hw_size_reset" => {
+                if name == "hw_size_reset" {
+                    self.highway.reset_size();
+                } else {
+                    self.highway.step_size(if name == "hw_bigger" { 1 } else { -1 });
+                }
+                st.config
+                    .set("hw_size", highway::size_pct(self.highway.size) as f64);
+                let what = if self.highway.size == highway::SIZE_DEFAULT {
+                    " (RS's)"
+                } else {
+                    ""
+                };
+                self.say(
+                    format!("Note size {}{what}", highway::size_label(self.highway.size)),
+                    "",
+                );
+            }
             "hw_slower" | "hw_faster" => {
                 if self.highway.step_speed(if name == "hw_faster" { 1 } else { -1 }) {
                     st.config.set("hw_speed", self.highway.speed as f64);
@@ -1570,14 +2465,12 @@ impl PlayerView {
                 {
                     st.config.set("hw_camera", self.highway.camera as f64);
                 }
-                let moves = self.highway.moves(&self.chart);
-                self.say(
-                    format!(
-                        "Camera: {} ({moves} moves in this part)",
-                        highway::CAMERAS[self.highway.camera]
-                    ),
-                    "",
-                );
+                let cam = highway::CAMERAS[self.highway.camera];
+                let msg = match self.highway.moves(&self.chart) {
+                    Some(moves) => format!("Camera: {cam} ({moves} moves in this part)"),
+                    None => format!("Camera: {cam}"),
+                };
+                self.say(msg, "");
             }
             "hw_invert" => {
                 self.highway.invert = !self.highway.invert;
@@ -1591,15 +2484,55 @@ impl PlayerView {
                     "I",
                 );
             }
+            a if a.starts_with("tuner_face:") => {
+                let f = tuner_face::Face::parse(&a["tuner_face:".len()..]);
+                self.tuner_face = f;
+                st.config.set("tuner_face", f.key());
+                self.say(format!("Tuner: {}", f.label()), "");
+            }
+            "hw_backdrop" => {
+                let b = self.highway.cycle_backdrop();
+                st.config.set("hw_backdrop", b.key());
+                self.say(format!("Background: {} ({})", b.label(), b.about()), "D");
+            }
+            "size_pop" => self.size_pop = !self.size_pop,
             "tab_full" => {
                 self.tab_full = !self.tab_full;
                 st.config.set("tab_full", self.tab_full);
                 self.tab.jump = true;
                 if self.tab_full {
-                    self.say("Full-screen tab", "F");
+                    self.say(
+                        if self.hw_on {
+                            "Full screen"
+                        } else {
+                            "Full-screen tab"
+                        },
+                        "F",
+                    );
+                }
+            }
+            "tab_score" => self.set_tab_score(st, self.tab_score.next()),
+            "chord_numerals" => {
+                self.chord_numerals = !self.chord_numerals;
+                st.config.set("chord_numerals", self.chord_numerals);
+                match (self.chord_numerals, self.chart.key) {
+                    (false, _) => self.say("Chord names as charted", "K"),
+                    (true, Some(key)) => self.say(
+                        format!("Chords as numbers in {}", qrs_analysis::keyguess::key_label(key)),
+                        "K",
+                    ),
+                    (true, None) => self.say("No key found for this part: chord names as charted", "K"),
                 }
             }
             "theme" => st.toggle_theme(),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Sections and loops. (P54.13: `act` was one 729-line match.)
+    fn act_sections(&mut self, name: &str) -> bool {
+        match name {
             "sections" => {
                 if self.sec_menu.is_some() || self.chart.sections.is_empty() {
                     self.sec_menu = None;
@@ -1631,6 +2564,8 @@ impl PlayerView {
             }
             "loop_start" => {
                 let a = self.chart.snap(self.now());
+                self.tab.sel = None;
+                self.range_from = Some(rules::RangeFrom::Marks);
                 self.loop_a = Some(a);
                 if self.loop_b.is_some_and(|b| b <= a) {
                     self.loop_b = None;
@@ -1651,29 +2586,32 @@ impl PlayerView {
                 }
                 let a = self.loop_a.unwrap_or(0.0);
                 if end > a + 0.2 {
-                    self.loop_b = Some(end);
-                    self.loop_passes = 0;
-                    self.loop_acc = None;
+                    self.set_range(a, end, rules::RangeFrom::Marks);
                     self.say(format!("Looping {} – {}", fmt_time(a), fmt_time(end)), "");
-                    self.seek(a - LOOP_LEAD_IN);
+                    self.seek_lead_in(a);
                 }
             }
+            "continuous" => self.toggle_continuous(),
             "clear_loop" => {
-                self.loop_a = None;
-                self.loop_b = None;
+                self.clear_range();
                 self.say("Loop cleared", "");
             }
             "loop_section" => {
                 let i = self.section_here();
                 if i >= 0 {
                     let sec = self.chart.sections[i as usize].clone();
-                    self.loop_a = Some(sec.start);
-                    self.loop_b = Some(sec.end);
-                    self.loop_passes = 0;
-                    self.loop_acc = None;
+                    self.set_range(sec.start, sec.end, rules::RangeFrom::Section(i as usize));
                     self.say("Looping section: ", section_label(&sec));
                 }
             }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Practice: parts, difficulty, capo, level up, speed ladder, click, ear mode, lyrics, speed. (P54.13: `act` was one 729-line match.)
+    fn act_practice(&mut self, st: &mut AppState, name: &str) -> bool {
+        match name {
             "part" | "part_prev" => {
                 let keys: Vec<String> = self.entry.arrangements.iter().map(|a| a.key.clone()).collect();
                 if keys.len() < 2 {
@@ -1701,22 +2639,88 @@ impl PlayerView {
                     "",
                 );
             }
-            "easier" => self.change_mastery(st, -0.1),
-            "harder" => self.change_mastery(st, 0.1),
-            "auto_level" => {
-                self.auto_level = !self.auto_level;
-                st.config.set("auto_level", self.auto_level);
+            "easier" => self.change_mastery(-0.1),
+            "harder" => self.change_mastery(0.1),
+            "frets_from_capo" => {
+                set_from_capo(!from_capo());
+                st.config.set("frets_from_capo", from_capo());
+                let key = self.part_key.clone();
+                self.load_chart(st, &key);
                 self.say(
-                    format!(
-                        "Level up in loops: {}",
-                        if self.auto_level { "on" } else { "off" }
-                    ),
-                    "",
+                    "Frets: ",
+                    if from_capo() {
+                        "counted from the capo, chords named as the shape"
+                    } else {
+                        "counted from the nut, as RS numbers them"
+                    },
+                );
+            }
+            "no_capo" => {
+                self.no_capo = !self.no_capo;
+                st.config.set("play_without_capo", self.no_capo);
+                let key = self.part_key.clone();
+                if self.load_chart(st, &key)
+                    && let Some(line) = self.capo_line()
+                {
+                    self.say_for(line, "", 3.0);
+                }
+            }
+            // one switch, Auto: the levels and the loop's ladder (P54.39b, D581; the old keys kept the same)
+            "auto_level" | "speed_ladder" => {
+                let on = !self.practice.ladder_on;
+                self.set_auto(st, on);
+            }
+            "sum_worst" => {
+                if let Some((a, b, v)) = self.worst_part_loop() {
+                    self.act_summary_close();
+                    self.set_range(a, b, rules::RangeFrom::Marks);
+                    self.seek_lead_in(a);
+                    if (v - self.speed()).abs() > 1e-6 {
+                        self.set_speed_to(v);
+                    }
+                }
+            }
+            "sum_faster" => {
+                let v = ((self.speed() + 0.1).min(1.0) * 20.0).round() / 20.0;
+                self.act_summary_close();
+                self.set_speed_to(v);
+            }
+            "song_click" => {
+                self.practice.click_on = !self.practice.click_on;
+                st.config.set("song_click", self.practice.click_on);
+                self.say(
+                    "Click: ",
+                    if self.practice.click_on {
+                        "on, on the song's beats  ·  Shift M turns it off"
+                    } else {
+                        "off"
+                    },
                 );
             }
             "lyrics_next" => {
                 self.lyrics_next = !self.lyrics_next;
                 st.config.set("lyrics_next", self.lyrics_next);
+            }
+            TAB_LYRICS => {
+                self.tab_lyrics = !self.tab_lyrics;
+                st.config.set(TAB_LYRICS, self.tab_lyrics);
+                self.say(
+                    format!(
+                        "Lyrics under the notes: {}",
+                        if self.tab_lyrics { "on" } else { "off" }
+                    ),
+                    "",
+                );
+            }
+            HW_LYRICS => {
+                self.hw_lyrics = !self.hw_lyrics;
+                st.config.set(HW_LYRICS, self.hw_lyrics);
+                let state = match (self.lyrics.is_empty(), self.hw_lyrics) {
+                    (true, _) => "this song has no lyrics",
+                    (false, true) => "on",
+                    (false, false) => "off",
+                };
+                self.say(format!("Lyrics over the highway: {state}"), "Shift Y");
             }
             "ear" => {
                 self.set_ear(!self.ear);
@@ -1730,28 +2734,71 @@ impl PlayerView {
                 }
             }
             "lyrics" => {
-                let on = !tiles::tile_on(st, "lyrics");
-                tiles::tile_action(st, "tile:lyrics");
-                let extra = if on && self.lyrics.is_empty() {
+                // Y: the lyrics tile folds or opens (a tile is never hidden, P35.2)
+                let open = !tiles::tile_open(st, "lyrics");
+                tiles::set_tile_collapsed(st, "lyrics", !open);
+                let extra = if open && self.lyrics.is_empty() {
                     "  ·  this song has no lyrics"
                 } else {
                     ""
                 };
                 self.say(
-                    format!("Lyrics tile {}{extra}", if on { "on" } else { "off" }),
+                    format!("Lyrics tile {}{extra}", if open { "open" } else { "folded" }),
                     "",
                 );
             }
             "slower" => self.change_speed(-1),
             "faster" => self.change_speed(1),
-            "gtime-" | "gtime+" => {
-                self.input_offset += if name == "gtime+" { 0.01 } else { -0.01 };
+            _ => return false,
+        }
+        true
+    }
+
+    /// Timing and sound: the guitar's timing, sync, synth guitar, monitoring, tones, volumes, transpose. (P54.13: `act` was one 729-line match.)
+    fn act_sound(&mut self, st: &mut AppState, name: &str) -> bool {
+        match name {
+            n if n.starts_with("gtime_set:") => {
+                // (the results card's offer: Your hits set outright)
+                if let Ok(v) = n["gtime_set:".len()..].parse::<f64>() {
+                    self.input_offset = v.clamp(-0.25, 0.25);
+                    st.config.set("input_offset", self.input_offset);
+                    st.save_config();
+                    self.say(
+                        format!(
+                            "{} delay {}",
+                            st.instrument().noun_cap(),
+                            crate::settings::delay_label(self.input_offset)
+                        ),
+                        "",
+                    );
+                }
+            }
+            "gtime-" | "gtime+" | "gtime-1" | "gtime+1" => {
+                // (Ctrl+. a longer delay: the notes count earlier, `input_offset` down; 5 ms as everywhere, D132)
+                let step = if name.ends_with('1') {
+                    0.001
+                } else {
+                    crate::settings::NUDGE_MS as f64 / 1000.0
+                };
+                self.input_offset += if name.starts_with("gtime+") { -step } else { step };
                 st.config
                     .set("input_offset", (self.input_offset * 1000.0).round() / 1000.0);
-                self.say(format!("Guitar timing {:+.0} ms", self.input_offset * 1000.0), "");
+                self.say(
+                    format!(
+                        "{} delay {}",
+                        st.instrument().noun_cap(),
+                        crate::settings::delay_label(self.input_offset)
+                    ),
+                    "",
+                );
             }
-            "sync-" | "sync+" => {
-                self.offset += if name == "sync+" { 0.01 } else { -0.01 };
+            "sync-" | "sync+" | "sync-1" | "sync+1" => {
+                let step = if name.ends_with('1') {
+                    0.001
+                } else {
+                    crate::settings::NUDGE_MS as f64 / 1000.0
+                };
+                self.offset += if name.starts_with("sync+") { step } else { -step };
                 st.config
                     .set("av_offset", (self.offset * 1000.0).round() / 1000.0);
                 self.say(format!("Sync offset {:+.0} ms", self.offset * 1000.0), "");
@@ -1762,11 +2809,12 @@ impl PlayerView {
                     let on = !e.monitor();
                     e.set_monitor(on);
                     st.config.set(st.monitor_key().0, on);
+                    let inst = st.instrument();
                     self.say(
                         if on {
-                            "Hearing your guitar"
+                            format!("Hearing your {}", inst.noun())
                         } else {
-                            "Guitar sound off"
+                            format!("{} sound off", inst.noun_cap())
                         },
                         "",
                     );
@@ -1791,12 +2839,9 @@ impl PlayerView {
                 if !crate::calibrate::board_tile_wanted(st) {
                     self.say(
                         "Your amp modeller makes the tone",
-                        "  \u{b7}  your sounds play on the pedalboard",
+                        "  \u{b7}  your sounds play on the rig",
                     );
                 } else {
-                    if !tiles::tile_on(st, "board") {
-                        tiles::tile_action(st, "tile:board");
-                    }
                     if tiles::tile_collapsed(st, "board") {
                         tiles::set_tile_collapsed(st, "board", false);
                     }
@@ -1808,7 +2853,14 @@ impl PlayerView {
                 if let Some(e) = self.engine().cloned() {
                     let v = (e.guitar_gain() + if name == "gvol+" { 0.1 } else { -0.1 }).clamp(0.0, 2.0);
                     self.set_volume(st, "gvol", v);
-                    self.say(format!("Guitar volume {}%", (v * 100.0).round() as i64), "");
+                    self.say(
+                        format!(
+                            "{} volume {}%",
+                            st.instrument().noun_cap(),
+                            (v * 100.0).round() as i64
+                        ),
+                        "",
+                    );
                 }
             }
             "vol-" | "vol+" => {
@@ -1825,91 +2877,106 @@ impl PlayerView {
             "pitch+" => self.change_pitch(st, 1),
             "pitch-" => self.change_pitch(st, -1),
             "pitch0" => self.change_pitch(st, 0),
-            _ => {
-                if let Some(what) = name.strip_prefix("stem:") {
-                    self.stem_action(st, what);
-                } else if let Some(what) = name.strip_prefix("coach:") {
-                    self.coach_act(st, what);
-                } else if let Some(what) = name.strip_prefix("take:") {
-                    self.take_act(what);
-                } else if let Some(what) = name.strip_prefix("rec:") {
-                    // R: record what you hear, pause, resume; Shift R or a click on the badge: stop and save (P23.9)
-                    let said = match what {
-                        "stop" => crate::recording::finish(st),
-                        _ => crate::recording::press(
-                            st,
-                            crate::recording::Page::Player,
-                            &self.entry.display_title(),
-                        ),
-                    };
-                    if let Some((a, b)) = said {
-                        self.say_for(a, b, 2.5);
-                    }
-                } else if let Some(rest) = name.strip_prefix("setvol:") {
-                    let mut it = rest.splitn(2, ':');
-                    if let (Some(kind), Some(v)) = (it.next(), it.next().and_then(|v| v.parse::<f32>().ok()))
-                    {
-                        self.set_volume(st, kind, v);
-                    }
-                } else if let Some(n) = name
-                    .strip_prefix("diffsteps:")
-                    .and_then(|v| v.parse::<i32>().ok())
-                {
-                    self.change_mastery(st, (0.1 * n as f64 * 100.0).round() / 100.0);
-                } else if let Some(i) = name.strip_prefix("partn:").and_then(|s| s.parse::<usize>().ok()) {
-                    let keys: Vec<String> = self.entry.arrangements.iter().map(|a| a.key.clone()).collect();
-                    if i < keys.len() {
-                        let k = keys[i].clone();
-                        self.set_part(st, &k);
-                    } else if keys.len() == 1 {
-                        self.say("This song has only one part", "");
-                    } else {
-                        self.say(
-                            format!("This song has {} parts: keys 1–{}", keys.len(), keys.len()),
-                            "",
-                        );
-                    }
-                } else if let Some(k) = name.strip_prefix("part:") {
-                    let k = k.to_string();
-                    self.set_part(st, &k);
-                } else if name.starts_with("tile:")
-                    || name.starts_with("tileup:")
-                    || name.starts_with("tiledown:")
-                {
-                    tiles::tile_action(st, name);
-                } else if let Some(k) = name.strip_prefix("group:") {
-                    controls::toggle_group(st, Some(k), None);
-                } else if let Some(k) = name.strip_prefix("nota:") {
-                    let label = match k {
-                        "show" => {
-                            self.nota.show = !self.nota.show;
-                            ("Rhythm notation", self.nota.show)
-                        }
-                        "snap" => {
-                            self.nota.snap = !self.nota.snap;
-                            ("Snap to beat grid", self.nota.snap)
-                        }
-                        "rests" => {
-                            self.nota.rests = !self.nota.rests;
-                            ("Rests", self.nota.rests)
-                        }
-                        "beams" => {
-                            self.nota.beams = !self.nota.beams;
-                            ("Beams & ties", self.nota.beams)
-                        }
-                        _ => {
-                            self.nota.triplets = !self.nota.triplets;
-                            ("Triplets", self.nota.triplets)
-                        }
-                    };
-                    st.config.set("notation", self.nota.to_json());
-                    if matches!(k, "rests" | "triplets" | "snap") {
-                        let nota = self.nota;
-                        self.chart.build_rhythm(&nota);
-                    }
-                    self.say(format!("{}: {}", label.0, if label.1 { "on" } else { "off" }), "");
-                }
+            _ => return false,
+        }
+        true
+    }
+
+    /// The acts that carry a value or a sub-act ("stem:", "take:", "rec:", "part:", "tile:", "nota:" ...).
+    fn act_prefixed(&mut self, st: &mut AppState, name: &str) {
+        if let Some(what) = name.strip_prefix("stem:") {
+            self.stem_action(st, what);
+        } else if let Some(what) = name.strip_prefix("coach:") {
+            #[cfg(feature = "lessons")]
+            self.coach_act(st, what);
+            #[cfg(not(feature = "lessons"))]
+            let _ = what;
+        } else if let Some(what) = name.strip_prefix("take:") {
+            self.take_act(what);
+        } else if let Some(what) = name.strip_prefix("rec:") {
+            // R: record what you hear, pause, resume; Shift R or a click on the badge: stop and save (P23.9)
+            let said = match what {
+                "stop" => crate::recording::finish(st),
+                _ => crate::recording::press(st, crate::recording::Page::Player, &self.entry.display_title()),
+            };
+            if let Some((a, b)) = said {
+                self.say_for(a, b, 2.5);
             }
+        } else if let Some(rest) = name.strip_prefix("setvol:") {
+            let mut it = rest.splitn(2, ':');
+            if let (Some(kind), Some(v)) = (it.next(), it.next().and_then(|v| v.parse::<f32>().ok())) {
+                self.set_volume(st, kind, v);
+            }
+        } else if let Some(n) = name
+            .strip_prefix("diffsteps:")
+            .and_then(|v| v.parse::<i32>().ok())
+        {
+            self.change_mastery((0.1 * n as f64 * 100.0).round() / 100.0);
+        } else if let Some(i) = name.strip_prefix("partn:").and_then(|s| s.parse::<usize>().ok()) {
+            let keys: Vec<String> = self.entry.arrangements.iter().map(|a| a.key.clone()).collect();
+            if i < keys.len() {
+                let k = keys[i].clone();
+                self.set_part(st, &k);
+            } else if keys.len() == 1 {
+                self.say("This song has only one part", "");
+            } else {
+                self.say(
+                    format!("This song has {} parts: keys 1–{}", keys.len(), keys.len()),
+                    "",
+                );
+            }
+        } else if let Some(k) = name.strip_prefix("part:") {
+            let k = k.to_string();
+            self.set_part(st, &k);
+        } else if name.starts_with("tile:") || name.starts_with("tileup:") || name.starts_with("tiledown:") {
+            tiles::tile_action(st, name);
+        } else if let Some(tab) = name
+            .strip_prefix("ctrl_tab:")
+            .and_then(controls::CtrlTab::from_key)
+        {
+            controls::set_ctrl_tab(&mut st.config, tab);
+            self.ctrl_scroll = 0.0;
+        } else if let Some(v) = name
+            .strip_prefix("speed_set:")
+            .and_then(|v| v.parse::<f64>().ok())
+        {
+            self.set_speed_to(controls::snap_speed(v));
+        } else if let Some(v) = name.strip_prefix("diff_set:").and_then(|v| v.parse::<f64>().ok()) {
+            // (the slider: every free phrase to that much of its ladder)
+            if !self.dd_set_song(0, Some(v.clamp(0.0, 1.0))) {
+                self.say("This chart has one level: every note shows", "");
+            }
+        } else if let Some(k) = name.strip_prefix("tab_score:") {
+            self.set_tab_score(st, tab::Score::parse(k));
+        } else if let Some(k) = name.strip_prefix("nota:") {
+            let label = match k {
+                "show" => {
+                    self.nota.show = !self.nota.show;
+                    ("Rhythm notation", self.nota.show)
+                }
+                "snap" => {
+                    self.nota.snap = !self.nota.snap;
+                    ("Snap to beat grid", self.nota.snap)
+                }
+                "rests" => {
+                    self.nota.rests = !self.nota.rests;
+                    ("Rests", self.nota.rests)
+                }
+                "beams" => {
+                    self.nota.beams = !self.nota.beams;
+                    ("Beams & ties", self.nota.beams)
+                }
+                _ => {
+                    self.nota.triplets = !self.nota.triplets;
+                    ("Triplets", self.nota.triplets)
+                }
+            };
+            st.config.set("notation", self.nota.to_json());
+            if matches!(k, "rests" | "triplets" | "snap") {
+                let nota = self.nota;
+                self.chart.build_rhythm(&nota);
+            }
+            self.say(format!("{}: {}", label.0, if label.1 { "on" } else { "off" }), "");
         }
     }
 
@@ -1918,16 +2985,15 @@ impl PlayerView {
         let (ctrl, shift) = (m.command, m.shift);
         if matches!(key, Key::Comma | Key::Period) {
             let up = key == Key::Period;
-            return Some(
-                if ctrl {
-                    if up { "gtime+" } else { "gtime-" }
-                } else if up {
-                    "sync+"
-                } else {
-                    "sync-"
-                }
-                .into(),
-            );
+            // (5 ms a press, with Shift 1 ms: P36.6, P37.6a)
+            let name = if ctrl {
+                if up { "gtime+" } else { "gtime-" }
+            } else if up {
+                "sync+"
+            } else {
+                "sync-"
+            };
+            return Some(if shift { format!("{name}1") } else { name.into() });
         }
         if matches!(key, Key::OpenBracket | Key::CloseBracket) && ctrl {
             return Some("clear_loop".into());
@@ -1938,6 +3004,7 @@ impl PlayerView {
         if key == Key::Enter && !ctrl && self.waiting.is_some() {
             return Some("nbn:skip".into());
         }
+        #[cfg(feature = "lessons")]
         if let Some(c) = self.coach.as_ref() {
             // the coach's keys: on, hear it again, a hint, the tuner; playing along, the speed keys step through
             // the item's speeds
@@ -1962,11 +3029,11 @@ impl PlayerView {
                 }
             }
         }
-        if key == Key::F1 || (matches!(key, Key::Questionmark | Key::Slash) && self.coach.is_none()) {
+        if key == Key::F1 || (matches!(key, Key::Questionmark | Key::Slash) && !self.in_lesson()) {
             return Some("shortcuts".into());
         }
         // R: record what you hear, pause, resume (Shift R stops and saves); Ctrl R: a take of the loop, scored (D30)
-        if key == Key::R && self.coach.is_none() {
+        if key == Key::R && !self.in_lesson() {
             return Some(r_key(ctrl, shift).into());
         }
         if !ctrl && key == Key::B {
@@ -1974,6 +3041,10 @@ impl PlayerView {
         }
         if matches!(key, Key::Equals | Key::Plus) {
             return Some(if ctrl { "slower" } else { "faster" }.into());
+        }
+        if matches!(key, Key::ArrowUp | Key::ArrowDown) && ctrl && shift {
+            // this phrase's level (P54.28); without Shift, the whole song's
+            return Some(if key == Key::ArrowUp { "dd_up" } else { "dd_down" }.into());
         }
         if matches!(key, Key::ArrowUp | Key::ArrowDown) && ctrl {
             return Some(if key == Key::ArrowUp { "harder" } else { "easier" }.into());
@@ -2038,7 +3109,11 @@ impl PlayerView {
             Key::F if !ctrl => "tab_full",
             Key::V if !ctrl => "view",
             Key::I if !ctrl && self.hw_on => "hw_invert",
+            Key::D if !ctrl && self.hw_on => "hw_backdrop",
+            Key::C if shift && !ctrl => "countdown",
             Key::C if !ctrl => "tab_compact",
+            Key::S if !ctrl && !self.hw_on => "tab_score",
+            Key::K if !ctrl => "chord_numerals",
             Key::Space => "play",
             Key::Minus => "rewind",
             Key::ArrowUp => "zoom_in",
@@ -2049,12 +3124,18 @@ impl PlayerView {
             Key::OpenBracket => "loop_start",
             Key::CloseBracket => "loop_end",
             Key::Backslash => "clear_loop",
+            Key::L if shift && !ctrl => "dd_loop",
             Key::L => "loop_section",
+            Key::Z if !ctrl => "dd_bar",
             Key::A => "part",
+            Key::Y if shift && !ctrl => HW_LYRICS,
             Key::Y => "lyrics",
             Key::H => "ear",
+            Key::E if !ctrl => "review",
+            Key::O if !ctrl => "continuous",
             Key::W => "nbn",
             Key::N => "nota:show",
+            Key::M if shift && !ctrl => "song_click",
             Key::M => "monitor",
             Key::G if !ctrl => "song_synth",
             Key::T => "tone",
@@ -2067,11 +3148,16 @@ impl PlayerView {
         Some(a.into())
     }
 
-    /// Whether the MG-300's big view is up (never without the NUX support).
+    /// Whether a lesson's coach is up (never without the `lessons` feature).
+    pub(crate) fn in_lesson(&self) -> bool {
+        #[cfg(feature = "lessons")]
+        return self.coach.is_some();
+        #[cfg(not(feature = "lessons"))]
+        false
+    }
+
+    /// Whether the pedalboard's big view is up.
     fn pedal_view_open(&self) -> bool {
-        #[cfg(feature = "nux")]
-        return self.mg_view.open || self.rack.board.open;
-        #[cfg(not(feature = "nux"))]
         self.rack.board.open
     }
 
@@ -2115,55 +3201,21 @@ impl PlayerView {
                 return;
             }
         }
-        #[cfg(feature = "nux")]
-        if self.mg_view.open {
-            // the big pedal view is modal: Esc closes it, the wheel plays it
-            match ev {
-                Event::Key {
-                    key: Key::Escape,
-                    pressed: true,
-                    ..
-                } => self.mg_view.close(),
-                Event::MouseWheel {
-                    unit,
-                    delta,
-                    modifiers,
-                    ..
-                } => {
-                    let notches = crate::library::wheel_notches(*unit, delta.y);
-                    let pos = st.ctx.input(|i| i.pointer.hover_pos()).unwrap_or_default();
-                    let snap = st.pedal().state();
-                    let pedal = st.pedal();
-                    self.mg_view
-                        .wheel(&snap, pedal, &mut self.mg_lcd, pos, notches, modifiers.shift);
-                }
-                _ => {}
-            }
-            return;
-        }
         if self.sec_menu.is_some() && self.section_menu_event(ev) {
             return;
         }
-        #[cfg(feature = "nux")]
-        if let Event::MouseWheel {
-            unit,
-            delta,
-            modifiers,
-            ..
-        } = ev
-            && tiles::tile_on(st, "mg300")
-            && !self.show_controls
+        if self.pick_menu.is_some()
+            && let Event::Key {
+                key: Key::Escape,
+                pressed: true,
+                ..
+            } = ev
         {
-            let notches = crate::library::wheel_notches(*unit, delta.y);
-            let pos = st.ctx.input(|i| i.pointer.hover_pos()).unwrap_or_default();
-            let snap = st.pedal().state();
-            let pedal = st.pedal();
-            if self
-                .mg_mini
-                .wheel(&snap, pedal, &mut self.mg_lcd, pos, notches, modifiers.shift)
-            {
-                return;
-            }
+            self.pick_menu = None; // (the right-click menu's own Esc)
+            return;
+        }
+        if self.review_event(ev) {
+            return;
         }
         match ev {
             Event::Key {
@@ -2172,6 +3224,10 @@ impl PlayerView {
                 modifiers,
                 ..
             } => {
+                if self.size_pop && matches!(key, Key::Escape) {
+                    self.size_pop = false; // (the size card's own Esc)
+                    return;
+                }
                 if self.shortcuts && matches!(key, Key::Escape) {
                     self.shortcuts = false;
                     return;
@@ -2203,7 +3259,7 @@ impl PlayerView {
                     let up = notches > 0.0;
                     match kind {
                         "speed" | "speedtop" => self.change_speed(if up { 1 } else { -1 }),
-                        "diff" => self.change_mastery(st, if up { 0.1 } else { -0.1 }),
+                        "diff" => self.change_mastery(if up { 0.1 } else { -0.1 }),
                         "vol" => {
                             let v = self.transport.volume() + if up { 0.05 } else { -0.05 };
                             self.set_volume(st, "vol", v);
@@ -2217,7 +3273,6 @@ impl PlayerView {
                     }
                 } else if self.panel_rect.expand2(vec2(12.0, 0.0)).contains(pos) {
                     if self.show_controls {
-                        self.ctrl_target = None;
                         self.ctrl_scroll = (self.ctrl_scroll - notches * 60.0).clamp(0.0, self.ctrl_max);
                     } else {
                         self.panel_scroll = (self.panel_scroll - notches * 60.0).clamp(0.0, self.panel_max);
@@ -2277,7 +3332,11 @@ impl PlayerView {
     // -- every frame ------------------------------------------------------------------------------------------
 
     pub fn update(&mut self, st: &mut AppState) {
+        self.clock.tick(self.transport.playing());
         self.board_update(st);
+        self.poll_recording(st);
+        self.poll_pdf(st);
+        self.sync_click();
         if let Some(r) = self.countdown_hold {
             self.countdown_until = Some(Instant::now() + Duration::from_secs_f32(r));
         }
@@ -2293,6 +3352,7 @@ impl PlayerView {
         {
             self.apply_speed(sp);
             self.pending_speed = None;
+            self.speed_applied();
             if self.started_playing() {
                 self.run_scored = false;
             }
@@ -2307,14 +3367,21 @@ impl PlayerView {
             self.transport.play();
         }
         let playing = self.transport.playing();
+        let prev = self.loop_prev.take();
         if playing
-            && let (Some(a), Some(b)) = (self.loop_a, self.loop_b)
-            && self.now() >= b
+            && let Some((a, _)) = self.range()
+            && self.loop_due(prev, self.now())
         {
             self.loop_pass_done(st);
-            self.seek((a - LOOP_LEAD_IN).max(0.0));
+            if self.continuous {
+                // straight on from the loop's start, as if the song went round
+                self.seek(a + self.offset);
+            } else {
+                self.seek_lead_in(a);
+            }
             self.countdown_until = None;
         }
+        self.loop_prev = Some(self.now());
         if playing && self.transport.finished() {
             self.transport.pause(); // pausing steps back to the heard position: pin it to the end
             let d = self.transport.duration();
@@ -2329,29 +3396,56 @@ impl PlayerView {
             self.result_rank = None;
         } else if ended_now {
             self.recorded = true;
+            self.dd_flush(); // (the last phrase's pass)
             self.record_completion(st);
+            self.dd_save();
+            if self.loop_a.zip(self.loop_b).is_none() {
+                // (a run, not a loop reaching the end: saved with the last ones, its review ready for the card's
+                // Review)
+                self.record_review_run();
+            }
+        }
+        // what the input plays (P32): a bass's notes are read as a bass's
+        let inst = st.instrument();
+        if inst != self.instrument || !self.inst_hinted {
+            self.inst_hinted = true;
+            instrument_hint(st, inst, self.chart.arr.is_bass);
+        }
+        self.instrument = inst;
+        if self.scorer.instrument() != inst {
+            self.scorer.set_instrument(inst);
         }
         // the guitar: plucks to the scorer, the pitch to the tuner
         let e = self.engine().cloned();
+        if let Some(e) = &e {
+            e.set_onset_bass(inst.is_bass());
+        }
         if let Some(e) = e
             && e.status().input.is_some()
+            && !crate::timing_cal::onsets_held()
         {
             let wall = Instant::now();
             let onsets = e.take_onsets();
             // the coach reads each pluck's note, playing or not
-            self.coach_plucks(&onsets, e.capture().rate());
-            self.coach_listen(e.capture());
+            #[cfg(feature = "lessons")]
+            {
+                self.coach_plucks(&onsets, e.capture().rate());
+                self.coach_listen(e.capture());
+            }
             self.take_frame(&e, &onsets); // (a take's guitar off the ring)
             if self.transport.playing() {
-                let shift = self.offset - self.input_offset;
+                let (av, io) = (self.offset, self.input_offset);
                 self.scorer.feed(onsets.iter().filter_map(|o| {
                     o.song_time.map(|st| Pluck {
                         index: o.index,
-                        song_time: st - shift,
+                        song_time: crate::timing_cal::chart_pluck(st, av, io),
                     })
                 }));
                 let meters = e.meters();
-                let latency = e.status().input.as_ref().map(|i| i.latency).unwrap_or(0.0);
+                // the input as played, in chart time: its latency, and the timing calibration as plucks get it
+                // (`timing_cal::chart_pluck`: st - av + io). `now` is already `position - av`, so only the input
+                // offset is left to take off (review of PR #21: `+ av` here counted the audio offset twice)
+                let latency = e.status().input.as_ref().map(|i| i.latency).unwrap_or(0.0) - io;
                 let live = qrs_analysis::detect::Live {
                     source: e.capture(),
                     level: meters.level,
@@ -2372,9 +3466,18 @@ impl PlayerView {
             self.scorer
                 .update(now, None, qrs_audio::clock::now_ns() as f64 / 1e9);
         }
+        self.dd_tick(); // (a phrase played through is a pass; a chart built for new levels is swapped in, P54.28)
+        self.loop_resume();
         self.nbn_watch();
-        self.states = self.scorer.groups.iter().map(|g| g.state).collect();
+        // (compared with the scorer's states last frame: `states` may carry a take's marks)
+        let before = std::mem::replace(
+            &mut self.judged_was,
+            self.scorer.groups.iter().map(|g| g.state).collect(),
+        );
+        self.states.clone_from(&self.judged_was);
+        self.arcade_notes(&before);
         self.reveal_played();
+        #[cfg(feature = "lessons")]
         self.coach_tick(st);
         self.take_tick(st);
     }
@@ -2384,9 +3487,12 @@ impl PlayerView {
         let level = e.meters().level;
         let rate = e.capture().rate();
         if level > 0.002 && e.capture().latest(&mut self.pitch_buf).is_some() {
-            let (hz, clarity) = qrs_analysis::pitch::pitch(&mut self.sp, &self.pitch_buf, rate);
+            let (hz, clarity) =
+                qrs_analysis::instrument::pitch_for(self.tuner_inst(), &mut self.sp, &self.pitch_buf, rate);
             if hz > 0.0 && clarity > 0.85 {
-                self.tuner_hist.push_back(69.0 + 12.0 * (hz / 440.0).log2());
+                let midi = 69.0 + 12.0 * (hz / 440.0).log2();
+                self.watch_tuning(midi);
+                self.tuner_hist.push_back(midi);
                 while self.tuner_hist.len() > 5 {
                     self.tuner_hist.pop_front();
                 }
@@ -2410,14 +3516,58 @@ impl PlayerView {
         };
     }
 
+    /// A guitar out of tune is told so, once a song (the tuner's reading against the notes the chart has around now:
+    /// a second back, for the input's lag, and a little ahead; not while a bend, slide or muted strum is near).
+    fn watch_tuning(&mut self, midi: f64) {
+        if self.drift_said || !self.transport.playing() {
+            return;
+        }
+        let now = self.now();
+        let groups = &self.scorer.groups;
+        let a = groups.partition_point(|g| g.t < now - 1.0);
+        let b = groups.partition_point(|g| g.t <= now + 0.2);
+        let near = &groups[a..b];
+        let plain = |g: &qrs_analysis::detect::NoteGroup| {
+            !g.muted && !g.legato && !g.moves && g.bends.iter().all(|&s| s == 0)
+        };
+        // (and not while a bent, slid or vibrato note still sounds, however long ago it was struck: a held bend
+        // pushed a little too far read as the guitar being sharp)
+        if near.is_empty() || !near.iter().all(plain) || qrs_analysis::detect::pitch_moving(groups, now) {
+            return;
+        }
+        let shift = self.scorer.shift();
+        // (what the scorer's groups were built from; an open string under a capo sounds the capo's fret, P54.14)
+        let chart = &self.chart;
+        let open = |g: &qrs_analysis::detect::NoteGroup, m: i32| {
+            g.strings.iter().any(|&s| chart.midi_at(s, 0) == Some(m))
+        };
+        let expected: Vec<(usize, i32, bool)> = near
+            .iter()
+            .enumerate()
+            // (the groups' midis already carry the shift, `Scorer::transpose`; the open strings don't)
+            .flat_map(|(k, g)| g.midis.iter().map(move |&m| (a + k, m, open(g, m - shift))))
+            .collect();
+        self.drift.hear(midi, &expected);
+        if let Some((text, tail)) = self.drift.warning_for(self.chart.arr.cent_offset) {
+            self.drift_said = true;
+            let inst = self.instrument;
+            self.say_for(inst.say(&text), tail, 8.0);
+        }
+    }
+
     /// Riff Repeater-style: after a loop pass at 90%+ accuracy, add notes (raise difficulty 10%). In a lesson, the
     /// coach hears about every pass.
+    #[cfg_attr(not(feature = "lessons"), allow(unused_variables))]
     fn loop_pass_done(&mut self, st: &mut AppState) {
+        self.dd_flush(); // (the phrases played through in this pass, before the loop goes round)
         self.loop_passes += 1;
         let acc = self.loop_pass_accuracy();
+        self.review_pass(acc);
+        self.continuous_pass(acc);
         if !self.take.as_ref().is_some_and(take::Session::going) {
-            self.loop_pass_level(st, acc);
+            self.loop_pass_level(acc);
         }
+        #[cfg(feature = "lessons")]
         self.coach_pass(st, acc);
     }
 
@@ -2426,11 +3576,14 @@ impl PlayerView {
         let (Some(a), Some(b)) = (self.loop_a, self.loop_b) else {
             return None;
         };
+        // (a note at the loop's end still in its late window when the loop goes round isn't counted: it can't be
+        // judged once the song is back at the start, and isn't yet missed)
+        let now = self.now();
         let groups: Vec<&qrs_analysis::detect::NoteGroup> = self
             .scorer
             .groups
             .iter()
-            .filter(|g| a <= g.t && g.t < b)
+            .filter(|g| a <= g.t && g.t < b && (g.state.is_some() || g.t < now - qrs_analysis::detect::LATE))
             .collect();
         if groups.is_empty() || !self.has_input() {
             return None;
@@ -2448,34 +3601,281 @@ impl PlayerView {
         Some(acc)
     }
 
-    fn loop_pass_level(&mut self, st: &AppState, acc: Option<f64>) {
+    /// After a loop pass: the ladder (P54.9, P54.13, D423): two clean passes in a row step the speed up 5% below
+    /// full speed and the difficulty up 10% at it; rough ones step back what it raised. In continuous mode only the
+    /// speed climbs (a new difficulty would reload the chart under the passes) and the score panel says the rest.
+    fn loop_pass_level(&mut self, acc: Option<f64>) {
         let Some(acc) = acc else { return };
-        if self.auto_level && !self.nbn && self.mastery < 1.0 && acc >= LEVEL_UP_ACCURACY {
-            let new = ((self.mastery + 0.1).min(1.0) * 100.0).round() / 100.0;
-            let key = self.part_key.clone();
-            if self.load_chart(st, &key, new) {
+        let pc = |v: f64| (v * 100.0).round() as i64;
+        let head = format!("Loop pass: {}%", pc(acc));
+        let quiet = self.continuous;
+        if !self.practice.ladder_on || self.nbn {
+            if !quiet {
+                self.say(head, "");
+            }
+            return;
+        }
+        let Some(key) = self
+            .loop_a
+            .zip(self.loop_b)
+            .map(|(a, b)| continuous::loop_key(a, b))
+        else {
+            return;
+        };
+        let speed = self.speed();
+        let step = self.practice.ladders.entry(key).or_default().pass(speed, acc);
+        let state = self.ladder_state();
+        // at full speed the looped phrases go up a step (P54.28, D465), and the loop goes back to 85% to learn the
+        // new notes (P54.39b, D577); the seek back to the loop's start shows them. Rough passes after it take the
+        // notes back first.
+        let raised = (step == progress::Step::Level && !quiet)
+            .then(|| self.dd_raise_loop())
+            .flatten();
+        let lowered = (step == progress::Step::Unlevel && !quiet)
+            .then(|| self.dd_lower_loop())
+            .flatten();
+        match step {
+            progress::Step::Up(v) if self.engine().is_some() => {
+                self.pending_speed = Some(v);
+                self.speed_at = Instant::now();
+                self.loop_keep(key, v);
                 self.say(
-                    format!("Loop pass: {}%  ·  ", (acc * 100.0).round() as i64),
-                    format!("level up → difficulty {}%", (new * 100.0).round() as i64),
+                    format!("{head}  ·  "),
+                    format!("two clean: speed up → {}%", pc(v)),
                 );
             }
-        } else {
-            self.say(format!("Loop pass: {}%", (acc * 100.0).round() as i64), "");
+            progress::Step::Down(v) if self.engine().is_some() => {
+                self.pending_speed = Some(v);
+                self.speed_at = Instant::now();
+                self.loop_keep(key, v);
+                self.say(
+                    format!("{head}  ·  "),
+                    format!("rough passes: back to {}%", pc(v)),
+                );
+            }
+            progress::Step::Level if raised.is_some() => {
+                let slow = self.engine().is_some() && speed > progress::LEVEL_SPEED + 1e-6;
+                if let Some(l) = self.practice.ladders.get_mut(&key) {
+                    l.leveled();
+                }
+                if slow {
+                    self.pending_speed = Some(progress::LEVEL_SPEED);
+                    self.speed_at = Instant::now();
+                    self.loop_keep(key, progress::LEVEL_SPEED);
+                }
+                self.say(
+                    format!("{head}  ·  "),
+                    format!(
+                        "two clean: more notes, {}{}",
+                        raised.unwrap_or_default(),
+                        if slow {
+                            format!("  ·  back to {}% to learn them", pc(progress::LEVEL_SPEED))
+                        } else {
+                            String::new()
+                        }
+                    ),
+                );
+            }
+            progress::Step::Unlevel if lowered.is_some() => {
+                self.say(
+                    format!("{head}  ·  "),
+                    format!("rough passes: fewer notes again, {}", lowered.unwrap_or_default()),
+                );
+            }
+            _ if !quiet => {
+                if state.is_empty() {
+                    self.say(head, "");
+                } else {
+                    self.say(format!("{head}  ·  "), state);
+                }
+            }
+            _ => {}
         }
     }
 
-    /// Store the run in the user's scores: only a scored run (one part, start to end) with the guitar on.
+    /// Keep loop `key`'s ladder speed in progress.json (each step: a loop pass, not a frame).
+    fn loop_keep(&mut self, key: (i64, i64), speed: f64) {
+        let from = self
+            .practice
+            .ladders
+            .get(&key)
+            .and_then(|l| l.from)
+            .unwrap_or(speed)
+            .min(speed);
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |t| t.as_secs_f64());
+        let song = self.history_key();
+        if let Err(e) = progress::store_loop(&self.practice.path, &song, key, (speed, from), at) {
+            crate::applog::write(&format!("progress: couldn't keep the loop's speed: {e}"));
+        }
+    }
+
+    /// A loop set again (by hand, a lick, the menu) whose ladder was kept on an earlier day carries on where it was
+    /// left: its speed and where it started (P54.39b, D584; it forgot on close, D423). Once per loop while the song
+    /// is open; a ladder already going this session wins.
+    fn loop_resume(&mut self) {
+        let k = self
+            .loop_a
+            .zip(self.loop_b)
+            .map(|(a, b)| continuous::loop_key(a, b));
+        if k == self.loop_seen {
+            return;
+        }
+        self.loop_seen = k;
+        let Some(k) = k else { return };
+        if !self.practice.ladder_on || self.practice.ladders.contains_key(&k) || self.engine().is_none() {
+            return;
+        }
+        let song = self.history_key();
+        let Some((speed, from)) = progress::load_loop(&self.practice.path, &song, k) else {
+            return;
+        };
+        self.practice.ladders.insert(
+            k,
+            progress::Ladder {
+                from: Some(from),
+                ..Default::default()
+            },
+        );
+        if (speed - self.speed()).abs() > 1e-6 {
+            self.pending_speed = Some(speed);
+            self.speed_at = Instant::now();
+        }
+        self.say(
+            format!("Last time here: {}%", (speed * 100.0).round() as i64),
+            "  ·  carrying on from there",
+        );
+    }
+
+    /// The results card's next step: (the key's words, its action), or None for plain Play again. Under 60% with a
+    /// review: loop the part that cost most, slower; 90%+ below full speed: 10% faster.
+    fn run_advice(&self) -> Option<(String, String)> {
+        let r = self.review.as_ref()?;
+        let acc = r.accuracy();
+        let pc = |v: f64| (v * 100.0).round() as i64;
+        if acc < 0.6
+            && let Some((_, _, v)) = self.worst_part_loop()
+        {
+            let name = r
+                .list
+                .first()
+                .and_then(|&i| r.parts.get(i))
+                .map(|p| p.name.clone())?;
+            return Some((format!("Loop {name} at {}%", pc(v)), "sum_worst".into()));
+        }
+        let sp = self.speed();
+        if acc >= 0.9 && sp < 1.0 - 1e-6 {
+            let v = ((sp + 0.1).min(1.0) * 20.0).round() / 20.0;
+            return Some((format!("Play it at {}%", pc(v)), "sum_faster".into()));
+        }
+        None
+    }
+
+    /// The costliest part of the run's review as a loop: (start, end, speed to loop it at: 70% of the run's, on
+    /// the 5% grid, 10% lower when the run was already that slow, 40% at the least).
+    fn worst_part_loop(&self) -> Option<(f64, f64, f64)> {
+        let r = self.review.as_ref()?;
+        let part = r.parts.get(*r.list.first()?)?;
+        let pl = part.place();
+        let sp = self.speed();
+        let v = if sp > 0.75 { 0.7 } else { sp - 0.1 };
+        let v = ((v * 20.0).round() / 20.0).clamp(0.4, 1.0);
+        Some((pl.start, pl.end, v))
+    }
+
+    /// The results card closed (as Esc does).
+    fn act_summary_close(&mut self) {
+        self.summary_dismissed = true;
+        self.backdrop.clear();
+    }
+
+    /// The loop's ladder in words, for its readouts: "75% → 80% · 1 of 2 clean" (empty when it's off or there's
+    /// nothing to say).
+    pub(super) fn ladder_state(&self) -> String {
+        if !self.practice.ladder_on {
+            return String::new();
+        }
+        let Some(l) = self
+            .loop_a
+            .zip(self.loop_b)
+            .and_then(|(a, b)| self.practice.ladders.get(&continuous::loop_key(a, b)))
+        else {
+            return String::new();
+        };
+        let n = l.state();
+        if n.is_empty() {
+            return n;
+        }
+        let sp = self.pending_speed.unwrap_or_else(|| self.speed());
+        if sp < 1.0 - 1e-6 {
+            let pc = |v: f64| (v * 100.0).round() as i64;
+            format!("{}% → {}%  ·  {n}", pc(sp), pc((sp + progress::STEP).min(1.0)))
+        } else {
+            n
+        }
+    }
+
+    /// A run recorded on the writer thread: its bests and what it did, or why it isn't kept.
+    fn poll_recording(&mut self, st: &mut AppState) {
+        let Some((key, rx)) = self.practice.recording.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok((bests, out))) => {
+                self.practice.bests = bests;
+                self.practice.bests_for = key;
+                self.practice.outcome = Some(out);
+            }
+            Ok(Err(e)) => {
+                crate::applog::write(&format!("progress: couldn't save the run: {e}"));
+                st.say_error(format!("This run isn't kept: {e}"));
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => self.practice.recording = Some((key, rx)),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                crate::applog::write("progress: the run's write stopped unexpectedly");
+            }
+        }
+    }
+
+    /// Store the run: a whole run (one part, start to end, one speed and difficulty, not note by note) with the
+    /// guitar on goes into progress.json at its speed and difficulty (P54.9); at 100% of both it's also a scored run
+    /// in the user's scores.
     fn record_completion(&mut self, st: &mut AppState) {
         self.new_best = false;
         self.result_rank = None;
+        self.practice.outcome = None;
         self.result_scored = self.run_scored && self.at_max_settings();
-        if !self.result_scored || !self.has_input() || !self.scorer.groups.iter().any(|g| g.state.is_some()) {
+        if !self.run_scored
+            || self.nbn
+            || !self.has_input()
+            || !self.scorer.groups.iter().any(|g| g.state.is_some())
+        {
+            self.result_scored = false;
             return;
         }
         let total = self.scorer.groups.len().max(1) as f64;
         let c = self.scorer.counts();
         let accuracy = (c.hit as f64 + 0.5 * (c.late + c.early) as f64) / total; // notes never judged count as missed
         let speed = self.speed();
+        let run = progress::Run {
+            speed,
+            level: self.run_level(),
+            acc: accuracy,
+            score: self.scorer.score() as i64,
+            at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0.0, |d| d.as_secs_f64()),
+        };
+        // (on the writer thread: a locked progress.json is retried there, not in the frame; round-3 E8)
+        let key = self.history_key();
+        self.log_practice(Some(accuracy));
+        let rx = progress::record_later(&self.practice.path, &key, run);
+        self.practice.recording = Some((key, rx));
+        self.poll_recording(st);
+        if !self.result_scored {
+            return;
+        }
         self.result_rank = st.userdata.completed(
             &self.sid,
             &self.part_name,
@@ -2486,6 +3886,7 @@ impl PlayerView {
         self.new_best = self.result_rank == Some(0);
     }
 
+    #[cfg(feature = "shots")]
     /// Screenshot mode: the moment tools/parity/py_shots.py holds the Python app's song at, staged the same way.
     /// From a clean player: the run restarted, the song playing and held at one minute (61 s), the notes between
     /// 50 and 60 s judged hit, hit, hit, late, miss by their time (the rest before 61 s are missed), and the two
@@ -2512,19 +3913,39 @@ impl PlayerView {
         }
     }
 
+    #[cfg(feature = "shots")]
     pub fn prepare_shot(&mut self, st: &mut AppState, page: Option<crate::shots::Page>) {
         use crate::shots::Page;
+        self.art_at = None; // (the gem's light as it ends, not easing from the shot before)
         // (QUICKRS_SHOT_AT: another moment of the song, in seconds; the 10 s before it are judged as below)
         let at: f64 = std::env::var("QUICKRS_SHOT_AT")
             .ok()
             .and_then(|s| s.parse().ok())
-            .or_else(|| crate::shotclock::seq_env().map(|s| s.0)) // (a sequence starts where it starts)
+            .or_else(|| crate::shotclock::seq_env().and_then(|s| s.first().copied())) // (a sequence starts where it starts)
             .unwrap_or(61.0);
         // what an earlier shot staged goes
         self.loop_a = None;
         self.loop_b = None;
-        self.coach = None;
+        self.range_from = None;
+        self.pick_menu = None;
+        self.shot_menu = None;
+        self.tab.sel = None;
+        #[cfg(feature = "lessons")]
+        {
+            self.coach = None;
+        }
         self.take = None;
+        // (the review page and its history menu stayed up from 36_review_history into every player shot after it:
+        // 13h-13l, 18, 19, 70-72 showed the review, P37.4)
+        self.review = None;
+        self.continuous = false;
+        // (and the tab, not the highway an earlier shot switched to: 70_board_tile came out on the highway)
+        self.hw_on = false;
+        self.highway.invert = false;
+        // (P54.29: a background, look or stage data staged for one shot stayed for every highway shot after it)
+        self.highway.backdrop = highway::Backdrop::parse(&st.config.str("hw_backdrop", "live"));
+        self.highway.tune = highway::Tune::from(&st.config);
+        self.highway.stage = highway::StageOpts::from(&st.config);
         self.nbn = false;
         self.waiting = None;
         self.set_ear(false);
@@ -2534,7 +3955,22 @@ impl PlayerView {
         self.tab.width_k = 1.0;
         self.tab.height_k = 1.0;
         self.tab.compact = false;
+        // (from config, as the shot runner's --set leaves it: P54.27)
+        self.tab.even = st.config.bool(TAB_EVEN, false);
         self.tab_full = false;
+        // the levels (P54.28): every note, as the other shots were taken and the Python app shows the chart; the
+        // Teacher's own shots stage a song part-way up
+        let teacher = match page {
+            Some(Page::PlayerAt(w)) => w.contains("teacher"),
+            _ => false,
+        };
+        self.shot_one_level = page == Some(Page::PlayerAt("teacher_one"));
+        self.shot_levels(teacher);
+        // (P53.3: every player shot after 13p_tab_staff came out in notation, 12e_tuner_edit on 12f's digital face)
+        self.tab_score = tab::Score::parse(&st.config.str("tab_score", "tab"));
+        self.tuner_face = tuner_face::Face::parse(&st.config.str("tuner_face", ""));
+        self.tuner_custom = None;
+        self.tuner_edit = false;
         self.zoom_at = None;
         self.zoom_what = ZoomWhat::Zoom;
         self.sec_menu = None;
@@ -2546,20 +3982,40 @@ impl PlayerView {
         self.shortcuts = false;
         self.mixer.pitch = 0;
         self.summary_dismissed = false;
+        // (each shot's dock comes in as it'll stand, not easing from the last shot's)
+        self.dock_tab.hide();
+        self.dock_hw.hide();
+        if std::mem::take(&mut self.dock_shot) {
+            // (the dock's shots fold panels: the next shot finds them open again)
+            for page in [dock::Page::Tab, dock::Page::Highway] {
+                for id in ["score", "shapes", teacher::DOCK_ID] {
+                    dock::set_open(&mut st.config, page, id, true);
+                }
+            }
+        }
+        self.shot_streak = std::env::var("QUICKRS_SHOT_STREAK")
+            .ok()
+            .and_then(|v| v.parse().ok());
         self.input_offset = st.config.f64("input_offset", 0.0);
         if let Some(e) = self.engine() {
             e.set_monitor(true);
         }
         self.countdown_hold = None;
-        if self.audio_error == "the song's audio couldn't be decoded" {
+        self.countdown_on = st.config.bool("countdown", true);
+        if self.audio_error == "its Vorbis stream ended early (a damaged file?)" {
             self.audio_error.clear();
         }
         self.countdown_until = None;
-        self.show_controls = matches!(page, Some(Page::PlayerControls | Page::PlayerAt("controls_more")));
-        #[cfg(feature = "nux")]
-        {
-            self.mg_view.open = page == Some(Page::Mg300View);
-        }
+        self.show_controls = matches!(
+            page,
+            Some(Page::PlayerControls | Page::PlayerAt("controls_sound" | "controls_view"))
+        );
+        // (the shot's tab is staged in config: controls_tab; QUICKRS_SHOT_CTRL_SCROLL scrolls the page, clamped to its end:
+        // P54.9's Click row at the foot of Practise at 1366x768)
+        self.ctrl_scroll = std::env::var("QUICKRS_SHOT_CTRL_SCROLL")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.0);
         let board_page = matches!(
             page,
             Some(Page::PlayerBoard | Page::BoardView | Page::PlayerAt("board_add" | "board_sounds"))
@@ -2573,6 +4029,14 @@ impl PlayerView {
         self.tab.sel = None;
         self.tab.follow = true;
         self.tab.jump = true;
+        // the highway's note size as configured (a shot below may change it), and the chart as loaded unless the shot
+        // gives the notes ahead techniques (13m: bends, slides, mutes, harmonics, tremolo, slap / pop, taps)
+        self.highway.size = highway::size_from(&st.config);
+        let techs = match page {
+            Some(Page::PlayerAt(w)) => w.strip_prefix("hwtech_"),
+            _ => None,
+        };
+        self.shot_techs(techs, at - self.offset);
         // the song
         self.transport.hold(None);
         self.seek(0.0); // a fresh run
@@ -2616,6 +4080,9 @@ impl PlayerView {
                 .completed(&self.sid, &self.part_name, 35100, 0.79, 1.0);
         }
         self.update(st); // one frame at 61 s: the notes before it that weren't judged are missed
+        // (the judgements above were set from outside the scorer: its streak and best streak follow them, or the results
+        // card read "best streak 0" with 27 hits, P37.6d)
+        self.scorer.recount_streak();
         if board_page {
             // (after that frame, which takes up the song's tone at 61 s: QUICKRS_BOARD, a starting board on "mine";
             // QUICKRS_BOARD_SEL, the block shown, by model id)
@@ -2638,34 +4105,94 @@ impl PlayerView {
         // (your sounds listed on the tile, one of them on: P23.3)
         self.board_sounds_shot(st, page == Some(Page::PlayerAt("board_sounds")));
         let now = at - self.offset;
-        let bar_after = |p: &Self, dt: f64| p.tab.measure_at(now + dt).map(|m| (m.start, m.end));
+        // the bar at now + dt: the tab's, else from the chart's bar lines (the tab lays its bars out when it's first
+        // drawn, so a player shot taken first had none and lost its selection)
+        let bar_after = |p: &Self, dt: f64| {
+            p.tab.measure_at(now + dt).map(|m| (m.start, m.end)).or_else(|| {
+                let starts: Vec<f64> = p
+                    .chart
+                    .beats
+                    .iter()
+                    .filter(|b| b.measure >= 0)
+                    .map(|b| b.time)
+                    .collect();
+                let k = starts.partition_point(|&s| s <= now + dt);
+                (k > 0 && k < starts.len()).then(|| (starts[k - 1], starts[k]))
+            })
+        };
         match page {
-            Some(Page::PlayerSelection) | Some(Page::PlayerAt("sel_slow")) => {
-                self.loop_a = Some(now - 4.0);
-                self.loop_b = Some(now + 8.0);
+            // the tab's hint over the bar under the pointer, its right-click menu on a bar, on a selection, and the
+            // seek bar's (P54.18)
+            Some(Page::PlayerAt("tab_hint")) => {
+                self.tab.jump = true;
+                self.tab.hint = pick::Hint::from_config(0);
+            }
+            Some(Page::PlayerAt("tab_menu")) => {
+                self.tab.jump = true;
+                self.shot_menu = Some("bar");
+            }
+            Some(Page::PlayerAt("seek_menu")) => {
+                if let Some(sec) = self.chart.sections.get(2).cloned() {
+                    self.loop_a = Some(sec.start);
+                    self.loop_b = Some(sec.end);
+                    self.range_from = Some(rules::RangeFrom::Section(2));
+                }
+                self.shot_menu = Some("seek");
+            }
+            Some(Page::PlayerAt("tab_menu_sel")) => {
+                self.tab.jump = true;
                 self.tab.sel = bar_after(self, 2.0);
+                if let Some((a, b)) = self.tab.sel {
+                    self.loop_a = Some(a);
+                    self.loop_b = Some(b);
+                    self.range_from = Some(rules::RangeFrom::Selection);
+                }
+                self.shot_menu = Some("sel");
+            }
+            Some(Page::PlayerSelection) | Some(Page::PlayerAt("sel_slow")) => {
+                // a drag over the bar ahead: the selection is the loop (D119: one range). The shot used to set a
+                // loop of its own as well (bars 28-35 shaded round bar 31 selected, the veteran's review, P37.6d)
+                self.tab.sel = bar_after(self, 2.0);
+                if let Some((a, b)) = self.tab.sel {
+                    self.loop_a = Some(a);
+                    self.loop_b = Some(b);
+                    self.range_from = Some(rules::RangeFrom::Selection);
+                }
                 if page == Some(Page::PlayerAt("sel_slow")) {
                     self.sel_slow = 0.7;
                 }
             }
             Some(Page::PlayerAt(what)) => match what {
                 "tiles_scrolled" => self.panel_scroll = qrs_ui::units::pixels(200.0), // (Python: 200 px)
+                // the Shapes tile on a part without RS's hand shapes (P54.30)
+                "shapes_no_rs" => self.shapes.stage(true),
+                "shapes_rs" | "shapes_quickrs" => self.shapes.stage(false),
+                "shapes_panel_tab" => {
+                    self.shapes.stage(false);
+                    self.tab_full = true;
+                    self.tab.jump = true;
+                }
+                "shapes_panel_hw" => {
+                    self.shapes.stage(false);
+                    self.hw_on = true;
+                    self.tab_full = true;
+                }
                 "zoomed_out" => self.tab.zoom = 0.5,
                 "tab_full" => {
                     self.tab_full = true;
-                    self.tools_active = Instant::now() + Duration::from_secs(60);
                     self.tab.compact = true;
                     self.tab.jump = true;
                 }
-                "tab_tools" | "tab_tools_hover" => {
+                // (the toolbar has its own row and no longer rolls up, D135: "rolled" is the same shot)
+                "tab_tools" | "tab_tools_hover" | "tab_tools_rolled" => self.tab.jump = true,
+                // the size key's card open (P54.6)
+                "tab_size_pop" => {
                     self.tab.jump = true;
-                    self.tools_active = Instant::now() + Duration::from_secs(60);
+                    self.size_pop = true;
                 }
-                "tab_tools_rolled" => {
-                    self.tab.jump = true;
-                    self.tools_active = Instant::now()
-                        .checked_sub(Duration::from_secs(60))
-                        .unwrap_or_else(Instant::now);
+                "highway_size_pop" => {
+                    self.hw_on = true;
+                    self.size_pop = true;
                 }
                 "highway" | "highway_invert" => {
                     self.hw_on = true;
@@ -2675,9 +4202,158 @@ impl PlayerView {
                     self.hw_on = true;
                     self.tab_full = true;
                 }
+                "tab_both" => self.tab_score = tab::Score::Both,
+                "tab_staff" => self.tab_score = tab::Score::Staff,
+                // P54.21: the lyric line under each of the three, the full-screen tab's score open and folded, and the
+                // highway's looks at their far ends
+                w if w.starts_with("lyrics_") => {
+                    self.tab_lyrics = true;
+                    self.tab.jump = true;
+                    self.tab_score = tab::Score::parse(&w["lyrics_".len()..]);
+                }
+                // P54.33: the full screens' dock: the score, the Shapes panel and the Teacher (P54.28), folded, and
+                // the tab scrolled so the cursor's row is low (the dock moves up)
+                "dock_tab" | "dock_tab_folded" | "dock_tab_scrolled" | "dock_tab_move1"
+                | "dock_tab_move2" | "dock_tab_move3" | "dock_tab_move4" => {
+                    self.shapes.stage(false);
+                    self.tab_full = true;
+                    self.tab.jump = true;
+                    self.dock_shot = true;
+                    let open = what != "dock_tab_folded";
+                    for id in ["score", "shapes", teacher::DOCK_ID] {
+                        dock::set_open(&mut st.config, dock::Page::Tab, id, open || id == "shapes");
+                    }
+                    if what == "dock_tab_scrolled" {
+                        self.tab.nudge = Some(-qrs_ui::units::pixels(420.0));
+                    }
+                    // P54.44: the rows being read coming down to the cards a step at a time (scrolled up), the cards
+                    // going up out of their way (D682)
+                    if let Some(k) = what
+                        .strip_prefix("dock_tab_move")
+                        .and_then(|k| k.parse::<f32>().ok())
+                    {
+                        self.tab.nudge = Some(-qrs_ui::units::pixels(110.0 * k));
+                    }
+                }
+                "dock_hw" | "dock_hw_folded" => {
+                    self.shapes.stage(false);
+                    self.hw_on = true;
+                    self.tab_full = true;
+                    self.size_pop = false;
+                    self.dock_shot = true;
+                    let open = what == "dock_hw";
+                    for id in ["score", "shapes", teacher::DOCK_ID] {
+                        dock::set_open(
+                            &mut st.config,
+                            dock::Page::Highway,
+                            id,
+                            open || id == teacher::DOCK_ID,
+                        );
+                    }
+                }
+                "tab_full_score" | "tab_full_folded" => {
+                    self.tab_full = true;
+                    self.tab.jump = true;
+                    st.config.set(TAB_FULL_SCORE, what == "tab_full_score");
+                }
+                // P54.28: the Teacher's panel in the full screens' dock, open and folded, the score and the Shapes
+                // panel open beside it (the tile itself is in the column of every player shot; "teacher" and
+                // "teacher_one" stage its levels)
+                "tab_full_teacher" | "tab_full_teacher_folded" => {
+                    self.shapes.stage(false);
+                    self.tab_full = true;
+                    self.tab.jump = true;
+                    self.dock_shot = true;
+                    let open = what == "tab_full_teacher";
+                    dock::set_open(&mut st.config, dock::Page::Tab, teacher::DOCK_ID, open);
+                }
+                "hw_full_teacher" | "hw_full_teacher_folded" => {
+                    self.shapes.stage(false);
+                    self.hw_on = true;
+                    self.tab_full = true;
+                    self.size_pop = false;
+                    self.dock_shot = true;
+                    let open = what == "hw_full_teacher";
+                    dock::set_open(&mut st.config, dock::Page::Highway, teacher::DOCK_ID, open);
+                }
+                "hw_lyrics" | "hw_lyrics_full" => {
+                    self.hw_on = true;
+                    self.hw_lyrics = true;
+                    self.size_pop = false;
+                    self.tab_full = what == "hw_lyrics_full";
+                }
+                w if w.starts_with("hwlook_") => {
+                    self.hw_on = true;
+                    let k = &w["hwlook_".len()..];
+                    self.highway.tune = highway::Tune::of(if k == "soft" { [2, 1, 0] } else { [0, 3, 2] });
+                }
+                // P54.29: each background, the light one in the full screen, and RS's stage data one by one and all
+                w if w.starts_with("hwbg_") => {
+                    self.hw_on = true;
+                    self.size_pop = false;
+                    let k = w["hwbg_".len()..].trim_end_matches("_full");
+                    self.highway.backdrop = highway::Backdrop::parse(k);
+                    self.tab_full = w.ends_with("_full");
+                }
+                w if w.starts_with("hwstage_") => {
+                    self.hw_on = true;
+                    self.size_pop = false;
+                    let k = &w["hwstage_".len()..];
+                    let (k, light) = match k.strip_suffix("_light") {
+                        Some(k) => (k, true),
+                        None => (k, false),
+                    };
+                    if light {
+                        self.highway.backdrop = highway::Backdrop::Light;
+                    }
+                    let mut o = highway::StageOpts::default();
+                    match k {
+                        "lights" => o.lights = true,
+                        "crowd" => o.crowd = true,
+                        "tones" => o.tones = true,
+                        "sections" => o.sections = true,
+                        "beats" => o.beats = true,
+                        _ => o = highway::StageOpts::all(),
+                    }
+                    self.highway.stage = o;
+                }
+                w if w.starts_with("tuner_face_") => {
+                    self.tuner_face = tuner_face::Face::parse(&w["tuner_face_".len()..]);
+                }
+                // the tuner's string editor open on a Drop D set by hand (P48.1)
+                "tuner_edit" => {
+                    self.tuner_edit = true;
+                    let mut t = self.song_tuner_targets().1;
+                    if let Some(low) = t.first_mut() {
+                        *low -= 2;
+                    }
+                    self.tuner_custom = Some(t);
+                }
+                // the note size (D143): further, and two steps closer
+                w if w.starts_with("highway_size") => {
+                    self.hw_on = true;
+                    let pct: f64 = w["highway_size".len()..].parse().unwrap_or(100.0);
+                    let off = |i: usize| (highway::SIZES[i] as f64 * 100.0 - pct).abs();
+                    self.highway.size = (0..highway::SIZES.len())
+                        .min_by(|&a, &b| off(a).total_cmp(&off(b)))
+                        .unwrap_or(highway::SIZE_DEFAULT);
+                }
+                w if w.starts_with("hwtech_") => self.hw_on = true,
+                "highway_streak" => {
+                    self.hw_on = true;
+                    self.shot_streak = Some(60);
+                }
                 "tab_compact" => {
                     self.tab.compact = true;
                     self.tab.jump = true;
+                }
+                // bars the same width (P54.27), with the staff too
+                "tab_even" | "tab_even_both" => {
+                    self.tab.even = true;
+                    self.tab.jump = true;
+                    if what == "tab_even_both" {
+                        self.tab_score = tab::Score::Both;
+                    }
                 }
                 // narrower bars, closer strings, the HUD showing the spacing
                 "tab_shape" => {
@@ -2700,6 +4376,29 @@ impl PlayerView {
                     self.tab.jump = true;
                 }
                 "paused" => self.transport.pause(),
+                // the lamps' row (P37.11): a loop's and ear mode's chips (P54.6); "chips_none" is the song as it opens
+                "lamps" => {
+                    self.loop_a = Some(now - 4.0);
+                    self.loop_b = Some(now + 14.0);
+                    self.set_ear(true);
+                }
+                "chips_none" => {}
+                // the row's three keys on (P54.26): note by note (not waiting yet), recording, a review waiting;
+                // and note by note's and rec's keys under the pointer (off)
+                "keys_on" | "highway_keys_on" => {
+                    // (over the highway, P54.34: playing, rec lit and recording, no note by note; paused or waiting,
+                    // the highway's marks card touches the lyric band at 980 x 574, and note by note's shape tile has
+                    // two touching × there: neither is this row's)
+                    self.hw_on = what == "highway_keys_on";
+                    self.size_pop = false;
+                    if !self.hw_on {
+                        self.transport.pause();
+                        self.nbn = true;
+                    }
+                    let dir = st.config.recordings_dir(&st.data.root);
+                    st.rec.stage(&dir, "recording", &self.entry.display_title());
+                }
+                "nbn_hover" | "rec_hover" => self.transport.pause(),
                 "indicators" => {
                     // everything the shortcuts light at once: muted, transposed, a loop, the lamps, a key's flash
                     if let Some(e) = self.engine() {
@@ -2732,8 +4431,49 @@ impl PlayerView {
                         30.0,
                     );
                 }
+                // P54.20: a toast whose tail is a key (the toolbar's Tab key clicked), and V's flash
+                "toast_key" => {
+                    self.transport.pause();
+                    self.say_for("Tab", "V", 30.0);
+                }
+                "flash_key" => {
+                    self.transport.pause();
+                    self.pressed = Some(vec!["V".into()]);
+                    self.say_for("Tab", "V", 30.0);
+                }
                 "slowing" => self.shot_stretch = Some(0.42),
                 "results_practice" | "no_audio" => self.shot_song_end(st, what),
+                // the run's review (P29.1): a run with a few rough stretches, its page or a spot being practised
+                "review" | "review_spot" | "review_continuous" | "review_history" => {
+                    self.shot_song_end(st, "results");
+                    self.stage_review(what);
+                }
+                // the footer's review key (P37.8): three saved runs and its menu up, or none (dimmed, its tip)
+                "review_key" | "review_key_none" => {
+                    self.transport.pause();
+                    self.review = None;
+                    self.runs = if what == "review_key" {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0.0, |d| d.as_secs_f64());
+                        [(600.0, 0.93), (3600.0 * 20.0, 0.81), (3600.0 * 50.0, 0.57)]
+                            .map(|(ago, acc)| history::SavedRun {
+                                at: now - ago,
+                                acc,
+                                notes: Vec::new(),
+                                gist: None,
+                            })
+                            .to_vec()
+                    } else {
+                        // (nothing played yet either: notes judged would light the key, E reviews them)
+                        for g in &mut self.scorer.groups {
+                            g.state = None;
+                        }
+                        Vec::new()
+                    };
+                    self.runs_for = self.history_key();
+                }
+                "restart_hover" => self.transport.pause(),
                 // the results card closed (its x or Esc, P23.12): the page under it, stopped at the end
                 "results_closed" => {
                     self.shot_song_end(st, "results");
@@ -2741,8 +4481,23 @@ impl PlayerView {
                 }
                 // the header's transpose stepper moved (P23.12): the tuning shown as it sounds now
                 "transpose2" => self.mixer.pitch = 2,
+                // the score tile on a streak of n (P37.7)
+                // the score tile on a streak of n (P37.7), about three notes in four hit so the arc is long
+                w if w.starts_with("streak_") => {
+                    self.shot_streak = w["streak_".len()..].parse().ok();
+                    let judged = self.scorer.groups.iter_mut().filter(|g| g.state.is_some());
+                    for (k, g) in judged.enumerate() {
+                        g.state = Some(if k % 4 == 3 {
+                            Judgement::Miss
+                        } else {
+                            Judgement::Hit
+                        });
+                    }
+                    self.scorer.recount_streak();
+                }
                 "ear" => self.set_ear(true),
                 "nbn" | "nbn_wrong" => self.nbn_shot(what == "nbn_wrong"),
+                #[cfg(feature = "lessons")]
                 "lesson" => {
                     // lesson 1's riff for this song, started as the Lessons page starts it
                     let title = self.entry.display_title();
@@ -2754,6 +4509,7 @@ impl PlayerView {
                         self.start_lesson(st, l, &r);
                     }
                 }
+                #[cfg(feature = "lessons")]
                 w if w.starts_with("coach_") => {
                     self.transport.pause();
                     self.stage_coach(st, &w["coach_".len()..]);
@@ -2770,6 +4526,30 @@ impl PlayerView {
         }
     }
 
+    #[cfg(feature = "shots")]
+    /// Screenshot mode: the notes from just before `t` (chart seconds) to the highway's far end given one family of
+    /// techniques, so a shot shows how the highway draws them ("bends", "slides", "mutes", "harmonics", "tremolo",
+    /// "slap", "taps"); None puts the part back as loaded. The notes keep their times, strings and frets.
+    fn shot_techs(&mut self, kind: Option<&str>, t: f64) {
+        if kind.is_none() && self.shot_arr.is_none() {
+            return;
+        }
+        let base = self.shot_arr.take().unwrap_or_else(|| self.chart.arr.clone());
+        let mut arr = base.clone();
+        if let Some(kind) = kind {
+            techify(&mut arr, kind, t - 0.4, t + 3.2);
+            self.shot_arr = Some(base);
+        }
+        self.chart = Chart::new(arr, self.transport.duration(), &self.nota);
+        if self.song_key.is_some() {
+            self.chart.key = self.song_key;
+        }
+        self.revealed = vec![false; self.chart.glyphs.len()];
+        self.scorer = self.new_scorer();
+        self.relink_glyphs();
+    }
+
+    #[cfg(feature = "shots")]
     /// Screenshot mode: the song over, as the Python tool ends it (paused at the end, the run recorded once), for
     /// the results card ("results"), its practice-run form ("results_practice") or the no-audio card after it, back
     /// at 30 s ("no_audio").
@@ -2784,6 +4564,8 @@ impl PlayerView {
                 self.result_scored = true;
                 self.result_rank = rank;
                 self.new_best = best;
+                // (and its review, which the shot before cleared: else no Review key on a repeat, P53.3)
+                self.make_review();
             }
             None => {
                 self.run_scored = true;
@@ -2796,28 +4578,74 @@ impl PlayerView {
             "results_practice" => {
                 self.result_scored = false;
                 self.new_best = false;
+                // a whole run at 75% speed (P54.9): a new best there, with two other speeds' bests beside it
+                let acc = self.scorer.accuracy();
+                self.practice.outcome = Some(progress::Outcome {
+                    speed: 75,
+                    level: 100,
+                    acc,
+                    before: Some((acc - 0.06).max(0.0)),
+                });
+                let best = |speed: u32, acc: f64| progress::Best {
+                    speed,
+                    level: 100,
+                    acc,
+                    score: 0,
+                    at: 0.0,
+                    runs: 1,
+                };
+                self.practice.bests = vec![best(90, 0.81), best(75, acc), best(60, 0.92)];
+                self.practice.bests_for = self.history_key();
             }
             "no_audio" => {
-                self.audio_error = "the song's audio couldn't be decoded".into();
+                self.audio_error = "its Vorbis stream ended early (a damaged file?)".into();
                 self.transport.seek(30.0);
             }
             _ => {}
         }
     }
 
+    #[cfg(feature = "shots")]
     /// Screenshot mode: where the pointer is for a shot that shows something under it.
     pub fn shot_pointer(&self, page: crate::shots::Page) -> Option<Pos2> {
         use crate::shots::Page;
         match page {
             Page::PlayerAt("tile_hover") => self.tile_rects.get("note").map(|r| r.center()),
+            Page::PlayerAt("tab_hint") => self
+                .tab
+                .bar_in_view(1)
+                .and_then(|b| self.tab.bar_band(b))
+                .map(|r| r.center()),
             Page::PlayerAt("tab_tools_hover") => (self.tools_rect != Rect::NOTHING)
                 .then(|| pos2(self.tools_rect.max.x - px(48.0), self.tools_rect.center().y)),
             Page::PlayerAt("back_tip") => (self.back_rect != Rect::NOTHING).then(|| self.back_rect.center()),
+            Page::PlayerAt("part_hover") => (self.part_rect != Rect::NOTHING)
+                .then(|| pos2(self.part_rect.max.x - px(30.0), self.part_rect.center().y)),
+            Page::PlayerAt("restart_hover") => {
+                (self.restart_rect != Rect::NOTHING).then(|| self.restart_rect.center())
+            }
+            Page::PlayerAt("nbn_hover") => (self.nbn_rect != Rect::NOTHING)
+                .then(|| pos2(self.nbn_rect.max.x - px(10.0), self.nbn_rect.center().y)),
+            Page::PlayerAt("rec_hover") => (self.rec_rect != Rect::NOTHING)
+                .then(|| pos2(self.rec_rect.max.x - px(10.0), self.rec_rect.center().y)),
+            Page::PlayerAt("review_key" | "review_key_none") => (self.review_rect != Rect::NOTHING)
+                .then(|| pos2(self.review_rect.max.x - px(10.0), self.review_rect.center().y)),
             _ => None,
         }
     }
 
+    /// A line in practice.jsonl for the time played since the last one (`acc`: a whole run's accuracy).
+    pub fn log_practice(&mut self, acc: Option<f64>) {
+        let secs = self.clock.take();
+        if let Some(root) = self.reviews_path.parent() {
+            let (speed, level) = (self.speed(), self.run_level());
+            playclock::log(root, &self.sid, &self.part_name, secs, speed, level, acc);
+        }
+    }
+
     pub fn close(&mut self) {
+        self.log_practice(None);
+        self.dd_save();
         let e = self.engine().cloned();
         self.synth.stop_maybe(e.as_deref());
         if let Some(job) = self.stretch.take() {
@@ -2837,10 +4665,12 @@ impl PlayerView {
     fn layout(area: Rect) -> (Rect, Rect) {
         let (w, h) = (snap(area.width()), snap(area.height()));
         let pad = px(28.0);
+        // (the transport sits lower, in the bottom margin, so the keys' row over it clears the tab: P54.34, D520)
+        let bottom = px(footer_keys::BOTTOM_MARGIN);
         let aside_w = pixels(to_px(330.0).max(to_px(380.0).min(ipx(w) * 0.26)).trunc() as f32);
         let aside = Rect::from_min_size(
             ipos(area.min.x + w - pad - aside_w, area.min.y + pad),
-            vec2(aside_w, snap(h - 2.0 * pad)),
+            vec2(aside_w, snap(h - pad - bottom)),
         );
         let main = Rect::from_min_size(
             ipos(area.min.x + pad, area.min.y + pad),
@@ -2884,12 +4714,17 @@ impl PlayerView {
             }
         }
         self.update(st);
-        ctx.request_repaint(); // the tab moves with the song
-        if self.summary_up() {
+        // the tab moves with the song: every frame while it plays, else only as often as something changes (D632)
+        crate::repaint::request(&ctx, self.motion());
+        if self.overlay_up() {
             if self.backdrop.ready(&ctx) {
-                // the song has ended, so what's under the results card doesn't change
+                // the song has ended (or is held under the review), so what's under the card doesn't change
                 self.backdrop.draw(ui.painter(), area);
-                self.draw_summary(ui, st, area);
+                if self.review_open() {
+                    self.draw_review(ui, area);
+                } else {
+                    self.draw_summary(ui, st, area);
+                }
                 let acts = std::mem::take(&mut self.acts);
                 for a in acts {
                     self.act(st, &a);
@@ -2902,9 +4737,18 @@ impl PlayerView {
         self.dials.clear();
         self.tip = None;
         let now = self.now();
+        // (the tab and the highway draw ahead by the screen's lag; the clock and tiles show what's heard)
+        let draw_now = self.draw_now();
         let (main, aside) = Self::layout(area);
-        let foot = px(76.0);
-        let well = if self.tab_full {
+        let foot = px(footer_keys::FOOT_H);
+        let well = if self.tab_full && self.hw_on {
+            // the highway's full screen: the whole window, edge to edge (P47.1, owner: the margin and the tab's
+            // scrollbar groove left it off-centre, with a strip on the right)
+            Rect::from_min_size(
+                ipos(area.min.x, area.min.y),
+                vec2(snap(area.width()), snap(area.height())),
+            )
+        } else if self.tab_full {
             // the full-screen tab: the whole window but a margin and the scrollbar's groove
             let pad = px(18.0);
             Rect::from_min_size(
@@ -2915,15 +4759,21 @@ impl PlayerView {
                 ),
             )
         } else {
-            let top = self.draw_header(ui, st, main);
+            // layout A (P54.37, D547-D550): the song's card heads the console column, so the tab or the highway runs
+            // from the page's top margin down to the footer, its toolbar floating on it
             Rect::from_min_size(
-                ipos(main.min.x, top + px(18.0)),
+                ipos(main.min.x, main.min.y),
                 vec2(
                     snap(main.width() - px(24.0)),
-                    snap(main.max.y - foot - px(18.0) - top - px(18.0)),
+                    snap(main.height() - foot - px(footer_keys::WELL_GAP)),
                 ),
             )
         };
+        // the tab's toolbar floats on the tab's top right as the highway's does (P54.37, D547, revising D135's row of
+        // its own): following, the page keeps the cursor's row under it (`TabView::follow_lead`)
+        let plate = (!self.hw_on).then(|| Self::tab_plate(&ctx, well).0);
+        self.tab.plate = plate;
+        // (the full-screen tab is all tab, its panels float over it in the dock: P54.33, D515)
         let groove = Rect::from_min_size(
             ipos(well.max.x + px(14.0), well.min.y),
             vec2(px(10.0), well.height()),
@@ -2933,10 +4783,14 @@ impl PlayerView {
             .engine()
             .and_then(|e| self.synth.position(e))
             .or_else(|| self.take_listen_pos());
+        let numerals = self.chart.key.filter(|_| self.chord_numerals);
+        // (below full: the phrases' level ticks, and the notes left out faded, P54.39b)
+        let ghost = self.dd_ghost(self.tab_faded && !self.ear);
+        let levels = self.dd_ticks();
         let tctx = TabCtx {
             chart: &self.chart,
             states: &self.states,
-            now,
+            now: draw_now,
             loop_ab: self.loop_a.zip(self.loop_b),
             synth_t,
             synth_state: self.synth.state,
@@ -2948,35 +4802,98 @@ impl PlayerView {
             sel_slow: self.sel_slow,
             sel_track: self.sel_track,
             track_ok: self.track_ok(),
-            selection_speed: self.selection_speed(),
             ear: self.ear.then_some(self.revealed.as_slice()),
             held: self.nbn_tab(),
+            numerals,
+            score: self.tab_score,
+            print: None,
+            lyrics: if self.tab_lyrics { &self.lyrics } else { &[] },
+            ghost: ghost.as_deref(),
+            levels: &levels,
         };
+        self.size_key = Rect::NOTHING; // (the toolbar drawn below sets it)
         let tab_acts = if self.hw_on {
-            let out = self.highway.ui(ui, &self.chart, &self.states, now, well);
+            self.highway.full = self.tab_full;
+            self.highway.numerals = numerals;
+            self.highway.hud = self.streak_hud(&ctx);
+            self.highway.pop_open = self.size_pop;
+            self.highway.lyrics_key = (!self.lyrics.is_empty()).then_some(self.hw_lyrics);
+            let out = self.highway.ui(ui, &self.chart, &self.states, draw_now, well);
+            self.size_key = self.highway.size_key;
             self.acts.extend(out.acts.into_iter().map(String::from));
             if out.tip.is_some() {
                 self.tip = out.tip;
             }
+            // the full screen's dock along the top, beside the toolbar's row (P54.33): placed first, so the lyric
+            // band keeps left of it
+            let sky = self.highway.sky;
+            let dock_on = self.tab_full && !self.overlay_up();
+            let panels = if dock_on {
+                self.prepare_dock(st);
+                self.dock_panels(dock::Page::Highway)
+            } else {
+                Vec::new()
+            };
+            if dock_on {
+                self.place_hw_dock(&ctx, st, well, &panels);
+            } else {
+                self.dock_hw.hide();
+            }
+            // the lyric band over the stage, under the toolbar and above the highway's far end (P54.21, D356)
+            // (paused, the marks card sits at the top left: the lyric band keeps right of it)
+            // (not while note by note waits for a note: you're playing then, and the card stayed over the lyrics;
+            // 0.6.0's Linux QA)
+            let marks_up = !self.transport.playing()
+                && self.countdown_until.is_none()
+                && self.waiting.is_none()
+                && !self.overlay_up();
+            let marks_r = if marks_up {
+                self.hw_marks_layout(&ctx, well).map(|(r, _)| r)
+            } else {
+                None
+            };
+            self.draw_hw_lyrics(ui, well, sky, draw_now, marks_r);
+            if marks_up {
+                self.draw_hw_marks(ui, well);
+            }
+            if dock_on {
+                self.paint_dock(ui, st, dock::Page::Highway, &panels);
+            } else if !self.tab_full {
+                // rounded like the tab's well (P47.2, owner: "a weird rectangle on the screen")
+                highway::round_corners(ui.painter(), well, px(24.0));
+            }
             Vec::new()
         } else {
-            self.tab.ui(ui, &tctx, well, groove)
+            let acts = self.tab.ui(ui, &tctx, well, groove);
+            if self.tab.tip.is_some() {
+                self.tip = self.tab.tip.clone(); // (a technique mark under the pointer, P54.9)
+            }
+            // the full-screen tab's dock floats over the whole page, placed once the tab has said where the rows
+            // being read are (P54.44, D681 revising D562's band)
+            if self.tab_full && !self.overlay_up() {
+                self.prepare_dock(st);
+                let panels = self.dock_panels(dock::Page::Tab);
+                self.place_tab_dock(&ctx, st, well, &panels);
+                self.tab_dock_panels = panels;
+            } else {
+                self.tab_dock_panels.clear();
+                self.dock_tab.hide();
+            }
+            acts
         };
         for a in tab_acts {
-            match a {
-                TabAct::Seek(tm) => {
-                    let tm = tm + self.offset;
-                    self.seek(tm);
-                }
-                TabAct::Selected => self.stop_synth(),
-                TabAct::Act(name) => self.acts.push(name.into()),
-            }
+            self.tab_act(a);
         }
+        self.draw_take_overlay(ui); // (a take's "your tab")
+        #[cfg(feature = "lessons")]
         self.draw_coach_well(ui, well); // (a theory page over the tab, or a lesson's callouts on it)
-        if theme::classic() {
-            self.draw_zoom_hud(ui, well); // (the Python app's look: no toolbar, the zoom's HUD)
-        } else if !self.hw_on {
-            self.draw_tab_tools(ui, well); // (the highway has its own keys: back to the tab, invert)
+        if plate.is_some() {
+            self.draw_tab_tools(ui, well); // (the highway has its own keys: back to the tab, invert, full screen)
+            if !self.tab_dock_panels.is_empty() {
+                // the full-screen tab's dock, over the tab (placed after it, D681)
+                let panels = std::mem::take(&mut self.tab_dock_panels);
+                self.paint_dock(ui, st, dock::Page::Tab, &panels);
+            }
         }
         if !self.tab_full {
             self.draw_footer(
@@ -2988,8 +4905,14 @@ impl PlayerView {
             self.draw_aside(ui, st, aside, now);
         }
         self.draw_states(ui, well);
+        let strip = self.draw_review_strip(ui, well);
+        let plate = self.draw_continuous(ui, well, strip.map(|r| r.min.y));
+        // continuous mode's score panel, beside the strip (or the passes' plate)
+        if let Some(r) = strip.or(plate) {
+            self.draw_arcade(ui, r.max.x + px(10.0), r.max.y, area);
+        }
         if self.sec_menu.is_some() {
-            if self.pedal_view_open() || self.summary_up() {
+            if self.pedal_view_open() || self.overlay_up() {
                 self.sec_menu = None; // (it closes under the pedal's view and the results, as in the Python app)
             } else {
                 self.draw_section_menu(ui);
@@ -2997,6 +4920,19 @@ impl PlayerView {
         }
         if self.rack.board.open {
             self.draw_board_view(ui, st, area);
+        }
+        if self.tab_full || self.overlay_up() {
+            self.review_rect = Rect::NOTHING;
+        }
+        self.draw_review_menu(ui);
+        if self.overlay_up() || self.rack.board.open {
+            self.size_pop = false;
+        }
+        self.draw_size_pop(ui, area);
+        self.draw_pick_menu(ui, st, area);
+        #[cfg(test)]
+        if let Some(seen) = self.frame_acts_seen.as_mut() {
+            seen.extend(self.acts.iter().cloned());
         }
         if self.shortcuts {
             // every key, over the player (a click outside closes it)
@@ -3008,74 +4944,266 @@ impl PlayerView {
         } else if let Some((text, key, pos, anchor)) = self.tip.clone() {
             self.draw_tip(ui.painter(), &text, &key, pos, anchor, area);
         }
-        #[cfg(feature = "nux")]
-        if self.mg_view.open {
-            let snap = st.pedal().state();
-            let pedal = st.pedal();
-            self.mg_view.ui(ui, area, &snap, pedal, &mut self.mg_lcd);
-        }
         let acts = std::mem::take(&mut self.acts);
         for a in acts {
             self.act(st, &a);
         }
     }
 
-    /// A key back to the library, the album cover with the song's title, artist, album and year beside it, then
-    /// the part and tuning; at the right the speed knob and the part keys, with the guitar's status strip under
-    /// them. Returns the header's bottom.
-    fn draw_header(&mut self, ui: &Ui, st: &mut AppState, main: Rect) -> f32 {
+    /// The right-click menu (P54.18, pick.rs) over everything, while it's up; and the hint's state into config when
+    /// it changed (shown in one more song, or no longer needed).
+    fn draw_pick_menu(&mut self, ui: &Ui, st: &mut AppState, area: Rect) {
+        if self.overlay_up() || self.rack.board.open || self.shortcuts {
+            self.pick_menu = None;
+        }
+        #[cfg(feature = "shots")]
+        if let Some(kind) = self.shot_menu.take() {
+            self.shot_open_menu(kind);
+        }
+        if let Some(menu) = self.pick_menu.clone() {
+            self.tip = None;
+            match pick::draw_menu(ui, &menu, self.sel_track && self.track_ok(), area) {
+                pick::MenuOut::Open => {}
+                pick::MenuOut::Close => self.pick_menu = None,
+                pick::MenuOut::Pick(item) => self.pick(st, item),
+            }
+        }
+        self.tab.menu_up = self.pick_menu.is_some();
+        let hint = self.tab.hint.config_value();
+        if hint != self.hint_saved {
+            st.config.set(pick::HINT_KEY, hint);
+            self.hint_saved = hint;
+        }
+    }
+
+    #[cfg(feature = "shots")]
+    /// Screenshot mode: the right-click menu opened on a bar in view ("bar"), on the selection ("sel") or on the
+    /// seek bar over the third section ("seek").
+    fn shot_open_menu(&mut self, kind: &'static str) {
+        if kind == "seek" {
+            let len = self.chart.length.max(1.0);
+            let Some(sec) = self.chart.sections.get(2) else {
+                return;
+            };
+            let f = (((sec.start + sec.end) / 2.0) / len).clamp(0.0, 1.0) as f32;
+            let at = pos2(self.bar.min.x + f * self.bar.width(), self.bar.center().y);
+            self.pick_menu = self.seek_menu(at, sec.start + 0.01);
+            return;
+        }
+        let bar = match (kind, self.tab.sel) {
+            ("sel", Some((a, _))) => Some(self.tab.measure_index(a + 1e-3)),
+            _ => self.tab.bar_in_view(1),
+        };
+        let Some(b) = bar else { return };
+        let (Some(band), Some(m)) = (self.tab.bar_band(b), self.tab.measures.get(b).cloned()) else {
+            return;
+        };
+        self.tab_act(TabAct::Menu {
+            at: band.center(),
+            bar: (m.start, m.end),
+            bar_no: m.number,
+            on_sel: kind == "sel",
+        });
+    }
+
+    /// What the tab asked for: a click seeks, a drag selected bars (the practice range, rules.rs), a key, a
+    /// right-click its menu.
+    fn tab_act(&mut self, a: TabAct) {
+        match a {
+            TabAct::Seek(tm) => {
+                let tm = tm + self.offset;
+                self.seek(tm);
+            }
+            TabAct::Selected => {
+                // a drag across the tab (or Ctrl+click, or the menu): the bars selected are the practice range (D119)
+                self.stop_synth();
+                self.tab.hint.learn();
+                if let Some((a, b)) = self.tab.sel.filter(|(a, b)| b > a) {
+                    self.set_range(a, b, rules::RangeFrom::Selection);
+                }
+            }
+            TabAct::Act(name) => self.acts.push(name.into()),
+            TabAct::SeekAgain => self.say_for(
+                "Back to this bar again? ",
+                "Drag across it to loop it, or right-click it",
+                4.0,
+            ),
+            TabAct::Menu {
+                at,
+                bar,
+                bar_no,
+                on_sel,
+            } => {
+                let section = self.section_at(bar.0);
+                let items = pick::items(on_sel, true, section.is_some(), self.range().is_some());
+                let kind = section.as_ref().and_then(|s| self.section_dna(s.0));
+                self.pick_menu = Some(pick::Menu {
+                    at,
+                    bar: Some((bar, bar_no)),
+                    on_sel,
+                    section,
+                    kind,
+                    solo: None,
+                    items,
+                });
+            }
+        }
+    }
+
+    /// The section a chart time is in (its index and name), if the chart has sections.
+    fn section_at(&self, t: f64) -> Option<(usize, String)> {
+        let i = self.chart.sections.iter().rposition(|s| s.start <= t + 1e-6)?;
+        Some((i, section_label(&self.chart.sections[i])))
+    }
+
+    /// What section `i` is by RS's DNA (riff, chords, solo), when the chart says.
+    fn section_dna(&self, i: usize) -> Option<qrs_formats::model::Dna> {
+        let sec = self.chart.sections.get(i)?;
+        self.chart
+            .arr
+            .section_kind(sec)
+            .filter(|k| *k != qrs_formats::model::Dna::None)
+    }
+
+    /// The seek bar's right-click menu at `at` for chart time `tm` (P54.18): loop the section there (named "the solo"
+    /// or "this riff" by RS's DNA) and, away from a solo, loop the song's solo: the next one, else the last (P54.13,
+    /// D444). None when there's nothing to offer.
+    fn seek_menu(&self, at: Pos2, tm: f64) -> Option<pick::Menu> {
+        use qrs_formats::model::Dna;
+        let section = self.section_at(tm);
+        let kind = section.as_ref().and_then(|s| self.section_dna(s.0));
+        let mut items = pick::items(false, false, section.is_some(), self.range().is_some());
+        let solo = if kind == Some(Dna::Solo) {
+            None
+        } else {
+            let solos: Vec<usize> = (0..self.chart.sections.len())
+                .filter(|&i| self.section_dna(i) == Some(Dna::Solo))
+                .collect();
+            let here = section.as_ref().map_or(0, |s| s.0);
+            solos
+                .iter()
+                .find(|&&i| i > here)
+                .or(solos.last())
+                .map(|&i| (i, section_label(&self.chart.sections[i])))
+        };
+        if solo.is_some() {
+            let at_section = items.iter().position(|i| *i == pick::Item::LoopSection);
+            items.insert(at_section.map_or(0, |k| k + 1), pick::Item::LoopSolo);
+        }
+        (!items.is_empty()).then_some(pick::Menu {
+            at,
+            bar: None,
+            on_sel: false,
+            section,
+            kind,
+            solo,
+            items,
+        })
+    }
+
+    /// A row of the right-click menu (pick.rs) chosen: the bar is selected first when the row plays or saves it.
+    fn pick(&mut self, st: &mut AppState, item: pick::Item) {
+        let Some(menu) = self.pick_menu.take() else {
+            return;
+        };
+        self.tab.hint.learn();
+        let select_bar = |p: &mut Self| {
+            if !menu.on_sel
+                && let Some((bar, _)) = menu.bar
+            {
+                p.tab.sel = Some(bar);
+                p.tab_act(TabAct::Selected);
+            }
+        };
+        match item {
+            pick::Item::LoopBar => {
+                select_bar(self);
+                if let Some((_, n)) = menu.bar {
+                    self.say(format!("Looping bar {n}"), "  \u{b7}  Space plays it");
+                }
+            }
+            pick::Item::Hear => {
+                select_bar(self);
+                self.play_selection(false);
+            }
+            pick::Item::HearSlow => {
+                select_bar(self);
+                if self.sel_slow > 0.999 {
+                    self.sel_slow = 0.7;
+                    st.config.set("sel_slow", self.sel_slow);
+                }
+                self.play_selection(false);
+            }
+            pick::Item::SaveLick => {
+                select_bar(self);
+                self.act(st, "lick_sel");
+            }
+            pick::Item::Practise => {
+                select_bar(self);
+                if !self.practice.ladder_on {
+                    self.act(st, "speed_ladder");
+                }
+                if let Some((a, _)) = self.range() {
+                    self.seek_lead_in(a);
+                }
+                if self.speed() > 0.7 + 1e-6 {
+                    self.set_speed_to(0.7);
+                }
+                self.say_for(
+                    "Practise: ",
+                    "from 70%, 5% faster after two clean passes  ·  Space plays",
+                    3.0,
+                );
+            }
+            pick::Item::Take => {
+                select_bar(self);
+                self.take_record_loop();
+            }
+            pick::Item::LoopSection => {
+                if let Some((i, name)) = menu.section.clone() {
+                    let sec = self.chart.sections[i].clone();
+                    self.set_range(sec.start, sec.end, rules::RangeFrom::Section(i));
+                    let what = match menu.kind {
+                        Some(qrs_formats::model::Dna::Solo) => "Looping the solo: ",
+                        Some(qrs_formats::model::Dna::Riff) => "Looping the riff: ",
+                        _ => "Looping section: ",
+                    };
+                    self.say(what, name);
+                }
+            }
+            pick::Item::LoopSolo => {
+                if let Some((i, name)) = menu.solo.clone() {
+                    let sec = self.chart.sections[i].clone();
+                    self.set_range(sec.start, sec.end, rules::RangeFrom::Section(i));
+                    self.say("Looping the solo: ", name);
+                }
+            }
+            pick::Item::Clear => self.act(st, "sel_clear"),
+            pick::Item::ClearLoop => self.act(st, "clear_loop"),
+        }
+    }
+
+    /// The song's card at the top of the console column (P54.37, D548; the header across the main column before):
+    /// back (Esc) and the cover, the title (two lines at most, then "…" with the whole on hover) and its favourite
+    /// star, artist  ·  album  ·  year; the part and tuning line; the speed knob and the part pill (on a row of their
+    /// own when the parts don't fit beside the knob); the guitar's input strip. Drawn from `inner`'s top across its
+    /// width. Returns its bottom.
+    fn draw_song_card(&mut self, ui: &Ui, st: &mut AppState, inner: Rect) -> f32 {
         let p = ui.painter().clone();
         let th = t();
         let ctx = st.ctx.clone();
-        let labels = self.part_labels();
-        let lrefs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
-        let keys: Vec<String> = self.entry.arrangements.iter().map(|a| a.key.clone()).collect();
-        let psel = keys.iter().position(|k| *k == self.part_key).unwrap_or(0);
-        // neu.segment_widths(f, labels, 15): each label, 2 * px(17) and px(15)
-        let widths: Vec<f32> = lrefs
-            .iter()
-            .map(|l| text::width(&ctx, l, Style::new(15.0, 800, th.text)) + 2.0 * pxr(17.0) + pxr(15.0))
-            .collect();
-        let pw =
-            snap(widths.iter().sum::<f32>() + px(4.0) * (widths.len().max(1) - 1) as f32 + 2.0 * px(5.0));
-        let pick = Rect::from_min_size(ipos(main.max.x - pw, main.min.y), vec2(pw, px(52.0)));
-        let mut seg = Segmented::new(&lrefs, Some(psel));
-        seg.widths = Some(widths);
-        seg.pad = pxr(5.0);
-        seg.gap = pxr(4.0);
-        let (_, hit) = widgets::segmented(ui, pick, "partpill", &seg);
-        if let Some(i) = hit
-            && keys.len() > 1
-        {
-            self.acts.push(format!("part:{}", keys[i]));
-        }
-        let slowed = (self.speed() - 1.0).abs() > 1e-6;
-        let sp = self.draw_knob_unit(
-            ui,
-            "speedtop",
-            "SPEED",
-            &format!("{}%", (self.speed() * 100.0).round() as i64),
-            pos2(snap(pick.min.x - px(20.0)), mid_y(pick)),
-            slowed.then_some(hud::Lit::Amber),
-            true,
-        );
-        let status = self.draw_status(
-            ui,
-            st,
-            main.max.x,
-            snap(pick.max.y + px(10.0)),
-            snap(main.width() * 0.55),
-        );
-        // back to the library, the cover, and the song beside it
-        let b = px(44.0);
-        let back = Rect::from_min_size(ipos(main.min.x, main.min.y + b - snap(b / 2.0)), Vec2::splat(b));
+        let (x0, x1, y0) = (inner.min.x, inner.max.x, inner.min.y);
+        let cover_d = px(56.0);
+        // back to the library: the card's top left, where the eye looks for it (Esc as ever)
+        let b = px(36.0);
+        let back = Rect::from_min_size(ipos(x0, y0 + snap((cover_d - b) / 2.0)), Vec2::splat(b));
         self.back_rect = back;
         let br = widgets::round_button(
             ui,
             back,
             "player-back",
             Icon::ArrowLeft,
-            18.0,
+            16.0,
             RoundKind::Ivory,
             false,
         );
@@ -3090,23 +5218,85 @@ impl PlayerView {
         if br.clicked() {
             self.acts.push("library".into());
         }
-        let cover = Rect::from_min_size(ipos(back.max.x + px(16.0), main.min.y), Vec2::splat(px(88.0)));
-        let size = ipx(cover.width()) - ipx(px(8.0));
-        if !crate::covers::draw(&p, &st.covers, &self.entry, size, cover, 16.0, true) {
-            icons::icon(&p, Icon::Note, mid(cover), 30.0, th.caption);
+        let cover = Rect::from_min_size(ipos(back.max.x + px(10.0), y0), Vec2::splat(cover_d));
+        let size = ipx(cover.width()) - ipx(px(6.0));
+        if !crate::covers::draw(&p, &st.covers, &self.entry, size, cover, 12.0, true) {
+            icons::icon(&p, Icon::Note, mid(cover), 22.0, th.caption);
         }
-        let tx = snap(cover.max.x + px(18.0));
-        let tw = snap(sp.min.x.min(status.min.x) - px(24.0) - tx);
-        let tr = txt(
-            &p,
-            &self.entry.display_title(),
-            ipos(tx, main.min.y - px(4.0)),
-            30.0,
-            th.text,
-            800,
-            Align2::LEFT_TOP,
-            Some(tw),
-        );
+        let tx = snap(cover.max.x + px(12.0));
+        let tw = snap(x1 - tx);
+        // the title, wrapped to two lines (the star's room kept after each), the rest cut with the whole on hover
+        let star_r = px(10.0);
+        let star_room = snap(2.0 * star_r + px(10.0));
+        let tst = Style::new(20.0, 800, th.text);
+        let title = self.entry.display_title();
+        let line_w = snap(tw - star_room).max(pixels(40.0));
+        let mut lines = text::wrap(&ctx, &title, tst, line_w);
+        if lines.is_empty() {
+            lines.push(String::new());
+        }
+        let cut = lines.len() > 2 || lines.iter().any(|l| text::width(&ctx, l, tst) > line_w + 0.5);
+        if lines.len() > 2 {
+            let rest = lines[1..].join(" ");
+            lines.truncate(1);
+            lines.push(rest);
+        }
+        let lh = text::line_height(&ctx, tst);
+        let mut last = Rect::NOTHING;
+        let mut ty = snap(y0 - px(3.0));
+        let mut title_r = Rect::NOTHING;
+        for line in &lines {
+            let shown = text::fit_tipped(&ctx, line, tst, line_w);
+            last = txt(
+                &p,
+                &shown,
+                ipos(tx, ty),
+                20.0,
+                th.text,
+                800,
+                Align2::LEFT_TOP,
+                None,
+            );
+            title_r = title_r.union(last);
+            ty = snap(ty + lh);
+        }
+        if cut {
+            interact(ui, title_r, ("hdr-cut", "title"), Sense::hover()).on_hover_text(title.trim());
+        }
+        {
+            let fav = st.userdata.is_favorite(&self.ids);
+            let c = ipos(last.max.x + px(8.0) + star_r, mid_y(last) + px(1.0));
+            let hit = Rect::from_center_size(c, Vec2::splat(2.0 * star_r + px(10.0)));
+            let resp = interact(ui, hit, "player-fav", Sense::click());
+            crate::library::draw_star(&p, c, if resp.hovered() { star_r * 1.12 } else { star_r }, fav);
+            if resp.hovered() {
+                ctx.set_cursor_icon(CursorIcon::PointingHand);
+                self.tip = Some((
+                    if fav {
+                        "In your favourites (click to remove)"
+                    } else {
+                        "Add to favourites"
+                    }
+                    .into(),
+                    String::new(),
+                    ipos(hit.min.x, hit.max.y + px(8.0)),
+                    Align2::LEFT_TOP,
+                ));
+            }
+            if resp.clicked() {
+                let on = st.userdata.toggle_favorite(&self.ids);
+                if let (Some(first), Some(grp)) = (self.ids.first(), st.groups.get(self.g)) {
+                    let canon = grp.canonical.clone();
+                    st.userdata.alias(&canon, first);
+                }
+                st.say(format!(
+                    "{} {title} {} favourites",
+                    if on { "Added" } else { "Removed" },
+                    if on { "to" } else { "from" }
+                ));
+            }
+        }
+        // artist  ·  album  ·  year, one line (cut with the whole on hover)
         let year = if self.entry.year != 0 {
             self.entry.year.to_string()
         } else {
@@ -3116,23 +5306,116 @@ impl PlayerView {
             .into_iter()
             .filter(|v| !v.is_empty())
             .collect();
+        let ast = Style::new(13.0, 600, th.text_2);
+        // (whole items only: artist · album · year, then without the year, then the artist alone, cut only if even
+        // that doesn't fit; the whole on hover. The album was cut mid-word at every size, round 3 M8, D571)
+        let shown = (1..=about.len())
+            .rev()
+            .map(|n| about[..n].join("  ·  "))
+            .find(|s| text::width(&ctx, s, ast) <= tw)
+            .unwrap_or_else(|| text::fit_tipped(&ctx, about.first().map_or("", |s| s), ast, tw));
+        let about = about.join("  ·  ");
         let ar = txt(
             &p,
-            &about.join("  ·  "),
-            ipos(tx, tr.max.y),
-            15.0,
+            &shown,
+            ipos(tx, ty),
+            13.0,
             th.text_2,
             600,
             Align2::LEFT_TOP,
-            Some(tw),
+            None,
         );
-        let y = snap(ar.max.y + px(4.0));
+        if shown != about {
+            interact(ui, ar, ("hdr-cut", "about"), Sense::hover()).on_hover_text(about.trim());
+        }
+        let mut y = snap(cover.max.y.max(ar.max.y) + px(8.0));
+        // the part and tuning line, across the card
+        self.draw_tuning_line(ui, x0, y, snap(x1 - x0), 13.0);
+        y = snap(y + text::line_height(&ctx, Style::new(13.0, 800, th.text)) + px(8.0));
+        // the speed knob, the part pill beside it (or under it when the parts don't fit)
+        let slowed = (self.speed() - 1.0).abs() > 1e-6;
+        let speed = format!("{}%", (self.speed() * 100.0).round() as i64);
+        let knob_w = Self::knob_unit_w(&ctx, "SPEED", &speed);
+        let knob_h = px(56.0);
+        let sp = self.draw_knob_unit(
+            ui,
+            "speedtop",
+            "SPEED",
+            &speed,
+            pos2(snap(x0 + knob_w), y + snap(knob_h / 2.0)),
+            slowed.then_some(hud::Lit::Amber),
+            true,
+        );
+        let labels = self.part_labels();
+        let lrefs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
+        let keys: Vec<String> = self.entry.arrangements.iter().map(|a| a.key.clone()).collect();
+        let psel = keys.iter().position(|k| *k == self.part_key).unwrap_or(0);
+        let mut seg = Segmented::new(&lrefs, Some(psel));
+        // the chosen part is a state, not an action: on the glass look its name and light, no key (P34.5)
+        seg.plain = true;
+        let pill_h = px(44.0);
+        let beside = snap(x1 - sp.max.x - px(14.0));
+        let need = |w: f32| {
+            let n = lrefs.len().max(1) as f32;
+            widgets::segment_widths(&ctx, &lrefs, 13.0, seg.pad)
+                .iter()
+                .sum::<f32>()
+                + 2.0 * px(seg.pad)
+                + (n - 1.0) * px(seg.gap)
+                <= w
+        };
+        let pick = if need(beside) {
+            Rect::from_min_size(
+                ipos(x1 - beside, y + snap((knob_h - pill_h) / 2.0)),
+                vec2(beside, pill_h),
+            )
+        } else {
+            y = snap(y + knob_h + px(8.0));
+            Rect::from_min_size(ipos(x0, y), vec2(snap(x1 - x0), pill_h))
+        };
+        let seg = widgets::fit_segmented(&ctx, pick.width(), seg, None);
+        let (_, hit) = widgets::segmented(ui, pick, "partpill", &seg);
+        if let Some(i) = hit
+            && keys.len() > 1
+        {
+            self.acts.push(format!("part:{}", keys[i]));
+        }
+        self.part_rect = pick;
+        y = snap(sp.max.y.max(pick.max.y) + px(8.0));
+        // the guitar's input, the card's width
+        let strip = self.draw_status(ui, st, x1, y, snap(x1 - x0), snap(x1 - x0), true);
+        strip.max.y
+    }
+
+    /// A knob unit's width (`draw_knob_unit`): the knob, its gap and the wider of its label and value.
+    fn knob_unit_w(ctx: &egui::Context, label: &str, value: &str) -> f32 {
+        let th = t();
+        let lab_w = text::width(ctx, label, Style::caps(11.0, th.caption)).max(text::width(
+            ctx,
+            if value.len() > 4 { value } else { "200%" },
+            Style::new(18.0, 800, th.text),
+        ));
+        snap(px(56.0) + px(10.0) + lab_w)
+    }
+
+    /// The part and tuning line (the header's third line; the song card's, P54.37): "Lead  ·  E Standard  ·  Capo 2",
+    /// the transpose stepper while transposed (D421) and what it sounds in, then the open strings (whole or not at
+    /// all), from `tx` across `tw` at `y`, in `size` pt.
+    fn draw_tuning_line(&mut self, ui: &Ui, tx: f32, y: f32, tw: f32, size: f32) {
+        let p = ui.painter().clone();
+        let th = t();
+        let ctx = ui.ctx().clone();
+        let cut_tip = |ui: &Ui, r: Rect, full: &str, st: Style, max: f32, id: &str| {
+            if text::width(&ctx, full, st) > max + 0.5 {
+                interact(ui, r, ("hdr-cut", id), Sense::hover()).on_hover_text(full.trim());
+            }
+        };
         let mut x = snap(
             txt(
                 &p,
                 &self.part_name,
                 pos2(tx, y),
-                14.0,
+                size,
                 th.text,
                 800,
                 Align2::LEFT_TOP,
@@ -3141,41 +5424,60 @@ impl PlayerView {
             .max
             .x,
         );
-        let capo = if self.chart.arr.capo != 0 {
-            format!("  ·  Capo {}", self.chart.arr.capo)
-        } else {
-            String::new()
+        // (P54.14: a capo taken off says so, its open strings on the capo's fret)
+        let capo = match (self.chart.arr.capo, self.capo_off) {
+            (c, _) if c > 0 => format!("  ·  Capo {c}"),
+            (_, off) if off > 0 => format!("  ·  Capo {off} off"),
+            _ => String::new(),
         };
         let more = format!("  ·  {}{capo}", self.chart.arr.tuning_name());
-        x = snap(
-            txt(
-                &p,
-                &more,
-                pos2(x, y),
-                14.0,
-                th.text_2,
-                600,
-                Align2::LEFT_TOP,
-                Some(snap(tx + tw - x).max(pixels(10.0))),
-            )
-            .max
-            .x,
+        // the tuning is cut short before the transpose keys are (P37.9): room kept for "− +12 +" after it
+        let keep = snap(
+            px(10.0) + 2.0 * px(22.0) + text::width(&ctx, "+12", Style::new(13.0, 800, th.text)) + px(4.0),
         );
-        // transpose (P23.12): a sunken "TRANSPOSE − 0 +" beside the tuning, its keys Shift ↓ / Shift ↑ (the
+        let more_max = snap(tx + tw - x - keep).max(pixels(10.0));
+        let mr = txt(
+            &p,
+            &more,
+            pos2(x, y),
+            size,
+            th.text_2,
+            600,
+            Align2::LEFT_TOP,
+            Some(more_max),
+        );
+        let strings = self.sounding_string_names().join(" ");
+        cut_tip(
+            ui,
+            mr,
+            &format!("{}  ({strings})", more.trim_start_matches("  ·  ")),
+            Style::new(size, 600, th.text),
+            0.0,
+            "tuning",
+        );
+        x = snap(mr.max.x);
+        // transpose (P23.12): a sunken "TRANSPOSE − +1 +" beside the tuning, its keys Shift ↓ / Shift ↑ (the
         // label goes first when it's narrow); transposed, what to tune to now. With no room, "+1" lit as before.
         // The open strings follow when there's room (the tuner tile and the tab's rows name them too).
         let pitch = self.mixer.pitch;
-        let cy = y + text::line_height(&ctx, Style::new(14.0, 700, th.text)) / 2.0;
+        let cy = y + text::line_height(&ctx, Style::new(size, 700, th.text)) / 2.0;
         let follow = if pitch != 0 {
             text::width(
                 &ctx,
                 &format!("  →  {}", self.sounding_tuning_name()),
-                Style::new(14.0, 800, th.text),
+                Style::new(size, 800, th.text),
             )
         } else {
             0.0
         };
-        let stepper = self.draw_transpose(ui, pos2(x + px(10.0), cy), snap(tx + tw - x - px(10.0)), follow);
+        // (only while the song is transposed, so it can be put back from here: at 0 the header lost its word
+        // TRANSPOSE at 980 wide and showed a bare "− 0 +"; Controls › Sound › PITCH and Shift ↑ / ↓ set it,
+        // P54.13, D421)
+        let stepper = if pitch != 0 {
+            self.draw_transpose(ui, pos2(x + px(10.0), cy), snap(tx + tw - x - px(10.0)), follow)
+        } else {
+            None
+        };
         if let Some(r) = stepper {
             x = snap(r.max.x);
         }
@@ -3190,41 +5492,51 @@ impl PlayerView {
                 x = snap(r.max.x);
             }
             let now = format!("  →  {}", self.sounding_tuning_name());
-            x = snap(
+            let now_max = snap(tx + tw - x).max(pixels(10.0));
+            // (whole or not at all: "→  E St…" said nothing, P54.13; the stepper's tip names it)
+            let fits = text::width(&ctx, &now, Style::new(size, 800, th.text)) <= now_max;
+            let nr = if !fits {
+                Rect::from_min_size(pos2(x, y), Vec2::ZERO)
+            } else {
                 txt(
                     &p,
                     &now,
                     pos2(x, y),
-                    14.0,
+                    size,
                     th.text,
                     800,
                     Align2::LEFT_TOP,
-                    Some(snap(tx + tw - x).max(pixels(10.0))),
+                    Some(now_max),
                 )
-                .max
-                .x,
+            };
+            cut_tip(
+                ui,
+                nr,
+                &format!(
+                    "Transposed {}: the song sounds in {}; the tab stays as written",
+                    songaudio::pitch_long(pitch),
+                    self.sounding_tuning_name()
+                ),
+                Style::new(size, 800, th.text),
+                0.0,
+                "now",
             );
+            x = snap(nr.max.x);
         }
-        if ipx(tx + tw - x) > ipx(px(60.0)) {
-            let names = format!("   {}", self.sounding_string_names().join(" "));
+        let names = format!("   {}", self.sounding_string_names().join(" "));
+        // (whole or not at all: the tuning's name says it, and "E A D…" said nothing, P54.13)
+        if text::width(&ctx, &names, Style::new(size, 500, th.caption)) <= snap(tx + tw - x) {
             txt(
                 &p,
                 &names,
                 pos2(x, y),
-                14.0,
+                size,
                 th.caption,
                 500,
                 Align2::LEFT_TOP,
                 Some(snap(tx + tw - x)),
             );
         }
-        snap(
-            status
-                .max
-                .y
-                .max(cover.max.y)
-                .max(y + text::line_height(&ctx, Style::new(14.0, 500, th.text))),
-        )
     }
 
     /// The header's transpose stepper, its left middle at `at`, in `room` across: a sunken pill, "TRANSPOSE" (when it
@@ -3479,8 +5791,9 @@ impl PlayerView {
         }
         if enabled {
             let hot = self.dial_interact(ui, r, kind);
-            let _ = hot;
-            knobs::knob(
+            // (the dark themes' baked knobs show it: held while dragged, else hovered)
+            let held = self.dial_drag.as_ref().is_some_and(|d| d.kind == kind);
+            knobs::knob_in(
                 &p,
                 c,
                 34.0,
@@ -3490,6 +5803,7 @@ impl PlayerView {
                     ..Default::default()
                 },
                 style,
+                qrs_ui::glass::State::of(hot, held),
             );
         } else {
             knobs::knob(&p, c, 34.0, 0.0, Scale::default(), style);
@@ -3517,8 +5831,20 @@ impl PlayerView {
     }
 
     /// The guitar input in a sunken strip ending at `right`: the pick (click it: dark or light), a light, the
-    /// device, its level as LEDs and what you hear. Returns the strip.
-    fn draw_status(&mut self, ui: &Ui, st: &AppState, right: f32, y: f32, max_w: f32) -> Rect {
+    /// device, its level as LEDs and what you hear. `fill`: the strip is `max_w` wide (the song card's line, P54.37),
+    /// and what doesn't fit goes, the words first ("you:", then "hearing guitar  ·  as is"; its hover says them).
+    /// Returns the strip.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_status(
+        &mut self,
+        ui: &Ui,
+        st: &AppState,
+        right: f32,
+        y: f32,
+        max_w: f32,
+        soft_w: f32,
+        fill: bool,
+    ) -> Rect {
         let p = ui.painter().clone();
         let th = t();
         let ctx = ui.ctx().clone();
@@ -3531,6 +5857,7 @@ impl PlayerView {
             Chip(String, hud::Lit),
         }
         let mut items: Vec<It> = Vec::new();
+        let mut hearing: Option<usize> = None;
         let led;
         match self.engine() {
             None => {
@@ -3544,14 +5871,18 @@ impl PlayerView {
                     None => {
                         led = th.miss;
                         let why = s.input_error.clone().unwrap_or_else(|| "not connected".into());
-                        items.push(It::Text(format!("Guitar: {why}"), th.text_2, 700));
+                        items.push(It::Text(
+                            format!("{}: {why}", st.instrument().noun_cap()),
+                            th.text_2,
+                            700,
+                        ));
                         items.push(It::Key("F2"));
                     }
                     Some(inp) => {
                         led = th.hit;
                         items.push(It::Text(inp.device_name.clone(), th.text, 700));
                         items.push(It::Meter);
-                        if self.show_controls || !tiles::tile_on(st, "note") {
+                        if self.show_controls || !tiles::tile_open(st, "note") {
                             items.push(It::You);
                         }
                         if e.monitor() {
@@ -3563,29 +5894,37 @@ impl PlayerView {
                                     | qrs_audio::tone::ToneSpec::Custom { .. }
                             );
                             if picked {
-                                items.push(It::Text("hearing guitar".into(), th.caption, 500));
+                                hearing = Some(items.len());
+                                items.push(It::Text(
+                                    format!("hearing {}", st.instrument().noun()),
+                                    th.caption,
+                                    500,
+                                ));
                                 items.push(It::Chip(format!("tone: {}", tone_label(&tone)), hud::Lit::Amber));
                             } else {
+                                hearing = Some(items.len());
                                 items.push(It::Text(
-                                    format!("hearing guitar  ·  {}", tone_label(&tone).to_lowercase()),
+                                    format!(
+                                        "hearing {}  ·  {}",
+                                        st.instrument().noun(),
+                                        tone_label(&tone).to_lowercase()
+                                    ),
                                     th.caption,
                                     500,
                                 ));
                             }
                         } else {
-                            items.push(It::Chip("guitar muted  ·  M".into(), hud::Lit::Red));
+                            items.push(It::Chip(
+                                format!("{} muted  ·  M", st.instrument().noun()),
+                                hud::Lit::Red,
+                            ));
                         }
                     }
                 }
             }
         }
-        // what's away from normal: easier, the sync and the guitar's timing
-        if self.mastery < 0.999 {
-            items.push(It::Chip(
-                format!("easier: {}%", (self.mastery * 100.0).round() as i64),
-                hud::Lit::Amber,
-            ));
-        }
+        // what's away from normal: the sync and the guitar's timing (not the level: a song part-way up its levels
+        // is where the player is, not a setting left on; the Teacher tile shows it, P54.28, D471)
         if self.offset.abs() >= 0.0005 {
             items.push(It::Chip(
                 format!("sync {:+.0} ms", self.offset * 1000.0),
@@ -3594,31 +5933,65 @@ impl PlayerView {
         }
         if self.input_offset.abs() >= 0.0005 {
             items.push(It::Chip(
-                format!("guitar {:+.0} ms", self.input_offset * 1000.0),
+                format!(
+                    "{} delay {}",
+                    st.instrument().noun(),
+                    crate::settings::delay_label(self.input_offset)
+                ),
+                hud::Lit::Amber,
+            ));
+        }
+        if self.display_offset.abs() >= 0.0005 {
+            items.push(It::Chip(
+                format!("screen {:+.0} ms", self.display_offset * 1000.0),
                 hud::Lit::Amber,
             ));
         }
         let (gap, h) = (px(12.0), px(34.0));
-        let widths: Vec<f32> = items
-            .iter()
-            .map(|it| match it {
-                It::Text(s, _, w) => text::width(&ctx, s, Style::new(13.0, *w, th.text)),
-                It::Key(k) => cap_w(&ctx, k),
-                It::Meter => px(70.0),
-                It::You => text::width(&ctx, "you: C#3 −50¢", Style::new(13.0, 700, th.text)),
-                It::Chip(s, _) => hud::chip_width(&ctx, s),
-            })
-            .collect();
+        let width_of = |it: &It| match it {
+            It::Text(s, _, w) => text::width(&ctx, s, Style::new(13.0, *w, th.text)),
+            It::Key(k) => cap_w(&ctx, k),
+            It::Meter => px(70.0),
+            It::You => text::width(&ctx, "you: C#3 −50¢", Style::new(13.0, 700, th.text)),
+            It::Chip(s, _) => hud::chip_width(&ctx, s),
+        };
         let pick_d = px(22.0);
-        let inner = pick_d
-            + px(12.0)
-            + px(8.0)
-            + gap
-            + widths.iter().sum::<f32>()
-            + gap * (widths.len().max(1) - 1) as f32;
-        let w = snap(max_w.min(inner + px(26.0)));
+        let inner_of = |ws: &[f32]| {
+            pick_d + px(12.0) + px(8.0) + gap + ws.iter().sum::<f32>() + gap * (ws.len().max(1) - 1) as f32
+        };
+        let mut widths: Vec<f32> = items.iter().map(width_of).collect();
+        // (the "you:" reading goes before the song's title is cut short, P53.3)
+        if inner_of(&widths) + px(26.0) > soft_w
+            && let Some(i) = items.iter().position(|it| matches!(it, It::You))
+        {
+            if hearing.is_some_and(|h| h > i) {
+                hearing = hearing.map(|h| h - 1);
+            }
+            items.remove(i);
+            widths.remove(i);
+        }
+        // (the song card: "hearing guitar  ·  as is" goes next, said on hover, P54.37)
+        let mut dropped = None;
+        if fill
+            && inner_of(&widths) + px(26.0) > max_w
+            && let Some(i) = hearing
+            && let It::Text(s, ..) = items.remove(i)
+        {
+            widths.remove(i);
+            dropped = Some(s);
+        }
+        let inner = inner_of(&widths);
+        let w = if fill {
+            snap(max_w)
+        } else {
+            snap(max_w.min(inner + px(26.0)))
+        };
         let strip = Rect::from_min_size(ipos(right - w, y), vec2(w, h));
         paint::inset(&p, strip, Some(12.0), 2.0, Fill::Base);
+        if let Some(words) = dropped {
+            let tip = Rect::from_min_max(pos2(strip.min.x + px(40.0), strip.min.y), strip.max);
+            interact(ui, tip, "status-words", Sense::hover()).on_hover_text(words);
+        }
         let cy = mid_y(strip);
         let pick = Rect::from_min_size(
             ipos(strip.min.x + px(10.0), cy - snap(pick_d / 2.0)),
@@ -3721,291 +6094,177 @@ impl PlayerView {
         strip
     }
 
-    /// The RS Highway key's width: the first key of the tab's and the highway's floating toolbars.
+    /// The view switch's width: the first key of the tab's and the highway's floating toolbars.
     pub(super) fn rs_highway_w(ctx: &egui::Context) -> f32 {
-        let tw_ = text::width(ctx, "RS Highway", Style::new(13.0, 800, Color32::WHITE));
-        snap(
-            px(12.0)
-                + px(20.0)
-                + px(8.0)
-                + tw_
-                + px(8.0)
-                + qrs_ui::keys::keycap_width(ctx, "V", 11.0)
-                + px(10.0),
-        )
+        let st = Style::new(13.0, 800, Color32::WHITE);
+        let (a, b) = (text::width(ctx, "Tab", st), text::width(ctx, "Highway", st));
+        snap(px(4.0) + (px(14.0) + a + px(14.0)) + (px(10.0) + px(15.0) + px(6.0) + b + px(12.0)) + px(4.0))
     }
 
-    /// The RS Highway key (owner request, 2026-10-29) in `r`, on its toolbar's painter (so it fades, shows through
-    /// and rolls away with it): a pill with a soft glow, emerald in the dark themes, orange in Daylight; outlined
-    /// while the tab shows, filled while the highway does. V does the same.
+    /// The view switch (the RS Highway key, owner request 2026-10-29; a quiet two-way switch since P54.13, D422: the
+    /// green / orange pill was the loudest thing on the player for a view switch, and its label didn't say which view
+    /// was on): "Tab | Highway" in a sunken well, the view showing on a raised pad in accent ink. A click (or V)
+    /// swaps them.
     pub(super) fn draw_rs_highway(p: &egui::Painter, r: Rect, on: bool, hot: bool) {
         let th = t();
-        let (col, ink) = if theme::is_dark() {
-            (Color32::from_rgb(52, 199, 123), Color32::from_rgb(6, 34, 20))
-        } else {
-            (Color32::from_rgb(232, 112, 30), Color32::from_rgb(255, 248, 240))
-        };
+        let ctx = p.ctx();
         let (h, cy) = (r.height(), r.center().y);
-        paint::glow(
-            p,
-            r,
-            col,
-            if hot { 7.0 } else { 5.0 },
-            Some(if on || hot { 0.55 } else { 0.35 }),
-            Some(h / 2.0),
-        );
-        let fg = if on {
-            p.rect_filled(r, h / 2.0, col);
-            ink
-        } else {
-            p.rect_filled(r, h / 2.0, th.base);
-            p.rect_filled(r, h / 2.0, col.gamma_multiply(if hot { 0.28 } else { 0.18 }));
-            p.rect_stroke(r, h / 2.0, egui::Stroke::new(1.5, col), egui::StrokeKind::Inside);
-            col
+        paint::inset(p, r, Some(h / 2.0), 2.0, Fill::Base);
+        let st = |w: u16, c: Color32| Style::new(13.0, w, c);
+        let a = text::width(ctx, "Tab", st(800, th.text));
+        let tab_w = snap(px(14.0) + a + px(14.0));
+        let inner = r.shrink(px(3.0));
+        let tab_r = Rect::from_min_size(inner.min, vec2(tab_w, inner.height()));
+        let hw_r = Rect::from_min_max(pos2(tab_r.max.x, inner.min.y), inner.max);
+        let pad_r = if on { hw_r } else { tab_r };
+        paint::raised(p, pad_r, Some(pad_r.height() / 2.0), 2.0, Fill::Base, 0.0);
+        let ink = |chosen: bool| {
+            if chosen {
+                th.accent_ink
+            } else if hot {
+                th.text
+            } else {
+                th.text_3
+            }
         };
-        icons::icon(p, Icon::Highway, pos2(r.min.x + px(22.0), cy), 15.0, fg);
         text::draw(
             p,
-            "RS Highway",
-            pos2(r.min.x + px(40.0), cy),
-            Align2::LEFT_CENTER,
-            Style::new(13.0, 800, fg),
+            "Tab",
+            tab_r.center(),
+            Align2::CENTER_CENTER,
+            st(if on { 600 } else { 800 }, ink(!on)),
             None,
         );
-        qrs_ui::keys::keycap(
+        let hc = ink(on);
+        icons::icon(
             p,
-            "V",
-            pos2(r.max.x - px(10.0), cy),
-            Align2::RIGHT_CENTER,
-            11.0,
-            if on {
-                qrs_ui::keys::CapOn::Accent
-            } else {
-                qrs_ui::keys::CapOn::Material
-            },
+            Icon::Highway,
+            pos2(hw_r.min.x + px(10.0) + px(7.5), cy),
+            14.0,
+            hc,
+        );
+        text::draw(
+            p,
+            "Highway",
+            pos2(hw_r.min.x + px(10.0) + px(15.0) + px(6.0), cy),
+            Align2::LEFT_CENTER,
+            st(if on { 800 } else { 600 }, hc),
+            None,
         );
     }
 
-    /// The tab's toolbar (owner request, D31), floating at its top right, over the tail of the row already played:
-    /// zoom, the bars' width and the strings' spacing as sunken pills (− icon amount +, cut in like the search
-    /// field), then compact rows and full screen as sunken round keys. See-through until the pointer is on it (the
-    /// tab shows behind), solid while hovered or just after a size changed. Left alone for a few seconds, it rolls up
-    /// to the right into a small round key (sliders) that opens it again when the pointer comes onto it.
+    /// The tab's toolbar's plate (P54.37, D547): at the well's top right, placed as the highway's (`highway::tools`).
+    /// Its rect and the size key's label (None in a narrow well: its icon and chevron alone) and width.
+    pub(super) fn tab_plate(ctx: &egui::Context, well: Rect) -> (Rect, Option<&'static str>, f32) {
+        let (key, gap, pad) = (px(26.0), px(6.0), px(5.0));
+        let rs_w = Self::rs_highway_w(ctx);
+        let width_with = |label: Option<&str>| {
+            let kw = sizepop::key_w(ctx, label);
+            (snap(2.0 * pad + rs_w + gap + kw + gap + key), kw)
+        };
+        let (label, (w, kw)) = [Some(sizepop::TAB_KEY), None]
+            .into_iter()
+            .map(|l| (l, width_with(l)))
+            .find(|(_, (w, _))| *w <= well.width() - px(32.0))
+            .unwrap_or_else(|| (None, width_with(None)));
+        let h = snap(key + 2.0 * pad);
+        let plate = Rect::from_min_size(ipos(well.max.x - px(16.0) - w, well.min.y + px(12.0)), vec2(w, h));
+        (plate, label, kw)
+    }
+
+    /// The tab's toolbar (owner request, D31; calmer since P54.6, D221): the RS Highway key, one quiet "Tab size" key
+    /// that opens the zoom, bar width and string spacing in a card under it (`sizepop`), and full screen. Since
+    /// P54.37 (D547) it floats on the tab's top right on the highway's see-through plate (it had a row of its own
+    /// over the tab, D135): see-through at rest, solid while the pointer is on it, just after a change or while the
+    /// size card is open. In a narrow window the key's words go (its icon and chevron stay, named on hover). Compact
+    /// rows, written as and chord names are in Controls › View (and on C, S, K).
     fn draw_tab_tools(&mut self, ui: &mut Ui, well: Rect) {
         let ctx = ui.ctx().clone();
-        let th = t();
-        let hover = ctx.input(|i| i.pointer.hover_pos());
-        let (key, pill, gap, pad) = (px(26.0), px(112.0), px(6.0), px(5.0));
-        let div_gap = px(8.0);
+        let (key, gap, pad) = (px(26.0), px(6.0), px(5.0));
         let rs_w = Self::rs_highway_w(&ctx);
-        let w =
-            snap(2.0 * pad + rs_w + 3.0 * gap + 3.0 * pill + 2.0 * div_gap + px(1.0) + 2.0 * key + px(8.0));
-        let h = snap(key + 2.0 * pad);
-        let full = Rect::from_min_size(ipos(well.max.x - px(16.0) - w, well.min.y + px(12.0)), vec2(w, h));
-        // the pointer on what's showing (open, or the rolled-up key) keeps it open, as does a size changing
-        let shown = if self.tools_rect == Rect::NOTHING {
-            full
-        } else {
-            self.tools_rect
-        };
-        let over = hover.is_some_and(|h| shown.contains(h));
-        let changed = self.zoom_at.is_some_and(|t| t.elapsed().as_secs_f32() < ZOOM_HUD);
-        if over || changed {
-            self.tools_active = Instant::now();
-        }
-        let open = self.tools_active.elapsed().as_secs_f32() < TOOLS_IDLE;
-        let c = ctx.animate_bool_with_time(egui::Id::new("tab-tools-open"), open, 0.3);
-        let solid = ctx.animate_bool_with_time(egui::Id::new("tab-tools"), over || changed, 0.2);
-        // rolled up it's a little plainer to see (it's small), open it's see-through until hovered
-        let alpha = (0.35 + 0.65 * solid).max(0.85 * (1.0 - c));
-        let cur_w = snap(h + (w - h) * c);
-        let plate = Rect::from_min_size(pos2(full.max.x - cur_w, full.min.y), vec2(cur_w, h));
+        let (plate, label, kw) = Self::tab_plate(&ctx, well);
         self.tools_rect = plate;
-        // the buttons answer only when it's fully open
-        let live = c > 0.99;
+        let over = ctx
+            .input(|i| i.pointer.hover_pos())
+            .is_some_and(|h| plate.contains(h));
+        if over || self.size_pop {
+            self.tab_tools_used = Some(Instant::now());
+        }
+        let busy = self
+            .tab_tools_used
+            .is_some_and(|t| t.elapsed().as_secs_f32() < 1.4);
+        let solid = ctx.animate_bool_with_time(egui::Id::new("tab-tools"), over || busy, 0.2);
+        // (at rest the plate is see-through, as the highway's, a little less over the dark tab; a light theme's plate
+        // needs more of itself to read. Its words and icons rest nearly whole: at the plate's 0.6 the idle labels were
+        // 3:1 and looked disabled, round 3 M1, D564)
+        let rest = if theme::is_dark() { 0.6 } else { 0.85 };
+        let mut back = ui.new_child(egui::UiBuilder::new().max_rect(plate));
+        back.multiply_opacity(rest + (1.0 - rest) * solid);
+        paint::floating(back.painter(), plate, Some(12.0));
         let mut tu = ui.new_child(egui::UiBuilder::new().max_rect(plate));
-        tu.multiply_opacity(alpha);
-        let outer = tu.painter().clone();
-        paint::floating(&outer, plate, Some(12.0 + (h / 2.0 - 12.0) * (1.0 - c)));
+        let ink_rest = 0.92;
+        tu.multiply_opacity(ink_rest + (1.0 - ink_rest) * solid);
+        let p = tu.painter().clone();
         let cy = mid_y(plate);
-        if c < 1.0 {
-            // the rolled-up key: the sliders in a sunken round well, at the right end
-            let k = Rect::from_center_size(pos2(plate.max.x - h / 2.0, cy), Vec2::splat(key));
-            let mut kp = outer.clone();
-            kp.multiply_opacity(1.0 - c);
-            paint::inset(&kp, k, None, 3.0, Fill::Base);
-            icons::icon(
-                &kp,
-                Icon::Sliders,
-                mid(k),
-                16.0,
-                if over { th.text } else { th.text_2 },
-            );
-            if over {
-                ctx.set_cursor_icon(CursorIcon::PointingHand);
-            }
-        }
-        if c <= 0.0 {
-            if !open && c > 0.0 || solid > 0.0 && solid < 1.0 {
-                ctx.request_repaint();
-            }
-            return;
-        }
-        // the contents slide in from the right as it opens (clipped to the plate)
-        let mut p = outer.with_clip_rect(plate);
-        p.multiply_opacity(c);
-        let hit = |r: Rect, id: (&str, &str), sense: Sense| -> (bool, bool, bool) {
-            if !live {
-                return (false, false, false);
-            }
-            let resp = interact(&tu, r, id, sense);
-            (resp.hovered(), resp.is_pointer_button_down_on(), resp.clicked())
-        };
         let mut tip: Option<(&str, &str, Rect)> = None;
-        let mut x = full.min.x + (w - cur_w) + pad;
-        // the RS Highway key first (it fades and rolls away with the toolbar)
+        let mut x = plate.min.x + pad;
+        // the RS Highway key first
         {
             let r = Rect::from_min_size(ipos(x, cy - snap(key / 2.0)), vec2(rs_w, key));
-            let (hovered, _, clicked) = hit(r, ("tab-tool", "rs-highway"), Sense::click());
-            Self::draw_rs_highway(&p, r, false, hovered);
-            if hovered {
+            let resp = interact(&tu, r, ("tab-tool", "rs-highway"), Sense::click());
+            Self::draw_rs_highway(&p, r, false, resp.hovered());
+            if resp.hovered() {
                 ctx.set_cursor_icon(CursorIcon::PointingHand);
-                tip = Some(("Rocksmith-style highway", "V", r));
+                tip = Some(("Tab or the RS-style highway", "V", r));
             }
-            if clicked {
+            if resp.clicked() {
                 self.acts.push("view".into());
             }
             x = r.max.x + gap;
         }
-        let steppers: [(Icon, f32, &str, [(&str, &str, &str); 2], &str); 3] = [
-            (
-                Icon::Search,
-                self.tab.zoom,
-                "Zoom",
-                [("Zoom out", "↓", "zoom_out"), ("Zoom in", "↑", "zoom_in")],
-                "zoom_reset",
-            ),
-            (
-                Icon::Width,
-                self.tab.width_k,
-                "Bar width",
-                [
-                    ("Narrower bars", "Alt ←", "tab_narrower"),
-                    ("Wider bars", "Alt →", "tab_wider"),
-                ],
-                "tab_width_reset",
-            ),
-            (
-                Icon::Height,
-                self.tab.height_k,
-                "String spacing",
-                [
-                    ("Strings closer", "Alt ↓", "tab_shorter"),
-                    ("Strings apart", "Alt ↑", "tab_taller"),
-                ],
-                "tab_height_reset",
-            ),
-        ];
-        for (i, &(icon, v, what, keys, reset)) in steppers.iter().enumerate() {
-            // what it sizes: its icon as a plain label before the pill (not in it, where it looked like a key)
-            let lab = Rect::from_min_size(ipos(x, cy - snap(key / 2.0)), vec2(px(18.0), key));
-            icons::icon(&p, icon, mid(lab), 14.0, th.caption);
-            if hit(lab, ("tab-tool-label", what), Sense::hover()).0 {
-                tip = Some((what, "", lab));
+        // the size key: its card holds the zoom, the bars' width and the strings' spacing
+        {
+            let r = Rect::from_min_size(ipos(x, cy - snap(key / 2.0)), vec2(kw, key));
+            let resp = sizepop::size_key(&tu, &p, r, "tab", label, self.size_pop);
+            self.size_key = r;
+            if resp.hovered() && !self.size_pop {
+                tip = Some(("Tab size: zoom, bar width, string spacing", "", r));
             }
-            let r = Rect::from_min_max(
-                pos2(snap(lab.max.x + px(3.0)), lab.min.y),
-                pos2(x + pill, lab.max.y),
-            );
-            paint::inset(&p, r, None, 3.0, Fill::Base);
-            // − and + at the pill's ends, the amount between (a click on it puts it back to 100%)
-            let minus = Rect::from_min_size(r.min, Vec2::splat(key));
-            let plus = Rect::from_min_size(ipos(r.max.x - key, r.min.y), Vec2::splat(key));
-            for (b, ic, (label, k, act)) in [(minus, Icon::Minus, keys[0]), (plus, Icon::Plus, keys[1])] {
-                let (hovered, down, clicked) = hit(b, ("tab-tool", act), Sense::click());
-                let ink = if down {
-                    th.accent
-                } else if hovered {
-                    ctx.set_cursor_icon(CursorIcon::PointingHand);
-                    p.circle_filled(mid(b), snap(key / 2.0 - px(3.0)), th.line);
-                    th.text
-                } else {
-                    th.caption
-                };
-                icons::icon(&p, ic, mid(b), 12.0, ink);
-                if clicked {
-                    self.acts.push(act.into());
-                }
-                if hovered {
-                    tip = Some((label, k, b));
-                }
+            if resp.clicked() {
+                self.acts.push("size_pop".into());
             }
-            let mid_r = Rect::from_min_max(pos2(minus.max.x, r.min.y), pos2(plus.min.x, r.max.y));
-            let (hovered, _, clicked) = hit(mid_r, ("tab-tool-read", what), Sense::click());
-            txt(
-                &p,
-                &format!("{}%", (v * 100.0).round() as i64),
-                mid(mid_r),
-                12.0,
-                if hovered { th.text } else { th.accent_ink },
-                800,
-                Align2::CENTER_CENTER,
-                None,
-            );
-            if hovered {
-                ctx.set_cursor_icon(CursorIcon::PointingHand);
-                tip = Some((what, "click: 100%", mid_r));
-            }
-            if clicked {
-                self.acts.push(reset.into());
-            }
-            x = r.max.x + if i < 2 { gap } else { 0.0 };
+            x = r.max.x + gap;
         }
-        // a groove between the steppers and the switches
-        x = snap(x + div_gap);
-        p.rect_filled(
-            Rect::from_min_size(ipos(x, full.min.y + px(8.0)), vec2(px(1.0), snap(h - px(16.0)))),
-            0.0,
-            th.line,
-        );
-        x = snap(x + px(1.0) + div_gap);
-        let toggles = [
-            (Icon::Rows, self.tab.compact, "Compact rows", "C", "tab_compact"),
-            (
-                if self.tab_full { Icon::Shrink } else { Icon::Expand },
-                self.tab_full,
-                if self.tab_full {
-                    "Leave full screen"
-                } else {
-                    "Full-screen tab"
-                },
-                if self.tab_full { "F / Esc" } else { "F" },
-                "tab_full",
-            ),
-        ];
-        for (icon, on, label, keycap, act) in toggles {
+        // full screen
+        {
             let r = Rect::from_min_size(ipos(x, cy - snap(key / 2.0)), Vec2::splat(key));
-            let (hovered, down, clicked) = hit(r, ("tab-tool", act), Sense::click());
-            paint::inset(&p, r, None, if down { 4.0 } else { 3.0 }, Fill::Base);
-            if on {
-                paint::ring(&p, r, None, 1.5, th.accent, true);
-            }
-            let ink = if on {
-                th.accent_ink
-            } else if hovered {
-                th.text
-            } else {
-                th.caption
-            };
+            let resp = interact(&tu, r, ("tab-tool", "tab_full"), Sense::click());
+            let th = t();
+            paint::inset(
+                &p,
+                r,
+                None,
+                if resp.is_pointer_button_down_on() {
+                    4.0
+                } else {
+                    3.0
+                },
+                Fill::Base,
+            );
+            let ink = if resp.hovered() { th.text } else { th.caption };
+            let icon = if self.tab_full { Icon::Shrink } else { Icon::Expand };
             icons::icon(&p, icon, mid(r), 13.0, ink);
-            if hovered {
+            if resp.hovered() {
                 ctx.set_cursor_icon(CursorIcon::PointingHand);
-                tip = Some((label, keycap, r));
+                tip = Some(if self.tab_full {
+                    ("Leave full screen", "F / Esc", r)
+                } else {
+                    ("Full-screen tab", "F", r)
+                });
             }
-            if clicked {
-                self.acts.push(act.into());
+            if resp.clicked() {
+                self.acts.push("tab_full".into());
             }
-            x = snap(r.max.x + px(4.0));
         }
         if let Some((label, k, r)) = tip {
             self.tip = Some((
@@ -4015,78 +6274,6 @@ impl PlayerView {
                 Align2::RIGHT_TOP,
             ));
         }
-        if open || c < 1.0 || solid > 0.0 && solid < 1.0 {
-            ctx.request_repaint(); // (open, it rolls up on its own after a while)
-        }
-    }
-
-    /// For a moment after the tab's zoom changes: how far in it is, floating at the tab's top right.
-    fn draw_zoom_hud(&self, ui: &Ui, well: Rect) {
-        let Some(at) = self.zoom_at else { return };
-        let age = at.elapsed().as_secs_f32();
-        if age > ZOOM_HUD {
-            return;
-        }
-        let p = ui.painter().clone();
-        let th = t();
-        // the zoom, or the bars' width or the strings' spacing on top of it, with its range
-        let (z, lo, hi, label) = match self.zoom_what {
-            ZoomWhat::Zoom => (self.tab.zoom, 0.5, 2.5, ""),
-            ZoomWhat::Width => (self.tab.width_k, WIDTH_K.0, WIDTH_K.1, "Width "),
-            ZoomWhat::Height => (self.tab.height_k, HEIGHT_K.0, HEIGHT_K.1, "Spacing "),
-        };
-        let extra = if label.is_empty() {
-            0.0
-        } else {
-            text::width(ui.ctx(), label, Style::new(16.0, 800, th.text))
-        };
-        // panel.topright = (well.right - int(18 * s), well.y + int(18 * s))
-        let (pw, ph) = (snap(px(196.0) + extra), px(44.0));
-        let panel = Rect::from_min_size(
-            ipos(well.max.x - px(18.0) - pw, well.min.y + px(18.0)),
-            vec2(pw, ph),
-        );
-        let cy = mid_y(panel);
-        let fade = ((ZOOM_HUD - age) / 0.3).min(1.0);
-        let k = |c: Color32| c.gamma_multiply(fade);
-        if fade >= 0.999 {
-            paint::floating(&p, panel, Some(16.0));
-        } else {
-            p.rect_filled(panel, 16.0, k(th.base));
-        }
-        icons::icon(
-            &p,
-            Icon::Search,
-            ipos(panel.min.x + px(22.0), cy),
-            16.0,
-            k(th.text_2),
-        );
-        let tr = txt(
-            &p,
-            &format!("{label}{}%", (z * 100.0).round() as i64),
-            ipos(panel.min.x + px(40.0), cy),
-            16.0,
-            k(th.text),
-            800,
-            Align2::LEFT_CENTER,
-            None,
-        );
-        let x0 = snap(tr.max.x + px(14.0));
-        let track = Rect::from_min_size(
-            ipos(x0, cy - px(3.0)),
-            vec2(snap(panel.max.x - px(18.0) - x0), px(6.0)),
-        );
-        paint::inset(&p, track, None, 2.0, Fill::Base);
-        let u = ((z.ln() - lo.ln()) / (hi.ln() - lo.ln())).clamp(0.0, 1.0);
-        paint::pill(
-            &p,
-            Rect::from_min_size(
-                track.min,
-                vec2(snap(track.width() * u).max(track.height()), track.height()),
-            ),
-            k(th.accent),
-        );
-        ui.ctx().request_repaint();
     }
 
     /// A tooltip: the text (and a key cap) on a small raised plate, drawn over everything.
@@ -4121,40 +6308,54 @@ impl PlayerView {
         );
         let play = Rect::from_min_size(ipos(back.max.x + gap, cy - snap(big / 2.0)), Vec2::splat(big));
         let fwd = Rect::from_min_size(ipos(play.max.x + gap, back.min.y), Vec2::splat(small));
-        if widgets::round_button(ui, back, "t-back", Icon::Back, 20.0, RoundKind::Stone, false).clicked() {
-            self.acts.push("back".into());
+        // the baked transport (P34.3), in every theme since P54.17 (D291; its cradle dark in Daylight too): the
+        // gem's light eases on a switch (a first frame starts where it ends)
+        if self.art.is_none() {
+            self.art = Some(transport_art::Art::shared(&ctx)); // (one for the app, made ahead: D634)
         }
-        // what a press does: red pauses, green plays
-        let gem = if playing { Gem::Ruby } else { Gem::Emerald };
-        if widgets::round_button(
-            ui,
-            play,
-            "t-play",
-            if playing { Icon::Pause } else { Icon::Play },
-            26.0,
-            RoundKind::Gem(gem),
-            false,
-        )
-        .clicked()
-        {
+        let dt = self.art_at.map_or(10.0, |t| t.elapsed().as_secs_f32().min(0.1));
+        self.art_at = Some(Instant::now());
+        if self.gem_glow.step(playing, dt) {
+            crate::repaint::request_moving(&ctx);
+        }
+        let gem_at = play.center();
+        let a = self.art.as_ref().expect("loaded");
+        a.spill(&p, gem_at, &self.gem_glow);
+        for (r, id, act, icon, flip) in [
+            (back, "t-back", "back", Icon::Back, false),
+            (fwd, "t-fwd", "fwd", Icon::Fwd, true),
+        ] {
+            let resp = interact(ui, r, id, Sense::click());
+            if resp.hovered() {
+                ctx.set_cursor_icon(CursorIcon::PointingHand);
+            }
+            let state = transport_art::State::of(&resp);
+            a.key(&p, r.center(), state, flip, &self.gem_glow);
+            // « » inked into the stone: a light lip under the dark ink (on the dark glass stones of the dark themes,
+            // D565: light ink over a dark lip)
+            let c = r.center() + vec2(0.0, px(state.lift()));
+            let (lip, ink) = if theme::is_dark() {
+                (Color32::from_black_alpha(150), Color32::from_rgb(206, 211, 218))
+            } else {
+                (Color32::from_white_alpha(120), Color32::from_rgb(44, 46, 50))
+            };
+            icons::icon(&p, icon, c + vec2(0.0, px(0.9)), 20.0, lip);
+            icons::icon(&p, icon, c, 20.0, ink);
+            if resp.clicked() {
+                self.acts.push(act.into());
+            }
+        }
+        let resp = interact(ui, play, "t-play", Sense::click());
+        if resp.hovered() {
+            ctx.set_cursor_icon(CursorIcon::PointingHand);
+        }
+        a.gem(&p, gem_at, transport_art::State::of(&resp), &self.gem_glow);
+        if resp.clicked() {
             self.acts.push("play".into());
         }
-        if widgets::round_button(ui, fwd, "t-fwd", Icon::Fwd, 20.0, RoundKind::Stone, false).clicked() {
-            self.acts.push("fwd".into());
-        }
-        self.draw_nbn_lamp(ui, cradle);
-        let lamps_end = self.draw_mode_lamps(
-            ui,
-            cradle.max.x + px(16.0),
-            cradle.min.y - px(9.0),
-            st.rec.status(),
-        );
-        // recording what you hear (R): its lamp, time and keys on the lamps' row, a click stops it (P23.9)
-        if let Some(s) = st.rec.status()
-            && crate::recording::badge(ui, pos2(lamps_end + px(4.0), cradle.min.y - px(9.0)), s).clicked()
-        {
-            self.acts.push("rec:stop".into());
-        }
+        self.draw_restart_key(ui, cradle);
+        // recording what you hear (R) adds its badge to the lamps' row (P23.9), in the label line (P54.37, D549)
+        let rec = st.rec.status();
         // the volumes: your guitar, then the song
         let song = self.draw_knob_unit(
             ui,
@@ -4176,7 +6377,7 @@ impl PlayerView {
         let gtr = self.draw_knob_unit(
             ui,
             "gvol",
-            "GUITAR",
+            st.instrument().noun_upper(),
             &gtxt,
             ipos(song.min.x - px(24.0), cy),
             muted.then_some(hud::Lit::Red),
@@ -4207,36 +6408,65 @@ impl PlayerView {
         } else if let Some(tm) = self.seek_drag.take() {
             self.seek(tm); // seeks when the button comes up
         }
+        // a right-click: loop the section there, or clear the loop (P54.18, pick.rs)
+        if resp.secondary_clicked()
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            let tm = ((pos.x - bar.min.x) / bar.width().max(1.0)).clamp(0.0, 1.0) as f64 * len;
+            if let Some(menu) = self.seek_menu(pos, tm) {
+                self.pick_menu = Some(menu);
+            }
+        }
         if resp.hovered() || self.seek_drag.is_some() {
             ctx.set_cursor_icon(CursorIcon::PointingHand);
         }
-        paint::inset(&p, bar, None, 3.0, Fill::Base);
-        let m = px(2.0).max(pixels(1.0));
         let pos = self.seek_drag.unwrap_or(now);
-        let xp = bx(pos);
-        if xp - bar.min.x > m {
-            paint::pill(
-                &p,
-                Rect::from_min_size(
-                    ipos(bar.min.x + m, bar.min.y + m),
-                    vec2(
-                        (snap(xp - bar.min.x) - m).max(bar.height() - 2.0 * m),
-                        bar.height() - 2.0 * m,
-                    ),
-                ),
-                th.accent,
+        // the baked bar: the thumb's centre travels 13 points in from either end, the resin filled to it
+        let thumb_x = {
+            let i = px(transport_art::THUMB_IN);
+            let f = (pos / len).clamp(0.0, 1.0) as f32;
+            bar.min.x + i + f * (bar.width() - 2.0 * i).max(0.0)
+        };
+        let ticks: Vec<f32> = self.chart.sections.iter().skip(1).map(|s| bx(s.start)).collect();
+        let a = self.art.as_ref().expect("loaded");
+        a.bar(
+            &p,
+            bar.min.x,
+            bar.max.x,
+            mid_y(bar),
+            thumb_x,
+            &ticks,
+            gem_at,
+            &self.gem_glow,
+        );
+        // (Daylight: the baked track's black groove was the darkest thing on the page; a wash of the page over
+        // the stretch still to play turns it a mid grey, the art kept: P54.13, D426 with D291's one art set)
+        if !theme::is_dark() {
+            let x0 = snap(thumb_x + px(transport_art::THUMB_IN));
+            let groove = Rect::from_min_max(
+                pos2(x0, bar.min.y + px(3.0)),
+                pos2(bar.max.x - px(3.0), bar.max.y - px(3.0)),
             );
+            if groove.width() > px(4.0) {
+                p.rect_filled(groove, groove.height() / 2.0, th.base.gamma_multiply(0.6));
+            }
         }
         // a notch where each section starts, a mark at each end of the loop and a bar between them (whole pixels:
         // pygame draws them square)
         let (one, two) = (px(1.0).max(pixels(1.0)), px(2.0).max(pixels(2.0)));
-        for sec in self.chart.sections.iter().skip(1) {
-            let xx = snap(bx(sec.start));
-            p.rect_filled(
-                Rect::from_min_size(ipos(xx - one, bar.min.y + m), vec2(two, bar.height() - 2.0 * m)),
-                0.0,
-                th.track,
-            );
+        // what each stretch is by RS's DNA (riff, chords, solo): a thin quiet strip under the groove (P54.13, D444)
+        let strip_y = snap(bar.max.y + px(3.0));
+        for (a0, a1, kind) in hints::dna_spans(&self.chart.arr, len) {
+            if let Some(c) = hints::dna_colour(kind, th.dark) {
+                let (xa, xb) = (snap(bx(a0)), snap(bx(a1)));
+                if xb - xa >= one {
+                    p.rect_filled(
+                        Rect::from_min_max(ipos(xa, strip_y), ipos(xb - one, strip_y + px(3.0))),
+                        0.0,
+                        c,
+                    );
+                }
+            }
         }
         if let (Some(la), Some(lb)) = (self.loop_a, self.loop_b) {
             let (la, lb) = (bx(la), bx(lb));
@@ -4264,30 +6494,20 @@ impl PlayerView {
                 );
             }
         }
-        qrs_ui::keys::thumb(&p, pos2(snap(xp), mid_y(bar)), 26.0);
+        // (the owner: no pop on hover; lifted a little only while it's held and dragged)
+        let state = if self.seek_drag.is_some() {
+            transport_art::State::Hover
+        } else {
+            transport_art::State::Normal
+        };
+        let a = self.art.as_ref().expect("loaded");
+        a.thumb(&p, pos2(thumb_x, mid_y(bar)), state, gem_at, &self.gem_glow);
         // the section (click it: every section) and bar at the left, the loop in the middle, the time at the right
         let third = snap(bar.width() / 3.0);
         let mut left = self.draw_section_name(ui, bar.min.x, top, third);
-        if !self.tab.measures.is_empty() {
-            let num = self.tab.measure_at(now).map(|m| m.number).unwrap_or(0);
-            let last = self.tab.measures.last().map(|m| m.number).unwrap_or(0);
-            if num > 0 {
-                let x = left.max.x + if left.width() > 0.0 { px(10.0) } else { 0.0 };
-                left = txt(
-                    &p,
-                    &format!("bar {num} of {last}"),
-                    ipos(x, top),
-                    13.0,
-                    th.caption,
-                    500,
-                    Align2::LEFT_TOP,
-                    Some(third),
-                );
-            }
-        }
         let tr = txt(
             &p,
-            &format!(" / {}", fmt_time(self.chart.length)),
+            &format!("/ {}", fmt_time(self.chart.length)),
             ipos(bar.max.x, top),
             13.0,
             th.caption,
@@ -4298,44 +6518,48 @@ impl PlayerView {
         let right = txt(
             &p,
             &fmt_time(pos),
-            ipos(tr.min.x, top),
+            ipos(tr.min.x - px(6.0), top),
             13.0,
             th.text_2,
             700,
             Align2::RIGHT_TOP,
             None,
         );
-        // (the sync and the guitar's timing, when set, are chips in the status strip)
-        let room = snap(right.min.x - left.max.x - px(24.0));
-        if let (Some(la), Some(lb)) = (self.loop_a, self.loop_b)
-            && ipx(room) > ipx(px(60.0))
-        {
-            let mut s = format!("LOOP  {}–{}", fmt_time(la), fmt_time(lb));
-            if self.loop_passes > 0 {
-                s += &format!("  ·  pass {}", self.loop_passes);
-            }
-            if let Some(acc) = self.loop_acc {
-                s += &format!("  ·  {}%", (acc * 100.0).round() as i64);
-            }
-            // a lit chip, between the bar number and the time
-            let w = hud::chip_width(&ctx, &s);
-            let cx = snap(left.max.x + right.min.x) / 2.0;
-            let cy = top + text::line_height(&ctx, Style::new(13.0, 700, th.text)) / 2.0;
-            if ipx(room) >= ipx(w) {
-                hud::chip(&p, &s, pos2(snap(cx - w / 2.0), cy), hud::Lit::Amber);
-            } else {
-                txt(
+        // "bar 13 of 62" after the section; in layout A it gives way to the keys' names in the label line when both
+        // don't fit (the tab's bars say their numbers; P54.37, D549)
+        if !self.tab.measures.is_empty() {
+            let num = self.tab.measure_at(now).map(|m| m.number).unwrap_or(0);
+            let last = self.tab.measures.last().map(|m| m.number).unwrap_or(0);
+            let label = format!("bar {num} of {last}");
+            let x = left.max.x + if left.width() > 0.0 { px(10.0) } else { 0.0 };
+            // (kept while the row fits beside it with the keys' names and the chips' short words: it goes before
+            // they do, P54.39a, D561)
+            let items = self.lamps_items(ui, rec);
+            let need = footer_keys::row_w(&ctx, &items, footer_keys::FITS[footer_keys::KEEP_BAR]);
+            let room_for_keys = || {
+                let lw = text::width(&ctx, &label, Style::new(13.0, 500, th.caption)).min(third);
+                x + lw + 2.0 * px(footer_keys::LINE_CLEAR) + need <= right.min.x
+            };
+            if num > 0 && room_for_keys() {
+                left = txt(
                     &p,
-                    &s,
-                    ipos(cx, top),
+                    &label,
+                    ipos(x, top),
                     13.0,
-                    th.accent_ink,
-                    700,
-                    Align2::CENTER_TOP,
-                    Some(room),
+                    th.caption,
+                    500,
+                    Align2::LEFT_TOP,
+                    Some(third),
                 );
             }
         }
+        // (the sync and the guitar's timing, when set, are chips in the status strip)
+        // layout A: the keys' row between the section / bar and the time (P54.37, D549); the loop's times, passes and
+        // accuracy are on its chip there
+        let line_y = top + text::line_height(&ctx, Style::new(13.0, 700, th.text)) / 2.0;
+        let span = footer_keys::label_line_span(left.max.x, right.min.x);
+        self.label_line = (left.max.x, right.min.x);
+        self.draw_lamps_row(ui, r, snap(line_y), span, rec);
         let _ = st;
     }
 
@@ -4407,18 +6631,15 @@ impl PlayerView {
         let (pad, head) = (px(14.0), px(34.0));
         let (rh, inner) = (px(SEC_ROW), px(6.0));
         let full = snap(n as f32 * rh + 2.0 * inner);
-        // up to the top of the tab
-        let room = snap(anchor.min.y - px(10.0) - (self.well.min.y + px(10.0)) - 2.0 * pad - head);
+        // from the tab's bottom (P53.3: over the lamps' row it hid their names) up to the tab's top
+        let bottom = snap((anchor.min.y - px(8.0)).min(self.well.max.y));
+        let room = snap(bottom - px(2.0) - (self.well.min.y + px(10.0)) - 2.0 * pad - head);
         let list_h = full
             .min(snap(3.0 * rh + 2.0 * inner))
             .max(full.min(snap(snap(SEC_ROWS * rh) + 2.0 * inner)).min(room));
         let pw = pixels(to_px(380.0).min(ipx(self.well.width()) * 0.6).trunc() as f32);
         let ph = snap(2.0 * pad + head + list_h);
-        // panel.bottom = anchor.y - int(8 * s)
-        let panel = Rect::from_min_size(
-            ipos(anchor.min.x - px(6.0), anchor.min.y - px(8.0) - ph),
-            vec2(pw, ph),
-        );
+        let panel = Rect::from_min_size(ipos(anchor.min.x - px(6.0), bottom - ph), vec2(pw, ph));
         self.sec_panel = Some(panel);
         // a click outside closes it (and does nothing else)
         let area = ctx.content_rect();
@@ -4431,7 +6652,8 @@ impl PlayerView {
             self.sec_menu = None;
             return;
         }
-        paint::floating(&p, panel, Some(22.0));
+        // (opaque: the tab's digits and the lamps' names read through the glass, P53.3)
+        paint::floating_opaque(&p, panel, Some(22.0));
         let hy = snap(panel.min.y + pad + snap(head / 2.0) - px(3.0));
         caps(
             &p,
@@ -4555,7 +6777,7 @@ impl PlayerView {
                 Align2::RIGHT_CENTER,
                 None,
             );
-            txt(
+            let nr = txt(
                 &lp,
                 &section_label(sec),
                 pos2(x, cy),
@@ -4565,6 +6787,23 @@ impl PlayerView {
                 Align2::LEFT_CENTER,
                 Some(snap(br.min.x - px(12.0) - x)),
             );
+            // what it is by RS's DNA (riff, chords, solo), quiet after the name (P54.10)
+            if let Some(tag) = hints::section_tag(&self.chart.arr, sec) {
+                let st = Style::new(12.0, 600, th.caption);
+                let tx = snap(nr.max.x + px(10.0));
+                if tx + text::width(&ctx, tag, st) < br.min.x - px(12.0) {
+                    txt(
+                        &lp,
+                        tag,
+                        pos2(tx, cy),
+                        12.0,
+                        th.caption,
+                        600,
+                        Align2::LEFT_CENTER,
+                        None,
+                    );
+                }
+            }
         }
         if most > 0.0 {
             paint::fade_edges(
@@ -4614,28 +6853,39 @@ impl PlayerView {
         let inner = aside.shrink(pad);
         let bh = px(48.0);
         let foot = Rect::from_min_size(pos2(inner.min.x, inner.max.y - bh), vec2(inner.width(), bh));
-        let area = Rect::from_min_max(inner.min, pos2(inner.max.x, foot.min.y - px(12.0)));
+        // layout A (P54.37, D548): the song's card heads the column, the tiles or the controls under it
+        let top = {
+            let card = Rect::from_min_max(pos2(inner.min.x, inner.min.y + px(2.0)), inner.max);
+            let bottom = self.draw_song_card(ui, st, card);
+            self.card_rect = Rect::from_min_max(inner.min, pos2(inner.max.x, bottom));
+            snap(bottom + px(12.0))
+        };
+        let area = Rect::from_min_max(pos2(inner.min.x, top), pos2(inner.max.x, foot.min.y - px(12.0)));
         self.panel_rect = area;
-        // the Shortcuts key at the foot's left (every key on a sheet), the console's swap key beside it
-        let keys = Rect::from_min_size(foot.min, vec2(px(132.0).min(foot.width() * 0.4), bh));
+        // the Shortcuts key at the foot's left (every key on a sheet), the console's swap key beside it; a keyboard
+        // glyph only, named on hover (P54.13, D420: the word took ~110 px and cut "Controls" below 1600 wide)
+        let keys = Rect::from_min_size(foot.min, vec2(bh, bh));
         let btn = Rect::from_min_max(pos2(keys.max.x + px(10.0), foot.min.y), foot.max);
         let kr = button(
             ui,
             keys,
             "aside-keys",
-            "Shortcuts",
+            "",
             "",
             ButtonStyle {
-                icon: Some(Icon::Rows),
+                icon: Some(Icon::Keyboard),
+                icon_size: 22.0,
                 size: 14.0,
                 r: Some(16.0),
                 active: self.shortcuts,
+                // used rarely: a text key on the glass look (P34.5)
+                plain: true,
                 ..Default::default()
             },
         );
         if kr.hovered() {
             self.tip = Some((
-                "Every keyboard shortcut".into(),
+                "Shortcuts: every keyboard shortcut".into(),
                 "F1".into(),
                 pos2(keys.min.x, keys.min.y - px(10.0)),
                 Align2::LEFT_BOTTOM,
@@ -4651,6 +6901,7 @@ impl PlayerView {
             self.draw_take_panel(ui, full);
             return;
         }
+        #[cfg(feature = "lessons")]
         if let Some(showing) = self.coach.as_ref().map(|c| c.show) {
             let sel = if showing {
                 0
@@ -4669,7 +6920,9 @@ impl PlayerView {
                 self.draw_tile_column(ui, st, area, now, aside);
             }
             let labels = ["Lesson", "Tiles", "Controls"];
-            let seg = Segmented::new(&labels, Some(sel));
+            // each option as wide as its bold label needs and the slack shared (equal thirds cut "Controls" to
+            // "Contr…", P37.4); a smaller size first if they don't fit
+            let seg = widgets::fit_segmented(ui.ctx(), btn.width(), Segmented::new(&labels, Some(sel)), None);
             let (_, hit) = widgets::segmented(ui, btn, "aside-coach", &seg);
             if let Some(i) = hit
                 && i != sel
@@ -4688,42 +6941,21 @@ impl PlayerView {
         if self.show_controls {
             self.tile_rects.clear();
             self.draw_controls(ui, st, area);
-            if button(
-                ui,
-                btn,
-                "aside-swap",
-                "Tiles",
-                "",
-                ButtonStyle {
-                    icon: Some(Icon::Grid),
-                    size: 15.0,
-                    r: Some(16.0),
-                    ..Default::default()
-                },
-            )
-            .clicked()
-            {
-                self.acts.push("controls".into());
-            }
         } else {
             self.draw_tile_column(ui, st, area, now, aside);
-            if button(
-                ui,
-                btn,
-                "aside-swap",
-                "Controls",
-                "",
-                ButtonStyle {
-                    icon: Some(Icon::Sliders),
-                    size: 15.0,
-                    r: Some(16.0),
-                    ..Default::default()
-                },
-            )
-            .clicked()
-            {
-                self.acts.push("controls".into());
-            }
+        }
+        // both panels named, the one showing under a liquid-glass thumb that slides across (P54.17, D294; it was one
+        // key naming the other panel, so nobody knew both were there)
+        let labels = ["Tiles", "Controls"];
+        let seg = widgets::fit_segmented(
+            ui.ctx(),
+            btn.width(),
+            Segmented::new(&labels, Some(usize::from(self.show_controls))),
+            Some(&[Icon::Grid, Icon::Sliders]),
+        );
+        let (_, hit) = widgets::segmented(ui, btn, "aside-switch", &seg);
+        if let Some(act) = aside_act(self.show_controls, hit) {
+            self.acts.push(act.into());
         }
     }
 
@@ -4735,7 +6967,10 @@ impl PlayerView {
         let th = t();
         let ctx = ui.ctx().clone();
         let pad = px(16.0);
-        let (why, then) = if self.engine().is_none() {
+        // the card's one action is the one that can help (P54.7): the sound settings when the engine is down, the
+        // keys when the file needs them, else the synth guitar (a damaged file can't be fixed in Settings)
+        let plain = plain_audio_error(&self.audio_error);
+        let (why, then, action): (String, &str, Option<(&str, &str, &str)>) = if self.engine().is_none() {
             (
                 format!(
                     "The audio engine isn't running ({}).",
@@ -4746,11 +6981,19 @@ impl PlayerView {
                     }
                 ),
                 "The chart plays silently.",
+                Some(("Sound settings", "F2", "settings")),
+            )
+        } else if plain.contains("keys") {
+            (
+                format!("{}.", capitalised(&plain)),
+                "The chart plays silently.",
+                Some(("Find my keys", "", "settings:library")),
             )
         } else {
             (
-                format!("The song's audio couldn't be played: {}.", self.audio_error),
-                "The chart plays silently. Ctrl+drag still plays passages on the synth guitar.",
+                format!("{}.", capitalised(&plain)),
+                "The chart plays silently; the synth guitar can play the part.",
+                (!self.song_synth.on).then_some(("Play it on the synth guitar", "G", "song_synth")),
             )
         };
         let lines: Vec<String> = text::wrap(
@@ -4766,7 +7009,14 @@ impl PlayerView {
             pos2(x, y),
             vec2(
                 w,
-                pad + px(22.0) + lines.len() as f32 * px(19.0) + px(12.0) + px(40.0) + pad,
+                pad + px(22.0)
+                    + lines.len() as f32 * px(19.0)
+                    + if action.is_some() {
+                        px(12.0) + px(40.0)
+                    } else {
+                        0.0
+                    }
+                    + pad,
             ),
         );
         paint::display(&p, card, Some(18.0), 6.0);
@@ -4794,25 +7044,30 @@ impl PlayerView {
             );
             yy += px(19.0);
         }
-        let b = Rect::from_min_size(
-            pos2(card.min.x + pad, card.max.y - pad - px(40.0)),
-            vec2(button_width(&ctx, "Audio settings", "F2", 13.0, false), px(40.0)),
-        );
-        if button(
-            ui,
-            b,
-            "noaudio-settings",
-            "Audio settings",
-            "F2",
-            ButtonStyle {
-                size: 13.0,
-                r: Some(13.0),
-                ..Default::default()
-            },
-        )
-        .clicked()
-        {
-            self.acts.push("settings".into());
+        if let Some((label, key, act)) = action {
+            let b = Rect::from_min_size(
+                pos2(card.min.x + pad, card.max.y - pad - px(40.0)),
+                vec2(
+                    button_width(&ctx, label, key, 13.0, false).min(w - 2.0 * pad),
+                    px(40.0),
+                ),
+            );
+            if button(
+                ui,
+                b,
+                "noaudio-action",
+                label,
+                key,
+                ButtonStyle {
+                    size: 13.0,
+                    r: Some(13.0),
+                    ..Default::default()
+                },
+            )
+            .clicked()
+            {
+                self.acts.push(act.into());
+            }
         }
         card.max.y
     }
@@ -4825,8 +7080,22 @@ impl PlayerView {
         let mut summary = false;
         if let Some(until) = self.countdown_until {
             let remaining = until.saturating_duration_since(Instant::now()).as_secs_f32();
-            let plate = self.state_plate(ui, well, px(250.0));
+            // (a capo song says where the capo goes under the count, P54.14)
+            let capo = self.capo_line();
+            let plate = self.state_plate(ui, well, px(if capo.is_some() { 282.0 } else { 250.0 }));
             let c = ipos(mid_x(plate), plate.min.y + px(26.0) + px(68.0));
+            if let Some(line) = &capo {
+                txt(
+                    &p,
+                    line,
+                    pos2(mid_x(plate), snap(plate.max.y - px(68.0))),
+                    15.0,
+                    th.text,
+                    700,
+                    Align2::CENTER_CENTER,
+                    Some(plate.width() - px(32.0)),
+                );
+            }
             knobs::ring_gauge(&p, c, 60.0, 8.0, (remaining / COUNTDOWN).clamp(0.0, 1.0), None);
             txt(
                 &p,
@@ -4847,7 +7116,7 @@ impl PlayerView {
                 th.text_2,
             );
             if self.hit(ui, plate, "play").clicked() {}
-        } else if self.summary_up() {
+        } else if self.overlay_up() {
             summary = true;
             if !self.backdrop.capturing() {
                 // the next frame, the player alone like this one, is captured: blurred under the card from then on
@@ -4933,6 +7202,8 @@ impl PlayerView {
             Some(pr) if self.pending_speed.is_none() => (
                 if pitch_only {
                     "Shifting the pitch of the rest of the song… "
+                } else if pct > 100 {
+                    "Speeding up the rest of the song… "
                 } else {
                     "Slowing down the rest of the song… "
                 }
@@ -5006,6 +7277,11 @@ impl PlayerView {
         );
     }
 
+    /// The results card or the review is up, over the blurred player.
+    fn overlay_up(&self) -> bool {
+        self.review_open() || self.summary_up()
+    }
+
     /// The results are up: the song ran to its end with something played.
     fn summary_up(&self) -> bool {
         summary_shows(
@@ -5022,29 +7298,51 @@ impl PlayerView {
         let p = ui.painter().clone();
         let th = t();
         let ctx = ui.ctx().clone();
-        let _ = interact(ui, area, "summary-modal", Sense::click()); // modal: only its buttons (and keys) do anything
+        // modal: only its buttons (and keys) do anything; a click on the haze around it closes it, as its x does
+        // (owner request, 2026-11-02)
+        let modal = interact(ui, area, "summary-modal", Sense::click());
         let c = self.scorer.counts();
         let scored = self.result_scored;
         let top = st.userdata.top(&self.ids, &self.part_name);
+        // the best runs with repeats folded into one row (P37.6d)
+        let best = runstats::collapse_runs(&top);
+        let stats = self.run_stats();
+        // what to do next (P54.13, the teacher's review: an 11% run's main key was "Play again"): a weak run loops
+        // its costliest part slower, a clean slow one goes faster; a row of its own over the keys, Play again
+        // beside Review on Space
+        let advice = self.run_advice();
         let (w, h) = (snap(area.width()), snap(area.height()));
         let pw = pixels(to_px(620.0).min(ipx(w) - to_px(40.0)).trunc() as f32);
         let (px_, py_) = (px(34.0), px(30.0));
-        let runs_h = if top.is_empty() {
+        let runs_h = if best.is_empty() {
             0.0
         } else {
-            snap(px(14.0) + px(16.0) + px(10.0) + top.len() as f32 * px(26.0) + px(10.0))
+            snap(px(14.0) + px(16.0) + px(10.0) + best.len() as f32 * px(26.0) + px(10.0))
         };
-        let ph = snap(
+        let ph0 = snap(
             py_ + px(44.0)
                 + px(20.0)
                 + px(150.0)
                 + px(20.0)
                 + px(70.0)
                 + px(20.0)
-                + if top.is_empty() { 0.0 } else { runs_h + px(20.0) }
+                + if best.is_empty() { 0.0 } else { runs_h + px(20.0) }
                 + px(54.0)
+                + if advice.is_some() {
+                    px(54.0) + px(14.0)
+                } else {
+                    0.0
+                }
                 + py_,
         );
+        // the run by section and technique, when there's a section to show and the window has the room
+        let stats_h = snap(STATS_H.iter().map(|&v| px(v)).sum::<f32>());
+        let show_stats = !stats.sections.is_empty() && ph0 + stats_h + px(20.0) <= h - px(40.0);
+        let ph = if show_stats {
+            snap(ph0 + stats_h + px(20.0))
+        } else {
+            ph0
+        };
         // ((w - pw) // 2, max(int(20 * s), (h - ph) // 2))
         let panel = Rect::from_min_size(
             ipos(
@@ -5054,15 +7352,29 @@ impl PlayerView {
             vec2(pw, ph),
         );
         paint::floating(&p, panel, Some(32.0));
+        if modal.clicked() && modal.interact_pointer_pos().is_some_and(|at| !panel.contains(at)) {
+            self.acts.push("summary_close".into());
+        }
         let (lx, rx) = (snap(panel.min.x + px_), snap(panel.max.x - px_));
         let mut y = snap(panel.min.y + py_);
+        // a whole run below 100% speed or difficulty: kept as the best at its setting (P54.9)
+        let practice = self.practice.outcome.filter(|_| !scored);
         let (chip_text, chip_col, chip_icon) = if self.new_best {
-            ("New best score", th.hit, Some(Icon::Up))
+            ("New best score".to_string(), th.hit, Some(Icon::Up))
+        } else if let Some(o) = practice.filter(progress::Outcome::new_best) {
+            (
+                format!("New best at {}", progress::setting(o.speed, o.level)),
+                th.hit,
+                Some(Icon::Up),
+            )
+        } else if practice.is_some() {
+            (String::new(), th.text, None)
         } else if !scored {
-            ("Not saved", th.late, None)
+            ("Not saved".to_string(), th.warn, None)
         } else {
-            ("", th.text, None)
+            (String::new(), th.text, None)
         };
+        let chip_text = chip_text.as_str();
         // the close key at the top right (P23.12): the card goes, the song page stays as it was (a recording keeps
         // running), with Esc's cap beside it
         let close = Rect::from_min_size(ipos(rx - px(34.0), y + px(4.0)), Vec2::splat(px(34.0)));
@@ -5196,12 +7508,40 @@ impl PlayerView {
             Some(snap(rx - sx)),
         );
         let mut ly = snap(y + px(108.0));
-        if !scored {
+        let line_w = snap(rx - sx);
+        if let Some(o) = practice {
+            // its best at this setting (and what it was before), and the other speeds' bests at this difficulty
+            let here = progress::setting(o.speed, o.level);
+            let pc = |a: f64| (a * 100.0).round() as i64;
+            let mut first: Vec<(String, Color32, u16)> = vec![(format!("best at {here} "), th.text_2, 500)];
+            match o.before {
+                Some(b) if o.new_best() => {
+                    first.push((format!("{}%", pc(o.acc)), th.hit, 800));
+                    first.push((format!("  ·  was {}%", pc(b)), th.text_2, 500));
+                }
+                Some(b) => first.push((format!("{}%", pc(b)), th.text, 800)),
+                None => {
+                    first.push((format!("{}%", pc(o.acc)), th.text, 800));
+                    first.push(("  ·  your first".into(), th.text_2, 500));
+                }
+            }
+            summary_line(&p, &first, pos2(sx, ly), line_w);
+            ly = snap(ly + px(19.0));
+            let key = self.history_key();
+            let others = progress::other_speeds(self.practice.bests(&key), o.level, o.speed);
+            let line = if others.is_empty() {
+                "The high score counts at 100% speed and difficulty".to_string()
+            } else {
+                format!("other speeds: {others}")
+            };
+            summary_line(&p, &[(line, th.caption, 600)], pos2(sx, ly), line_w);
+            ly = snap(ly + px(19.0));
+        } else if !scored {
             for line in text::wrap(
                 &ctx,
                 "Only a full run at 100% difficulty and speed counts for the high score.",
-                Style::new(13.0, 700, th.late),
-                snap(rx - sx),
+                Style::new(13.0, 700, th.warn),
+                line_w,
             )
             .into_iter()
             .take(2)
@@ -5211,7 +7551,7 @@ impl PlayerView {
                     &line,
                     pos2(sx, ly),
                     13.0,
-                    th.late,
+                    th.warn,
                     700,
                     Align2::LEFT_TOP,
                     None,
@@ -5219,56 +7559,56 @@ impl PlayerView {
                 ly = snap(ly + px(18.0));
             }
         } else {
-            let r1 = txt(
-                &p,
-                "best streak ",
-                pos2(sx, ly),
-                14.0,
-                th.text_2,
-                500,
-                Align2::LEFT_TOP,
-                None,
-            );
-            let r2 = txt(
-                &p,
-                &self.scorer.best_streak.to_string(),
-                ipos(r1.max.x, ly),
-                14.0,
-                th.text,
-                800,
-                Align2::LEFT_TOP,
-                None,
-            );
-            if self.new_best && top.len() > 1 {
-                let r3 = txt(
+            // the best streak and the multiplier it reached (x2 at 10, x3 at 20, x4 at 30)
+            let bs = self.scorer.best_streak;
+            let mut parts: Vec<(String, Color32, u16)> = vec![
+                ("best streak ".into(), th.text_2, 500),
+                (bs.to_string(), th.text, 800),
+            ];
+            let m = qrs_analysis::detect::multiplier(bs);
+            if m > 1 {
+                parts.push(("  ·  reached ".into(), th.text_2, 500));
+                parts.push((format!("×{m}"), th.accent_ink, 800));
+            }
+            summary_line(&p, &parts, pos2(sx, ly), line_w);
+            ly = snap(ly + px(19.0));
+            if self.new_best && best.len() > 1 {
+                summary_line(
                     &p,
-                    "  ·  up ",
-                    ipos(r2.max.x, ly),
-                    14.0,
-                    th.text_2,
-                    500,
-                    Align2::LEFT_TOP,
-                    None,
+                    &[
+                        ("up ".into(), th.text_2, 500),
+                        (
+                            group_digits((best[0].run.score - best[1].run.score).max(0) as usize),
+                            th.hit,
+                            800,
+                        ),
+                        (" on your old best".into(), th.text_2, 500),
+                    ],
+                    pos2(sx, ly),
+                    line_w,
                 );
-                let r4 = txt(
+                ly = snap(ly + px(19.0));
+            }
+        }
+        // the change since the last run (any run saved, scored or practice: the same notes, so it compares)
+        if let Some(last) = stats.last_acc {
+            let d = ((stats.acc - last) * 100.0).round() as i64;
+            let (num, col) = match d {
+                0 => ("same accuracy".to_string(), th.text),
+                d if d > 0 => (format!("+{d}%"), th.hit),
+                d => (format!("\u{2212}{}%", -d), th.miss),
+            };
+            let tail = if d == 0 {
+                " as your last run"
+            } else {
+                " on your last run"
+            };
+            if ly <= y + px(146.0) {
+                summary_line(
                     &p,
-                    &group_digits((top[0].score - top[1].score).max(0) as usize),
-                    ipos(r3.max.x, ly),
-                    14.0,
-                    th.hit,
-                    800,
-                    Align2::LEFT_TOP,
-                    None,
-                );
-                txt(
-                    &p,
-                    " on your old best",
-                    ipos(r4.max.x, ly),
-                    14.0,
-                    th.text_2,
-                    500,
-                    Align2::LEFT_TOP,
-                    Some(snap(rx - snap(r4.max.x))),
+                    &[(num, col, 800), (tail.into(), th.text_2, 500)],
+                    pos2(sx, ly),
+                    line_w,
                 );
             }
         }
@@ -5307,7 +7647,12 @@ impl PlayerView {
             );
         }
         y = snap(y + px(70.0) + px(20.0));
-        if !top.is_empty() {
+        if show_stats {
+            let bx = Rect::from_min_size(pos2(lx, y), vec2(snap(rx - lx), stats_h));
+            draw_run_stats(&p, &ctx, bx, &stats);
+            y = snap(bx.max.y + px(20.0));
+        }
+        if !best.is_empty() {
             let bx = Rect::from_min_size(pos2(lx, y), vec2(snap(rx - lx), runs_h));
             paint::display(&p, bx, Some(16.0), 4.0);
             let x0 = snap(bx.min.x + px(18.0));
@@ -5320,8 +7665,10 @@ impl PlayerView {
                 None,
             );
             let mut ty = snap(bx.min.y + px(14.0) + px(16.0) + px(10.0));
-            for (i, run) in top.iter().enumerate() {
-                let mine = scored && self.result_rank == Some(i); // the run you just finished
+            for (i, row) in best.iter().enumerate() {
+                // the run you just finished (it may be one of a row's repeats)
+                let mine = scored && self.result_rank.is_some_and(|k| row.of.contains(&k));
+                let run = &row.run;
                 let cy = snap(ty + px(10.0));
                 if mine {
                     paint::led(&p, ipos(x0 + px(4.0), cy), 8.0, th.accent);
@@ -5332,7 +7679,7 @@ impl PlayerView {
                     .acc
                     .map(|a| format!("  ·  {}%", (a * 100.0).round() as i64))
                     .unwrap_or_default();
-                txt(
+                let r = txt(
                     &p,
                     &format!("{}.  {}{acc}", i + 1, group_digits(run.score as usize)),
                     ipos(x0 + px(20.0), cy),
@@ -5342,21 +7689,38 @@ impl PlayerView {
                     Align2::LEFT_CENTER,
                     None,
                 );
+                if row.times > 1 {
+                    txt(
+                        &p,
+                        &format!("\u{d7}{} runs", row.times),
+                        ipos(r.max.x + px(10.0), cy),
+                        12.0,
+                        th.caption,
+                        700,
+                        Align2::LEFT_CENTER,
+                        None,
+                    );
+                }
                 let tag_w = if mine {
                     text::width(&ctx, "this run", Style::new(13.0, 800, th.accent_ink))
                 } else {
                     0.0
                 };
+                let when = if row.times > 1 {
+                    format!("last {}", fmt_when(run.at, true))
+                } else {
+                    fmt_when(run.at, true)
+                };
                 txt(
                     &p,
-                    &fmt_when(run.at, true),
-                    ipos(bx.min.x + px(220.0), cy),
+                    &when,
+                    ipos(bx.min.x + px(260.0), cy),
                     13.0,
                     th.caption,
                     500,
                     Align2::LEFT_CENTER,
                     Some(snap(
-                        bx.max.x - px(18.0) - tag_w - px(12.0) - bx.min.x - px(220.0),
+                        bx.max.x - px(18.0) - tag_w - px(12.0) - bx.min.x - px(260.0),
                     )),
                 );
                 if mine {
@@ -5375,9 +7739,59 @@ impl PlayerView {
             }
             y = snap(bx.max.y + px(20.0));
         }
+        if let Some((label, act)) = &advice {
+            let nx = Rect::from_min_size(pos2(lx, y), vec2(snap(rx - lx), px(54.0)));
+            if button(
+                ui,
+                nx,
+                "sum-next",
+                label,
+                "",
+                ButtonStyle {
+                    primary: true,
+                    icon: Some(Icon::Restart),
+                    size: 16.0,
+                    r: Some(17.0),
+                    ..Default::default()
+                },
+            )
+            .clicked()
+            {
+                self.acts.push(act.clone());
+            }
+            y = snap(y + px(54.0) + px(14.0));
+        }
+        let next = advice;
         let lib_w = snap(button_w(&ctx, "Library", "⌫", 15.0, false) + px(20.0));
         let lib = Rect::from_min_size(ipos(rx - lib_w, y), vec2(lib_w, px(54.0)));
-        let again = Rect::from_min_size(pos2(lx, y), vec2(snap(lib.min.x - px(14.0) - lx), px(54.0)));
+        // the run's review (P29.1): where the notes went, to practise
+        let rev_w = if self.review.is_some() {
+            snap(button_w(&ctx, "Review", "E", 15.0, true) + px(20.0))
+        } else {
+            0.0
+        };
+        let rev = Rect::from_min_size(ipos(lib.min.x - px(14.0) - rev_w, y), vec2(rev_w, px(54.0)));
+        let again_end = if rev_w > 0.0 { rev.min.x } else { lib.min.x };
+        let again = Rect::from_min_size(pos2(lx, y), vec2(snap(again_end - px(14.0) - lx), px(54.0)));
+        if rev_w > 0.0
+            && button(
+                ui,
+                rev,
+                "sum-review",
+                "Review",
+                "E",
+                ButtonStyle {
+                    icon: Some(Icon::Search),
+                    accent: self.review.as_ref().is_some_and(|r| !r.list.is_empty()),
+                    size: 15.0,
+                    r: Some(17.0),
+                    ..Default::default()
+                },
+            )
+            .clicked()
+        {
+            self.acts.push("review".into());
+        }
         if button(
             ui,
             again,
@@ -5385,9 +7799,9 @@ impl PlayerView {
             "Play again",
             "Space",
             ButtonStyle {
-                primary: true,
+                primary: next.is_none(),
                 icon: Some(Icon::Restart),
-                size: 16.0,
+                size: if next.is_none() { 16.0 } else { 14.0 },
                 r: Some(17.0),
                 ..Default::default()
             },
@@ -5412,6 +7826,62 @@ impl PlayerView {
         {
             self.acts.push("library".into());
         }
+        // (P36.6, the review's P2.4) the hits sat one way all run: offer the delay that centres them
+        let dts: Vec<f64> = self
+            .scorer
+            .groups
+            .iter()
+            .filter(|g| g.state.is_some_and(|j| j != Judgement::Miss))
+            .map(|g| g.dt)
+            .collect();
+        if let Some(v) = crate::timing_cal::offer(&dts) {
+            let target = crate::timing_cal::ms_round(self.input_offset + v);
+            let words = format!(
+                "Your notes sat {:.0} ms {} all run.",
+                (v * 1000.0).abs(),
+                if v < 0.0 { "late" } else { "early" }
+            );
+            let label = format!(
+                "Set {} delay to {}",
+                st.instrument().noun(),
+                crate::settings::delay_label(target)
+            );
+            let bw = widgets::button_width(&ctx, &label, "", 13.0, false);
+            let plate = Rect::from_min_size(
+                pos2(panel.min.x, panel.max.y + px(14.0)),
+                vec2(panel.width(), px(52.0)),
+            );
+            if plate.max.y <= area.max.y {
+                paint::floating(&p, plate, Some(18.0));
+                text::draw(
+                    &p,
+                    &words,
+                    pos2(plate.min.x + px(20.0), mid_y(plate)),
+                    Align2::LEFT_CENTER,
+                    Style::new(13.0, 700, th.text),
+                    Some(plate.width() - bw - px(50.0)),
+                );
+                if widgets::button(
+                    ui,
+                    Rect::from_min_size(
+                        pos2(plate.max.x - px(14.0) - bw, plate.min.y + px(9.0)),
+                        vec2(bw, px(34.0)),
+                    ),
+                    "summary-timing-offer",
+                    &label,
+                    "",
+                    ButtonStyle {
+                        size: 13.0,
+                        r: Some(11.0),
+                        ..Default::default()
+                    },
+                )
+                .clicked()
+                {
+                    self.acts.push(format!("gtime_set:{target}"));
+                }
+            }
+        }
         if close_hover {
             draw_tip(
                 &p,
@@ -5430,7 +7900,7 @@ pub fn tone_label(t: &qrs_audio::tone::ToneSpec) -> String {
         qrs_audio::tone::ToneSpec::AsIs => "As is".into(),
         qrs_audio::tone::ToneSpec::Preset { preset } => preset.label().into(),
         qrs_audio::tone::ToneSpec::Custom { .. } => "Custom".into(),
-        qrs_audio::tone::ToneSpec::Board { .. } => "Pedalboard".into(),
+        qrs_audio::tone::ToneSpec::Board { .. } => "Rig".into(),
     }
 }
 
@@ -5457,12 +7927,13 @@ enum TransposeForm {
     Hidden,
 }
 
-/// The stepper's form in `room` across: whole if there's room for it and `after` (what must follow it: the tuning
-/// it sounds in, when transposed), without its label if only that fits, else none.
+/// The stepper's form in `room` across: whole if there's room for it and `after` (what follows it: the tuning it
+/// sounds in, when transposed), else without its label (P37.9: − and + stay, whatever follows is cut instead, so a
+/// transposed song can always be put back), none only when not even that fits.
 fn transpose_form(room: f32, full_w: f32, compact_w: f32, after: f32) -> TransposeForm {
     if room >= full_w + after {
         TransposeForm::Full
-    } else if room >= compact_w + after {
+    } else if room >= compact_w {
         TransposeForm::Compact
     } else {
         TransposeForm::Hidden
@@ -5526,8 +7997,130 @@ pub(crate) fn draw_tip(p: &Painter, label: &str, key: &str, pos: Pos2, anchor: A
     }
 }
 
+#[cfg(feature = "shots")]
+/// Give the single notes in [t0, t1) one family of techniques, in turn (screenshot staging, `shot_techs`): bends of a
+/// half, whole and step and a half; slides up and down and an unpitched one; palm and fret-hand mutes; natural and
+/// pinch harmonics; tremolo and vibrato; slap and pop; tap, hammer-on and pull-off. Sustains (bends, slides,
+/// tremolo, vibrato) run to just before the string's next note, at most 0.7 s.
+fn techify(arr: &mut Arrangement, kind: &str, t0: f64, t1: f64) {
+    let n = arr.notes.len();
+    let idx: Vec<usize> = (0..n)
+        .filter(|&i| arr.notes[i].time >= t0 && arr.notes[i].time < t1)
+        .collect();
+    for (k, &i) in idx.iter().enumerate() {
+        let next = arr.notes[i + 1..]
+            .iter()
+            .find(|m| m.string == arr.notes[i].string)
+            .map_or(f64::INFINITY, |m| m.time);
+        let room = (next - arr.notes[i].time - 0.08).clamp(0.0, 0.7);
+        let nt = &mut arr.notes[i];
+        let fret = nt.fret;
+        let mut sus = false;
+        match kind {
+            "bends" => {
+                nt.techniques.insert(Techs::BEND);
+                nt.bend = [1.0, 2.0, 3.0][k % 3];
+                nt.fret = fret.max(3);
+                sus = true;
+            }
+            "slides" => {
+                if k % 3 == 2 {
+                    nt.techniques.insert(Techs::UNPITCHED_SLIDE);
+                    nt.slide_unpitch_to = (fret - 3).max(1);
+                } else {
+                    nt.techniques.insert(Techs::SLIDE);
+                    nt.slide_to = if k % 3 == 0 { fret + 2 } else { (fret - 2).max(1) };
+                }
+                nt.fret = fret.max(1);
+                sus = true;
+            }
+            "mutes" => nt.techniques.insert(if k % 2 == 0 {
+                Techs::PALM_MUTE
+            } else {
+                Techs::FRET_HAND_MUTE
+            }),
+            "harmonics" => {
+                if k % 2 == 0 {
+                    nt.techniques.insert(Techs::HARMONIC);
+                    nt.fret = [12, 7, 5][(k / 2) % 3];
+                } else {
+                    nt.techniques.insert(Techs::PINCH_HARMONIC);
+                }
+            }
+            "tremolo" => {
+                nt.techniques.insert(if k % 2 == 0 {
+                    Techs::TREMOLO
+                } else {
+                    Techs::VIBRATO
+                });
+                sus = true;
+            }
+            "slap" => nt
+                .techniques
+                .insert(if k % 2 == 0 { Techs::SLAP } else { Techs::POP }),
+            "taps" => nt
+                .techniques
+                .insert([Techs::TAP, Techs::HAMMER_ON, Techs::PULL_OFF][k % 3]),
+            _ => {}
+        }
+        if sus && room > 0.15 {
+            nt.sustain = nt.sustain.max(room);
+            nt.techniques.insert(Techs::SUSTAIN);
+        }
+    }
+}
+
+/// What a click on the aside's Tiles | Controls switch asks for: "controls" (the toggle) when the other panel is
+/// clicked, nothing when it's the one showing.
+fn aside_act(showing_controls: bool, hit: Option<usize>) -> Option<&'static str> {
+    match hit {
+        Some(i) if (i == 1) != showing_controls => Some("controls"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{aside_act, written_tuning};
+
+    #[test]
+    fn the_aside_switch_toggles_only_on_the_other_panel() {
+        // tiles showing: Controls (1) asks for the toggle, Tiles (0) does nothing; and the other way round
+        assert_eq!(aside_act(false, Some(1)), Some("controls"));
+        assert_eq!(aside_act(false, Some(0)), None);
+        assert_eq!(aside_act(true, Some(0)), Some("controls"));
+        assert_eq!(aside_act(true, Some(1)), None);
+        assert_eq!(aside_act(true, None), None);
+    }
+
+    #[test]
+    fn tunings_are_written_as_books_write_them() {
+        // standard: nothing to say
+        assert_eq!(
+            written_tuning(&[0; 6], 6, &[40, 45, 50, 55, 59, 64]),
+            (0, String::new())
+        );
+        // Eb standard: written as fingered, a half step up
+        let eb = [39, 44, 49, 54, 58, 63];
+        assert_eq!(
+            written_tuning(&[-1; 6], 6, &eb),
+            (1, "Tune down ½ step: Eb Ab Db Gb Bb Eb".to_string())
+        );
+        // drop D: at pitch, the dropped string named
+        let dd = [38, 45, 50, 55, 59, 64];
+        assert_eq!(
+            written_tuning(&[-2, 0, 0, 0, 0, 0], 6, &dd),
+            (0, "6 = D".to_string())
+        );
+        // drop C# (Eb with the low string down a whole step): written as drop D, a half step down
+        let dcs = [37, 44, 49, 54, 58, 63];
+        assert_eq!(
+            written_tuning(&[-3, -1, -1, -1, -1, -1], 6, &dcs),
+            (1, "Tune down ½ step: Db Ab Db Gb Bb Eb;  6 = D".to_string())
+        );
+        // a 4-string bass in D standard
+        assert_eq!(written_tuning(&[-2; 4], 4, &[26, 31, 36, 41]).0, 2);
+    }
     use super::snap_at;
 
     #[test]
@@ -5575,7 +8168,9 @@ mod tests {
         assert_eq!(f(210.0), TransposeForm::Full);
         assert_eq!(f(209.0), TransposeForm::Compact);
         assert_eq!(f(140.0), TransposeForm::Compact);
-        assert_eq!(f(139.0), TransposeForm::Hidden);
+        // − and + stay when what follows doesn't fit (P37.9)
+        assert_eq!(f(80.0), TransposeForm::Compact);
+        assert_eq!(f(79.0), TransposeForm::Hidden);
         assert_eq!(f(0.0), TransposeForm::Hidden);
     }
 
@@ -5606,5 +8201,54 @@ mod tests {
         assert_eq!((snap_at((-4.5 / s) as f32, s) as f64 * s).round(), -4.0);
         // no scale yet: points pass through
         assert_eq!(snap_at(16.5, 0.0), 16.5);
+    }
+}
+
+/// The no-audio card's reason in plain words (P37.6b: "its Vorbis stream ended early" meant nothing to a newcomer);
+/// the decoder's own words stay in the log.
+/// `s` with its first letter a capital.
+fn capitalised(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
+}
+
+pub(crate) fn plain_audio_error(e: &str) -> String {
+    let l = e.to_lowercase();
+    if l.contains("no audio") {
+        "the song file has no audio in it".into()
+    } else if [
+        "vorbis",
+        "ogg",
+        "wem",
+        "ended early",
+        "decode",
+        "damaged",
+        "corrupt",
+        "codebook",
+    ]
+    .iter()
+    .any(|w| l.contains(w))
+    {
+        "the file's audio looks damaged, so it can't be played".into()
+    } else if l.contains("key") {
+        "the file needs the RS keys to play its audio".into()
+    } else {
+        "the file's audio couldn't be read".into()
+    }
+}
+
+#[cfg(test)]
+mod plain_words_tests {
+    #[test]
+    fn the_no_audio_reason_is_in_plain_words() {
+        let p = super::plain_audio_error;
+        assert_eq!(
+            p("its Vorbis stream ended early (a damaged file?)"),
+            "the file's audio looks damaged, so it can't be played"
+        );
+        assert_eq!(p("the song has no audio"), "the song file has no audio in it");
+        assert!(!p("wem: setup data ended early").contains("wem"));
     }
 }

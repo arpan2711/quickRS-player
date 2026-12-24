@@ -5,7 +5,7 @@
 //! passage goes through the guitar tone (clean when the tone is "as is", and for bass) so it sounds like you.
 //!
 //! Changes from the Python version (docs/BUGS.md, "Selection synth sound"; FEEDPAK.md "Bend units"):
-//! - chart bends are in half steps (Rocksmith and feedpak alike), so they're no longer doubled;
+//! - chart bends are in half steps (RS and feedpak alike), so they're no longer doubled;
 //! - looping folds the whole ring-out back onto the start with a fade, so there's no click at the loop point;
 //! - a render that has been superseded stops early (`cancel`);
 //! - the engine cross-fades a replaced clip (no pop when restarting).
@@ -64,11 +64,12 @@ pub fn notes_of(arr: &qrs_formats::Arrangement) -> Vec<SynthNote> {
         }
     };
     let mut v: Vec<SynthNote> = Vec::new();
+    // (the synth plays frets from the nut: an open string under a capo at the capo's fret, P54.14)
     for n in &arr.notes {
         v.push(SynthNote {
             t: n.time,
             string: n.string,
-            fret: n.fret,
+            fret: arr.sounding_fret(n.fret),
             sus: n.sustain,
             tech: n.techniques,
             slide_to: slide(n),
@@ -81,7 +82,7 @@ pub fn notes_of(arr: &qrs_formats::Arrangement) -> Vec<SynthNote> {
             v.push(SynthNote {
                 t: n.time,
                 string: n.string,
-                fret: n.fret,
+                fret: arr.sounding_fret(n.fret),
                 sus: n.sustain.max(c.sustain),
                 tech: n.techniques | c.techniques,
                 slide_to: slide(n),

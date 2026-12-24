@@ -1,0 +1,59 @@
+# Pull-request checks (P54.11, D332): runs in the PUBLIC repo (arpan2711/quickRS-player), where export-public.sh
+# puts the source. Every pull request is formatted, linted and tested on Windows, as the release is built.
+# Safe for pull requests from forks: `pull_request` (not `pull_request_target`), a read-only token, no secrets, no
+# write step; every action pinned to a commit SHA (the tag it was in the comment; bump on purpose, as release-mac.yml).
+# ASIO is on in the Windows build: bindgen needs libclang (the runner's LLVM) and asio-sys downloads the ASIO SDK
+# from steinberg.net during the build.
+name: ci
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    # the private repo has this file too: Actions minutes are only spent in the public one
+    if: github.repository == 'arpan2711/quickRS-player'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Rust (the repo's pinned toolchain)
+        shell: bash
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustc --version
+
+      - name: libclang for bindgen
+        shell: bash
+        run: |
+          for d in "C:/Program Files/LLVM/bin" "$LLVM_PATH/bin"; do
+            if [ -f "$d/libclang.dll" ]; then echo "LIBCLANG_PATH=$d" >> "$GITHUB_ENV"; echo "libclang: $d"; exit 0; fi
+          done
+          echo "no libclang.dll on the runner" >&2; exit 1
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --no-fail-fast

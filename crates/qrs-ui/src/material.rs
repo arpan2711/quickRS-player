@@ -297,11 +297,6 @@ impl Sheet {
     }
 }
 
-/// Build a sheet at `scale` (no caching).
-pub fn build_sheet(mat: Mat, scale: f32) -> Sheet {
-    build_sheet64(mat, crate::paint::sc(scale))
-}
-
 /// Build a sheet at the scale as the Python float it is there (its samples sit at (x + 0.5) / scale).
 pub fn build_sheet64(mat: Mat, scale: f64) -> Sheet {
     let m = mat.get();
@@ -350,11 +345,39 @@ pub fn sheet64(mat: Mat, scale: f64) -> Arc<Sheet> {
     s
 }
 
-/// Build every material's sheet at `scale` in the background, so no key waits for one (at start, on a resize).
+/// Build every material's sheet at `scale` in the background, so no key waits for one (at start, on a resize). One
+/// thread at a time builds the latest scale asked for (a resize asks at every step: D70), and sheets of other scales
+/// beyond the last few are let go.
 pub fn warm(scale: f32) {
-    std::thread::spawn(move || {
-        for m in [Mat::Tortoise, Mat::Abalone, Mat::Aluminium] {
-            sheet(m, scale);
+    static WANT: Mutex<Option<f32>> = Mutex::new(None);
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    use std::sync::atomic::Ordering;
+    if let Ok(mut w) = WANT.lock() {
+        *w = Some(scale);
+    }
+    if BUSY.swap(true, Ordering::AcqRel) {
+        return; // (the running thread picks this scale up next)
+    }
+    std::thread::spawn(|| {
+        loop {
+            let next = WANT.lock().ok().and_then(|mut w| w.take());
+            let Some(scale) = next else {
+                BUSY.store(false, Ordering::Release);
+                // (asked for again between the take and the store: go on)
+                if WANT.lock().is_ok_and(|w| w.is_some()) && !BUSY.swap(true, Ordering::AcqRel) {
+                    continue;
+                }
+                return;
+            };
+            for m in [Mat::Tortoise, Mat::Abalone, Mat::Aluminium] {
+                sheet(m, scale);
+            }
+            let keep = (crate::paint::sc(scale) * 1000.0).round_ties_even() as i64;
+            if let Ok(mut map) = sheets().lock()
+                && map.len() > 9
+            {
+                map.retain(|k, _| k.1 == keep);
+            }
         }
     });
 }
@@ -401,7 +424,7 @@ mod tests {
     #[test]
     fn sheets_tile_and_stay_in_their_ramp() {
         for m in [Mat::Tortoise, Mat::Abalone, Mat::Aluminium] {
-            let s = build_sheet(m, 0.25);
+            let s = build_sheet64(m, crate::paint::sc(0.25));
             assert_eq!((s.w, s.h), (90, 35));
             for px in &s.rgb {
                 assert!(px.iter().all(|v| (0.0..=255.0).contains(v)));
