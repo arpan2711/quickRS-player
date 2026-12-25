@@ -12,11 +12,16 @@ use walkdir::WalkDir;
 
 const CPAL_ASIO_DIR: &str = "CPAL_ASIO_DIR";
 const ASIO_SDK_URL: &str = "https://www.steinberg.net/asiosdk";
-/// The SHA-256 of the SDK zip that URL served when checked (quickRS patch, P54.13, D412: ASIO SDK 2.3.4, 8,910,208
-/// bytes, 2026-12-05). A download with any other hash is refused. Steinberg replaces the zip without a new address,
-/// so when that happens the build says the new hash: check the new SDK, then put its hash here, or set
+/// The SHA-256s of the SDK zips that URL has served, each checked before it was added here (quickRS patch, P54.13,
+/// D412, D702). A download with any other hash is refused. Steinberg replaces the zip without a new address, so when
+/// that happens the build says the new hash: check the new SDK, then add its hash here, or set
 /// QUICKRS_ASIO_SDK_SHA256 to it for one build, or point CPAL_ASIO_DIR at an SDK you have.
-const ASIO_SDK_SHA256: &str = "d5ebf0c20dd2c5f43771fd0c1418f4b361bf52434ee670097cfa6b3a335e2eca";
+const ASIO_SDK_SHA256S: &[(&str, &str)] = &[
+    // 2.3.4, 8,910,208 bytes, served until 2026-12-08
+    ("2.3.4", "d5ebf0c20dd2c5f43771fd0c1418f4b361bf52434ee670097cfa6b3a335e2eca"),
+    // 2.3.5, 8,658,065 bytes, served from 2026-12-10 (public issue #26)
+    ("2.3.5", "ef5c3d2d6ce0ee83adfd90dad9fc1c77a7e0e82e46218312ff610919503d8da6"),
+];
 
 const ASIO_HEADER: &str = "asio.h";
 const ASIO_SYS_HEADER: &str = "asiosys.h";
@@ -119,7 +124,9 @@ fn create_lib(cpal_asio_dir: &Path) {
     walk_a_dir(common_dir, &mut cpp_paths);
 
     // build the asio lib
+    // (the SDK's top folder too: 2.3.5 includes "host/asiodrivers.h" and "host/pc/asiolist.h", issue #26)
     cc::Build::new()
+        .include(cpal_asio_dir)
         .include(format!("{}/{}", cpal_asio_dir.display(), "host"))
         .include(format!("{}/{}", cpal_asio_dir.display(), "common"))
         .include(format!("{}/{}", cpal_asio_dir.display(), "host/pc"))
@@ -199,6 +206,7 @@ fn create_bindings(cpal_asio_dir: &PathBuf) {
         .clang_arg("-x")
         .clang_arg("c++")
         .clang_arg("-std=c++14")
+        .clang_arg(format!("-I{}", cpal_asio_dir.display()))
         .clang_arg(format!("-I{}/{}", cpal_asio_dir.display(), "host/pc"))
         .clang_arg(format!("-I{}/{}", cpal_asio_dir.display(), "host"))
         .clang_arg(format!("-I{}/{}", cpal_asio_dir.display(), "common"))
@@ -364,22 +372,42 @@ fn download_asio_sdk_to_temp_dir(temp_dir: &Path) {
         println!("Downloaded ASIO SDK successfully");
         check_sdk_zip(&asio_zip_path);
 
-        // Unzip using PowerShell's Expand-Archive
+        // Unzip with Windows' own tar (bsdtar reads zips; Windows 10 1803+). GitHub's runners broke PowerShell's
+        // Expand-Archive (PowerShell 7's Archive module loaded into 5.1: "Cannot find an overload for
+        // ExtractToDirectory", PR #24's CI); Git's GNU tar earlier on PATH can't read zips, hence the full path.
+        // Expand-Archive stays as the fallback.
         println!("Extracting ASIO SDK..");
-        let status = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                &format!(
-                    "Expand-Archive -Path {} -DestinationPath {} -Force",
-                    asio_zip_path.display(),
-                    temp_dir.display()
-                ),
-            ])
-            .status()
-            .expect("Failed to execute PowerShell command for extracting ASIO SDK");
+        let system_tar = std::path::Path::new(&env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()))
+            .join("System32")
+            .join("tar.exe");
+        let by_tar = system_tar.exists()
+            && Command::new(&system_tar)
+                .arg("-xf")
+                .arg(&asio_zip_path)
+                .arg("-C")
+                .arg(&temp_dir)
+                .status()
+                .is_ok_and(|s| s.success());
+        let status = if by_tar {
+            None
+        } else {
+            Some(
+                Command::new("powershell")
+                    .args([
+                        "-NoProfile",
+                        "-Command",
+                        &format!(
+                            "Expand-Archive -Path {} -DestinationPath {} -Force",
+                            asio_zip_path.display(),
+                            temp_dir.display()
+                        ),
+                    ])
+                    .status()
+                    .expect("Failed to execute PowerShell command for extracting ASIO SDK"),
+            )
+        };
 
-        if !status.success() {
+        if status.is_some_and(|s| !s.success()) {
             panic!("Failed to extract ASIO SDK");
         }
     } else {
@@ -460,18 +488,29 @@ fn find_libclang() {
     }
 }
 
-/// Refuse a downloaded SDK zip whose SHA-256 isn't the pinned one (`ASIO_SDK_SHA256`, or QUICKRS_ASIO_SDK_SHA256).
+/// Refuse a downloaded SDK zip whose SHA-256 isn't a checked one (`ASIO_SDK_SHA256S`, or QUICKRS_ASIO_SDK_SHA256).
 fn check_sdk_zip(zip: &Path) {
     use sha2::{Digest, Sha256};
     println!("cargo:rerun-if-env-changed=QUICKRS_ASIO_SDK_SHA256");
     let bytes = std::fs::read(zip).unwrap_or_else(|e| panic!("couldn't read {}: {e}", zip.display()));
     let got: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
-    let want = env::var("QUICKRS_ASIO_SDK_SHA256").unwrap_or_else(|_| ASIO_SDK_SHA256.to_string());
-    if !got.eq_ignore_ascii_case(want.trim()) {
-        let _ = std::fs::remove_file(zip);
-        panic!(
- "The ASIO SDK downloaded from {ASIO_SDK_URL} isn't the one this build was checked with (SHA-256 {got}, expected {want}). Steinberg may have released a new SDK: check it, then set QUICKRS_ASIO_SDK_SHA256={got} (or update ASIO_SDK_SHA256 in vendor/asio-sys/build.rs), or set CPAL_ASIO_DIR to an SDK folder you have."
-        );
+    let extra = env::var("QUICKRS_ASIO_SDK_SHA256").ok();
+    let known = ASIO_SDK_SHA256S
+        .iter()
+        .find(|(_, h)| got.eq_ignore_ascii_case(h))
+        .map(|(v, _)| *v);
+    let allowed = extra.as_deref().is_some_and(|h| got.eq_ignore_ascii_case(h.trim()));
+    match known {
+        Some(version) => println!("ASIO SDK {version} (SHA-256 {got})"),
+        None if allowed => println!("ASIO SDK allowed by QUICKRS_ASIO_SDK_SHA256 (SHA-256 {got})"),
+        None => {
+            let _ = std::fs::remove_file(zip);
+            let want: Vec<&str> = ASIO_SDK_SHA256S.iter().map(|(v, _)| *v).collect();
+            panic!(
+ "The ASIO SDK downloaded from {ASIO_SDK_URL} isn't one this build was checked with (SHA-256 {got}; known: {}). Steinberg may have released a new SDK: check it, then set QUICKRS_ASIO_SDK_SHA256={got} (or add it to ASIO_SDK_SHA256S in vendor/asio-sys/build.rs), or set CPAL_ASIO_DIR to an SDK folder you have.",
+                want.join(", ")
+            );
+        }
     }
 }
 
