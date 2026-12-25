@@ -46,7 +46,10 @@ jobs:
       - name: libclang for bindgen
         shell: bash
         run: |
-          for d in "C:/Program Files/LLVM/bin" "$LLVM_PATH/bin"; do
+          # Visual Studio's own Clang first: its headers refuse an older one (MSVC 14.52 wants Clang 22, the runner's
+          # LLVM is 20: STL1000). Any other is let through: bindgen only reads the headers.
+          echo "BINDGEN_EXTRA_CLANG_ARGS=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" >> "$GITHUB_ENV"
+          for d in "C:/Program Files/Microsoft Visual Studio"/*/*/VC/Tools/Llvm/x64/bin "C:/Program Files/LLVM/bin" "$LLVM_PATH/bin"; do
             if [ -f "$d/libclang.dll" ]; then echo "LIBCLANG_PATH=$d" >> "$GITHUB_ENV"; echo "libclang: $d"; exit 0; fi
           done
           echo "no libclang.dll on the runner" >&2; exit 1
