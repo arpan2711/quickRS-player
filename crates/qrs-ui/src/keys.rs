@@ -316,6 +316,38 @@ pub fn is_key_label(tail: &str) -> bool {
     mods.iter().all(|m| is_modifier(m)) && (key(last) || (mods.is_empty() && is_modifier(last)))
 }
 
+/// Whether every word of `s` is a key's name: a shortcut to draw as caps, alternatives and ranges among them ("Ctrl S",
+/// "PgUp PgDn", "Shift ← →", "7 8", "1-4"), not words.
+pub fn is_shortcut(s: &str) -> bool {
+    let part = |k: &str| {
+        let mut cs = k.chars();
+        match (cs.next(), cs.next()) {
+            (Some(c), None) => !c.is_lowercase() && c != '\u{b7}',
+            _ => is_modifier(k) || is_key_label(k),
+        }
+    };
+    let token = |k: &str| {
+        part(k)
+            || k.split_once('-')
+                .is_some_and(|(a, b)| [a, b].iter().all(|n| n.parse::<u8>().is_ok()))
+            || (k.contains('+') && k.split('+').all(|x| x.is_empty() || part(x)))
+    };
+    let mut toks = s.split_whitespace().peekable();
+    toks.peek().is_some() && toks.all(token)
+}
+
+/// A tooltip's second part as (its shortcut, its words): "Ctrl S" is all shortcut, "double-click: off" all words,
+/// "1-4 · double-click to name" some of each.
+pub fn shortcut_and_words(s: &str) -> (&str, &str) {
+    if is_shortcut(s) {
+        return (s, "");
+    }
+    match s.split_once(" \u{b7} ") {
+        Some((k, rest)) if is_shortcut(k) => (k.trim(), rest.trim()),
+        _ => ("", s.trim()),
+    }
+}
+
 /// A shortcut's caps: each a chord's keys, as its cap shows them (P54.19, D320). One cap is keys pressed together;
 /// keys written side by side are alternatives, a cap each ("7 8", "PgUp PgDn", "← →"), and the modifiers written
 /// before them go with each ("Shift ← →" is ⇧← or ⇧→; "Ctrl , ." is Ctrl+, or Ctrl+.). A token with pluses
@@ -1066,6 +1098,39 @@ mod tests {
         ] {
             assert!(!is_key_label(t_), "{t_:?}");
         }
+    }
+
+    #[test]
+    fn only_shortcuts_are_caps_in_a_tooltip() {
+        for k in [
+            "V",
+            "Ctrl S",
+            "Shift T",
+            "PgUp PgDn",
+            "Shift \u{2190} \u{2192}",
+            "7 8",
+            "1-4",
+            "Ctrl+Z",
+            "`",
+            "F1",
+            "Esc",
+        ] {
+            assert_eq!(shortcut_and_words(k), (k, ""), "{k}");
+        }
+        for w in [
+            "FOLLOW goes back to the song's tones",
+            "click to show \u{b7} double-click: off",
+            "Ctrl Z brings it back",
+            "A classic",
+            "Plays the song \u{b7} click: the synth",
+        ] {
+            assert_eq!(shortcut_and_words(w), ("", w), "{w}");
+        }
+        assert_eq!(
+            shortcut_and_words("1-4 \u{b7} double-click to name"),
+            ("1-4", "double-click to name")
+        );
+        assert_eq!(shortcut_and_words(""), ("", ""));
     }
 
     /// P54.19 (D320): key names to the caps' glyphs, words where a font lacks the glyph, a Mac's Cmd and Option.

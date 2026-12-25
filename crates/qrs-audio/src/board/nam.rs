@@ -94,8 +94,15 @@ pub fn clamp_dbu(dbu: f32) -> f32 {
 pub fn input_gain(reference: f32, capture_dbu: Option<f32>) -> f32 {
     capture_dbu.map(|l| db(reference - l)).unwrap_or(1.0)
 }
-/// An IR is cut to this long (s).
+/// A cab's IR is cut to this long (s).
 pub const IR_MAX_S: f32 = 0.5;
+/// A reverb's or an echo's IR is cut to this long (s): past it even a church's tail is under the playing.
+pub const SPACE_MAX_S: f32 = 8.0;
+/// A WAV longer than this (s) is a recording, not an impulse response.
+pub const IR_FILE_MAX_S: f32 = 60.0;
+/// An IR with more than this share of its energy later than 50 ms after its peak is a space (a room, a plate, an
+/// echo), not a speaker cab (dB). 64 real files: cabs came out at -25 or lower, spaces at -14 or higher.
+const SPACE_DB: f32 = -20.0;
 /// The convolver's block (samples): the taps run directly, then FFT partitions of this size.
 const IR_BLOCK: usize = 128;
 
@@ -128,6 +135,92 @@ enum Loaded {
         samples: Arc<Vec<f32>>,
         rate: u32,
     },
+    /// An IR read from its file the first time a board uses it (a folder of long reverbs isn't decoded at every start).
+    IrFile {
+        path: std::path::PathBuf,
+    },
+}
+
+/// A decoded IR: its samples and their rate.
+type IrSamples = (Arc<Vec<f32>>, u32);
+
+/// IRs read from their files (`Loaded::IrFile`), the most recently used last; at most `IRS_KEPT`.
+fn irs() -> &'static std::sync::Mutex<VecDeque<(u32, IrSamples)>> {
+    static M: OnceLock<std::sync::Mutex<VecDeque<(u32, IrSamples)>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+const IRS_KEPT: usize = 8;
+
+/// An IR's samples: kept, or read from its file now.
+fn ir_of(id: u32) -> Option<IrSamples> {
+    let path = match registry().read().unwrap_or_else(|e| e.into_inner()).get(&id) {
+        Some(Loaded::Ir { samples, rate }) => return Some((samples.clone(), *rate)),
+        Some(Loaded::IrFile { path }) => path.clone(),
+        _ => return None,
+    };
+    {
+        let mut m = irs().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = m.iter().position(|(k, _)| *k == id) {
+            let hit = m.remove(i)?;
+            let ir = hit.1.clone();
+            m.push_back(hit);
+            return Some(ir);
+        }
+    }
+    let (samples, rate, _) = decode_ir(&std::fs::read(&path).ok()?).ok()?;
+    let ir = (Arc::new(samples), rate);
+    let mut m = irs().lock().unwrap_or_else(|e| e.into_inner());
+    m.retain(|(k, _)| *k != id);
+    m.push_back((id, ir.clone()));
+    while m.len() > IRS_KEPT {
+        m.pop_front();
+    }
+    Some(ir)
+}
+
+/// A WAV's left channel, its rate and its length (s): only what a board can use is kept (`SPACE_MAX_S`, with a little
+/// over for the resampler).
+fn decode_ir(wav: &[u8]) -> Result<(Vec<f32>, u32, f32), String> {
+    let pcm = crate::decode::decode_symphonia(wav, "wav")
+        .map_err(|e| format!("not a WAV impulse response: {e}"))?;
+    let ch = pcm.channels.max(1) as usize;
+    let mut mono: Vec<f32> = pcm.samples.iter().step_by(ch).copied().collect();
+    if mono.is_empty() || mono.iter().all(|&x| x == 0.0) {
+        return Err("the impulse response is empty".into());
+    }
+    let secs = mono.len() as f32 / pcm.rate.max(1) as f32;
+    if secs > IR_FILE_MAX_S {
+        return Err(format!(
+            "it's a recording {secs:.0} s long, not an impulse response"
+        ));
+    }
+    let keep = (SPACE_MAX_S * pcm.rate.max(1) as f32) as usize + pcm.rate as usize / 20;
+    if mono.len() > keep {
+        mono.truncate(keep);
+        mono.shrink_to_fit();
+    }
+    Ok((mono, pcm.rate, secs))
+}
+
+/// Whether an impulse response is a space or an echo (a reverb, a plate, a tape delay) rather than a speaker cab, by
+/// how much of it is left 50 ms after its peak (`SPACE_DB`).
+pub fn rings_on(samples: &[f32], rate: u32) -> bool {
+    let peak = samples
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+        .map_or(0, |(i, _)| i);
+    let e = |s: &[f32]| s.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>();
+    let from = (peak + rate as usize / 20).min(samples.len());
+    let all = e(samples);
+    all > 0.0 && 10.0 * (e(&samples[from..]) / all).max(1e-12).log10() > SPACE_DB as f64
+}
+
+/// Check a WAV without keeping it: whether it rings on (`rings_on`), or why it isn't an IR.
+pub fn inspect_ir(wav: &[u8]) -> Result<bool, String> {
+    let (s, rate, _) = decode_ir(wav)?;
+    Ok(rings_on(&s, rate))
 }
 
 /// Models read from their files (`Loaded::NamFile`), the most recently used last; at most `MODELS_KEPT`.
@@ -365,29 +458,14 @@ pub fn register_nam_file(
 
 /// Decode an IR (WAV) and keep it under `id`: its length in seconds.
 pub fn register_ir(id: u32, wav: &[u8]) -> Result<f32, String> {
-    let pcm = crate::decode::decode_symphonia(wav, "wav")
-        .map_err(|e| format!("not a WAV impulse response: {e}"))?;
-    let ch = pcm.channels.max(1) as usize;
-    // (a stereo IR: its left channel)
-    let mono: Vec<f32> = pcm.samples.iter().step_by(ch).copied().collect();
-    if mono.is_empty() || mono.iter().all(|&x| x == 0.0) {
-        return Err("the impulse response is empty".into());
-    }
-    let secs = mono.len() as f32 / pcm.rate.max(1) as f32;
-    // (only what `prepare_ir` uses is kept, with a little over for the resampler: a long WAV isn't held whole, nor
-    // resampled whole every time the cab is made, P54.13)
-    let mut mono = mono;
-    let keep = (IR_MAX_S * pcm.rate.max(1) as f32) as usize + pcm.rate as usize / 20;
-    if mono.len() > keep {
-        mono.truncate(keep);
-        mono.shrink_to_fit();
-    }
+    let (mono, rate, secs) = decode_ir(wav)?;
+    forget_ir(id);
     let mut r = registry().write().unwrap_or_else(|e| e.into_inner());
     r.insert(
         id,
         Loaded::Ir {
             samples: Arc::new(mono),
-            rate: pcm.rate,
+            rate,
         },
     );
     drop(r);
@@ -395,9 +473,33 @@ pub fn register_ir(id: u32, wav: &[u8]) -> Result<f32, String> {
     Ok(secs)
 }
 
+/// Keep the IR in the file at `path` under `id`, read when a board first uses it.
+pub fn register_ir_file(id: u32, path: &std::path::Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Err("the file isn't there".into());
+    }
+    forget_ir(id);
+    registry().write().unwrap_or_else(|e| e.into_inner()).insert(
+        id,
+        Loaded::IrFile {
+            path: path.to_path_buf(),
+        },
+    );
+    bump();
+    Ok(())
+}
+
+fn forget_ir(id: u32) {
+    irs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(i, _)| *i != id);
+}
+
 pub fn unregister(id: u32) {
     registry().write().unwrap_or_else(|e| e.into_inner()).remove(&id);
     forget_model(id);
+    forget_ir(id);
     bump();
 }
 
@@ -433,7 +535,7 @@ pub fn picture(asset: u32) -> Option<super::picture::Picture> {
     }
     let what = match registry().read().unwrap_or_else(|e| e.into_inner()).get(&asset) {
         Some(Loaded::Nam { .. } | Loaded::NamFile { .. }) => true,
-        Some(Loaded::Ir { .. }) => false,
+        Some(Loaded::Ir { .. } | Loaded::IrFile { .. }) => false,
         None => return None,
     };
     let rate = 48000u32;
@@ -464,10 +566,13 @@ pub fn picture(asset: u32) -> Option<super::picture::Picture> {
         let top = pts.iter().fold(1e-6f32, |a, p| a.max(p.1.abs()));
         Picture::Transfer(pts.into_iter().map(|(a, b)| (a, b / top)).collect())
     } else {
-        let ir = match registry().read().unwrap_or_else(|e| e.into_inner()).get(&asset) {
-            Some(Loaded::Ir { samples, rate: r }) => prepare_ir(samples, *r, rate),
-            _ => return None,
+        let (samples, r) = ir_of(asset)?;
+        let max_s = if rings_on(&samples, r) {
+            SPACE_MAX_S
+        } else {
+            IR_MAX_S
         };
+        let ir = prepare_ir(&samples, r, rate, max_s);
         let len = ir.len().next_power_of_two().max(4096);
         let mut planner = RealFftPlanner::<f32>::new();
         let fft = planner.plan_fft_forward(len);
@@ -857,9 +962,11 @@ pub fn amp_nam(rate: f32) -> Box<dyn Pedal> {
 
 // -- the IR cab ----------------------------------------------------------------------------------------------------
 
-/// Convolution with no latency: taps `[0, IR_BLOCK)` directly, the rest in FFT partitions of `IR_BLOCK` (each
-/// partition's share of block k is ready at the start of block k + 1, exactly when its delay brings it due).
+/// Convolution with no latency: taps `[0, b)` directly, the rest in FFT partitions of `b` (each partition's share of
+/// block k is ready at the start of block k + 1, exactly when its delay brings it due). `b` is `IR_BLOCK`, or
+/// `SPACE_BLOCK` for a long tail, whose own first `b` taps another convolver plays (`direct` false).
 struct Convolver {
+    b: usize,
     head: Vec<f32>,
     /// The last `IR_BLOCK` inputs, newest at `hpos - 1` (a ring for the direct taps).
     hist: Vec<f32>,
@@ -884,18 +991,15 @@ struct Convolver {
 }
 
 impl Convolver {
-    fn new(ir: &[f32]) -> Convolver {
-        let b = IR_BLOCK;
+    fn new(ir: &[f32], b: usize, direct: bool) -> Convolver {
         let mut planner = RealFftPlanner::<f32>::new();
         let fwd = planner.plan_fft_forward(2 * b);
         let inv = planner.plan_fft_inverse(2 * b);
-        let head: Vec<f32> = ir
-            .iter()
-            .take(b)
-            .copied()
-            .chain(std::iter::repeat(0.0))
-            .take(b)
-            .collect();
+        let mut head: Vec<f32> = Vec::new();
+        if direct {
+            head.extend(ir.iter().take(b));
+            head.resize(b, 0.0);
+        }
         let mut parts = Vec::new();
         let mut win = fwd.make_input_vec();
         let mut scratch_f = fwd.make_scratch_vec();
@@ -908,6 +1012,7 @@ impl Convolver {
         }
         let np = parts.len().max(1);
         Convolver {
+            b,
             head,
             hist: vec![0.0; b],
             hpos: 0,
@@ -930,7 +1035,7 @@ impl Convolver {
 
     #[inline]
     fn tick(&mut self, x: f32) -> f32 {
-        let b = IR_BLOCK;
+        let b = self.b;
         self.hist[self.hpos] = x;
         self.hpos = (self.hpos + 1) % b;
         // the direct taps: h[j] x[t - j], newest first
@@ -952,7 +1057,7 @@ impl Convolver {
 
     /// A block is in: its spectrum into the delay line, and the tail's output for the next block.
     fn block(&mut self) {
-        let b = IR_BLOCK;
+        let b = self.b;
         if self.parts.is_empty() {
             self.tail.fill(0.0);
             std::mem::swap(&mut self.prev, &mut self.cur);
@@ -1067,15 +1172,15 @@ impl Pedal for IrCab {
     }
 }
 
-/// An IR's samples at the device rate: resampled, cut to `IR_MAX_S`, a short fade at the cut, unit energy (so IRs
+/// An IR's samples at the device rate: resampled, cut to `max_s`, a short fade at the cut, unit energy (so IRs
 /// of any loudness come out alike; the cab's level knob is on top).
-pub fn prepare_ir(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
+pub fn prepare_ir(samples: &[f32], from: u32, to: u32, max_s: f32) -> Vec<f32> {
     let mut ir = if from == to || from == 0 {
         samples.to_vec()
     } else {
         crate::decode::resample(samples.to_vec(), 1, from, to).unwrap_or_else(|_| samples.to_vec())
     };
-    let max = (IR_MAX_S * to as f32) as usize;
+    let max = (max_s * to as f32) as usize;
     if ir.len() > max {
         ir.truncate(max);
         let fade = (to as usize / 100).min(ir.len());
@@ -1095,11 +1200,13 @@ pub fn prepare_ir(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
 
 /// An IR cab for IR `asset` at the device rate (allocates: off the audio thread); through when it isn't loaded.
 pub fn make_cab(asset: u32, rate: f32) -> Box<dyn Pedal> {
-    let loaded = match registry().read().unwrap_or_else(|e| e.into_inner()).get(&asset) {
-        Some(Loaded::Ir { samples, rate }) => Some((samples.clone(), *rate)),
-        _ => None,
-    };
-    let conv = loaded.map(|(s, from)| Convolver::new(&prepare_ir(&s, from, rate.round() as u32)));
+    let conv = ir_of(asset).map(|(s, from)| {
+        Convolver::new(
+            &prepare_ir(&s, from, rate.round() as u32, IR_MAX_S),
+            IR_BLOCK,
+            true,
+        )
+    });
     Box::new(IrCab {
         conv,
         trim: trim(asset),
@@ -1123,9 +1230,207 @@ pub fn cab_ir(rate: f32) -> Box<dyn Pedal> {
     make_cab(0, rate)
 }
 
+/// Studio gear captured (a compressor, a preamp, a tape machine): runs as a pedal capture.
+pub fn studio_nam(rate: f32) -> Box<dyn Pedal> {
+    make_pedal_capture(0, rate)
+}
+
+// -- the IR reverb -------------------------------------------------------------------------------------------------
+
+/// The long tail's block (samples): bigger FFTs, far fewer of them (8 s in 128s would be 3000 partitions a block).
+const SPACE_BLOCK: usize = 1024;
+
+/// A real room, plate, spring or echo from its impulse response, as a reverb pedal: "wet only" like our reverbs, so
+/// the dry guitar passes and the tail rings out when it's switched off.
+struct IrSpace {
+    /// The first `SPACE_BLOCK` taps with no latency, and the rest.
+    conv: Option<(Convolver, Convolver)>,
+    wet: dsp::Smooth,
+    pre: dsp::Line,
+    pre_len: dsp::Smooth,
+    lo: Biquad,
+    hi: Biquad,
+    cuts: (f32, f32),
+    rate: f32,
+}
+
+/// The Pre-delay knob's most (ms).
+pub const PRE_DELAY_MS: f32 = 150.0;
+
+impl Pedal for IrSpace {
+    fn process(&mut self, x: &mut [f32]) {
+        let Some((early, late)) = &mut self.conv else {
+            // (no file: nothing to add; the board passes the dry)
+            x.fill(0.0);
+            return;
+        };
+        for v in x.iter_mut() {
+            self.pre.push(*v);
+            let d = self.pre.linear(self.pre_len.tick());
+            let y = early.tick(d) + late.tick(d);
+            *v = dsp::flush(self.hi.tick(self.lo.tick(y)) * self.wet.tick());
+        }
+    }
+
+    fn set(&mut self, v: &[f32; MAX_KNOBS]) {
+        // mix, pre-delay, low cut, high cut
+        self.wet.target = (v[0] / 100.0).clamp(0.0, 1.0);
+        self.pre_len.target = v[1].clamp(0.0, PRE_DELAY_MS) * 1e-3 * self.rate;
+        if self.cuts != (v[2], v[3]) {
+            self.cuts = (v[2], v[3]);
+            let q = std::f32::consts::FRAC_1_SQRT_2;
+            self.lo.set(
+                self.rate,
+                Filter::HighPass {
+                    f: v[2].clamp(10.0, 1000.0),
+                    q,
+                },
+            );
+            self.hi.set(
+                self.rate,
+                Filter::LowPass {
+                    f: v[3].clamp(1000.0, self.rate * 0.45),
+                    q,
+                },
+            );
+        }
+    }
+
+    fn reset(&mut self) {
+        if let Some((a, b)) = &mut self.conv {
+            a.reset();
+            b.reset();
+        }
+        self.wet.snap();
+        self.pre_len.snap();
+        self.pre.clear();
+        self.lo.reset();
+        self.hi.reset();
+    }
+
+    fn wet_only(&self) -> bool {
+        true
+    }
+}
+
+/// An IR reverb for IR `asset` at the device rate (allocates: off the audio thread); adds nothing when it isn't loaded.
+pub fn make_space(asset: u32, rate: f32) -> Box<dyn Pedal> {
+    let conv = ir_of(asset).map(|(s, from)| {
+        let ir = prepare_ir(&s, from, rate.round() as u32, SPACE_MAX_S);
+        let head = &ir[..ir.len().min(SPACE_BLOCK)];
+        (
+            Convolver::new(head, IR_BLOCK, true),
+            Convolver::new(&ir, SPACE_BLOCK, false),
+        )
+    });
+    Box::new(IrSpace {
+        conv,
+        wet: dsp::Smooth::new(rate, 30.0, 0.25),
+        pre: dsp::Line::new((PRE_DELAY_MS * 1e-3 * rate) as usize + 4),
+        pre_len: dsp::Smooth::new(rate, 80.0, 0.0),
+        lo: Biquad::default(),
+        hi: Biquad::default(),
+        cuts: (-1.0, -1.0),
+        rate,
+    })
+}
+
+pub fn space_ir(rate: f32) -> Box<dyn Pedal> {
+    make_space(0, rate)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// An exponentially dying noise, `t60` seconds long, as a WAV's bytes.
+    fn ringing_wav(name: &str, t60: f32, secs: f32) -> std::path::PathBuf {
+        let rate = 48000u32;
+        let mut seed = 7u32;
+        let pcm: Vec<i16> = (0..(secs * rate as f32) as usize)
+            .map(|i| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let n = seed as f32 / u32::MAX as f32 * 2.0 - 1.0;
+                (n * 10f32.powf(-3.0 * i as f32 / rate as f32 / t60) * 20000.0) as i16
+            })
+            .collect();
+        let p = std::env::temp_dir().join(format!("qrs-ring-{name}-{}.wav", std::process::id()));
+        crate::decode::write_wav_i16(&p, rate, 1, &pcm).unwrap();
+        p
+    }
+
+    #[test]
+    fn a_cab_and_a_room_are_told_apart_by_ear() {
+        for (name, t60, space) in [("cab", 0.05, false), ("room", 0.5, true), ("church", 5.0, true)] {
+            let p = ringing_wav(name, t60, (t60 * 1.5).max(0.3));
+            assert_eq!(inspect_ir(&std::fs::read(&p).unwrap()), Ok(space), "{name}");
+            let _ = std::fs::remove_file(p);
+        }
+        let p = ringing_wav("song", 100.0, IR_FILE_MAX_S + 1.0);
+        assert!(
+            inspect_ir(&std::fs::read(&p).unwrap())
+                .unwrap_err()
+                .contains("recording")
+        );
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn a_long_tail_in_two_block_sizes_is_the_same_convolution() {
+        let ir: Vec<f32> = (0..5000)
+            .map(|i| ((i * 37 % 101) as f32 / 50.0 - 1.0) * 0.999f32.powi(i))
+            .collect();
+        let x: Vec<f32> = (0..9000).map(|i| (i as f32 * 0.21).sin()).collect();
+        let mut a = Convolver::new(&ir[..SPACE_BLOCK], IR_BLOCK, true);
+        let mut b = Convolver::new(&ir, SPACE_BLOCK, false);
+        let y: Vec<f32> = x.iter().map(|&v| a.tick(v) + b.tick(v)).collect();
+        for t in [0, 100, 1023, 1024, 1025, 3000, 8999] {
+            let want: f32 = (0..=t.min(ir.len() - 1)).map(|j| ir[j] * x[t - j]).sum();
+            assert!((y[t] - want).abs() < 0.02, "{t}: {} {want}", y[t]);
+        }
+    }
+
+    #[test]
+    fn an_ir_reverb_adds_its_tail_and_keeps_the_guitar() {
+        use super::super::{Block, Board, render};
+        let p = ringing_wav("plate", 2.0, 3.0);
+        register_ir_file(9060, &p).unwrap();
+        let mut b = Block::of("space_ir").unwrap();
+        b.set_asset(9060);
+        let mut x = vec![0.0f32; 48000];
+        x[..480].fill(0.3);
+        let tail = |mix: f32| {
+            let y = render(&Board::new(vec![b.with("mix", mix)]), 48000, &x);
+            assert!(y.iter().all(|v| v.is_finite()));
+            y[24000..].iter().map(|v| v * v).sum::<f32>()
+        };
+        assert!(tail(50.0) > 1e-4, "still ringing half a second on");
+        assert!(tail(0.0) < 1e-9, "Mix down: the guitar as it was");
+        unregister(9060);
+        assert!(!is_registered(9060));
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn two_cabs_on_play_side_by_side() {
+        use super::super::{Block, Board, render};
+        let x: Vec<f32> = (0..9600)
+            .map(|i| 0.2 * (i as f32 * 0.05).sin() + 0.1 * (i as f32 * 0.9).sin())
+            .collect();
+        let (a, c) = (Block::of("cab_4x12").unwrap(), Block::of("cab_1x12").unwrap());
+        let r = |v: Vec<Block>| render(&Board::new(v), 48000, &x);
+        let (ya, yc, both) = (r(vec![a]), r(vec![c]), r(vec![a, c]));
+        for i in (0..x.len()).step_by(97) {
+            assert!((both[i] - (ya[i] + yc[i]) / 2.0).abs() < 1e-3, "{i}");
+        }
+        // a pedal that's off between them changes nothing; one of them off: the other alone
+        let mut off = Block::of("green").unwrap();
+        off.on = false;
+        assert_eq!(r(vec![a, off, c]), both);
+        let mut quiet = c;
+        quiet.on = false;
+        assert_eq!(r(vec![a, quiet]), ya);
+    }
 
     #[test]
     fn the_reference_level_sets_the_capture_input() {
@@ -1274,7 +1579,7 @@ pub(crate) mod tests {
             .map(|i| ((i * 37 % 11) as f32 - 5.0) / 10.0 * (-(i as f32) / 200.0).exp())
             .collect();
         let x: Vec<f32> = (0..3000).map(|i| ((i * 13 % 7) as f32 - 3.0) / 3.0).collect();
-        let mut c = Convolver::new(&ir);
+        let mut c = Convolver::new(&ir, IR_BLOCK, true);
         let got: Vec<f32> = x.iter().map(|&v| c.tick(v)).collect();
         for t in 0..x.len() {
             let want: f32 = (0..ir.len().min(t + 1)).map(|j| ir[j] * x[t - j]).sum();

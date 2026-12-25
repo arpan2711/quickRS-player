@@ -520,7 +520,7 @@ something shows its keycap and what it did at the tab's foot.
 ### Tiles
 
 The column at the right has tiles, in this order to begin with: *Rig* (your
-pedalboard; `Shift+T` lists your saved sounds there), *Note & chord* (on a
+pedalboard; `Shift+T` lists your saved rigs there), *Note & chord* (on a
 piano or the guitar neck), *Teacher*, *Shapes*, *Lyrics* (`Y`), *Score* and
 *Tuner*. Drag a tile by its top edge to move it. Hover a tile and the key at
 its top folds it to a slim strip; click the strip to open it again. Settings >

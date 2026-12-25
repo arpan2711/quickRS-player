@@ -41,7 +41,7 @@ pub const POINTS: [(&str, &str); 3] = [
     ),
     (
         "Already have .nam files?",
-        "Add a whole folder at once, or copy them into your captures folder.",
+        "Tell quickRS which folder they are in: it plays them from there.",
     ),
 ];
 

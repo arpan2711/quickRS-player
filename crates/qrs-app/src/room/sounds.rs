@@ -221,9 +221,9 @@ fn about(room: &RoomView, it: &Item) -> (String, Board, String) {
                 r.name.clone(),
                 r.board.clone(),
                 if r.based_on.is_empty() {
-                    "one of your sounds".to_string()
+                    "one of your rigs".to_string()
                 } else {
-                    format!("one of your sounds \u{b7} based on {}", r.based_on)
+                    format!("one of your rigs \u{b7} based on {}", r.based_on)
                 },
             )
         }
@@ -306,7 +306,7 @@ fn starter_cards(room: &mut RoomView, ui: &Ui, st: &AppState, x0: f32, x1: f32, 
     let ls = Style::new(11.0, 600, th.caption);
     let lx = hr.max.x + px(10.0);
     if let Some(line) = [
-        "four sounds to begin with \u{b7} Hear one, then Load",
+        "four rigs to begin with \u{b7} Hear one, then Load",
         "Hear one, then Load",
     ]
     .into_iter()
@@ -472,7 +472,7 @@ pub fn load_into_scene(room: &mut RoomView, st: &mut AppState, n: usize) {
     st.save_config();
     room.say(
         format!("{name} in {}", rigs::scene_label(&room.state.names, n)),
-        "  \u{b7}  save to keep it with the sound",
+        "  \u{b7}  save to keep it with the rig",
     );
 }
 
@@ -624,7 +624,7 @@ pub fn tab(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
             &p,
             match seg {
                 Seg::Songs => "Find a song's tone: song, artist or part",
-                _ => "Find a sound: name, tag or gear",
+                _ => "Find a rig: name, tag or gear",
             },
             pos2(tx, sr.center().y),
             12.0,
@@ -803,10 +803,10 @@ fn list(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
             &p,
             match room.sounds.filter {
                 Filter::Mine if room.sounds.query.is_empty() => {
-                    "No sounds saved yet: Save (Ctrl S) keeps the rig as one."
+                    "No rigs saved yet: Save (Ctrl S) keeps the one you're playing."
                 }
                 Filter::Songs if gearindex::reading().is_some() => "Your songs' tones are still being read",
-                _ => "No sound matches",
+                _ => "No rig matches",
             },
             r.center(),
             12.5,
@@ -1009,7 +1009,7 @@ fn foot(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
         if resp.hovered() {
             room.rack.tip = Some((
                 format!(
-                    "Put it in scene {} of your sound (Shift 1-4 picks the scene)",
+                    "Put it in scene {} of your rig (Shift 1-4 picks the scene)",
                     n + 1
                 ),
                 String::new(),
@@ -1026,7 +1026,7 @@ fn foot(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
         room.sounds.stop(&mut room.rack, st);
         return;
     }
-    // one of your sounds can be forgotten (click twice)
+    // one of your rigs can be forgotten (click twice)
     let mine = room
         .sounds
         .sel

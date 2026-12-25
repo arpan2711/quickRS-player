@@ -168,7 +168,7 @@ counted over the room's noise). *Auto* guesses from the device's name.
 
 `M` turns your guitar on and off in the output. `T` steps through the tones.
 Settings > *Tone* picks what you hear in songs: the song's own tone, Clean,
-Crunch, Lead, one of your saved sounds, or *As is* (your amp or modeller's
+Crunch, Lead, one of your saved rigs, or *As is* (your amp or modeller's
 own sound, nothing added). *Edit in the amp room* takes you there to change
 it.
 
@@ -183,8 +183,11 @@ playing through: a chain of pedals, amp, cab and effects, each drawn after
 the kind of unit it models. An RS song brings its own rig, with its amps and
 pedals matched to quickRS's models, and changes tone where the chart does.
 
-`Shift+T` lists the sounds you saved in the amp room; pick one to play the
-song through it instead. The tile's expand key opens the rig large.
+*My Rigs* (or `Shift+T`) lists the rigs you saved in the amp room; pick one to
+play the song through it instead, or step through them with the arrows beside
+it. Going back to a rig you had changed is one click (*Back*, first in the
+list). The arrows by a unit's name change that unit only. The tile's expand
+key opens the rig large.
 
 ![The rig in a song, labelled](../screenshots/pedalboard-labelled.png)
 
@@ -192,12 +195,12 @@ song through it instead. The tile's expand key opens the rig large.
 ### The amp room
 
 The *Amp Room* button at the foot of the sidebar (or `A` on Home) opens a page
-where you play through your rig with no song, and build sounds of your own.
+where you play through your rig with no song, and build rigs of your own.
 It's one screen:
 
-* **Across the top**: where the sound comes from (*My sound*, *Blank*, and
-  the *Song tone* when you came from a song), the sound's name with arrows to
-  step through your sounds, *Undo* and *Redo* (`Ctrl+Z` / `Ctrl+Y`; hover
+* **Across the top**: where the sound comes from (*My rig*, *Blank*, and
+  the *Song tone* when you came from a song), the rig's name with arrows to
+  step through your rigs, *Undo* and *Redo* (`Ctrl+Z` / `Ctrl+Y`; hover
   either and it names the step), *COMPARE* (*Now* or *Saved*: hear your last
   save without losing your changes), *Save as...*, *Save* (`Ctrl+S`),
   *Tutorial*, and the record key (`R`, as in a song: see
@@ -205,14 +208,14 @@ It's one screen:
 * **CHAIN**: your gear in order, as you'd lay it on the floor. Click a unit
   to see its knobs, drag it to move it, press `+` to add one. *SCENES*, at
   the right, are four versions of the same chain (`1`-`4`).
-* **The knobs**: *Whole sound* gives six controls for the sound as a whole
+* **The knobs**: *Whole rig* gives six controls for the sound as a whole
   (Drive, Bass, Middle, Treble, Effects mix, Level) and goal keys such as
   *More crunch*. Or the unit you clicked, large, with *Face*, *Back panel*
   (an amp's tubes, sag and bias), *Info* (what it's inspired by, its sweet
   spot, what each knob does) and *Starting points*; under it *On*,
   *Defaults*, *Swap* and *Remove*. An amp has a *MODELLED | NAM* switch:
   quickRS's own model, or a [capture](#nam-captures) of the real thing.
-* **The browser**, at the right: *Sounds* (starters to begin from, your own,
+* **The browser**, at the right: *Rigs* (starters to begin from, your own,
   and every song's tone; search by name, tag or gear; four favourite slots)
   and *Gear* (every amp, cab, pedal and capture). While you're adding a unit
   a line across it says where it will go; `Esc` cancels.
@@ -220,41 +223,53 @@ It's one screen:
   gate with *Learn noise*, a tuner, how songs use this rig (*IN SONGS*) and
   the output level.
 
-**The tutorial.** *Tutorial* offers *Build your first sound*: eight small
-steps (play something, load a starting sound, turn it up, undo, add a delay,
+**The tutorial.** *Tutorial* offers *Build your first rig*: eight small
+steps (play something, load a starting rig, turn it up, undo, add a delay,
 set its mix, save it, use it in songs), each one passed by doing it, with the
 rest of the room dimmed. *Quick tour* is five cards that just show you
 around. Neither starts by itself.
 
 Leaving the room puts your tone and monitoring back as they were.
 
-![The amp room: the sound at the top, the chain, the knobs, and one browser for sounds and gear](../screenshots/amp-room.png)
+![The amp room: the rig at the top, the chain, the knobs, and one browser for rigs and gear](../screenshots/amp-room.png)
 
-![Build your first sound: each step is passed by doing it](../screenshots/amp-room-tutorial.png)
+![Build your first rig: each step is passed by doing it](../screenshots/amp-room-tutorial.png)
 
 
 ### NAM captures
 
 A NAM capture is a recording of how a real amp or pedal behaves (a Neural Amp
-Modeler file, `.nam`); a cab IR (`.wav`) does the same for a speaker cabinet.
+Modeler file, `.nam`); an IR (`.wav`) does the same for a speaker cabinet, a
+room, a reverb or an echo.
 They're optional: quickRS's own amps play every song without them. Anything
 NAM in quickRS wears a violet *NAM* badge.
 
 Settings (`F2`) > *Tone* > *NAM captures* sets them up (it's also on the
 first-time setup's *EXTRAS* card):
 
+* **Tell quickRS where your captures are**: *Choose your NAM folder...*. It
+  plays them from there, folders inside it included, never changes your files,
+  and finds new ones by itself. No account needed. Without a folder, *Add
+  files...* or dropping files on the window works too.
 * **Get them on TONE3000.** It's free, but the first time quickRS asks for a
   key from your own TONE3000 account: sign in on tone3000.com, open
   *Settings* > *API Keys*, create one, copy the publishable key (it starts
   `t3k_pub_`) and paste it where quickRS asks. After that, each pick opens
-  TONE3000's page in your browser and the capture downloads into quickRS by
-  itself. quickRS suggests captures for the gear your songs use.
-* **Or use your own files**: *Add files...* or *Add a folder...* (many at
-  once), drop them on the window, or copy them into the captures folder and
-  press *Look for new files*. No account needed.
+  TONE3000's page in your browser and the capture downloads into your NAM
+  folder by itself, with its picture and description. quickRS suggests
+  captures for the gear your songs use. Captures you downloaded on the site
+  yourself get theirs with *Get their pictures*, when quickRS can tell which
+  tone they are.
 * **In songs**, a song's tone uses a matching capture where you have one,
   keeps quickRS's own model beside it to flip back to (*MODELLED | NAM*), and
   never goes silent if a capture is missing.
+
+In the amp room, *Gear* > *See all your captures* shows them all with their
+pictures: amps, pedals, cabs, reverbs and echoes, and studio gear, with a
+search. Click one to hear it. If quickRS put one in the wrong place, *This is:*
+beside its picture moves it. A cab IR takes over
+from quickRS's own cab; *Add another cab* puts a second one beside it, and the
+two play together.
 
 If a capture sounds too clean or too dirty, set *Interface reference level*
 there (raise it if too clean, lower it if too dirty), after

@@ -72,7 +72,7 @@ impl Cat {
 }
 
 /// The groups, by index (the order they're shown in is `ORDER`; P37.6c added the bass cabs and bass drives, D141).
-pub const GROUPS: [&str; 16] = [
+pub const GROUPS: [&str; 19] = [
     "Amps",
     "Bass amps",
     "Cabs",
@@ -85,16 +85,41 @@ pub const GROUPS: [&str; 16] = [
     "Pitch",
     "Delay",
     "Reverb",
-    "NAM captures",
+    "NAM amps",
     "Bass cabs",
     "Bass drives",
-    "IRs",
+    "IR cabs",
+    "NAM pedals",
+    "IR reverbs",
+    "NAM studio",
 ];
-/// The capture groups' indices.
+/// The capture groups' indices: amps, cabs, pedals, reverbs and echoes, studio gear.
 const G_NAM: usize = 12;
 const G_IR: usize = 15;
+const G_PEDAL: usize = 16;
+const G_SPACE: usize = 17;
+const G_STUDIO: usize = 18;
+
+/// The group a kind of capture is in.
+fn capture_group(k: crate::captures::Kind) -> usize {
+    use crate::captures::Kind as C;
+    match k {
+        C::Nam => G_NAM,
+        C::Ir => G_IR,
+        C::Pedal => G_PEDAL,
+        C::Space => G_SPACE,
+        C::Studio => G_STUDIO,
+    }
+}
+
+/// A group of captures: rows with their pictures, not cards (there can be hundreds).
+fn is_captures(g: usize) -> bool {
+    [G_NAM, G_IR, G_PEDAL, G_SPACE, G_STUDIO].contains(&g)
+}
 /// The order the groups are listed in: each bass group after its guitar one.
-pub const ORDER: [usize; 16] = [0, 1, 2, 13, 3, 14, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15];
+pub const ORDER: [usize; 19] = [
+    0, 1, 2, 13, 3, 14, 4, 5, 6, 7, 8, 9, 10, 11, G_NAM, G_PEDAL, G_IR, G_SPACE, G_STUDIO,
+];
 
 /// A pitch unit (octaver, pitch shifter): its own group, whatever its kind.
 fn is_pitch(id: &str) -> bool {
@@ -126,8 +151,7 @@ pub(super) fn model_group(m: usize) -> usize {
 
 /// The group of a file unit on the chain (a NAM capture, an IR), else None (a model: `model_group`).
 pub(super) fn block_group(b: &Block) -> Option<usize> {
-    let d = b.def();
-    d.file.then_some(if d.kind == Kind::Cab { G_IR } else { G_NAM })
+    crate::captures::Kind::of_model(b.def().id).map(capture_group)
 }
 
 /// Everything, grouped: (group, its entries) for the groups with any, filtered by the page's search and filters.
@@ -158,7 +182,7 @@ pub fn entries(c: &Cat) -> Vec<(usize, Vec<Entry>)> {
     }
     if c.mode != ShelfMode::Models && crate::captures::ON {
         crate::captures::with(|l| {
-            let mut v: Vec<&crate::captures::Item> = l.items.iter().collect();
+            let mut v: Vec<&crate::captures::Item> = l.here().collect();
             v.sort_by(|a, b| {
                 a.name
                     .to_lowercase()
@@ -184,15 +208,9 @@ pub fn entries(c: &Cat) -> Vec<(usize, Vec<Entry>)> {
                                 Inst::Guitar => !f.bass,
                                 Inst::Bass => f.bass,
                             };
-                            let hay =
-                                format!("{} {}", f.name, f.gear.as_deref().unwrap_or("")).to_lowercase();
+                            let hay = crate::player::board::captures::browse::hay(f);
                             if ok && (q.is_empty() || q.split_whitespace().all(|w| hay.contains(w))) {
-                                groups[if f.kind == crate::captures::Kind::Ir {
-                                    G_IR
-                                } else {
-                                    G_NAM
-                                }]
-                                .push(Entry::Capture(f.id));
+                                groups[capture_group(f.kind)].push(Entry::Capture(f.id));
                             }
                         }
                         continue;
@@ -203,22 +221,19 @@ pub fn entries(c: &Cat) -> Vec<(usize, Vec<Entry>)> {
                     Inst::Guitar => !i.bass,
                     Inst::Bass => i.bass,
                 };
-                let hay = format!("{} {}", i.name, i.gear.as_deref().unwrap_or("")).to_lowercase();
+                let hay = crate::player::board::captures::browse::hay(i);
                 if !ok || (!q.is_empty() && !q.split_whitespace().all(|w| hay.contains(w))) {
                     continue;
                 }
-                let g = if i.kind == crate::captures::Kind::Ir {
-                    G_IR
-                } else {
-                    G_NAM
-                };
-                groups[g].push(Entry::Capture(i.id));
+                groups[capture_group(i.kind)].push(Entry::Capture(i.id));
             }
         });
         // (the empty file units, to load your own .nam or .wav)
         if q.is_empty() {
             for (m, d) in catalog::files() {
-                groups[if d.kind == Kind::Cab { G_IR } else { G_NAM }].push(Entry::Model(m));
+                if let Some(k) = crate::captures::Kind::of_model(d.id) {
+                    groups[capture_group(k)].push(Entry::Model(m));
+                }
             }
         }
     }
@@ -303,6 +318,8 @@ fn capture_line(i: &crate::captures::Item) -> String {
         },
         crate::captures::Kind::Pedal => "A real pedal, captured",
         crate::captures::Kind::Ir => "A real speaker box and mic, recorded",
+        crate::captures::Kind::Studio => "Real studio gear, captured",
+        crate::captures::Kind::Space => "A real room, reverb or echo, recorded",
     };
     match &i.creator {
         Some(c) => format!("{what} \u{b7} by {c}"),
@@ -315,7 +332,8 @@ fn ladder_key(i: &crate::captures::Item) -> Option<(u64, u8)> {
     let k = match i.kind {
         crate::captures::Kind::Nam => 0,
         crate::captures::Kind::Pedal => 1,
-        crate::captures::Kind::Ir => return None,
+        crate::captures::Kind::Studio => 2,
+        crate::captures::Kind::Ir | crate::captures::Kind::Space => return None,
     };
     i.gain?;
     Some((i.tone_id?, k))
@@ -371,6 +389,8 @@ pub fn words(e: Entry) -> (String, String, String) {
                 "amp_nam" => "plays a NAM capture of a real amp".to_string(),
                 "pedal_nam" => "plays a NAM capture of a real pedal".to_string(),
                 "cab_ir" => "plays an impulse response of a cab".to_string(),
+                "studio_nam" => "plays a NAM capture of studio gear".to_string(),
+                "space_ir" => "plays an impulse response of a real space".to_string(),
                 _ => info.map(|i| i.inspired_line()).unwrap_or_else(|| {
                     if d.file {
                         "load your own file into it".into()
@@ -392,7 +412,10 @@ pub fn words(e: Entry) -> (String, String, String) {
                         .as_deref()
                         .and_then(catalog::find)
                         .map(|s| format!("sounds like our {}", MODELS[s].name))
-                        .unwrap_or_else(|| "a capture of real gear".into());
+                        .unwrap_or_else(|| match &i.creator {
+                            Some(c) => format!("by {c}"),
+                            None => capture_line(i),
+                        });
                     // (the full name, P37.6c: the card wraps it on two lines; a gain ladder is named once and its
                     // steps listed)
                     let steps = ladder_steps(l, i);
@@ -583,7 +606,7 @@ pub fn gear(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
             ShelfMode::Captures => 1,
             ShelfMode::Both => 2,
         };
-        if let Some(k) = chips(ui, &["Models", "Captures", "Both"], mode_on, "cat-mode", &mut x) {
+        if let Some(k) = chips(ui, &["Built-in", "Captures", "Both"], mode_on, "cat-mode", &mut x) {
             c.mode = [ShelfMode::Models, ShelfMode::Captures, ShelfMode::Both][k];
             c.sel = 0;
             c.scroll = 0.0;
@@ -632,6 +655,24 @@ pub fn gear(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
         }
     }
     y = fy + px(20.0);
+    // your captures have a page of their own, with their pictures and words: the way there
+    if crate::captures::ON && c.mode != ShelfMode::Models && !room.browser.suggest {
+        let br = Rect::from_min_size(pos2(r.min.x, y), vec2(r.width(), px(34.0)));
+        if draw::key(
+            ui,
+            br,
+            "gear-all-captures",
+            KeyLook::Dark,
+            "See all your captures, with pictures",
+            "",
+            Some(&draw::icon_grid),
+        )
+        .clicked()
+        {
+            room.browse_captures(st, c.group.and_then(kind_of_group));
+        }
+        y = br.max.y + px(8.0);
+    }
     let body = Rect::from_min_max(pos2(r.min.x, y), r.max);
     if room.browser.suggest && crate::captures::ON {
         let key = crate::captures::tone3000::client_id(&st.config);
@@ -724,8 +765,7 @@ pub fn gear(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
         let cols = (((grid.width() + gap) / (px(176.0) + gap)).floor() as usize).max(1);
         vec2((grid.width() - gap * (cols - 1) as f32) / cols as f32, px(232.0))
     };
-    let cols = (((grid.width() + gap) / (card.x + gap)).floor() as usize).max(1);
-    let cw = (grid.width() - gap * (cols - 1) as f32) / cols as f32;
+    let model_cols = (((grid.width() + gap) / (card.x + gap)).floor() as usize).max(1);
     let clip = p.with_clip_rect(grid.intersect(ui.clip_rect()));
     let mut cards: Vec<(Entry, Rect)> = Vec::new();
     let mut yy = grid.min.y - c.scroll;
@@ -746,7 +786,16 @@ pub fn gear(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
     };
     let mut act: Option<(Entry, &str)> = None;
     let info_none = room.info.is_none();
+    let mut sel_cols = 1;
     for (g, list) in &groups {
+        // (captures are rows, close together: there can be hundreds)
+        let rows = compact || is_captures(*g);
+        let (cols, card, gap) = if is_captures(*g) {
+            (1, vec2(grid.width(), px(50.0)), px(5.0))
+        } else {
+            (model_cols, card, gap)
+        };
+        let cw = (grid.width() - gap * (cols - 1) as f32) / cols as f32;
         if c.group.is_none() {
             text::caps(
                 &clip,
@@ -780,7 +829,7 @@ pub fn gear(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
                 // (P38.1: hot while the pointer is anywhere on the card, its own keys included)
                 let hot = resp.hovered() || (info_none && ui.rect_contains_pointer(vis));
                 let tip = &mut room.rack.tip;
-                let a = if compact {
+                let a = if rows {
                     row_ui(ui, &clip, tip, r, vis, e, sel, hot, mode, sel_unit.as_ref())
                 } else {
                     card_ui(ui, &clip, tip, r, vis, e, sel, hot, mode, sel_unit.as_ref())
@@ -789,6 +838,9 @@ pub fn gear(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
                     c.sel = idx;
                     act = Some((e, a));
                 }
+            }
+            if idx == c.sel {
+                sel_cols = cols;
             }
             cards.push((e, r));
             idx += 1;
@@ -808,7 +860,7 @@ pub fn gear(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
     c.content_h = yy + c.scroll - grid.min.y;
     c.scroll = c.scroll.min((c.content_h - grid.height()).max(0.0));
     c.cards = cards;
-    c.cols = cols;
+    c.cols = sel_cols;
     c.grid = grid;
     room.browser.cat = c;
     if let Some((e, a)) = act {
@@ -871,12 +923,33 @@ fn row_ui(
         r.min + vec2(px(6.0), px(6.0)),
         vec2(px(70.0), r.height() - px(12.0)),
     );
-    let blk = e.block();
-    let fs = faces::board_size(&blk);
-    let k = ((bed.width() - px(6.0)) / fs.x).min((bed.height() - px(4.0)) / fs.y);
-    faces::miniature(p, Rect::from_center_size(bed.center(), fs * k), &blk, 0.0);
-    let (name, insp, _) = words(e);
+    let (mut name, mut insp, _) = words(e);
+    // (a capture's whole name: packs of twenty share their first words, and its setting is what tells them apart)
+    if let Entry::Capture(id) = e {
+        crate::captures::with(|l| {
+            if let Some(i) = l.get(id) {
+                name = i.name.clone();
+                insp = i
+                    .creator
+                    .as_ref()
+                    .map_or_else(|| capture_line(i), |c| format!("by {c}"));
+            }
+        });
+    }
+    if let Some((kind, image)) = capture_picture(e) {
+        crate::player::board::captures::browse::thumb(p, bed, px(6.0), image.as_deref(), kind);
+    } else {
+        let blk = e.block();
+        let fs = faces::board_size(&blk);
+        let k = ((bed.width() - px(6.0)) / fs.x).min((bed.height() - px(4.0)) / fs.y);
+        faces::miniature(p, Rect::from_center_size(bed.center(), fs * k), &blk, 0.0);
+    }
     let keys = mode.keys(open.is_some());
+    // (a capture's words are on the captures page: its row keeps the room for its name)
+    let keys: Vec<_> = keys
+        .iter()
+        .filter(|k| k.1 != "info" || !matches!(e, Entry::Capture(_)))
+        .collect();
     let mut out = None;
     let mut kx = r.max.x - px(8.0);
     if sel || hot {
@@ -914,10 +987,31 @@ fn row_ui(
         &insp,
         pos2(tx, r.center().y + px(10.0)),
         Align2::LEFT_CENTER,
-        Style::new(10.5, 700, th.accent_ink),
+        Style::new(
+            10.5,
+            700,
+            if matches!(e, Entry::Capture(_)) {
+                th.caption
+            } else {
+                th.accent_ink
+            },
+        ),
         Some(tw),
     );
     out
+}
+
+/// A capture's kind and picture (None: one of our models).
+fn capture_picture(e: Entry) -> Option<(crate::captures::Kind, Option<std::path::PathBuf>)> {
+    let Entry::Capture(id) = e else { return None };
+    crate::captures::with(|l| l.get(id).map(|i| (i.kind, l.picture(i))))
+}
+
+/// The kind of capture a group holds.
+fn kind_of_group(g: usize) -> Option<crate::captures::Kind> {
+    crate::captures::Kind::ALL
+        .into_iter()
+        .find(|k| capture_group(*k) == g)
 }
 
 fn total_of(g: &[(usize, Vec<Entry>)]) -> usize {
@@ -1234,7 +1328,7 @@ pub fn info_card(room: &mut RoomView, ui: &Ui, area: Rect) {
     let w = (area.width() * 0.56).clamp(px(520.0), px(760.0));
     // (a capture has less to say: a shorter card, not one 80% empty, P37.6c)
     let h = (area.height() * 0.8).min(match e {
-        Entry::Capture(_) => px(440.0),
+        Entry::Capture(_) => px(500.0),
         Entry::Model(_) => px(700.0),
     });
     let r = Rect::from_center_size(area.center(), vec2(w, h));
@@ -1250,9 +1344,16 @@ pub fn info_card(room: &mut RoomView, ui: &Ui, area: Rect) {
     let fs = faces::board_size(&blk);
     let bed = Rect::from_min_size(pos2(x0, y), vec2(px(170.0), px(130.0)));
     paint::inset(&p, bed, Some(px(10.0)), 1.5, paint::Fill::Base);
-    let k = ((bed.width() - px(20.0)) / fs.x).min((bed.height() - px(18.0)) / fs.y);
-    let fr = Rect::from_center_size(bed.center(), fs * k);
-    faces::miniature(&p, fr, &blk, 0.0);
+    match capture_picture(e) {
+        Some((kind, Some(image))) => {
+            crate::player::board::captures::browse::thumb(&p, bed, px(10.0), Some(&image), kind)
+        }
+        _ => {
+            let k = ((bed.width() - px(20.0)) / fs.x).min((bed.height() - px(18.0)) / fs.y);
+            let fr = Rect::from_center_size(bed.center(), fs * k);
+            faces::miniature(&p, fr, &blk, 0.0);
+        }
+    }
     let hx = bed.max.x + px(20.0);
     let hw = r.max.x - px(28.0) - hx;
     let (name, insp, ch) = words(e);
@@ -1462,6 +1563,18 @@ pub fn info_card(room: &mut RoomView, ui: &Ui, area: Rect) {
             }
         }
         Entry::Capture(id) => {
+            // (TONE3000's words about it, as much as the card has room for: the captures page has them whole)
+            let about = crate::captures::with(|l| l.get(id).and_then(|i| i.about.clone()));
+            if let Some(a) = about {
+                let one = a.split_whitespace().collect::<Vec<_>>().join(" ");
+                let short: String = one.chars().take(260).collect();
+                let short = if short.len() < one.len() {
+                    format!("{short}\u{2026}")
+                } else {
+                    short
+                };
+                para(&p, "ABOUT IT", &short, &mut y);
+            }
             let (what, from) = crate::captures::with(|l| {
                 l.get(id)
                     .map(|i| {
@@ -1479,8 +1592,9 @@ pub fn info_card(room: &mut RoomView, ui: &Ui, area: Rect) {
             para(&p, "WHAT WAS CAPTURED", &what, &mut y);
             para(&p, "THE FILE", &from, &mut y);
             // (the line under the name says "sounds like our X"; under its title, just the model)
-            let like = insp.strip_prefix("sounds like ").unwrap_or(&insp);
-            para(&p, "SOUNDS LIKE", like, &mut y);
+            if let Some(like) = insp.strip_prefix("sounds like ") {
+                para(&p, "SOUNDS LIKE", like, &mut y);
+            }
         }
     }
     let close_w = draw::key_w(&ctx, "Close", "Esc", false);

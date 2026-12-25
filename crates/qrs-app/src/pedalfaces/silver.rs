@@ -261,7 +261,7 @@ fn ladder_turns(b: &Block, k: usize) -> Option<Vec<f32>> {
 fn words(b: &Block) -> (String, String, Option<&'static str>) {
     let def = b.def();
     let stamp = match def.id {
-        "cab_ir" => Some("IR"),
+        "cab_ir" | "space_ir" => Some("IR"),
         _ if def.file => Some("NAM"),
         _ => None,
     };
@@ -269,7 +269,9 @@ fn words(b: &Block) -> (String, String, Option<&'static str>) {
     let kind = match def.id {
         "amp_nam" => "AMP CAPTURE",
         "pedal_nam" => "PEDAL CAPTURE",
-        "cab_ir" => "IMPULSE RESPONSE",
+        "cab_ir" => "CAB (IMPULSE RESPONSE)",
+        "studio_nam" => "STUDIO GEAR CAPTURE",
+        "space_ir" => "REVERB (IMPULSE RESPONSE)",
         _ => "",
     };
     if !def.file {
@@ -292,7 +294,7 @@ fn words(b: &Block) -> (String, String, Option<&'static str>) {
             if let Some(c) = &i.creator {
                 facts.push(format!("by {c}"));
             }
-            if i.source == "tone3000" {
+            if i.source == "tone3000" || i.tone_url.is_some() {
                 facts.push("TONE3000".into());
             }
             (i.name.clone(), facts.join("  \u{b7}  "), stamp)

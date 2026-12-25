@@ -144,7 +144,7 @@ pub struct RoomView {
     /// The room's own undo steps (`room_step`): (tag, its state before, after), newest last.
     marks: Vec<(u64, RoomState, RoomState)>,
     next_mark: u64,
-    /// Your sound as it was when Blank went on (the My sound chip gives it back, P53.6).
+    /// Your sound as it was when Blank went on (the My rig chip gives it back, P53.6).
     before_blank: Option<(Board, RoomState)>,
     #[cfg_attr(not(feature = "shots"), allow(dead_code))]
     /// Screenshots: the staged sound, put back before each shot (P53.6: one shot's rig leaked into the next).
@@ -156,6 +156,7 @@ pub struct RoomView {
 impl RoomView {
     /// Open the room: the engine plays your board and hears the guitar.
     pub fn open(st: &mut AppState) -> RoomView {
+        crate::captures::folder::glance();
         let engine = st.audio.as_ref().map(|a| a.engine.clone());
         let mut rack = Rack::new(engine.clone());
         rack.board.pick = Some(Pick::Mine);
@@ -288,7 +289,7 @@ impl RoomView {
         self.saved.iter().find(|r| r.name.eq_ignore_ascii_case(n))
     }
 
-    /// The rig's name: the saved sound, else what it's based on, else "My rig".
+    /// The rig's name: the saved sound, else what it's based on, else "Unnamed rig".
     pub fn title(&self) -> String {
         if let Some(n) = &self.state.rig {
             return n.clone();
@@ -296,7 +297,7 @@ impl RoomView {
         if !self.state.based_on.is_empty() {
             return self.state.based_on.clone();
         }
-        "My rig".into()
+        "Unnamed rig".into()
     }
 
     /// The rig differs from the saved sound (or isn't one).
@@ -396,7 +397,7 @@ impl RoomView {
         );
     }
 
-    /// A step of the room's own (a whole rig put on, a scene switch, your sound back from Blank) as one undo step
+    /// A step of the room's own (a whole rig put on, a scene switch, your rig back from Blank) as one undo step
     /// that puts the room's state back with the board (P53.6: undo put only the board back, so after undoing a
     /// load Ctrl S saved the old chain under the new sound's name, and an undone scene switch left the room on the
     /// new scene, whose slot the next switch then overwrote). The source (`pick`) is set before.
@@ -632,12 +633,30 @@ impl RoomView {
         self.rack.board_send(st);
         self.say(
             if self.ab {
-                "Hearing the saved sound"
+                "Hearing the saved rig"
             } else {
                 "Hearing your rig"
             },
             AB_TAIL,
         );
+    }
+
+    /// The page of all your captures (`browse`): on `kind`, or on what the open unit plays, for that unit.
+    pub(crate) fn browse_captures(&mut self, st: &mut AppState, kind: Option<crate::captures::Kind>) {
+        use crate::player::board::captures::{Dialog, kind_of};
+        let b = self.rack.board_now(st);
+        let open = self
+            .rack
+            .board
+            .sel
+            .and_then(|u| b.index_of(u))
+            .map(|i| b.blocks[i])
+            .filter(|x| x.def().file && kind.is_none_or(|k| k == kind_of(x)));
+        let kind = kind
+            .or(open.as_ref().map(kind_of))
+            .unwrap_or(crate::captures::Kind::Nam);
+        self.typing = None;
+        self.rack.board.captures = Some(Dialog::new(kind, open.map(|x| x.uid)));
     }
 
     // -- keys ---------------------------------------------------------------------------------------------------------
@@ -647,6 +666,10 @@ impl RoomView {
     /// overlay), Esc ends the newest thing (typing, the info card, the tutorial, the add mode, a sound heard, the
     /// open unit) before it leaves the room. PgUp / PgDn are ◀ ▶.
     pub fn handle(&mut self, st: &mut AppState, ev: &Event) {
+        // the captures page takes every key while it's open (typing searches it)
+        if self.rack.captures_key(ev) {
+            return;
+        }
         // the info card takes the keys while it's open
         if self.info.is_some() {
             catalogue::info_handle(self, ev);
@@ -908,7 +931,7 @@ impl RoomView {
         self.typing = None;
         let name = sh.name.trim().to_string();
         if name.is_empty() {
-            self.say("A sound needs a name", "");
+            self.say("A rig needs a name", "");
             self.save = Some(sh);
             self.typing = Some(Typing::SaveName);
             return;
@@ -938,7 +961,7 @@ impl RoomView {
         self.rack.title = Some(self.title());
         self.say(
             format!("Saved \u{201c}{}\u{201d}", r.name),
-            "  \u{b7}  in your sounds",
+            "  \u{b7}  in your rigs",
         );
         self.tut_event(tutorial::Event::Saved);
     }
@@ -1094,7 +1117,7 @@ impl RoomView {
                 if from == Source::Blank {
                     match self.before_blank.take() {
                         Some((b, state)) => {
-                            self.room_step(st, "your sound back".into(), |room, st| {
+                            self.room_step(st, "your rig back".into(), |room, st| {
                                 room.rack.board_edit(st, |x| *x = b);
                                 room.rack.board_commit(st);
                                 room.state = state;
@@ -1102,12 +1125,9 @@ impl RoomView {
                             self.state.save(&mut st.config);
                             st.save_config();
                             self.rack.title = Some(self.title());
-                            self.say("Your sound is back", "  \u{b7}  Ctrl Z takes it back");
+                            self.say("Your rig is back", "  \u{b7}  Ctrl Z takes it back");
                         }
-                        None => self.say(
-                            "Your sound is this blank rig",
-                            "  \u{b7}  load a sound, or + adds a unit",
-                        ),
+                        None => self.say("Your rig is blank now", "  \u{b7}  load a rig, or + adds a unit"),
                     }
                 }
             }
@@ -1346,10 +1366,8 @@ impl RoomView {
                 .show(self.rack.board.sel, inspector::Page::Unit(UnitPage::Back)),
             "silver" | "silver_empty" => {
                 let newest = |k| {
+                    crate::captures::ready();
                     crate::captures::with(|l| {
-                        if l.items.is_empty() {
-                            *l = crate::captures::Library::open(&st.data.root);
-                        }
                         l.of(k).max_by(|a, c| a.added.total_cmp(&c.added)).map(|i| i.id)
                     })
                     .unwrap_or(0)
@@ -1414,15 +1432,9 @@ impl RoomView {
                         let id = &w[5..];
                         let mut m = b(id);
                         if m.def().file {
-                            let kind = if m.def().kind == Kind::Cab {
-                                crate::captures::Kind::Ir
-                            } else {
-                                crate::captures::Kind::Nam
-                            };
+                            let kind = crate::player::board::captures::kind_of(&m);
+                            crate::captures::ready();
                             let newest = crate::captures::with(|l| {
-                                if l.items.is_empty() {
-                                    *l = crate::captures::Library::open(&st.data.root);
-                                }
                                 l.of(kind)
                                     .max_by(|a, c| a.added.total_cmp(&c.added))
                                     .map(|i| i.id)
@@ -1477,11 +1489,17 @@ impl RoomView {
                     }
                     self.browser.cat = c;
                     self.open_gear();
+                    // (QUICKRS_ROOM_CAPTURES=space: the captures page, on that tab; "=space:plate" searches it)
+                    if let Ok(k) = std::env::var("QUICKRS_ROOM_CAPTURES") {
+                        crate::captures::ready();
+                        let (k, q) = k.split_once(':').unwrap_or((&k, ""));
+                        let kind = crate::captures::Kind::ALL.into_iter().find(|x| x.key() == k);
+                        self.browse_captures(st, kind);
+                        self.rack.captures_key(&Event::Text(q.into()));
+                    }
                 } else if w == "info_capture" {
+                    crate::captures::ready();
                     let id = crate::captures::with(|l| {
-                        if l.items.is_empty() {
-                            *l = crate::captures::Library::open(&st.data.root);
-                        }
                         l.items
                             .iter()
                             .find(|i| i.skin.is_some())

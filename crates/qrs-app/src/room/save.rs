@@ -91,14 +91,7 @@ impl Sheet {
         let x0 = panel.min.x + px(30.0);
         let x1 = panel.max.x - px(30.0);
         let mut y = panel.min.y + px(30.0);
-        draw::caps(
-            &p,
-            "SAVE SOUND",
-            pos2(x0, y),
-            10.5,
-            th.caption,
-            Align2::LEFT_CENTER,
-        );
+        draw::caps(&p, "SAVE RIG", pos2(x0, y), 10.5, th.caption, Align2::LEFT_CENTER);
         draw::label(
             &p,
             "Save your rig",
@@ -182,7 +175,7 @@ impl Sheet {
             Some(b) => vec![
                 (
                     false,
-                    "Save as a new sound".into(),
+                    "Save as a new rig".into(),
                     format!("\u{2018}{}\u{2019} stays as it was", b.name),
                 ),
                 (
@@ -193,11 +186,11 @@ impl Sheet {
             ],
             None => vec![(
                 false,
-                "Save as a new sound".into(),
+                "Save as a new rig".into(),
                 if clash {
-                    "a sound has that name: saving replaces it".into()
+                    "a rig has that name: saving replaces it".into()
                 } else {
-                    "it joins your sounds".into()
+                    "it joins your rigs".into()
                 },
             )],
         };
@@ -286,7 +279,7 @@ impl Sheet {
         draw::caps(&p, "TAGS", pos2(x0, y), 10.5, th.caption, Align2::LEFT_CENTER);
         draw::label(
             &p,
-            "help you find it again: the Sounds tab searches them",
+            "help you find it again: the Rigs tab searches them",
             pos2(x0 + px(60.0), y),
             11.5,
             600,
@@ -409,10 +402,10 @@ impl Sheet {
         let mut mx = wr.min.x + px(16.0);
         let mh = px(36.0);
         for b in self.board.blocks.iter().take(12) {
-            let fs = faces::board_size(b);
+            let fs = faces::chain_size(b);
             let k = mh / fs.y;
             let fr = Rect::from_min_size(pos2(mx, wr.min.y + px(36.0)), vec2((fs.x * k).min(px(70.0)), mh));
-            faces::miniature(&p, fr, b, 999.0);
+            faces::on_chain(&p, fr, b, 999.0);
             if !b.on {
                 paint::wash(&p, fr, Color32::BLACK, 0.5);
             }

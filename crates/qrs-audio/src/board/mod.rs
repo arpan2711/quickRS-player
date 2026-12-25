@@ -338,7 +338,7 @@ impl BoardCmd {
 /// ladder, P37.2).
 pub fn effective_asset(b: &Block) -> u32 {
     match b.def().id {
-        "amp_nam" | "pedal_nam" => nam::ladder_pick(b.asset, b.get("gain").unwrap_or(-1.0)),
+        "amp_nam" | "pedal_nam" | "studio_nam" => nam::ladder_pick(b.asset, b.get("gain").unwrap_or(-1.0)),
         _ => b.asset,
     }
 }
@@ -375,8 +375,9 @@ impl Block {
 pub fn make_pedal(b: &Block, rate: u32) -> Box<dyn Pedal> {
     let mut p = match b.def().id {
         "amp_nam" => nam::make_amp(effective_asset(b), rate as f32),
-        "pedal_nam" => nam::make_pedal_capture(effective_asset(b), rate as f32),
+        "pedal_nam" | "studio_nam" => nam::make_pedal_capture(effective_asset(b), rate as f32),
         "cab_ir" => nam::make_cab(b.asset, rate as f32),
+        "space_ir" => nam::make_space(b.asset, rate as f32),
         _ => (b.def().make)(rate as f32),
     };
     p.set(&b.v);
@@ -470,12 +471,36 @@ struct Slot {
     /// The fade between dry (0) and the block (1).
     g: f32,
     wet_only: bool,
+    /// A speaker cab: cabs next to each other play side by side (`cabs_together`).
+    cab: bool,
     /// Samples the switched-off tail has been silent.
     quiet: usize,
     /// The pedal a `Replace` took over from, still playing while `xf` crossfades from it (0) to the new one (1):
     /// a model swap or a capture's gain ladder step glides instead of dipping to the dry guitar (P37.2).
     old: Option<Box<dyn Pedal>>,
     xf: f32,
+}
+
+impl Slot {
+    /// It's heard this chunk: on, or still fading out.
+    fn plays(&self) -> bool {
+        self.g > 0.0 || (self.on && !self.dying)
+    }
+}
+
+/// How many of these slots (the first one a cab) are cabs playing side by side: two or more cabs heard, with nothing
+/// heard between them. None: one cab, played like any block.
+fn cabs_together(slots: &[Slot]) -> Option<usize> {
+    let (mut heard, mut end) = (0, 0);
+    for (i, s) in slots.iter().enumerate() {
+        if s.cab {
+            heard += s.plays() as usize;
+            end = i + 1;
+        } else if s.plays() || s.wet_only {
+            break;
+        }
+    }
+    (heard > 1).then_some(end)
 }
 
 /// Samples processed at a time (longer blocks are split).
@@ -494,6 +519,9 @@ pub struct BoardProcessor {
     key: Vec<f32>,
     /// The outgoing pedal's output during a crossfade.
     xbuf: Vec<f32>,
+    /// Two or more cabs side by side: what goes into them, and how much of them is on (`cabs_together`).
+    cab_in: Vec<f32>,
+    cab_g: Vec<f32>,
     /// Pedals dropped while processing, for the trash.
     dropped: Vec<Box<dyn Pedal>>,
     level: f32,
@@ -510,6 +538,7 @@ impl BoardProcessor {
             slots.push(Slot {
                 uid: b.uid,
                 wet_only: pedal.wet_only(),
+                cab: b.def().kind == Kind::Cab,
                 pedal,
                 v: b.v,
                 on: b.on,
@@ -528,6 +557,8 @@ impl BoardProcessor {
             wet: vec![0.0; CHUNK],
             key: vec![0.0; CHUNK],
             xbuf: vec![0.0; CHUNK],
+            cab_in: vec![0.0; CHUNK],
+            cab_g: vec![0.0; CHUNK],
             dropped: Vec::with_capacity(MAX_BLOCKS * 4),
             level,
             level_target: level,
@@ -550,7 +581,54 @@ impl BoardProcessor {
             &mut self.xbuf[..n],
             &self.key[..n],
         );
-        for s in self.slots.iter_mut() {
+        let mut skip = 0;
+        for i in 0..self.slots.len() {
+            if i < skip {
+                continue;
+            }
+            if self.slots[i].cab
+                && let Some(end) = cabs_together(&self.slots[i..])
+            {
+                // side by side: each cab hears the same amp, and what's heard is their mean (a cab fading in or out
+                // counts for as much as it's in)
+                let (ins, gs) = (&mut self.cab_in[..n], &mut self.cab_g[..n]);
+                ins.copy_from_slice(x);
+                gs.fill(0.0);
+                x.fill(0.0);
+                for s in self.slots[i..i + end].iter_mut().filter(|s| s.plays()) {
+                    let target = if s.on && !s.dying { 1.0 } else { 0.0 };
+                    wet.copy_from_slice(ins);
+                    s.pedal.process_keyed(wet, key);
+                    if let Some(old) = s.old.as_mut() {
+                        xb.copy_from_slice(ins);
+                        old.process_keyed(xb, key);
+                        for (v, &o) in wet.iter_mut().zip(xb.iter()) {
+                            s.xf = approach(s.xf, 1.0, xstep);
+                            *v = o + (*v - o) * s.xf;
+                        }
+                        if s.xf >= 1.0
+                            && let Some(p) = s.old.take()
+                        {
+                            if self.dropped.len() < self.dropped.capacity() {
+                                self.dropped.push(p);
+                            } else {
+                                std::mem::forget(p);
+                            }
+                        }
+                    }
+                    for ((v, &w), g) in x.iter_mut().zip(wet.iter()).zip(gs.iter_mut()) {
+                        s.g = approach(s.g, target, step);
+                        *v += w * s.g;
+                        *g += s.g;
+                    }
+                }
+                for ((v, &d), &g) in x.iter_mut().zip(ins.iter()).zip(gs.iter()) {
+                    *v = (*v + d * (1.0 - g).max(0.0)) / g.max(1.0);
+                }
+                skip = i + end;
+                continue;
+            }
+            let s = &mut self.slots[i];
             let target = if s.on && !s.dying { 1.0 } else { 0.0 };
             if let Some(old) = s.old.as_mut() {
                 // a crossfade from the replaced pedal (both in series blocks: `Replace` starts one only then)
@@ -702,6 +780,7 @@ impl crate::rt::ToneProcessor for BoardProcessor {
                 self.slots.push(Slot {
                     uid: block.uid,
                     wet_only: pedal.wet_only(),
+                    cab: block.def().kind == Kind::Cab,
                     pedal,
                     v: block.v,
                     on: block.on,
@@ -720,6 +799,7 @@ impl crate::rt::ToneProcessor for BoardProcessor {
                     s.v = block.v;
                     s.on = block.on;
                     s.wet_only = pedal.wet_only();
+                    s.cab = block.def().kind == Kind::Cab;
                     s.quiet = 0;
                     if glide {
                         let cur = std::mem::replace(&mut s.pedal, pedal);

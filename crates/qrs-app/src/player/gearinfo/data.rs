@@ -2967,6 +2967,78 @@ pub static ABOUT: &[About] = &[
         ],
     },
     About {
+        id: "studio_nam",
+        real: "a Neural Amp Modeler capture of studio gear",
+        plain: "a Neural Amp Modeler capture of studio gear",
+        year: 2023,
+        facts: "a studio capture you load \u{b7} before the amp or after the cab",
+        what: "A real compressor, preamp or tape machine captured with Neural Amp Modeler, at one setting. Before the \
+               amp it shapes your playing; after the cab it finishes the sound.",
+        heard: &[],
+        try_for: &["Evening out clean playing", "Warming up the whole sound"],
+        tips: &[
+            t(
+                "input",
+                "Works the gear harder or softer.",
+                (-3.0, 3.0),
+                "0 is as captured",
+            ),
+            t(
+                "output",
+                "Its level after, to match your other sounds.",
+                (-3.0, 3.0),
+                "captures are brought to one loudness first",
+            ),
+        ],
+        starts: &[
+            s("As captured", &[("input", 0.0), ("output", 0.0)]),
+            s("Worked hard", &[("input", 6.0), ("output", -3.0)]),
+            s("Half and half", &[("input", 0.0), ("blend", 50.0)]),
+        ],
+    },
+    About {
+        id: "space_ir",
+        real: "an impulse response of a real reverb or echo",
+        plain: "an impulse response of a real reverb or echo",
+        year: 2005,
+        facts: "an IR you load \u{b7} a real room, plate, spring or echo",
+        what: "A real space or echo, measured: a hall, a plate, a spring, a tape delay. Put it at the end of the chain \
+               and turn Mix to taste. Load a .wav or pick one on TONE3000.",
+        heard: &[],
+        try_for: &["Clean chords", "Ambient playing", "A little room on anything"],
+        tips: &[
+            t(
+                "mix",
+                "How much of the space you hear. Your own sound stays as loud as it was.",
+                (10.0, 35.0),
+                "a little goes a long way",
+            ),
+            t(
+                "predelay",
+                "A wait before the space answers: your picking stays clear in front of it.",
+                (0.0, 40.0),
+                "0 for a small room; 20-40 ms for a big one",
+            ),
+            t(
+                "low_cut",
+                "Takes the boom out of the space.",
+                (80.0, 250.0),
+                "higher when it gets muddy",
+            ),
+            t(
+                "high_cut",
+                "Takes the hiss off the space.",
+                (4000.0, 10000.0),
+                "lower for a darker, older sound",
+            ),
+        ],
+        starts: &[
+            s("A touch", &[("mix", 12.0), ("predelay", 0.0)]),
+            s("In the room", &[("mix", 25.0), ("predelay", 15.0)]),
+            s("Far away", &[("mix", 60.0), ("predelay", 30.0)]),
+        ],
+    },
+    About {
         id: "cab_ir",
         real: "an impulse response of a speaker cab",
         plain: "an impulse response of a speaker cab",
@@ -4018,6 +4090,29 @@ pub(super) static NEW_TIPS: &[(&str, &[KnobTip])] = &[
                 "Level after the filter: it can come out quieter than the dry.",
                 (0.0, 6.0),
                 "match it with the pedal off",
+            ),
+        ],
+    ),
+    (
+        "studio_nam",
+        &[
+            t(
+                "blend",
+                BLEND,
+                (50.0, 100.0),
+                "100% for the gear alone; about half for a gentler touch",
+            ),
+            t(
+                "clean_low",
+                "Keeps the untouched low end under the gear's sound.",
+                (0.0, 2.0),
+                "off for guitar",
+            ),
+            t(
+                "gain",
+                "Steps through this unit's captures in your library, each one a real setting of it.",
+                (-1.0, 10.0),
+                "the capture you loaded",
             ),
         ],
     ),

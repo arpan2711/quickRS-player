@@ -10,7 +10,7 @@
 //! - View: what the tab shows (notation on or off: its one home), the highway's strings.
 //!
 //! P54.5 (D208) took out what had a home elsewhere: the Reduce delay card (Settings › Timing; D174 had put it
-//! first here), "Go to" (the transport), "Your sounds on the Rig" (Shift T, the Rig tile), Tab or highway (the
+//! first here), "Go to" (the transport), "My Rigs (on the Rig tile)" (Shift T, the Rig tile), Tab or highway (the
 //! toolbar's pill, V) and the two tile switches (each tile folds on its own header, Y for the lyrics).
 //!
 //! One on/off style throughout (`widgets::switch`), no knobs (the header's SPEED knob opens Practise). The panel

@@ -1423,7 +1423,7 @@ fn draw_face(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Detail, hot: H
     }
     // (the silver unit carries its own stamp)
     if neural && family(def) != Family::Silver {
-        capture_mark(p, r, def.id == "cab_ir");
+        capture_mark(p, r, matches!(def.id, "cab_ir" | "space_ir"));
     }
 }
 
@@ -1617,11 +1617,72 @@ pub fn miniature(p: &Painter, r: Rect, b: &Block, full_h: f32) {
     qrs_ui::text::fixed(|| miniature_face(p, r, b, full_h))
 }
 
+/// Where a capture's own picture is, when it has one.
+fn photo_of(b: &Block) -> Option<std::path::PathBuf> {
+    if !b.def().file || b.asset == 0 {
+        return None;
+    }
+    crate::captures::with(|l| l.get(b.asset).and_then(|i| l.picture(i)))
+}
+
+/// A unit's size on a chain strip: its board size, or a picture's shape for a capture that has one (an amp's face is
+/// so long and flat that its picture would be a sliver).
+pub fn chain_size(b: &Block) -> egui::Vec2 {
+    if photo_of(b).is_some() {
+        egui::vec2(132.0, 100.0)
+    } else {
+        board_size(b)
+    }
+}
+
+/// A unit on a chain strip: a capture by its own picture when it has one, else its miniature.
+pub fn on_chain(p: &Painter, r: Rect, b: &Block, full_h: f32) {
+    if !capture_photo(p, r, b) {
+        miniature(p, r, b, full_h);
+    }
+}
+
+/// A capture's own picture filling its place on the chain, with its light and mark; false when it has none (or it's
+/// still being read).
+fn capture_photo(p: &Painter, r: Rect, b: &Block) -> bool {
+    let Some(path) = photo_of(b) else {
+        return false;
+    };
+    let s = p.pixels_per_point();
+    let radius = layout(b, r, Detail::Board).radius.min(r.height() * 0.15);
+    let px_ = |v: f32| (v * s).round() as u32;
+    let Some(tex) =
+        crate::captures::pictures::art(p.ctx(), &path, px_(r.width()), px_(r.height()), px_(radius))
+    else {
+        return false;
+    };
+    qrs_ui::paint::image(p, tex, r, Color32::WHITE);
+    // (its light on a dark spot, so it shows on any picture; smaller on a small one)
+    let d = (r.height() * 0.1).clamp(3.0, 6.0);
+    let at = r.min + egui::Vec2::splat(d * 1.4);
+    p.circle_filled(at, d * 0.85, Color32::from_black_alpha(150));
+    if b.on {
+        qrs_ui::paint::led(p, at, d, qrs_ui::theme::t().accent);
+    } else {
+        p.circle_filled(at, d * 0.42, qrs_ui::theme::t().unlit);
+    }
+    // (its mark, smaller on a small picture so the picture stays the thing you see)
+    let h = (r.height() * 0.17).clamp(4.5, 13.0);
+    qrs_ui::capmark::on_face(
+        p,
+        pos2(r.max.x - h * 0.45, r.min.y + h * 0.45),
+        Align2::RIGHT_TOP,
+        h,
+        matches!(b.def().id, "cab_ir" | "space_ir"),
+    );
+    true
+}
+
 fn miniature_face(p: &Painter, r: Rect, b: &Block, full_h: f32) {
     // (a capture drawn as its skin, with its sticker after)
     if let Some(s) = skinned(b) {
         miniature(p, r, &s, full_h);
-        capture_mark(p, r, b.def().id == "cab_ir");
+        capture_mark(p, r, matches!(b.def().id, "cab_ir" | "space_ir"));
         return;
     }
     let l = layout(b, r, Detail::Board);

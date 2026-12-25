@@ -1,7 +1,7 @@
 Updating
 --------
 Your keys (if you saved them in Settings), settings, scores, playlists, saved
-licks and saved sounds live in the
+licks and saved rigs live in the
 [data folder](INSTALL.md#where-your-data-lives), not in the program's folder.
 Updating replaces the program and leaves them alone, and quickRS makes a
 [backup](INSTALL.md#backups) of them before each update.
@@ -95,7 +95,7 @@ finds them.
 
 ### After updating to 0.6.0
 
-Your settings, scores, favourites, playlists and saved sounds carry over.
+Your settings, scores, favourites, playlists and saved rigs carry over.
 A few things work differently:
 
 * **Each phrase can have its own level.** Songs still open with every note,
@@ -122,7 +122,7 @@ A few things work differently:
   songs.bat` in your quickRS folder can be deleted.
 * **Low-latency output is called Turbo** for short (Settings > *Timing*).
 * **The amp room is rearranged** around one browser; its *Tutorial* key
-  shows you round. Your saved sounds are all still there.
+  shows you round. Your saved rigs are all still there.
 * **New files in the data folder**: `progress.json` (bests at every speed,
   and each song's levels), a `backups` folder, and a practice log.
 

@@ -25,12 +25,12 @@ pub fn main_tones(bass: bool) -> Vec<(&'static str, &'static str)> {
     } else {
         v.extend([("clean", "Clean"), ("crunch", "Crunch"), ("lead", "Lead")]);
     }
-    v.push(("mine", "My sounds"));
+    v.push(("mine", "My rig"));
     v
 }
 
 /// The key of the main row's (or the other tones') option the tone playing is: the rig reads as Song's tone while
-/// it follows the song, My sounds when it doesn't.
+/// it follows the song, My rig when it doesn't.
 pub fn tone_choice_key(cur: &str, follow: bool) -> &str {
     match cur {
         "board" if follow => "song",
@@ -55,7 +55,7 @@ impl SettingsView {
         };
         match verb {
             "tone" => {
-                // the main row's Song's tone and My sounds (D138): the rig, following the song's tones or not
+                // the main row's Song's tone and My rig (D138): the rig, following the song's tones or not
                 let arg = match arg {
                     "song" | "mine" => {
                         crate::pedalboard::set_follow(&mut st.config, arg == "song");
@@ -87,7 +87,7 @@ impl SettingsView {
     }
 
     /// One tone story (P37.6b, D138): the sounds a beginner picks from first (the song's own tone, Clean, Crunch,
-    /// Lead, My sounds: your rig from the amp room), the amp room as the place for everything else, then the other
+    /// Lead, My rig: your rig from the amp room), the amp room as the place for everything else, then the other
     /// tones (As is, Acoustic, Custom; Bass on a guitar) as a quieter row. Returns where the page goes on.
     fn draw_tone_choice(&mut self, ui: &mut Ui, st: &AppState, body: Rect, cur: &str) -> f32 {
         let th = t();
@@ -106,8 +106,8 @@ impl SettingsView {
         let main = main_tones(st.instrument().is_bass());
         let ty = caption_lines(
             &p,
-            "The sound you play through. Song's tone follows the song's own amps and pedals as it changes; My sounds \
-             is your own rig, set up in the amp room.",
+            "The sound you play through. Song's tone follows the song's own amps and pedals as it changes; My rig is \
+             your own, set up in the amp room.",
             body.min.x,
             body.min.y + px(34.0),
             body.width(),

@@ -86,7 +86,7 @@ impl RoomView {
         if self.rack.board.rig.is_some() {
             chips.push((Source::Song, "Song tone"));
         }
-        chips.push((Source::Mine, "My sound"));
+        chips.push((Source::Mine, "My rig"));
         chips.push((Source::Blank, "Blank"));
         let chips_w: f32 = chips
             .iter()
@@ -95,6 +95,11 @@ impl RoomView {
         let caps_w = text::width(&ctx, "AMP ROOM", Style::caps(10.5, th.caption)) + px(14.0);
         let b_word = if src == Source::Song { "Original" } else { "Saved" };
         let step_w = px(30.0);
+        let rec_word = if st.rec.status().is_some() {
+            "Stop"
+        } else {
+            "Record"
+        };
         let edited = self.edited(st) && (src != Source::Song || self.rack.can_undo());
         let blank = src == Source::Blank;
         let saved = self.state.rig.is_some();
@@ -126,7 +131,12 @@ impl RoomView {
             } else {
                 h
             };
-            draw::ab_w(&ctx, b_word) + saveas + save + help + h + px(8.0 * 4.0 + 28.0)
+            let rec = if f.help_word() {
+                draw::key_w(&ctx, rec_word, "", true)
+            } else {
+                h
+            };
+            draw::ab_w(&ctx, b_word) + saveas + save + help + rec + px(8.0 * 4.0 + 28.0)
         };
         let left_w = |f: Fit| {
             px(44.0 + 12.0)
@@ -191,7 +201,8 @@ impl RoomView {
             *rx = rr.min.x - px(8.0);
             rr
         };
-        let rec_r = place(&mut rx, h);
+        let rec_label = if fit.help_word() { rec_word } else { "" };
+        let rec_r = place(&mut rx, draw::key_w(&ctx, rec_label, "", true).max(h));
         self.rec_at = rec_r;
         rx -= px(12.0);
         divider(&p, rx + px(6.0), r);
@@ -234,9 +245,9 @@ impl RoomView {
                         }
                         .into()
                     } else if dir < 0 {
-                        "The previous sound (loads at once; Undo brings your edits back)".into()
+                        "The previous rig (loads at once; Undo brings your edits back)".into()
                     } else {
-                        "The next sound (loads at once; Undo brings your edits back)".into()
+                        "The next rig (loads at once; Undo brings your edits back)".into()
                     },
                     if dir < 0 { "PgUp" } else { "PgDn" }.into(),
                     pos2(rr.center().x, rr.max.y + px(4.0)),
@@ -260,7 +271,7 @@ impl RoomView {
                 egui::StrokeKind::Inside,
             );
             self.rack.tip = Some((
-                "Pick a sound: the list opens on the right".into(),
+                "Pick a rig: the list opens on the right".into(),
                 "L".into(),
                 pos2(pick_r.center().x, pick_r.max.y + px(4.0)),
                 Align2::CENTER_TOP,
@@ -366,7 +377,7 @@ impl RoomView {
                     "Hear the song's own tone, as RS had it. Click again (or the key left of 1) to come back."
                         .into()
                 } else {
-                    "Hear your sound as you last saved it. Click again (or the key left of 1) to come back."
+                    "Hear your rig as you last saved it. Click again (or the key left of 1) to come back."
                         .into()
                 },
                 AB_KEY.into(),
@@ -403,7 +414,7 @@ impl RoomView {
         self.anchor("room-tools", Rect::from_min_max(undo_r.min, save_r.max));
         if save.hovered() && !fit.save_cap() {
             self.rack.tip = Some((
-                "Save this sound".into(),
+                "Save this rig".into(),
                 "Ctrl S".into(),
                 pos2(save_r.center().x, save_r.max.y + px(4.0)),
                 Align2::CENTER_TOP,
@@ -425,7 +436,7 @@ impl RoomView {
         self.anchor("room-tutorial", help_r);
         if help.hovered() {
             self.rack.tip = Some((
-                "A guided first sound, or a quick tour of the room".into(),
+                "A guided first rig, or a quick tour of the room".into(),
                 String::new(),
                 pos2(help_r.center().x, help_r.max.y + px(4.0)),
                 Align2::CENTER_TOP,
@@ -452,7 +463,7 @@ impl RoomView {
             } else {
                 KeyLook::Dark
             },
-            "",
+            rec_label,
             "",
             Some(&dot),
         );

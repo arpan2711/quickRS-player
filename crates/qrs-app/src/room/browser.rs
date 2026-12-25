@@ -186,7 +186,7 @@ pub fn panel(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
     }
     let inner = r.shrink2(vec2(px(14.0), px(12.0)));
     let tabs = Rect::from_min_size(inner.min, vec2(inner.width() - px(40.0), px(36.0)));
-    let labels = ["Sounds", "Gear"];
+    let labels = ["Rigs", "Gear"];
     let sel = Some(if room.browser.tab == Tab::Sounds { 0 } else { 1 });
     let o = Segmented {
         size: 13.0,
@@ -261,7 +261,7 @@ fn rail(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
     }
     y += k + px(14.0);
     for (tab_, label, id) in [
-        (Tab::Sounds, "Sounds", "room-rail-sounds"),
+        (Tab::Sounds, "Rigs", "room-rail-sounds"),
         (Tab::Gear, "Gear", "room-rail-gear"),
     ] {
         let kr = Rect::from_center_size(pos2(x, y + k / 2.0), vec2(k, k));

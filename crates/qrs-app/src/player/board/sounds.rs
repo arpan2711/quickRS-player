@@ -1,6 +1,6 @@
-//! Your sounds on the Pedalboard tile (P23.3, owner request): the sounds saved in the amp room (userdata.json
-//! `room_rigs`, D47), picked while a song plays. The star key on the tile (or Shift T) lists them in place of the
-//! block's face, favourite slots first, then the rest as saved, searched by typing (as the room's Sounds tab). A
+//! My Rigs on the Rig tile (P23.3, owner request): the rigs saved in the amp room (userdata.json
+//! `room_rigs`, D47), picked while a song plays. The My Rigs key on the tile (or Shift T) lists them in place of the
+//! block's face, favourite slots first, then the rest as saved, searched by typing (as the room's Rigs tab). A
 //! click (or Enter) puts one on as your board (MINE) the way the room loads it, so the room opens on it too; the
 //! first row then goes Back to what you had before (the song's tone, your board as it was, the tone if it wasn't
 //! the pedalboard). The board reaches the engine as any whole new board does (its 30 ms crossfade). New code.
@@ -72,6 +72,18 @@ pub fn rows(back: bool, list: &[Rig], query: &str) -> Vec<Row> {
     out
 }
 
+/// Where a step from row `at` of `n` lands, round the ends; from none of them, the first or the last. None: nowhere
+/// else to go.
+fn stepped(n: usize, at: Option<usize>, dir: i32) -> Option<usize> {
+    match at {
+        _ if n == 0 => None,
+        Some(_) if n == 1 => None,
+        Some(i) => Some((i as i32 + dir).rem_euclid(n as i32) as usize),
+        None if dir > 0 => Some(0),
+        None => Some(n - 1),
+    }
+}
+
 /// The room's state as it is (to put back).
 fn room_now(cfg: &Config) -> Option<Value> {
     cfg.get("room").cloned()
@@ -101,7 +113,7 @@ impl Rack {
         self.board.sounds.is_some()
     }
 
-    /// Show or hide the list (the star key, Shift T).
+    /// Show or hide the list (My Rigs, Shift T).
     pub fn sounds_toggle(&mut self) {
         if self.board.sounds.take().is_none() {
             self.board.sounds = Some(SoundPick::default());
@@ -121,7 +133,7 @@ impl Rack {
 
     fn sound_rows(&self) -> Vec<Row> {
         match &self.board.sounds {
-            Some(sp) => rows(self.board.sound_before.is_some(), &sp.rigs, &sp.query),
+            Some(sp) => rows(!self.board.sound_before.is_empty(), &sp.rigs, &sp.query),
             None => Vec::new(),
         }
     }
@@ -134,11 +146,50 @@ impl Rack {
         RoomState::load(&st.config).rig
     }
 
+    /// Whether the rig playing is yours with changes that aren't saved.
+    fn mine_changed(&mut self, st: &AppState) -> bool {
+        if self.source(st) != Source::Mine {
+            return false;
+        }
+        let state = RoomState::load(&st.config);
+        let now = self.board_now(st);
+        match state.rig.as_deref().and_then(|n| {
+            rigs::saved(&st.userdata)
+                .into_iter()
+                .find(|r| r.name.eq_ignore_ascii_case(n))
+        }) {
+            Some(r) => !rigs::unedited(&r, state.scene, &now),
+            None => true,
+        }
+    }
+
+    /// The Rig card's arrows: the previous or next of your saved rigs, in the list's order (favourites first), round
+    /// from the last to the first.
+    pub(crate) fn step_saved(&mut self, st: &mut AppState, dir: i32) {
+        let list = rigs::saved(&st.userdata);
+        let order = rigs::listed(&list, "");
+        let on = self.sound_on(st);
+        let at = on.and_then(|n| order.iter().position(|&i| list[i].name.eq_ignore_ascii_case(&n)));
+        match stepped(order.len(), at, dir) {
+            Some(i) => {
+                let r = list[order[i]].clone();
+                self.put_sound(st, &r);
+            }
+            None if order.is_empty() => self.say(
+                "No saved rigs yet",
+                "  \u{b7}  build one in the amp room and save it",
+            ),
+            None => self.say("That's your only saved rig", ""),
+        }
+    }
+
     /// Put a saved sound on as your board, live: what you had is kept for Back (the first time).
     pub fn put_sound(&mut self, st: &mut AppState, r: &Rig) {
         self.board_commit(st);
         let tone = self.engine().map(|e| e.tone());
-        if self.board.sound_before.is_none() {
+        // (kept: what was there before the first rig, then any rig changed since it was put on, so stepping through
+        // your rigs never loses a change)
+        if self.board.sound_before.is_empty() || self.mine_changed(st) {
             let label = if self.board_mode() {
                 match self.source(st) {
                     Source::Song(_) => self.board_title(st),
@@ -149,7 +200,7 @@ impl Rack {
                     .map(|t| format!("Tone: {}", crate::player::tone_label(t)))
                     .unwrap_or_else(|| "what you had".into())
             };
-            self.board.sound_before = Some(Before {
+            self.board.sound_before.push(Before {
                 pick: self.board.pick,
                 title: self.title.clone(),
                 mine: pb::my_board(&st.config),
@@ -180,7 +231,7 @@ impl Rack {
             }
             self.board.sent = Some(b);
         }
-        let tail = match &self.board.sound_before {
+        let tail = match self.board.sound_before.last() {
             Some(bf) => format!("  \u{b7}  Back: {}", bf.label),
             None => String::new(),
         };
@@ -189,7 +240,7 @@ impl Rack {
 
     /// Back to what you had before the first sound was put on.
     pub fn sound_back(&mut self, st: &mut AppState) {
-        let Some(bf) = self.board.sound_before.take() else {
+        let Some(bf) = self.board.sound_before.pop() else {
             return;
         };
         self.board_commit(st);
@@ -215,7 +266,7 @@ impl Rack {
 
     /// A song or part changed: what Back would go back to is gone (the song's tone comes back by itself).
     pub(super) fn sounds_forget(&mut self) {
-        self.board.sound_before = None;
+        self.board.sound_before.clear();
         self.board.sounds = None;
     }
 
@@ -364,7 +415,7 @@ impl Rack {
         let ctx = ui.ctx().clone();
         let rows = self.sound_rows();
         let on_now = self.sound_on(st);
-        let before = self.board.sound_before.as_ref().map(|b| b.label.clone());
+        let before = self.board.sound_before.last().map(|b| b.label.clone());
         let Some(sp) = self.board.sounds.as_mut() else {
             return;
         };
@@ -404,7 +455,7 @@ impl Rack {
         if sp.query.is_empty() {
             text::draw(
                 &p,
-                "Your sounds \u{b7} type to search",
+                "My Rigs \u{b7} type to search",
                 pos2(tx + px(6.0), sr.center().y),
                 Align2::LEFT_CENTER,
                 Style::new(12.0, 600, th.caption),
@@ -452,9 +503,9 @@ impl Rack {
             text::draw(
                 &p,
                 if count == 0 {
-                    "No saved sounds yet: build one in the amp room (Home, AMP ROOM) and save it"
+                    "No saved rigs yet: build one in the amp room (Home, AMP ROOM) and save it"
                 } else {
-                    "No sound matches"
+                    "No rig matches"
                 },
                 list.center(),
                 Align2::CENTER_CENTER,
@@ -514,7 +565,7 @@ impl Rack {
                     );
                     text::draw(
                         &lp,
-                        "as it was before you picked a sound",
+                        "what you had before you picked a rig",
                         pos2(tx, rr.center().y + px(8.0)),
                         Align2::LEFT_CENTER,
                         Style::new(10.5, 600, th.caption),
@@ -597,7 +648,7 @@ impl Rack {
                     }
                     if sub.is_empty() {
                         sub = if rg.based_on.is_empty() {
-                            "your sound".into()
+                            "your rig".into()
                         } else {
                             format!("based on {}", rg.based_on)
                         };
@@ -671,6 +722,19 @@ mod tests {
         // Back stays while searching
         assert_eq!(rows(true, &list, "alpha"), vec![Row::Back, Row::Sound(1)]);
         assert_eq!(rows(true, &list, "nothing like it"), vec![Row::Back]);
+    }
+
+    #[test]
+    fn the_arrows_go_round_your_rigs() {
+        assert_eq!(stepped(3, Some(0), 1), Some(1));
+        assert_eq!(stepped(3, Some(2), 1), Some(0));
+        assert_eq!(stepped(3, Some(0), -1), Some(2));
+        // on a song's tone, or a rig not saved: the first, or the last
+        assert_eq!(stepped(3, None, 1), Some(0));
+        assert_eq!(stepped(3, None, -1), Some(2));
+        assert_eq!(stepped(1, None, 1), Some(0));
+        assert_eq!(stepped(1, Some(0), 1), None);
+        assert_eq!(stepped(0, None, 1), None);
     }
 
     #[test]

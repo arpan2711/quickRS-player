@@ -71,7 +71,7 @@ pub struct Quick {
 
 /// The six quick controls for a board (pure, tested): Gain, Bass, Mid, Treble on the amp that plays (a capture's
 /// Input and its post EQ when it has one; else the first drive's or EQ's), Effects the mix of every delay and
-/// reverb that's on, Level the sound's level.
+/// reverb that's on, Level the rig's level.
 pub fn quick_map(b: &Board) -> Vec<Quick> {
     let on = |k: Kind| b.blocks.iter().filter(move |x| x.on && x.def().kind == k);
     // (one Gain on a capture, P41.3: its Gain knob when it steps through a gain ladder (the captures of the real
@@ -173,9 +173,9 @@ pub fn quick_map(b: &Board) -> Vec<Quick> {
         Quick {
             label: "Level",
             target: Target::Level,
-            says: "sound level".into(),
+            says: "rig level".into(),
             unit: String::new(),
-            knob: "the sound's level".into(),
+            knob: "the rig's level".into(),
         },
     ]
 }
@@ -711,7 +711,7 @@ pub struct PageRects {
     pub browser: Rect,
 }
 
-pub fn page_rects(body: Rect, notice: bool, folded: bool) -> PageRects {
+pub fn page_rects(body: Rect, notice: bool, folded: bool, scenes_used: bool) -> PageRects {
     let gap = px(12.0);
     let mut top = body.min.y;
     let notice = notice.then(|| {
@@ -723,7 +723,12 @@ pub fn page_rects(body: Rect, notice: bool, folded: bool) -> PageRects {
     let chain_h = (body.height() * 0.22).clamp(px(if short { 112.0 } else { 136.0 }), px(176.0));
     let band = Rect::from_min_size(pos2(body.min.x, top), vec2(body.width(), chain_h));
     // (the scenes: two by two at the band's right end, as wide as their names want up to a quarter of the band)
-    let sw = (band.width() * 0.24).clamp(px(196.0), px(360.0));
+    // (none made yet: four small numbers, and the room goes to the chain)
+    let sw = if scenes_used {
+        (band.width() * 0.24).clamp(px(196.0), px(360.0))
+    } else {
+        px(132.0)
+    };
     let scenes = Rect::from_min_max(pos2(band.max.x - sw, band.min.y), band.max);
     let chain = Rect::from_min_max(band.min, pos2(scenes.min.x - gap, band.max.y));
     let mid = Rect::from_min_max(pos2(body.min.x, band.max.y + gap), body.max);
@@ -746,7 +751,11 @@ pub fn page(room: &mut RoomView, ui: &Ui, st: &mut AppState, body: Rect) {
     room.spots.clear();
     room.rig_ui.qspots.clear();
     let notice = modeller_wanted(room, st);
-    let pr = page_rects(body, notice, room.browser.folded);
+    let scenes_used = room.state.scenes[1..].iter().any(Option::is_some)
+        || room.state.scene != 0
+        || room.state.names.iter().any(|n| !n.trim().is_empty())
+        || matches!(room.typing, Some(super::Typing::Scene(_)));
+    let pr = page_rects(body, notice, room.browser.folded, scenes_used);
     if let Some(n) = pr.notice {
         modeller_warning(room, ui, st, n);
     }
@@ -784,7 +793,7 @@ fn chain_row(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
     } else if room.sounds.previewing() {
         (
             th.accent,
-            "HEARING A SOUND FROM THE LIST  \u{b7}  ESC BACK TO YOURS",
+            "HEARING A RIG FROM THE LIST  \u{b7}  ESC BACK TO YOURS",
         )
     } else if has_input || room.shot {
         (
@@ -912,7 +921,8 @@ fn scenes(room: &mut RoomView, ui: &Ui, st: &mut AppState, r: Rect) {
     let sh = hr.expand(px(6.0));
     if ui.rect_contains_pointer(sh) {
         room.rack.tip = Some((
-            "Four versions of this sound (verse, solo\u{2026}), saved with it. An empty one starts as scene 1.".into(),
+            "Four versions of this rig (verse, solo\u{2026}), saved with it. An empty one starts as scene 1."
+                .into(),
             "1-4 \u{b7} double-click to name".into(),
             pos2(sh.center().x, sh.min.y - px(4.0)),
             Align2::CENTER_BOTTOM,
@@ -1435,7 +1445,7 @@ pub fn unit_rects(r: Rect, blk: &Block, list: bool) -> (Rect, Option<Rect>) {
 #[cfg(test)]
 pub fn unit_face_rect(b: &Block, w: f32, h: f32) -> Rect {
     let (_, body, _) = super::room_rects(Rect::from_min_size(Pos2::ZERO, vec2(w, h)));
-    let insp = page_rects(body, false, false).insp;
+    let insp = page_rects(body, false, false, true).insp;
     let base = Rect::from_min_max(
         pos2(insp.min.x, insp.min.y + px(super::inspector::UNIT_TOP - 42.0)),
         insp.max,
@@ -2123,7 +2133,7 @@ fn explain(room: &mut RoomView, ui: &Ui, st: &mut AppState, area: Rect, i: usize
             room.rack.board.pick == Some(Pick::Tone(i)),
         ),
         (
-            "Always my sound".to_string(),
+            "Always my rig".to_string(),
             room.rack.board.pick == Some(Pick::Mine),
         ),
     ];
@@ -2245,7 +2255,7 @@ mod tests {
         // each caption names the real knob it turns (P54.24: "GAIN" over "volume" read as a mistake)
         assert_eq!(quick_caption(&q[0]), format!("on {}: Gain", amp.def().name));
         assert_eq!(quick_caption(&q[4]), "mix of 2 effects");
-        assert_eq!(quick_caption(&q[5]), "the sound's level");
+        assert_eq!(quick_caption(&q[5]), "the rig's level");
         // an amp with no gain knob: Drive turns its Volume, and says so
         let clean = board(&["amp_clean", "cab_2x12"]);
         let qc = quick_map(&clean);

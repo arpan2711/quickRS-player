@@ -267,6 +267,10 @@ fn level(blocks: Vec<qrs_audio::board::Block>, x: &[f32]) -> f32 {
 /// Returns the trim and the level it brings the capture to (our model's at the capture's gain), dB.
 fn measure(it: &crate::captures::Item) -> Option<(f32, f32)> {
     use qrs_audio::board::Block;
+    if it.kind == crate::captures::Kind::Space {
+        // (a reverb adds to the guitar: its IR is evened out, and Mix sets the rest)
+        return None;
+    }
     let skin = Block::of(it.skin.as_deref()?)?;
     if skin.def().file {
         return None;
@@ -284,7 +288,7 @@ fn measure(it: &crate::captures::Item) -> Option<(f32, f32)> {
     cap.asset = it.id;
     qrs_audio::board::nam::set_trim(it.id, 0.0);
     let x = riff(it.bass);
-    let (a, b) = if it.kind == crate::captures::Kind::Ir {
+    let (a, b) = if it.kind.is_ir() {
         let amp = Block::of(if it.bass { "amp_bass" } else { "amp_crunch" })?;
         (level(vec![amp, ours], &x), level(vec![amp, cap], &x))
     } else {
@@ -318,8 +322,11 @@ pub fn level_ladder(steps: &[(u32, f32, f32, f32)]) -> Vec<(u32, f32)> {
 /// Measure the trims the library lacks (or all, `every`), keep them in captures.json and in force: how many.
 pub fn calibrate(every: bool) -> usize {
     crate::captures::ready();
+    // (one at a time: a look through the folder and a download may both end in it)
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let ladder = |i: &crate::captures::Item| {
-        (i.kind != crate::captures::Kind::Ir && i.gain.is_some())
+        (!i.kind.is_ir() && i.gain.is_some())
             .then_some(i.tone_id)
             .flatten()
             .map(|t| (t, i.kind.key()))
@@ -327,12 +334,13 @@ pub fn calibrate(every: bool) -> usize {
     let todo: Vec<crate::captures::Item> = crate::captures::with(|l| {
         // (a capture needing it, and every step of a ladder one of whose steps needs it: they're levelled together)
         let need = |i: &crate::captures::Item| {
-            every || i.trim.is_none() || (ladder(i).is_some() && i.trim_v < crate::captures::TRIM_V)
+            i.at.is_some()
+                && (every || i.trim.is_none() || (ladder(i).is_some() && i.trim_v < crate::captures::TRIM_V))
         };
         let ladders: Vec<_> = l.items.iter().filter(|i| need(i)).filter_map(ladder).collect();
         l.items
             .iter()
-            .filter(|i| need(i) || ladder(i).is_some_and(|k| ladders.contains(&k)))
+            .filter(|i| need(i) || (i.at.is_some() && ladder(i).is_some_and(|k| ladders.contains(&k))))
             .cloned()
             .collect()
     });

@@ -1,6 +1,6 @@
 //! The amp room's Tutorial (P54.24, the round-2 review's §6.5; owner: "it has to be nicely usable ... a Tutorial
 //! button"). Two, from the header's Tutorial key, never started by themselves:
-//! - **Build your first sound**: eight steps, each done by doing it (play, load Crunch, more drive, undo and redo,
+//! - **Build your first rig**: eight steps, each done by doing it (play, load Crunch, more drive, undo and redo,
 //!   add a delay, set its mix, save, use it in songs); a step that can't be detected has a small "Got it".
 //! - **Quick tour**: five cards (Next / Back).
 //!
@@ -66,7 +66,7 @@ pub struct Step {
     pub pass: Option<&'static str>,
 }
 
-/// Build your first sound (the review's table).
+/// Build your first rig (the review's table).
 pub const BUILD: [Step; 8] = [
     Step {
         anchor: "room-input",
@@ -76,7 +76,7 @@ pub const BUILD: [Step; 8] = [
     },
     Step {
         anchor: "room-starter-crunch",
-        title: "Start from a sound",
+        title: "Start from a rig",
         text: "Load Crunch. Hear it first if you like.",
         pass: None,
     },
@@ -115,7 +115,7 @@ pub const BUILD: [Step; 8] = [
     Step {
         anchor: "room-songs",
         title: "Use it in songs",
-        text: "Songs set to \u{201c}Your sound\u{201d} play this. In a song: Pedalboard tile, Yours.",
+        text: "Songs set to \u{201c}My rig\u{201d} play this. In a song: Rig tile, Yours.",
         pass: None,
     },
 ];
@@ -124,7 +124,7 @@ pub const BUILD: [Step; 8] = [
 pub const TOUR: [Step; 5] = [
     Step {
         anchor: "room-sound",
-        title: "Your sound",
+        title: "Your rig",
         text: "Pick one here, or step through them with \u{25c0} \u{25b6}.",
         pass: None,
     },
@@ -143,13 +143,13 @@ pub const TOUR: [Step; 5] = [
     Step {
         anchor: "room-inspector",
         title: "The knobs",
-        text: "Knobs for the whole sound, or for the unit you clicked.",
+        text: "Knobs for the whole rig, or for the unit you clicked.",
         pass: None,
     },
     Step {
         anchor: "room-browser",
         title: "The browser",
-        text: "Sounds to load, gear to add. Search finds either.",
+        text: "Rigs to load, gear to add. Search finds either.",
         pass: None,
     },
 ];
@@ -541,7 +541,7 @@ impl RoomView {
         let rows = [
             (
                 Kind::Build,
-                "Build your first sound",
+                "Build your first rig",
                 match reached(&st.config, Kind::Build) {
                     0 => "about 2 minutes \u{b7} 8 steps, each done by doing it".to_string(),
                     n if n >= BUILD.len() => "done \u{b7} again any time".to_string(),

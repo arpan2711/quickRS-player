@@ -2,7 +2,7 @@
 //! a fold at the end of Tone (NAM builds only; its own page until P54.5, D208). Until it's set up, the fold is a short
 //! guided setup of its own (P54.16, D312: what a capture is with its picture, get captures from TONE3000 or your own
 //! files side by side, use them for songs or not, done); after it, the management page: captures for songs, the
-//! TONE3000 key, your captures (the folder, add files or a folder, look for new files, details, remove), the
+//! TONE3000 key, your captures (your NAM folder, add files, details, take off the list), the
 //! suggestions, the interface reference level the captures are driven at, level matching, and the setup again.
 //!
 //! TONE3000 (D80, D96): quickRS doesn't come with captures; every one comes through your own account, picked by you on
@@ -338,20 +338,62 @@ impl SettingsView {
             "ownkey" => self.nam.own_key = !self.nam.own_key,
             "find" => self.nam_find(st, arg.parse().unwrap_or(0)),
             "pick" => {
-                let kind = match arg {
-                    "pedal" => Kind::Pedal,
-                    "ir" => Kind::Ir,
-                    _ => Kind::Nam,
-                };
+                let kind = Kind::ALL
+                    .into_iter()
+                    .find(|k| k.key() == arg)
+                    .unwrap_or(Kind::Nam);
                 self.nam_pick_any(st, kind);
             }
             "dlcancel" => crate::downloads::cancel(arg.parse().unwrap_or(0)),
             "dlretry" => crate::downloads::retry(arg.parse().unwrap_or(0)),
             "folder" => {
-                if let Some(d) = captures_dir(st) {
-                    let _ = std::fs::create_dir_all(&d);
+                if let Some(d) = captures::folder() {
                     crate::recording::open_dir(&d);
                 }
+            }
+            "choose" => {
+                if staged {
+                    return;
+                }
+                match crate::player::board::captures::browse::choose_folder(st) {
+                    Ok(true) => self.nam.note = None,
+                    Ok(false) if crate::dialogs::unavailable() => self.say(crate::dialogs::NO_PICKER),
+                    Ok(false) => {}
+                    Err(e) => self.say(e),
+                }
+            }
+            "pictures" => {
+                if let Some(k) = tone3000::client_id(&st.config).filter(|_| !staged) {
+                    tone3000::start_fill(k);
+                }
+            }
+            "unhide" => {
+                let n = captures::with(|l| l.hidden());
+                captures::with(|l| l.unhide());
+                captures::look_again();
+                self.say(format!(
+                    "Bringing back {n} capture{}",
+                    if n == 1 { "" } else { "s" }
+                ));
+            }
+            "askcopies" => {
+                let (n, bytes) = captures::with(|l| l.copies());
+                self.confirm = Some(Confirm {
+                    title: format!("Delete the old copies ({})?", megabytes(bytes)),
+                    text: format!(
+                        "quickRS made copies of {n} captures before it could play them from your folder. The files in \
+                         your folder stay as they are, and your rigs keep working."
+                    ),
+                    action: "nam:copies".into(),
+                    ok: "Delete copies",
+                });
+            }
+            "copies" => {
+                if staged {
+                    return;
+                }
+                captures::drop_copies();
+                self.say("Done: your captures play from your folder now");
             }
             "add" | "addfiles" | "addfolder" => {
                 if staged {
@@ -377,13 +419,7 @@ impl SettingsView {
                 if staged {
                     return;
                 }
-                let rep = captures::reload();
-                let n = captures::with(|l| l.items.len());
-                if rep.added.is_empty() && rep.failed.is_empty() {
-                    self.say(format!("Nothing new in the folder: {n} captures"));
-                } else {
-                    self.nam_report(&rep);
-                }
+                captures::look_again();
             }
             "open" => {
                 let id: u32 = arg.parse().unwrap_or(0);
@@ -392,11 +428,18 @@ impl SettingsView {
             "askremove" => {
                 let id: u32 = arg.parse().unwrap_or(0);
                 let name = captures::name_of(id).unwrap_or_else(|| "this capture".into());
+                let yours = captures::with(|l| l.get(id).is_some_and(|i| i.path.is_some()));
                 self.confirm = Some(Confirm {
-                    title: format!("Remove {name}?"),
-                    text: "Its file is deleted from your captures folder. Rigs and songs that used it play quickRS's \
-                           own model in its place; you can add it again from TONE3000 or the file."
-                        .into(),
+                    title: format!("Take {name} off the list?"),
+                    text: if yours {
+                        "The file in your NAM folder isn't touched. Rigs and songs that used it play quickRS's own \
+                         model in its place. \u{201c}Show hidden ones again\u{201d} brings it back."
+                            .into()
+                    } else {
+                        "quickRS's copy of it is deleted. Rigs and songs that used it play quickRS's own model in \
+                         its place; you can add it again from TONE3000 or its file."
+                            .into()
+                    },
                     action: format!("nam:remove:{id}"),
                     ok: "Remove",
                 });
@@ -411,7 +454,7 @@ impl SettingsView {
                 if self.nam.open == Some(id) {
                     self.nam.open = None;
                 }
-                self.say(format!("Removed {name}"));
+                self.say(format!("{name} is off the list"));
             }
             "level" => {
                 let v: f32 = arg.parse().unwrap_or(qrs_audio::board::nam::INPUT_DBU);
@@ -798,7 +841,8 @@ impl SettingsView {
         .y + px(6.0);
         y = caption_lines(
             &p,
-            ".nam files are amps and pedals, .wav files cab IRs. A folder brings in everything in it.",
+            "Choose the folder your .nam and .wav files are in. quickRS plays them from there, finds new ones by itself, and \
+             TONE3000 downloads go there too.",
             x,
             y,
             w,
@@ -812,9 +856,18 @@ impl SettingsView {
             ..Default::default()
         };
         let mut bx = x;
+        let folder = captures::folder();
         for (label, action, primary) in [
+            (
+                if folder.is_some() {
+                    "Change the folder\u{2026}"
+                } else {
+                    "Choose your NAM folder\u{2026}"
+                },
+                "nam:choose",
+                folder.is_none(),
+            ),
             ("Add files\u{2026}", "nam:addfiles", false),
-            ("Add a folder\u{2026}", "nam:addfolder", false),
         ] {
             let bw = widgets::button_width(&ctx, label, "", 13.0, false);
             if bx > x && bx + bw > x + w {
@@ -832,36 +885,7 @@ impl SettingsView {
             bx += bw + px(10.0);
         }
         y += bh + px(14.0);
-        y = caption_lines(
-            &p,
-            "Or copy them into your captures folder, then Look for new files.",
-            x,
-            y,
-            w,
-            13.0,
-            2,
-        ) + px(8.0);
-        let mut bx = x;
-        for (label, action) in [
-            ("Open the folder", "nam:folder"),
-            ("Look for new files", "nam:rescan"),
-        ] {
-            let bw = widgets::button_width(&ctx, label, "", 13.0, false);
-            if bx > x && bx + bw > x + w {
-                bx = x;
-                y += bh + px(10.0);
-            }
-            self.button(
-                ui,
-                Rect::from_min_size(pos2(bx, y), vec2(bw, bh)),
-                label,
-                "",
-                action,
-                ButtonStyle { plain: true, ..style },
-            );
-            bx += bw + px(10.0);
-        }
-        y + bh
+        caption_lines(&p, &folder_words(folder.as_deref()), x, y, w, 13.0, 2)
     }
 
     /// Use them for songs?: No / Yes, the two keys.
@@ -1171,6 +1195,8 @@ impl SettingsView {
                 Kind::Nam => "amp",
                 Kind::Pedal => "pedal",
                 Kind::Ir => "cab (IR)",
+                Kind::Studio => "studio gear",
+                Kind::Space => "reverb (IR)",
             };
             let bw = px(150.0);
             // (narrow: the name gets the room, the kind goes)
@@ -1439,7 +1465,7 @@ impl SettingsView {
         let p = ui.painter().clone();
         let ctx = ui.ctx().clone();
         let all = self.folds.is_open("nam_all");
-        let mut items: Vec<captures::Item> = captures::with(|l| l.items.clone());
+        let mut items: Vec<captures::Item> = captures::with(|l| l.here().cloned().collect());
         items.sort_by(|a, b| b.added.total_cmp(&a.added));
         let n = items.len();
         let shown = if all { n } else { n.min(8) };
@@ -1451,11 +1477,44 @@ impl SettingsView {
             .filter(|id| items.iter().take(shown).any(|i| i.id == *id));
         let list_h = shown.max(1) as f32 * row_h + if open.is_some() { detail_h } else { 0.0 };
         let more_h = if n > 8 { px(44.0) } else { 0.0 };
+        let folder = captures::folder();
+        // the keys: the folder's, files, then what's worth doing now (pictures, space, hidden ones)
+        let mut keys: Vec<(String, &str, bool)> = Vec::new();
+        if folder.is_some() {
+            keys.push(("Change the folder\u{2026}".into(), "nam:choose", false));
+            keys.push(("Open it".into(), "nam:folder", true));
+            keys.push(("Look for new files".into(), "nam:rescan", true));
+        } else {
+            keys.push(("Choose your NAM folder\u{2026}".into(), "nam:choose", false));
+        }
+        keys.push(("Add files\u{2026}".into(), "nam:addfiles", true));
+        if tone3000::client_id(&st.config).is_some() && captures::lacking_words() > 0 {
+            keys.push(("Get their pictures".into(), "nam:pictures", true));
+        }
+        let (copies, bytes) = captures::with(|l| l.copies());
+        if captures::with(|l| l.hidden()) > 0 {
+            keys.push(("Show hidden ones again".into(), "nam:unhide", true));
+        }
+        // (they wrap: laid out first, for the card's height)
+        let mut spots = Vec::new();
+        let (mut kx, mut ky) = (0.0, 0.0);
+        for (label, ..) in &keys {
+            let bw = widgets::button_width(&ctx, label, "", 13.0, false);
+            if kx > 0.0 && kx + bw > full {
+                kx = 0.0;
+                ky += px(50.0);
+            }
+            spots.push((kx, ky, bw));
+            kx += bw + px(12.0);
+        }
+        let keys_h = ky + px(42.0);
+        // (copies from before captures played from the player's folder: a quiet line under the list, while there are any)
+        let copies_h = if copies > 0 { px(46.0) } else { 0.0 };
         let card = Rect::from_min_size(
             pos2(body.min.x, top),
             vec2(
                 body.width(),
-                2.0 * pad + Self::h_heading(&ctx) + px(26.0) + px(42.0) + px(14.0) + list_h + more_h,
+                2.0 * pad + Self::h_heading(&ctx) + px(26.0) + keys_h + px(14.0) + list_h + more_h + copies_h,
             ),
         );
         paint::card(&p, card, 24.0, false);
@@ -1466,50 +1525,44 @@ impl SettingsView {
             x,
             card.min.y + pad,
             Some(card.max.x - pad),
-            "amps, pedals and cab IRs",
+            "amps, pedals, cabs, reverbs and studio gear",
             "",
         );
-        let dir = captures_dir(st)
-            .map(|d| d.display().to_string())
-            .unwrap_or_else(|| "(not open yet)".into());
         text::draw(
             &p,
-            &format!("In {dir}"),
+            &folder_words(folder.as_deref()),
             pos2(x, y),
             Align2::LEFT_TOP,
             Style::new(13.0, 600, th.text_2),
             Some(full),
         );
+        if captures::folder::progress().is_some()
+            || matches!(tone3000::filling(), tone3000::Filling::Going(..))
+        {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
         let y = y + px(26.0);
-        let mut bx = x;
-        for (label, action, plain) in [
-            ("Add files\u{2026}", "nam:addfiles", false),
-            ("Add a folder\u{2026}", "nam:addfolder", false),
-            ("Open the folder", "nam:folder", true),
-            ("Look for new files", "nam:rescan", true),
-        ] {
-            let bw = widgets::button_width(&ctx, label, "", 13.0, false);
+        for ((label, action, plain), (kx, ky, bw)) in keys.iter().zip(spots) {
             self.button(
                 ui,
-                Rect::from_min_size(pos2(bx, y), vec2(bw, px(42.0))),
+                Rect::from_min_size(pos2(x + kx, y + ky), vec2(bw, px(42.0))),
                 label,
                 "",
                 action,
                 ButtonStyle {
                     size: 13.0,
                     r: Some(12.0),
-                    plain,
+                    plain: *plain,
                     ..Default::default()
                 },
             );
-            bx += bw + px(12.0);
         }
+        let y = y + keys_h - px(42.0);
         let mut y = y + px(42.0) + px(14.0);
         if n == 0 {
             caption_lines(
                 &p,
-                "None yet: pick some on TONE3000 below, add your own .nam (amps, pedals) and .wav (cab IRs) files or \
-                 a folder of them, or copy them into the folder and press Look for new files.",
+                "None yet: choose the folder your .nam and .wav files are in, or pick some on TONE3000 below.",
                 x,
                 y + px(2.0),
                 full,
@@ -1521,29 +1574,22 @@ impl SettingsView {
             let r = Rect::from_min_size(pos2(x, y), vec2(full, row_h));
             p.hline(r.min.x..=r.max.x, r.min.y, (1.0, th.divider));
             let cy = centre_y(r);
-            let kind = match it.kind {
-                Kind::Nam => "amp",
-                Kind::Pedal => "pedal",
-                Kind::Ir => "cab IR",
-            };
+            let kind = it.kind.one().to_lowercase();
+            let pic = Rect::from_min_size(pos2(r.min.x + px(2.0), cy - px(16.0)), vec2(px(44.0), px(32.0)));
+            let image = captures::with(|l| l.picture(it));
+            crate::player::board::captures::browse::thumb(&p, pic, px(5.0), image.as_deref(), it.kind);
             let nr = text::draw(
                 &p,
                 &it.name,
-                pos2(r.min.x + px(4.0), cy),
+                pos2(pic.max.x + px(10.0), cy),
                 Align2::LEFT_CENTER,
                 Style::new(14.0, 700, th.text),
                 Some(full * 0.5),
             );
-            // (the mark: NAM for a capture, a grey IR for a cab's impulse response)
-            let mark = if it.kind == Kind::Ir {
-                qrs_ui::capmark::ir_badge(&p, pos2(nr.max.x + px(12.0), cy), Align2::LEFT_CENTER, 16.0)
-            } else {
-                qrs_ui::capmark::badge(&p, pos2(nr.max.x + px(12.0), cy), Align2::LEFT_CENTER, 16.0)
-            };
             text::draw(
                 &p,
                 &format!("{kind}{}", if it.bass { ", bass" } else { "" }),
-                pos2(mark.max.x + px(8.0), cy),
+                pos2(nr.max.x + px(12.0), cy),
                 Align2::LEFT_CENTER,
                 Style::new(12.0, 600, th.caption),
                 None,
@@ -1618,8 +1664,43 @@ impl SettingsView {
                 },
             );
         }
+        if copies > 0 {
+            let label = "Delete old copies";
+            let bw = widgets::button_width(&ctx, label, "", 12.0, false);
+            let cy = y + more_h + px(8.0) + px(16.0);
+            self.button(
+                ui,
+                Rect::from_min_size(pos2(x + full - bw, cy - px(15.0)), vec2(bw, px(30.0))),
+                label,
+                "",
+                "nam:askcopies",
+                ButtonStyle {
+                    size: 12.0,
+                    r: Some(11.0),
+                    plain: true,
+                    ..Default::default()
+                },
+            );
+            text::draw(
+                &p,
+                &old_copies_words(copies, bytes),
+                pos2(x, cy),
+                Align2::LEFT_CENTER,
+                Style::new(12.0, 600, th.caption),
+                Some(full - bw - px(16.0)),
+            );
+        }
         card.max.y
     }
+}
+
+/// The line about the copies quickRS made before captures played from the player's folder.
+fn old_copies_words(n: usize, bytes: u64) -> String {
+    format!(
+        "quickRS still has old copies of {n} capture{} it no longer needs ({}).",
+        if n == 1 { "" } else { "s" },
+        megabytes(bytes)
+    )
 }
 
 /// The guided setup's words for a step, a paragraph each (What it is has the intro's own words and picture).
@@ -1659,12 +1740,13 @@ pub fn capture_details(it: &captures::Item) -> Vec<String> {
             }
         }
         (None, Kind::Ir) => file.push("Impulse response (a cab)".into()),
+        (None, Kind::Space) => file.push("Impulse response (a room, reverb or echo)".into()),
         (None, _) => file.push("Not loaded (the file is missing or can't run here)".into()),
     }
     if let Some(s) = &it.size {
         file.push(format!("{s} size"));
     }
-    if it.kind != Kind::Ir {
+    if !it.kind.is_ir() && it.kind != Kind::Studio {
         match it.cab.or(info.as_ref().and_then(|i| i.includes_cab)) {
             Some(true) => file.push("cab included".into()),
             Some(false) => file.push("no cab: plays into a cab".into()),
@@ -1707,9 +1789,35 @@ pub fn capture_details(it: &captures::Item) -> Vec<String> {
     out
 }
 
-/// The captures folder (None until the library has a place).
-fn captures_dir(st: &AppState) -> Option<std::path::PathBuf> {
-    Some(st.data.root.join("captures"))
+/// A line about the player's NAM folder: which it is, and what's going on with it.
+fn folder_words(folder: Option<&std::path::Path>) -> String {
+    let Some(f) = folder else {
+        return "No folder chosen yet: quickRS keeps what you add.".into();
+    };
+    if let Some((n, of)) = captures::folder::progress() {
+        return format!("Looking through your folder: {n} of {of}");
+    }
+    if let tone3000::Filling::Going(n, of) = tone3000::filling() {
+        return format!("Getting pictures from TONE3000: {n} of {of}");
+    }
+    let at = f.display();
+    if captures::with(|l| l.offline) {
+        return format!("Can't reach {at}: is its drive connected? Your captures come back when it is.");
+    }
+    match captures::folder::last() {
+        Some(s) if !s.added.is_empty() || !s.failed.is_empty() => format!("{at} \u{b7} {}", s.words()),
+        _ => format!("{at} \u{b7} new files show up by themselves"),
+    }
+}
+
+/// A size as people say it.
+fn megabytes(b: u64) -> String {
+    let mb = b as f64 / 1e6;
+    if mb >= 1000.0 {
+        format!("{:.1} GB", mb / 1000.0)
+    } else {
+        format!("{} MB", mb.ceil() as u64)
+    }
 }
 
 #[cfg(test)]

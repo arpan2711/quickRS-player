@@ -270,7 +270,7 @@ pub(super) const MORE: &[(&str, &str)] = &[
     ("Enter", "Skip the note it waits for"),
     ("Shift C", "Count-in (3, 2, 1) on or off"),
     ("Shift M", "Click on the song's beats"),
-    ("Shift T", "Your sounds (on the Rig)"),
+    ("Shift T", "My Rigs (on the Rig tile)"),
     ("Shift ↑ ↓", "Transpose the song"),
     (", .", "Sync offset"),
     ("Ctrl , .", "Instrument delay: shorter, longer"),

@@ -1216,6 +1216,10 @@ impl Shots {
             self.frames = 0;
             return;
         }
+        // (the captures' pictures are read on a thread)
+        if crate::captures::pictures::busy() {
+            return;
+        }
         self.frames += 1;
         // pages settle longer: covers decode in the background, rows open up
         let wait = if self.plan[self.i].page == Page::Gallery {

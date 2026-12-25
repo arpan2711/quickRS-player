@@ -1319,6 +1319,40 @@ pub static INFO: &[Info] = &[
         players: &[],
         controls: &[("level", "Output level."), LOW_CUT, HIGH_CUT, DI],
     },
+    info! {
+        id: "studio_nam",
+        real: "a Neural Amp Modeler (NAM) capture of studio gear",
+        generic: "a neural-network capture of studio gear",
+        era: "2020s",
+        about: "The same kind of capture as for amps, but of the boxes a studio runs a guitar through: a compressor, \
+                a preamp or a tape machine, at one setting. Before the amp it evens out or warms your playing; after \
+                the cab it polishes the whole sound.",
+        character: "Whatever box was captured, as it was set.",
+        players: &[],
+        controls: &[
+            ("input", "Level into the capture; more works it harder."),
+            ("output", "Level out of the capture."),
+            BLEND,
+            CLEAN_LOW,
+            ("gain", "Which of the unit's captures plays, by the gain it was captured at."),
+        ],
+    },
+    info! {
+        id: "space_ir",
+        real: "an impulse response of a real reverb or echo",
+        generic: "an impulse response of a real reverb or echo",
+        era: "2000s onwards",
+        about: "A recording of how a real room, plate, spring or tape echo answers a single click; playing the guitar \
+                through it puts you in that space. It goes near the end of the chain, after the cab.",
+        character: "Exactly the space that was recorded.",
+        players: &[],
+        controls: &[
+            ("mix", "How much of the space you hear; your own sound stays as it is."),
+            ("predelay", "A short wait before the space answers, to keep your picking clear."),
+            LOW_CUT,
+            HIGH_CUT,
+        ],
+    },
     // (P41.2, D167: the experts' new voices)
     info! {
         id: "amp_cali",

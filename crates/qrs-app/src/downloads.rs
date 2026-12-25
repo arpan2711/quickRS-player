@@ -186,6 +186,8 @@ pub fn what_of(kind: Kind) -> &'static str {
         Kind::Nam => "An amp capture",
         Kind::Pedal => "A pedal capture",
         Kind::Ir => "A cab IR",
+        Kind::Studio => "A studio gear capture",
+        Kind::Space => "A reverb or echo",
     }
 }
 
@@ -708,7 +710,7 @@ fn row(ui: &Ui, r: Rect, v: &View, can_open: bool, time: f64) -> Option<Act> {
     // (the mark before the name: NAM, or a grey IR, P54.16)
     let ns = Style::new(15.0, 800, th.text);
     let my = cr.max.y + px(4.0) + text::line_height(&ctx, ns) / 2.0;
-    let mark = if v.kind == Kind::Ir {
+    let mark = if v.kind.is_ir() {
         qrs_ui::capmark::ir_badge(&p, pos2(r.min.x, my), Align2::LEFT_CENTER, 16.0)
     } else {
         qrs_ui::capmark::badge(&p, pos2(r.min.x, my), Align2::LEFT_CENTER, 16.0)

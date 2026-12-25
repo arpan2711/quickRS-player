@@ -1219,6 +1219,14 @@ impl eframe::App for QuickRs {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // (come back to: captures may have been downloaded in the browser meanwhile)
+        if ui.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::WindowFocused(true)))
+        }) {
+            crate::captures::folder::glance();
+        }
         let ctx = ui.ctx().clone();
         let _timer = FrameTimer::new(&ctx);
         crate::repaint::begin_frame(&ctx);
