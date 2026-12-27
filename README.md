@@ -1,7 +1,7 @@
 quickRS
 -------
 
-[**⬇ Download**](https://github.com/arpan2711/quickRS-player/releases/latest) for [Windows](docs/INSTALL.md#windows) · [0.6.0 for Mac and Linux](https://github.com/arpan2711/quickRS-player/releases/tag/v0.6.0) · [Help](docs/TROUBLESHOOTING.md) · [Report a bug](https://github.com/arpan2711/quickRS-player/issues) · [**☕ Support it**](https://ko-fi.com/arpanmitra)
+[**⬇ Download**](https://github.com/arpan2711/quickRS-player/releases/latest) for [Windows](docs/INSTALL.md#windows) or [Mac](docs/INSTALL.md#macos) · [0.6.0 for Linux](https://github.com/arpan2711/quickRS-player/releases/tag/v0.6.0) · [Help](docs/TROUBLESHOOTING.md) · [Report a bug](https://github.com/arpan2711/quickRS-player/issues) · [**☕ Support it**](https://ko-fi.com/arpanmitra)
 
 quickRS is a free practice player for the RS 2014 songs you already own. You
 play along with your real guitar or bass, and it shows the song as scrolling
@@ -44,9 +44,13 @@ kept, backups) and [Troubleshooting](docs/TROUBLESHOOTING.md).
 
 ### On a Mac or Linux
 
-0.7.0 is on Windows first. The Mac and Linux versions are still 0.6.0, on the
+**Mac:** the steps are the same, with the `.dmg` instead of the zip. macOS
+refuses the app the first time: [Installing on a Mac](docs/INSTALL.md#macos)
+shows how to open it. The Mac version has had less testing than the Windows one.
+
+**Linux:** the newest version is still 0.6.0, on the
 [0.6.0 release page](https://github.com/arpan2711/quickRS-player/releases/tag/v0.6.0).
-They don't have the new amp room yet, and a few of the keys below differ (`F1`
+It doesn't have the new amp room yet, and a few of the keys below differ (`F1`
 shows yours).
 
 * **Mac** (macOS 11 or later, Apple silicon and Intel): download the file

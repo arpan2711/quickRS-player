@@ -2,9 +2,8 @@
 
 quickRS is open source (MIT). The source is at <https://github.com/arpan2711/quickRS-player>; each release page
 also has it as *Source code (zip / tar.gz)*. This builds a universal `quickRS.app` for Apple silicon and Intel, macOS
-11 or later, the way the releases are built. The newest Mac release is
-[0.6.0](https://github.com/arpan2711/quickRS-player/releases/tag/v0.6.0); `main` is ahead of it, and what's new there has had little
-testing on a Mac yet.
+11 or later, the way the releases are built. Built apps are on the
+[latest release](https://github.com/arpan2711/quickRS-player/releases/latest) page; `main` can be ahead of it.
 
 ## What you need (once)
 

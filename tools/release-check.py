@@ -305,6 +305,7 @@ def main():
     ap.add_argument("--songs", default=default_songs if os.path.isdir(default_songs) else None)
     ap.add_argument("--no-linux", action="store_true")
     ap.add_argument("--windows-only", action="store_true", help="a release with the Windows zip and its sum alone")
+    ap.add_argument("--no-linux-files", action="store_true", help="a release for Windows and Mac, with no Linux files")
     ap.add_argument("--updater-old")
     ap.add_argument("--updater-cli")
     ap.add_argument("--updater-click")
@@ -316,14 +317,16 @@ def main():
     if not args.version:
         raise SystemExit("no quickRS-<ver>-windows-x64.zip in DIST: give --version")
     names = names_for(args.version)
-    ship = {"win": names["win"]} if args.windows_only else names
+    keys = ["win"] if args.windows_only else ["win", "maczip", "dmg"] if args.no_linux_files else list(names)
+    ship = {k: names[k] for k in keys}
     print(f"release check: quickRS {args.version} in {dist}", flush=True)
     check_names(dist, ship)
     check_sums(dist, ship)
     check_zip_layout(os.path.join(dist, names["win"]), ["quickrs.exe", "quickrs-cli.exe", "README.txt",
                      "keys.example.json", "make_shortcut.ps1", "licences"], "windows zip")
-    if not args.windows_only:
+    if "maczip" in ship:
         check_zip_layout(os.path.join(dist, names["maczip"]), ["quickRS.app"], "mac zip")
+    if "tar" in ship:
         check_tar_layout(os.path.join(dist, names["tar"]), args.version)
     for key, what in [("win", "windows zip"), ("maczip", "mac zip"), ("tar", "linux tar.gz")]:
         if key not in ship:
@@ -345,8 +348,8 @@ def main():
         else:
             say("selftest windows", "SKIP", "not on Windows (or no Windows zip)")
         appimage = os.path.join(dist, names["appimage"])
-        if args.no_linux or args.windows_only:
-            say("selftest linux", "SKIP", "not in this release" if args.windows_only else "--no-linux")
+        if args.no_linux or "appimage" not in ship:
+            say("selftest linux", "SKIP", "--no-linux" if "appimage" in ship else "not in this release")
         elif os.path.isfile(appimage):
             check_selftest_linux(appimage, args.songs, work)
         say("selftest mac", "SKIP", "run it on a Mac: quickRS.app/Contents/MacOS/quickrs --selftest --screen 1366x768")
