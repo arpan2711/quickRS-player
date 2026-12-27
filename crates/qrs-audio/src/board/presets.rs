@@ -353,7 +353,7 @@ pub fn presets() -> Vec<(&'static str, Board)> {
             "Funk" => 4.9,
             "Surf" => 2.5,
             "Slapback" => 1.2,
-            "Dotted 8th" => 0.6,
+            "Dotted 8th" => 0.5,
             "Ambient" => 3.5,
             "Shoegaze" => -1.0,
             "Vibe" => 4.9,

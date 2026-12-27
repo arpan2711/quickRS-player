@@ -101,6 +101,27 @@ pub fn tempo() -> f32 {
     f32::from_bits(TEMPO.load(Ordering::Relaxed))
 }
 
+/// The song's tempo for one test at a time (it's one for the whole program): `bpm` while it's held, none after.
+#[cfg(test)]
+pub(crate) struct TempoOf(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl TempoOf {
+    pub(crate) fn hold(bpm: f32) -> TempoOf {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let g = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        set_tempo(bpm);
+        TempoOf(g)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TempoOf {
+    fn drop(&mut self) {
+        set_tempo(0.0);
+    }
+}
+
 /// A song's tempo from its beat times (the median beat, beats a minute; 0 with too few beats).
 pub fn tempo_of_beats(beats: &[f64]) -> f32 {
     let mut d: Vec<f64> = beats

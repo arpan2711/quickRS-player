@@ -7,6 +7,7 @@ use super::super::piece::to_try;
 use super::*;
 use crate::captures::{self, Item, Kind as CKind};
 use crate::player::board::change::To;
+use crate::player::gearinfo;
 use crate::room::catalogue;
 
 /// The first `k` of the ready-made rig `rig`, open.
@@ -233,7 +234,10 @@ fn a_start_sets_its_knobs_in_one_step() {
     let mut d = Desk::new("start");
     let u = opened(&mut d, "Crunch", Kind::Amp);
     d.push("About");
-    assert!(d.says("Marshall 1959 Super Lead"));
+    // (the shared build names no brands)
+    assert_eq!(d.says("Marshall 1959 Super Lead"), catalog::SHOW_BRANDS);
+    let what = gearinfo::real_unit(gearinfo::about("amp_crunch").unwrap());
+    assert!(d.says(what), "{what}: {:?}", d.texts);
     let (was, n) = (at(&mut d, u), steps(&d));
     d.push("Start from AC/DC rhythm");
     assert!(at(&mut d, u).v != was.v && steps(&d) == n + 1);
@@ -399,7 +403,9 @@ fn gear_is_found_by_what_it_is_who_played_it_and_where() {
         let c = catalog::find(id)
             .map(|m| format!("{}: ", MODELS[m].name))
             .unwrap();
-        assert!(d.has(&c), "{q} doesn't find {c}: {:?}", d.texts);
+        // (a real one's name finds it only where those are shown)
+        let there = catalog::SHOW_BRANDS || !["twin reverb", "klon"].contains(&q);
+        assert_eq!(d.has(&c), there, "{q} and {c}: {:?}", d.texts);
         d.key(K::Enter);
         assert!(
             !d.page().gear.finding,

@@ -342,6 +342,8 @@ mod tests {
     /// Every starting board plays at the loudness of the song tones (P61, D923: stepping through them, one never jumps).
     #[test]
     fn every_starting_board_plays_at_the_target() {
+        // (a delay in time with the song repeats differently at another tempo)
+        let _tempo = crate::board::TempoOf::hold(0.0);
         let mut off = Vec::new();
         for (n, b) in presets() {
             let bass = crate::board::preset_is_bass(n);

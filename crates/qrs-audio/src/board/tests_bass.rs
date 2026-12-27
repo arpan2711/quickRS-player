@@ -504,7 +504,7 @@ fn the_opto_lets_go_faster_after_a_short_note_than_after_a_long_phrase() {
 
 #[test]
 fn a_synced_delay_repeats_on_the_beat() {
-    set_tempo(120.0);
+    let _tempo = TempoOf::hold(120.0);
     // a click; the digital delay on 1/4 at 120 bpm: the echo 500 ms later (its Time knob says 380)
     let mut x = vec![0.0f32; (1.2 * R) as usize];
     x[100] = 0.5;
