@@ -185,9 +185,6 @@ pub struct Session {
     cap: Option<Capture>,
     last_now: f64,
     pub report: Option<Arc<TakeReport>>,
-    /// The guitar timing (`input_offset`, s) the report was made with: the card's delay offer is from there, so it
-    /// doesn't move on again once taken.
-    report_io: f64,
     /// What was analysed (the take, mono, and where it is): for saving and listening back.
     input: Option<Arc<TakeInput>>,
     /// "Your tab" over the chart: (scorer group, how it went).
@@ -219,7 +216,6 @@ impl Session {
             group_times: Vec::new(),
             label: String::new(),
             last_wall: Instant::now(),
-            report_io: 0.0,
             lesson,
             phase: Phase::CountIn,
             cap: None,
@@ -645,6 +641,7 @@ impl PlayerView {
         }
         if let Some(r) = report_in {
             self.take_report(st, r);
+            self.keep_timing(st, true); // (the take's notes, as the scorer timed them live)
         }
         // "your tab" stays until the song plays again
         let playing = self.transport.playing() || self.countdown_until.is_some();
@@ -697,7 +694,6 @@ impl PlayerView {
             Some(format!("next: {}", lower_first(&next)))
         };
         s.report = Some(Arc::new(r));
-        s.report_io = self.input_offset;
         #[cfg(feature = "lessons")]
         if lesson && self.coach.is_some() {
             let pass = self.coach.as_ref().map(|c| c.riff.pass).unwrap_or(0.9);
@@ -1028,20 +1024,12 @@ impl PlayerView {
         let going = s.going();
         let done = s.report.is_some();
         let listening = s.listen.is_some();
-        // (a take is the best witness to the timing: 30+ notes of the song as played to what's heard; when they sat
-        // one way, offer the delay that centres them: `gtime_set`, as the results card's offer does)
-        // (only a take at full speed: below it the notes' offsets are in stretched time and don't map back; none once
-        // the delay it offers is set)
-        let offer = s
-            .report
-            .as_ref()
-            .filter(|r| !going && (r.speed - 1.0).abs() < 0.01)
-            .and_then(|r| {
-                crate::timing_cal::take_offer(r.timing.n, r.timing.median_ms, r.timing.spread_ms)
-                    .and_then(|d| crate::timing_cal::take_target(s.report_io, d))
-                    .map(|target| (target, r.timing.median_ms))
-            })
-            .filter(|&(target, _)| (target - self.input_offset).abs() > 0.0005);
+        // (what Auto calibrate set from this take's notes, timed live, as the results card says it: with an Undo; the
+        // results card alone says it's still learning)
+        let offer = self
+            .timing_note
+            .clone()
+            .filter(|n| done && !going && matches!(n, crate::timing_cal::TimingNote::Set { .. }));
         let r_offer = Rect::from_min_size(pos2(x, r_row1.min.y - bh - px(8.0)), vec2(w, bh));
         let room_end = if offer.is_some() {
             r_offer.min.y - px(26.0)
@@ -1072,14 +1060,11 @@ impl PlayerView {
         } else {
             ("Record again", !done)
         };
-        if let Some((target, median)) = offer {
+        if let Some(note) = offer {
+            let (words, button_) = super::timing_note_row(&note, self.instrument.noun_cap());
             txt(
                 &p,
-                &format!(
-                    "Your notes ran {:.0} ms {} on average.",
-                    median.abs(),
-                    if median < 0.0 { "early" } else { "late" }
-                ),
+                &words,
                 pos2(x, r_offer.min.y - px(19.0)),
                 12.0,
                 th.caption,
@@ -1087,21 +1072,10 @@ impl PlayerView {
                 Align2::LEFT_TOP,
                 Some(w),
             );
-            if button(
-                ui,
-                r_offer,
-                "take-offer",
-                &format!(
-                    "Set {} delay to {}",
-                    self.instrument.noun_cap(),
-                    crate::settings::delay_label(target)
-                ),
-                "",
-                style(false),
-            )
-            .clicked()
+            if let Some((label, act)) = button_
+                && button(ui, r_offer, "take-offer", label, "", style(false)).clicked()
             {
-                acts.push(format!("gtime_set:{target}"));
+                acts.push(act.into());
             }
         }
         if button(ui, r_row1, "take-rec", label, "Ctrl R", style(primary)).clicked() {
@@ -1484,7 +1458,6 @@ impl PlayerView {
             s.overlay = true;
             s.phase = Phase::Done;
             s.report = Some(Arc::new(r));
-            s.report_io = self.input_offset;
         }
         if !lesson {
             self.loop_a = Some(a);

@@ -46,6 +46,9 @@ const BUFFER_HINT: &str = "smaller is quicker; raise it if you hear crackles";
 /// What the card shows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shown {
+    /// The Low-latency output switch is shown (Windows: WASAPI's exclusive mode; macOS and Linux have no such mode,
+    /// their output already skips a mixer of quickRS's, so the card shows the buffer alone).
+    pub switch: bool,
     pub on: bool,
     pub buffer: Option<u32>,
     pub latency: String,
@@ -55,6 +58,7 @@ impl Shown {
     pub fn of(st: &AppState) -> Shown {
         let prefs = st.audio.as_ref().map(|a| a.prefs()).unwrap_or_default();
         Shown {
+            switch: cfg!(windows),
             on: prefs.exclusive,
             buffer: prefs.buffer,
             latency: latency_text(st),
@@ -411,7 +415,12 @@ pub fn layout(ctx: &egui::Context, x0: f32, y0: f32, w: f32, shown: &Shown) -> L
         text::wrap(ctx, HINT, hst, hint_max)
     };
     let extra = (hint_lines.len().max(1) - 1) as f32 * line_h(ctx, 12.0) + top;
-    let plate = Rect::from_min_size(pos2(x, yy), vec2(colw, hs + px(14.0) + extra));
+    let plate = if shown.switch {
+        Rect::from_min_size(pos2(x, yy), vec2(colw, hs + px(14.0) + extra))
+    } else {
+        Rect::from_min_size(pos2(x, yy - px(14.0)), vec2(colw, 0.0)) // (the buffer goes where it was)
+    };
+    let columns = columns && shown.switch;
     let ly = yy + px(7.0);
     let row = Rect::from_min_size(pos2(rx, ly + top), vec2(rw, hs + extra - top));
     let swr = Rect::from_min_size(
@@ -437,7 +446,9 @@ pub fn layout(ctx: &egui::Context, x0: f32, y0: f32, w: f32, shown: &Shown) -> L
         let by = plate.max.y + px(14.0);
         let tw_b = text::width(ctx, "Buffer", Style::new(15.0, 700, Color32::WHITE));
         let seg_h = px(34.0);
-        let seg = Rect::from_min_size(pos2(x + tw_b + px(16.0), by), vec2(wd - tw_b - px(16.0), seg_h));
+        // (as wide as it needs on a wide page: the buffer alone, no switch beside it)
+        let seg_w = (wd - tw_b - px(16.0)).min(px(440.0));
+        let seg = Rect::from_min_size(pos2(x + tw_b + px(16.0), by), vec2(seg_w, seg_h));
         let title = pos2(x, by + snap(seg_h / 2.0) - snap(line_h(ctx, 15.0) / 2.0));
         let hint_y = seg.max.y + px(6.0);
         let bottom = hint_y + line_h(ctx, 12.0) * text::wrap(ctx, BUFFER_HINT, hst, wd).len() as f32 + pad;
@@ -482,6 +493,18 @@ pub fn draw(ui: &Ui, x: f32, y: f32, w: f32, shown: &Shown, salt: &'static str) 
     );
     // Low-latency output on a quiet plate like the rest of the page, FAST a small grey tag (P54.13, D422: the glowing
     // green plate shouted over the page's own main key, Calibrate timing)
+    if shown.switch {
+        draw_switch_plate(ui, &l, shown, salt, &mut act);
+    }
+    draw_buffer(ui, &l, shown, salt, &mut act);
+    (l.card, act)
+}
+
+/// The Low-latency output switch on its plate (Windows).
+fn draw_switch_plate(ui: &Ui, l: &Layout, shown: &Shown, salt: &'static str, act: &mut Option<Act>) {
+    let th = t();
+    let p = ui.painter().clone();
+    let ctx = ui.ctx().clone();
     paint::inset(&p, l.plate, Some(14.0), 2.0, paint::Fill::Base);
     p.rect_stroke(
         l.badge,
@@ -535,9 +558,15 @@ pub fn draw(ui: &Ui, x: f32, y: f32, w: f32, shown: &Shown, salt: &'static str) 
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     if resp.clicked() {
-        act = Some(Act::Toggle);
+        *act = Some(Act::Toggle);
     }
-    // the buffer: smaller is quicker, bigger rides out a busy computer
+}
+
+/// The buffer: smaller is quicker, bigger rides out a busy computer.
+fn draw_buffer(ui: &Ui, l: &Layout, shown: &Shown, salt: &'static str, act: &mut Option<Act>) {
+    let th = t();
+    let p = ui.painter().clone();
+    let ctx = ui.ctx().clone();
     let tr = text::draw(
         &p,
         "Buffer",
@@ -567,9 +596,8 @@ pub fn draw(ui: &Ui, x: f32, y: f32, w: f32, shown: &Shown, salt: &'static str) 
     if let Some(i) = clicked
         && Some(i) != sel
     {
-        act = Some(Act::Buffer(BUFFERS[i].1));
+        *act = Some(Act::Buffer(BUFFERS[i].1));
     }
-    (l.card, act)
 }
 
 #[cfg(test)]
@@ -647,6 +675,7 @@ mod tests {
 
     fn shown(on: bool) -> Shown {
         Shown {
+            switch: true,
             on,
             buffer: Some(128),
             latency: "in 10.6 ms + out 10.6 ms  \u{b7}  WASAPI exclusive".into(),
@@ -777,6 +806,30 @@ mod tests {
 
     /// P41.4: a click on the switch or a buffer asks for the same thing wide and narrow, and the action string
     /// comes back to it (Settings then calls `apply`).
+    /// macOS and Linux have no low-latency mode to switch: the card shows the buffer alone, wide or narrow.
+    #[test]
+    fn without_the_switch_the_card_is_the_buffer() {
+        let s = Shown {
+            switch: false,
+            ..shown(true)
+        };
+        let mut c = Card::new();
+        for w in [1000.0, 420.0] {
+            let (l, ts, _, _) = c.frame(w, &s, vec![]);
+            assert!(!l.columns);
+            assert!(!ts.iter().any(|x| x == LABEL || x == BADGE), "{ts:?}");
+            for want in ["Buffer", "Auto", "512", s.latency.as_str()] {
+                assert!(ts.iter().any(|x| x == want), "{want} drawn: {ts:?}");
+            }
+            assert!(l.seg.min.y > l.heading.y && l.card.max.y > l.seg.max.y);
+            let at = pos2(l.seg.min.x + l.seg.width() * 0.7, l.seg.center().y);
+            assert_eq!(c.click(w, &s, at), Some(Act::Buffer(Some(256))), "{w}");
+            // (where the switch's row would be, nothing)
+            let full = layout(&c.ctx, 40.0, 30.0, w, &shown(true));
+            assert_eq!(c.click(w, &s, full.row.center()), None, "{w}");
+        }
+    }
+
     #[test]
     fn a_click_asks_the_same_wide_and_narrow() {
         let s = shown(false);
@@ -797,11 +850,11 @@ mod tests {
     #[test]
     fn set_switches_and_says_so() {
         let mut p = AudioPrefs::default();
+        assert!(p.exclusive, "low-latency output is on for new settings");
+        assert!(set(&mut p, Act::Toggle).starts_with("Shared output"));
         assert!(!p.exclusive);
         assert!(set(&mut p, Act::Toggle).starts_with("Low-latency output"));
         assert!(p.exclusive);
-        assert!(set(&mut p, Act::Toggle).starts_with("Shared output"));
-        assert!(!p.exclusive);
         set(&mut p, Act::Buffer(Some(128)));
         assert_eq!(p.buffer, Some(128));
         set(&mut p, Act::Buffer(None));

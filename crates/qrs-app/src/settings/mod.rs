@@ -7,7 +7,7 @@
 //!               (the song's Controls hold it), the input level (Check level, what kind of input it is); folds:
 //!               trim by hand, the RS2014 setup, all devices
 //!     Timing    [Calibrate timing…], Reduce delay (low-latency output, the buffer, the latency chip); folds:
-//!               fine-tune by hand (the delay `input_offset`, the screen), chart sync (`av_offset`)
+//!               fine-tune by hand (the delay `input_offset`, the screen), chart sync (per song: userdata.json `song_audio` `sync_ms`)
 //!     Tone      the tone choice, Edit in the amp room (the one editor, D142), other tones; folds: what As is
 //!               means, NAM captures (NAM builds: everything NAM)
 //!     Display   theme, string colours, notation's fine-tuning, the highway's background, the tiles'
@@ -32,6 +32,7 @@
 //! matters (`centre_x`, `centre_y`, `centred`, `inflate`).
 
 mod audio;
+mod balance;
 mod convert;
 pub mod fastout;
 mod guide;
@@ -40,17 +41,28 @@ mod nam;
 mod namintro;
 pub mod nav;
 mod pages;
-mod play_along;
 pub mod reset;
+mod screen_sync;
 mod setup;
 mod timing;
-mod timing_tool;
 mod tone;
 mod updates;
 mod widget;
 
 pub use setup::FirstSetup;
 pub use timing::{NUDGE_MS, delay_label};
+
+/// The route timing is learned on ("NUX Audio -> Speakers (Realtek) (WASAPI shared)"), "" with no devices.
+pub(crate) fn timing_route(st: &crate::state::AppState) -> String {
+    let Some(a) = &st.audio else {
+        return String::new();
+    };
+    let s = a.engine.status();
+    match (&s.input, &s.output) {
+        (Some(i), Some(o)) => crate::timing_cal::route_of(&i.device_name, &o.device_name, &o.mode),
+        _ => String::new(),
+    }
+}
 
 use std::time::{Duration, Instant};
 
@@ -146,6 +158,10 @@ struct TileDrag {
 
 pub struct SettingsView {
     pub section: &'static str,
+    /// Timing's Screen tool: its click playing (`screen_sync::Sync`; stopped on another page or when Settings
+    /// closes), and the picture's shift on its slider (ms, - earlier; None: from the saved `display_offset`).
+    screen_sync: Option<screen_sync::Sync>,
+    screen_pick: Option<f64>,
     /// Tone's other tones open under the main row (its "▾" key, P54.39a, D568).
     tone_others: bool,
     /// The next `switch_row`'s hint in this colour (a highlighted row: Low-latency output), then cleared.
@@ -247,6 +263,8 @@ fn page_header(ui: &Ui, section: &str, body: Rect) -> f32 {
 impl SettingsView {
     pub fn new(section: &str) -> SettingsView {
         let mut v = SettingsView {
+            screen_sync: None,
+            screen_pick: None,
             tone_others: false,
             hint_color: None,
             song_open: false,
@@ -293,18 +311,16 @@ impl SettingsView {
         self.message = Some((msg.into(), Instant::now()));
     }
 
-    /// Whether the page showing is the guide's: Sound's, or Timing's for Calibrate timing.
+    /// Whether the page showing is the guide's (Sound's).
     fn guide_here(&self) -> bool {
-        match &self.setup {
-            Some(g) if g.only_timing => self.section == "timing",
-            Some(_) => self.section == sound_id(),
-            None => false,
-        }
+        self.setup.is_some() && self.section == sound_id()
     }
 
     /// Show another section.
     pub fn show(&mut self, section: &str) {
         self.setup = None;
+        self.screen_sync = None; // (the Screen tool's click stops)
+        self.screen_pick = None;
         self.scroll_to = None;
         // the guided guitar setup on the Audio page (the first-run prompt's Set up); "setup_<step>": a screenshot
         // of that step, made up as it would be
@@ -314,14 +330,7 @@ impl SettingsView {
             self.section = sound_id();
             match rest.strip_prefix('_') {
                 Some("measure") => self.open_staged_measure(false),
-                Some("timingmeasure") => self.open_staged_timing("measure"),
-                Some("timingscreen") => self.open_staged_timing("screenmeasure"),
-                Some("timingresult") => self.open_staged_timing("result"),
-                // (the play-along, P38.4: listening, playing mid-tune, its result; "timingclicks": the click tool)
-                Some(k @ ("playlisten" | "playing" | "playresult" | "timingclicks")) => {
-                    self.open_staged_timing(k)
-                }
-                // (the last part with Calibrate and the play-along passed by: what's left, P54.39d)
+                // (the last part with Calibrate passed by: what's left, P54.39d)
                 Some("doneleft") => {
                     self.open_guide(crate::guitar_setup::Step::Done, true);
                     if let Some(g) = &mut self.setup {
@@ -338,16 +347,6 @@ impl SettingsView {
                 },
                 None => self.open_guide(crate::guitar_setup::Step::Input, false),
             }
-            return;
-        }
-        // Settings > Timing's Calibrate timing ("timingtool"; "timingtool_<state>": a screenshot of it, P36.2)
-        if let Some(rest) = section.strip_prefix("timingtool") {
-            self.section = "timing";
-            self.open_timing_guide(match rest.strip_prefix('_') {
-                Some(k) => Some(k),
-                None if rest.is_empty() => None,
-                None => Some(""),
-            });
             return;
         }
         if let Some(rest) = section.strip_prefix("calibrate") {
@@ -515,17 +514,13 @@ impl SettingsView {
                     return;
                 }
                 let act = match key {
-                    Key::Comma | Key::Period => {
-                        let k = if modifiers.command {
-                            "input_offset"
-                        } else {
-                            "av_offset"
-                        };
-                        // (5 ms a press, 1 ms with Shift, as everywhere; P37.6a. Ctrl+. makes the delay longer:
-                        // `input_offset` down, D132)
+                    // (Ctrl: the Guitar latency, 5 ms a press, 1 ms with Shift, as everywhere; P37.6a. Ctrl+. makes
+                    // the delay longer: `input_offset` down, D132. Without Ctrl, , and . are a song's chart sync:
+                    // the player's, per song)
+                    Key::Comma | Key::Period if modifiers.command => {
                         let step = if modifiers.shift { 1 } else { timing::NUDGE_MS };
-                        let up = (*key == Key::Period) != (k == "input_offset");
-                        Some(format!("ms:{k}:{}", if up { step } else { -step }))
+                        let up = *key != Key::Period;
+                        Some(format!("ms:input_offset:{}", if up { step } else { -step }))
                     }
                     Key::Num9 => Some("vol:-0.1".into()),
                     Key::Num0 => Some("vol:0.1".into()),
@@ -597,14 +592,6 @@ impl SettingsView {
             "band" => {
                 self.band_act(st);
             }
-            "pa" => {
-                self.play_act(st, arg);
-                self.changed(st, player);
-            }
-            "tcal" => {
-                self.timing_act(st, arg);
-                self.changed(st, player);
-            }
             "update" => crate::update::act(st, arg),
             "whatsnew" => self.show_whats_new(&st.config),
             "backups" => self.backups_act(st, arg),
@@ -661,8 +648,32 @@ impl SettingsView {
                     let now = (st.config.f64(k, 0.0) * 1000.0).round() as i64;
                     let to = stepped_ms(now, step.parse::<i64>().unwrap_or(0));
                     st.config.set(k, to as f64 / 1000.0);
+                    if k == "input_offset" {
+                        // (set by hand: Auto calibrate off, until "Let quickRS auto-calibrate")
+                        st.config.set(crate::timing_cal::AUTO_KEY, false);
+                    }
                     self.changed(st, player);
                 }
+            }
+            "screen" => self.screen_act(st, player, arg),
+            "setscreen" => {
+                self.screen_pick = Some(screen_sync::pick_of(arg.parse().unwrap_or(0.5)));
+            }
+            "tauto" => {
+                // (Guitar timing's Auto calibrate: the switch, or "Let quickRS auto-calibrate")
+                let on = arg == "on" || !crate::timing_cal::auto_on(&st.config);
+                st.config.set(crate::timing_cal::AUTO_KEY, on);
+                if on {
+                    // a fresh start: songs played with a delay set by hand may not be how you play now
+                    crate::timing_cal::clear_runs(&mut st.config);
+                    st.config.set(crate::timing_cal::WAIT_KEY, false);
+                }
+                self.say(if on {
+                    "Auto calibrate on: quickRS learns your timing afresh from the songs you play"
+                } else {
+                    "Auto calibrate off: your latency stays as you set it"
+                });
+                self.changed(st, player);
             }
             "notewidget" => {
                 let on = !crate::notewidget::enabled(&st.config);
@@ -1084,9 +1095,6 @@ impl SettingsView {
             }
             let guide = self.setup.is_some();
             let bottom = match self.section {
-                "timing" if self.setup.as_ref().is_some_and(|g| g.only_timing) => {
-                    self.draw_guide(&mut child, st, body)
-                }
                 "sound" if guide => self.draw_guide(&mut child, st, body),
                 "timing" => self.draw_timing(&mut child, st, body),
                 "tone" => self.draw_tone(&mut child, st, body),

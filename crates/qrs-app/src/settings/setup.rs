@@ -285,12 +285,7 @@ impl FirstSetup {
             // (the Done page's Finish my guitar setup: straight to the part that's left, P54.39d)
             "guitarleft" => {
                 self.flow.go(Page::Guitar);
-                let step = if arg == "timing" {
-                    Step::Timing
-                } else {
-                    Step::Calibrate
-                };
-                self.view.open_guide_embedded(step, self.staged);
+                self.view.open_guide_embedded(Step::Calibrate, self.staged);
                 self.view.guide_for_cable(super::guide::real_tone_cable(st));
             }
             "instrument" => set_instrument(st, qrs_analysis::instrument::Instrument::parse(arg)),
@@ -1646,17 +1641,11 @@ impl FirstSetup {
             gs.trim_start_matches("Now: ").to_string()
         };
         rows.push((Page::Guitar.short_for(st.instrument()), gs, gok));
-        let timing = super::timing_tool::summary(st);
+        // (timing: nothing to measure first, quickRS learns it from the songs you play)
         rows.push((
             "Timing",
-            match &timing {
-                Some(t) => t.clone(),
-                None if skipped(Step::Timing) => {
-                    "Skipped: Settings › Timing › Calibrate timing any time".into()
-                }
-                None => "not measured yet (Settings › Timing › Calibrate timing)".into(),
-            },
-            timing.is_some(),
+            "learned from the songs you play (Settings › Timing)".into(),
+            true,
         ));
         let songs = st.groups.len();
         rows.push((
@@ -1729,8 +1718,8 @@ impl FirstSetup {
             );
         }
         let mut y = card.max.y + px(20.0);
-        // what's left of the guitar setup, offered (P54.39d, D610): calibration, the play-along's timing
-        let left: Vec<&str> = [(!gok, "calibration"), (timing.is_none(), "the timing check")]
+        // what's left of the guitar setup, offered (P54.39d, D610): calibration
+        let left: Vec<&str> = [(!gok, "calibration")]
             .into_iter()
             .filter(|l| l.0)
             .map(|l| l.1)
@@ -1754,14 +1743,7 @@ impl FirstSetup {
             )
             .clicked()
             {
-                self.acts.push(
-                    if gok {
-                        "guitarleft:timing"
-                    } else {
-                        "guitarleft:calibrate"
-                    }
-                    .into(),
-                );
+                self.acts.push("guitarleft:calibrate".into());
             }
             let lx = r.max.x + px(14.0);
             text::draw(

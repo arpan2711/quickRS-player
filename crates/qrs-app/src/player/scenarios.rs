@@ -2107,3 +2107,49 @@ fn laptop_screens_first_start_draws_setup_and_player_text() {
         );
     }
 }
+
+fn strip_texts(shape: &egui::Shape, card: egui::Rect, out: &mut Vec<String>) {
+    match shape {
+        egui::Shape::Vec(v) => v.iter().for_each(|s| strip_texts(s, card, out)),
+        egui::Shape::Text(t) if !t.galley.job.text.trim().is_empty() && card.contains(t.pos) => {
+            out.push(t.galley.job.text.clone())
+        }
+        _ => {}
+    }
+}
+
+/// The song card's status strip shows the settings away from normal (the owner, 2026-12-19: "song sync +60 ms"
+/// and "screen +60 ms" weren't there): with a song sync and a screen offset, both chips are drawn in the card.
+#[test]
+fn the_song_card_shows_the_song_sync_and_screen_chips() {
+    let mut h = H::with(|c| c.set("display_offset", 0.06));
+    qrs_ui::text::install(&h.st.ctx);
+    h.settle();
+    h.p.offset = 0.06;
+    for (w, ht) in [(1458.0, 820.0), (1920.0, 1080.0)] {
+        draw_at(&mut h, w, ht, 2);
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, ht));
+        let ctx = h.st.ctx.clone();
+        let input = egui::RawInput {
+            screen_rect: Some(area),
+            time: Some(next_t()),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| h.p.ui(ui, &mut h.st, area));
+        out.textures_delta.clear();
+        let card = h.p.card_rect;
+        let mut ts = Vec::new();
+        for cs in &out.shapes {
+            strip_texts(&cs.shape, card, &mut ts);
+        }
+        for want in ["song sync +60 ms", "screen +60 ms"] {
+            assert!(ts.iter().any(|t| t == want), "{want} at {w}x{ht}: {ts:?}");
+        }
+        // (the card grows for the chips' row, and still stops above the tiles)
+        assert!(
+            card.max.y < h.p.panel_rect.min.y,
+            "{w}x{ht}: the card {card:?} over the tiles {:?}",
+            h.p.panel_rect
+        );
+    }
+}

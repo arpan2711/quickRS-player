@@ -22,7 +22,15 @@ pub fn keys(page: &str) -> &'static [&'static str] {
     match page {
         "sound" | "audio" => &["volume", "guitar_volume", "monitor", "monitor_mic"],
         // display_offset: the Screen timing, once the timing tool brings it (removing a missing key does nothing)
-        "timing" | "practice" => &["input_offset", "av_offset", "display_offset", "countdown"],
+        // (timing_auto: Auto calibrate, back on)
+        "timing" | "practice" => &[
+            "input_offset",
+            "av_offset",
+            "display_offset",
+            "countdown",
+            crate::timing_cal::AUTO_KEY,
+            crate::timing_cal::WAIT_KEY,
+        ],
         "tone" => &["tone_v2", "tone_custom", "tone_preset"],
         "display" => &[
             "knobs",
@@ -175,6 +183,8 @@ fn default_of(key: &str) -> Option<Value> {
         "hw_rs_lights" | "hw_rs_crowd" | "hw_rs_tones" | "hw_rs_sections" | "hw_rs_beats" => json!(false),
         "note_widget_heat" => json!(crate::notewidget::HEAT_DEFAULT),
         "input_offset" | "av_offset" | "display_offset" => json!(0.0),
+        crate::timing_cal::AUTO_KEY => json!(true),
+        crate::timing_cal::WAIT_KEY => json!(false),
         "nam_input_dbu" => json!(qrs_audio::board::nam::INPUT_DBU),
         "tone_v2" => json!("as is"),
         "knobs" => json!("amp"),
@@ -316,7 +326,7 @@ mod tests {
         assert!(!differs(&c, "timing"));
         assert!(c.get("input_offset").is_none() && c.get("av_offset").is_none());
         let p = prefs_of(&c);
-        assert!(!p.exclusive && p.buffer.is_none());
+        assert!(p.exclusive == AudioPrefs::default().exclusive && p.buffer.is_none());
         // the Sound page's device choice and the other pages' keys stay
         assert_eq!(p.input, before.input);
         assert_eq!(p.channel, Some(1));

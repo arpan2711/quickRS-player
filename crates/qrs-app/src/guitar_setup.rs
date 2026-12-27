@@ -27,13 +27,13 @@ pub enum Step {
     /// What calibration recommends, as sliders to adjust while you play (P23.10).
     Settings,
     Notes,
-    /// The timing tool (P36.2): guitar timing and screen timing.
-    Timing,
+    // (the timing step, P36.2 / P38.4, went with the calibration plan of 2026-12-17: quickRS learns the guitar's
+    // timing from the songs you play, `timing_cal::decide`)
     Done,
 }
 
 impl Step {
-    pub const ALL: [Step; 9] = [
+    pub const ALL: [Step; 8] = [
         Step::Input,
         Step::Output,
         Step::Kind,
@@ -41,7 +41,6 @@ impl Step {
         Step::Calibrate,
         Step::Settings,
         Step::Notes,
-        Step::Timing,
         Step::Done,
     ];
 
@@ -58,7 +57,6 @@ impl Step {
             Step::Calibrate => "calibrate",
             Step::Settings => "settings",
             Step::Notes => "notes",
-            Step::Timing => "timing",
             Step::Done => "done",
         }
     }
@@ -77,8 +75,6 @@ impl Step {
             Step::Calibrate => "Calibrate",
             Step::Settings => "Your input settings",
             Step::Notes => "Check the open strings",
-            // (the play-along, P38.4: its Advanced is the click tool, titled on its own in the guide)
-            Step::Timing => "Can you play this?",
             Step::Done => "All set",
         }
     }
@@ -93,7 +89,6 @@ impl Step {
             Step::Calibrate => "Calibration",
             Step::Settings => "Settings",
             Step::Notes => "Notes",
-            Step::Timing => "Timing",
             Step::Done => "Done",
         }
     }
@@ -108,14 +103,10 @@ pub enum Mark {
     Skipped,
 }
 
-/// Next pressed on a step that wasn't done (P54.39d, D610): Calibrate with no calibration for this input, the
-/// play-along with no timing measured. It then counts as skipped, so the last part says what's left, not "All set".
-pub fn passed_by(step: Step, calibrated: bool, timed: bool) -> bool {
-    match step {
-        Step::Calibrate => !calibrated,
-        Step::Timing => !timed,
-        _ => false,
-    }
+/// Next pressed on a step that wasn't done (P54.39d, D610): Calibrate with no calibration for this input. It then
+/// counts as skipped, so the last part says what's left, not "All set".
+pub fn passed_by(step: Step, calibrated: bool) -> bool {
+    step == Step::Calibrate && !calibrated
 }
 
 /// The last part's heading: "All set" with nothing left, else how many parts are left to do (P54.13; P54.39d).
@@ -129,12 +120,11 @@ pub fn done_title(left: usize) -> Option<String> {
 
 /// A Real Tone Cable's steps (P54.8, D231): it is the input, its channel is known, it's an instrument straight in,
 /// and the computer's own output is where it's heard, so there is nothing to pick in Input, Output or Kind.
-pub const CABLE_STEPS: [Step; 6] = [
+pub const CABLE_STEPS: [Step; 5] = [
     Step::Level,
     Step::Calibrate,
     Step::Settings,
     Step::Notes,
-    Step::Timing,
     Step::Done,
 ];
 
@@ -142,7 +132,7 @@ pub const CABLE_STEPS: [Step; 6] = [
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Flow {
     pub step: Step,
-    pub marks: [Mark; 9],
+    pub marks: [Mark; 8],
     pub steps: &'static [Step],
 }
 
@@ -150,7 +140,7 @@ impl Default for Flow {
     fn default() -> Self {
         Flow {
             step: Step::Input,
-            marks: [Mark::Todo; 9],
+            marks: [Mark::Todo; 8],
             steps: &Step::ALL,
         }
     }
@@ -528,18 +518,17 @@ mod tests {
         10f32.powf(db / 20.0)
     }
 
-    /// P54.39d (D610): Next past an unrun Calibrate or play-along leaves them to do, so the end isn't "All set".
+    /// P54.39d (D610): Next past an unrun Calibrate leaves it to do, so the end isn't "All set".
     #[test]
-    fn next_past_an_unrun_calibration_or_play_along_counts_as_skipped() {
+    fn next_past_an_unrun_calibration_counts_as_skipped() {
         let mut f = Flow::at(Step::Calibrate);
         f.only(&CABLE_STEPS);
-        f.next_or_skip(passed_by(Step::Calibrate, false, false));
+        f.next_or_skip(passed_by(Step::Calibrate, false));
         assert_eq!(f.mark(Step::Calibrate), Mark::Skipped);
-        f.next_or_skip(passed_by(Step::Settings, false, false));
+        f.next_or_skip(passed_by(Step::Settings, false));
         assert_eq!(f.mark(Step::Settings), Mark::Done);
-        f.next_or_skip(passed_by(Step::Notes, false, false));
-        f.next_or_skip(passed_by(Step::Timing, false, true)); // timed: done
-        assert_eq!((f.mark(Step::Timing), f.step), (Mark::Done, Step::Done));
+        f.next_or_skip(passed_by(Step::Notes, false));
+        assert_eq!((f.mark(Step::Notes), f.step), (Mark::Done, Step::Done));
         let left = CABLE_STEPS
             .iter()
             .filter(|s| f.mark(**s) == Mark::Skipped)
@@ -547,8 +536,9 @@ mod tests {
         assert_eq!(done_title(left).as_deref(), Some("Done, with 1 part left to do"));
         assert_eq!(done_title(0), None);
         // calibrated before (a saved calibration for this input): Next is done
-        assert!(!passed_by(Step::Calibrate, true, false));
-        assert!(passed_by(Step::Timing, true, false));
+        assert!(!passed_by(Step::Calibrate, true));
+        assert!(!passed_by(Step::Notes, false));
+        assert_eq!(Step::parse("timing"), None); // (a step saved by an older quickRS)
     }
 
     /// P54.39d (D611): the open strings follow the open song's tuning and capo, else the tuning picked.
@@ -618,7 +608,7 @@ mod tests {
         }
         assert_eq!(c.step, Step::Done);
         assert!(c.back());
-        assert_eq!(c.step, Step::Timing);
+        assert_eq!(c.step, Step::Notes);
         assert!(
             [Step::Input, Step::Output, Step::Kind]
                 .iter()

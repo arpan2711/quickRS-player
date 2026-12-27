@@ -265,8 +265,15 @@ one amp back to *MODELLED*.
 
 ### Timing
 
-If the notes on screen don't line up with what you hear, use `,` and `.` to
-move them (5 ms steps). If all your hits show as late or early, use `Ctrl+,`
-and `Ctrl+.` to shift when your playing counts. Both are in Settings >
-*Timing* too, with *Calibrate timing...*, which sets them for you: play a few
-bars along with a tab and quickRS works out your delay.
+If one song's notes don't line up with its music, use `,` and `.` while it
+plays to move them (5 ms steps); quickRS remembers it for that song only. If
+the picture is behind the sound on every song, use *Screen* in Settings >
+*Timing*. If all your hits show as late or early, use `Ctrl+,` and `Ctrl+.` to
+shift when your playing counts (also in Settings > *Timing*). You rarely need the second: quickRS learns your timing from the
+songs you play and adjusts it for you (*Auto calibrate*). Setting it by hand
+turns that off until you choose *Let quickRS auto-calibrate*.
+
+On Windows, *Low-latency output* (Settings > *Timing* > *Reduce delay*) is on
+for new installs: it skips Windows' sound mixer, which adds most of the 20-30
+ms a shared output costs. Other apps go quiet while quickRS plays; turn it off
+there if you need them.

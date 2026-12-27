@@ -59,7 +59,11 @@ pub struct AudioPrefs {
     /// The guitar channel (0-based; -1 mixes all); None finds it by itself.
     pub channel: Option<i32>,
     pub output: Choice,
-    /// WASAPI exclusive mode (lowest latency; other programs go quiet meanwhile).
+    /// WASAPI exclusive mode (lowest latency; other programs go quiet meanwhile): on for new settings (it takes
+    /// Windows' mixer and its delay, most of 20-30 ms, out of the guitar's round trip); a config.json without it
+    /// reads false, so nobody's sound changes by itself. Only WASAPI reads it (ASIO, Core Audio and ALSA have no
+    /// shared mixer of quickRS's to skip); it falls back to shared when the device refuses.
+    #[serde(default)]
     pub exclusive: bool,
     /// Buffer in frames (ASIO / exclusive WASAPI); None = the driver's or device's default.
     pub buffer: Option<u32>,
@@ -79,7 +83,7 @@ impl Default for AudioPrefs {
             input: Choice::Auto,
             channel: None,
             output: Choice::Auto,
-            exclusive: false,
+            exclusive: true,
             buffer: None,
             use_rs_setup: true,
             output_follows_input: true,
@@ -828,7 +832,7 @@ mod tests {
         b.input.as_mut().unwrap().channel = 1;
         assert!(same_but_channel(&b, &a));
         let mut c = b.clone();
-        c.exclusive = true;
+        c.exclusive = !a.exclusive;
         assert!(!same_but_channel(&c, &a));
         assert!(!same_but_channel(&Route::default(), &a));
     }
@@ -878,5 +882,9 @@ mod tests {
         assert_eq!(back, prefs);
         let partial: AudioPrefs = serde_json::from_str("{\"exclusive\": true}").unwrap();
         assert!(partial.exclusive && partial.input == Choice::Auto);
+        // low-latency output: on for new settings, off for a config.json saved without it
+        assert!(AudioPrefs::default().exclusive);
+        let old: AudioPrefs = serde_json::from_str("{\"buffer\": 256}").unwrap();
+        assert!(!old.exclusive && old.buffer == Some(256));
     }
 }

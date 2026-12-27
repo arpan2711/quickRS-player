@@ -55,7 +55,6 @@ mod pdf;
 mod pedalboard;
 mod pedalfaces;
 mod picks;
-mod playcheck;
 mod player;
 mod preview;
 mod recording;
