@@ -12,10 +12,9 @@ click.
 | [macOS](#macos) | macOS 11 or later, Apple silicon or Intel | `-macos-universal.dmg` |
 | [Linux](#linux) | 64-bit, Ubuntu 22.04+, Debian 12+, Fedora 36+ or newer (glibc 2.35) | `-linux-x86_64.AppImage` |
 
-The Windows version is on the
+The Windows and Mac versions are on the
 [latest release](https://github.com/arpan2711/quickRS-player/releases/latest)
-page, under *Assets*. **0.7.0 is on Windows first: the Mac and Linux versions
-are still 0.6.0**, on
+page, under *Assets*. **The Linux version is still 0.6.0**, on
 [the 0.6.0 release page](https://github.com/arpan2711/quickRS-player/releases/tag/v0.6.0).
 You also need your guitar or bass and a way to plug it
 in (RS's Real Tone Cable, an audio interface or a microphone), and RS 2014
@@ -110,8 +109,8 @@ report what goes wrong.
 On a Mac, the app's key hints show ⌘, and the keys written Ctrl in these docs are Cmd (a take is
 `Cmd+R`).
 
-1. Open the [0.6.0 release](https://github.com/arpan2711/quickRS-player/releases/tag/v0.6.0)
-   (the newest for the Mac) and download the file ending in
+1. Open the [latest release](https://github.com/arpan2711/quickRS-player/releases/latest)
+   and download the file ending in
    `-macos-universal.dmg`. (The one ending in
    `-macos-universal.zip` holds the same app.)
 2. Open the .dmg and drag quickRS to Applications.
@@ -260,7 +259,7 @@ it is, and you can close it any time.
    with the note you play) and NAM captures (recordings of real amps and pedals
    to play through; the first download needs a free TONE3000 account).
 
-(The Mac and Linux versions, still 0.6.0, call the last page *Done*.)
+(The Linux version, still 0.6.0, calls the last page *Done*.)
 
 ![The first-time setup: Your songs](../screenshots/setup.png)
 

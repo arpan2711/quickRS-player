@@ -1,7 +1,7 @@
 Playing
 -------
-**On a Mac or Linux?** This page describes quickRS 0.7.0, which is on Windows
-first. The Mac and Linux versions are still 0.6.0, where a few things look and
+**On Linux?** This page describes quickRS 0.7.0, for Windows and Mac. The Linux
+version is still 0.6.0, where a few things look and
 work differently: read
 [this page as it was for 0.6.0](https://github.com/arpan2711/quickRS-player/blob/v0.6.0/docs/PLAYING.md).
 

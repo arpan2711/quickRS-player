@@ -6,13 +6,13 @@ licks and saved sounds live in the
 Updating replaces the program and leaves them alone, and quickRS makes a
 [backup](INSTALL.md#backups) of them before each update.
 
-**0.7.0 is on Windows first.** The Mac and Linux versions are still
-[0.6.0](https://github.com/arpan2711/quickRS-player/releases/tag/v0.6.0):
-see [On a Mac or Linux with 0.6.0](#on-a-mac-or-linux-with-060).
+**The Linux version is still
+[0.6.0](https://github.com/arpan2711/quickRS-player/releases/tag/v0.6.0)**:
+see [On Linux with 0.6.0](#on-linux-with-060).
 
 * [The updater (Windows and Mac)](#the-updater-windows-and-mac)
 * [Linux](#linux)
-* [On a Mac or Linux with 0.6.0](#on-a-mac-or-linux-with-060)
+* [On Linux with 0.6.0](#on-linux-with-060)
 * [After updating to 0.7.0](#after-updating-to-070)
 * [Coming from 0.5 or older](#coming-from-05-or-older)
 * [By hand](#by-hand)
@@ -99,17 +99,12 @@ Your settings and scores are in `~/.local/share/quickrs`, so the new version
 finds them.
 
 
-### On a Mac or Linux with 0.6.0
+### On Linux with 0.6.0
 
-quickRS may tell you about 0.7.0, but there's no Mac or Linux version of it to
-install yet. Stay on 0.6.0 and press *Skip this version*: you'll still be told
-about the next one. If you press *Update now* anyway, nothing is changed:
-
-* **On a Mac** it says "This release has no download for Mac yet. Try again
-  later, or download it from the website." Press *Close*. The website doesn't
-  have one either.
-* **On Linux** it opens the release page and says to download the new AppImage
-  there. There isn't one, so just close the page.
+quickRS may tell you about 0.7.0, but there's no Linux version of it to install
+yet. Stay on 0.6.0 and press *Skip this version*: you'll still be told about the
+next one. If you press *Update now* anyway, it opens the release page and says to
+download the new AppImage there. There isn't one, so just close the page.
 
 To install quickRS again meanwhile, use the
 [0.6.0 release page](https://github.com/arpan2711/quickRS-player/releases/tag/v0.6.0).
@@ -171,7 +166,7 @@ Windows: close quickRS, extract the new zip, and copy the new files over the
 old ones in the quickRS folder (or use the new folder and copy `keys.json`
 across, if you kept it there).
 
-macOS: when there's a new version for the Mac, download its `.dmg` and drag quickRS to Applications again,
+macOS: download the new `.dmg` and drag quickRS to Applications again,
 replacing the old one. macOS may ask you to allow it again (see
 [INSTALL](INSTALL.md#macos)).
 

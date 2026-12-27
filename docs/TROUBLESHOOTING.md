@@ -168,7 +168,7 @@ phrase you struggled with; the notes left out are drawn faded on the tab. Turn
 it off there to see every note of every song, or press `Ctrl+↑` until this one is
 at 100%. See [Levels and the Teacher](PLAYING.md#levels-and-the-teacher).
 
-(On a Mac or Linux, with 0.6.0, levels are on the *Teacher* tile and in Controls
+(On Linux, with 0.6.0, levels are on the *Teacher* tile and in Controls
 > *Practise*.)
 
 
@@ -238,7 +238,7 @@ Settings (`F2`) > *Timing*. Still off?
   notes earlier and `.` later, for that song only.
 * **The picture is ahead of or behind the sound**: Settings > *Timing* > *Screen*.
 
-More in [AUDIO-SETUP](AUDIO-SETUP.md#timing). (On a Mac or Linux, with 0.6.0, use
+More in [AUDIO-SETUP](AUDIO-SETUP.md#timing). (On Linux, with 0.6.0, use
 Settings > *Timing* > *Calibrate timing...* instead.)
 
 If what you play comes back to your ears too late to play along with, see
@@ -336,9 +336,10 @@ See [INSTALL](INSTALL.md#backups).
 
 When an update can't be installed, quickRS says why, and nothing is changed:
 
-* *"This release has no download for Mac yet"*, or a release page with no Linux
-  file on it: 0.7.0 is on Windows first, and the Mac and Linux versions are still
-  0.6.0. See [UPDATING](UPDATING.md#on-a-mac-or-linux-with-060).
+* *"This release has no download for Mac yet"*: the Mac version of 0.7.0 came out
+  a little after the Windows one. Try again: it's there now.
+* A release page with no Linux file on it: the Linux version is still 0.6.0. See
+  [UPDATING](UPDATING.md#on-linux-with-060).
 * *"Couldn't reach GitHub"*, *"The download was incomplete"*: try again in a
   while, or download the new version from the release page.
 * *"The update didn't match its checksum"*: the download was damaged on the
