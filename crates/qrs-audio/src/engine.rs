@@ -2346,6 +2346,11 @@ mod tests {
         }
         assert!(e.flush_tone());
         assert!(matches!(rx.pop(), Ok(InCmd::Tone(Some(_), ToneFade::Rig))));
+        // (the builder may have had the rig in hand already: then the edit comes after it, on its own)
+        if let Ok(c) = rx.pop() {
+            assert!(matches!(c, InCmd::Board(BoardCmd::Level(l)) if l == -4.0));
+        }
+        assert!(rx.pop().is_err());
         b.level_db = -2.0;
         e.set_tone_later(spec(&b), ToneFade::Edit);
         assert!(e.flush_tone());
