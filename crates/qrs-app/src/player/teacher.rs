@@ -15,7 +15,7 @@
 //!   headroom dim, a mastered phrase in the hit colour, a locked one capped, the phrase being played outlined); a
 //!   click goes to that phrase;
 //! - this phrase: its level, − / +, the lock, and in words what happens next;
-//! - Replay bar (Z), Loop phrase (Shift L); Auto | By hand, and the speed's stepper.
+//! - Replay bar (Z) | Loop phrase (Shift L) as one pill; Auto | By hand, and the speed's stepper (P57.13b).
 //!
 //! A chart with one level says so and keeps the practice keys (D464).
 
@@ -27,8 +27,9 @@ use qrs_ui::paint::{self, Fill};
 use qrs_ui::raster::mix;
 use qrs_ui::text::{self, Style};
 use qrs_ui::theme::t;
+use qrs_ui::tip::{Gesture, Tip};
 use qrs_ui::units::px;
-use qrs_ui::widgets::{self, ButtonStyle, interact};
+use qrs_ui::widgets::{self, ButtonStyle, PillSize, StepPart, interact};
 
 use super::tiles::{at, caps, half, txt, whole};
 use super::{PlayerView, SECTION_LEAD_IN, rules};
@@ -58,14 +59,18 @@ const H_ONE_C: f32 = PAD_C + 12.0 + 12.0 + 18.0 + 2.0 + 16.0 + 6.0 + 26.0 + 6.0 
 // score with it. Over the lanes' far end, where the card is when the others are folded, there's room for the
 // Shapes panel's 178 and little more)
 const _: () = assert!(H_ONE_C < H_LEVELS_C && H_LEVELS_C <= 178.0);
+/// The play column's tile (P57.19, D735): the panel's body without the row of Auto | By hand and the speed, which
+/// live in Controls › Practise.
+const H_LEVELS_T: f32 = H_LEVELS_C - 6.0 - KEY;
+const H_ONE_T: f32 = H_ONE_C - 6.0 - KEY;
 
 /// What happens next to a phrase, in words (short enough for the tile's width).
 pub(super) fn next_words(next: Next) -> &'static str {
     match next {
         Next::OneLevel => "One level: nothing to pick here",
         Next::Locked => "Locked: it stays at this level",
-        Next::Mastered => "Mastered",
-        Next::Top => "Every note: play it clean to master it",
+        Next::Mastered => "Learned",
+        Next::Top => "Every note: play it clean to learn it",
         Next::ByHand => "It stays where you put it",
         Next::Clean { easing: true, .. } => "One more rough pass eases it",
         Next::Clean { more: 1, .. } => "A clean pass steps it up",
@@ -109,6 +114,27 @@ pub(super) fn dock_pill(pv: &PlayerView) -> String {
     }
 }
 
+/// A phrase's level as the Teacher says it, longest first: "All notes" at its top.
+fn level_forms(level: i32, top: i32) -> Vec<String> {
+    if level >= top {
+        return vec!["All notes".to_string(), "All".to_string()];
+    }
+    vec![
+        format!("Level {level} of {top}"),
+        format!("Level {level}/{top}"),
+        format!("Lvl {level}/{top}"),
+        format!("{level}/{top}"),
+    ]
+}
+
+/// The count under the song's level, longest first.
+fn learned_forms(done: usize, of: usize) -> [String; 2] {
+    [
+        format!("{done} of {of} parts learned"),
+        format!("{done}/{of} learned"),
+    ]
+}
+
 /// Mastered phrase iterations of those in play: what the bar shows, a column each (a mastered group lights all of
 /// its iterations' columns).
 pub(super) fn mastered_phrases(dd: &qrs_analysis::dyndiff::Dd) -> (usize, usize) {
@@ -132,9 +158,13 @@ impl PlayerView {
     }
 
     /// The tile's height at the scale in force: the panel's compact body since P54.39a (D563: the tall tile was cut
-    /// at the column's foot at every size, round 3 H3).
+    /// at the column's foot at every size, round 3 H3), without its speed row since P57.19.
     pub(super) fn teacher_height(&self) -> f32 {
-        self.teacher_panel_height()
+        px(if self.teacher_levels() {
+            H_LEVELS_T
+        } else {
+            H_ONE_T
+        })
     }
 
     /// The dock's panel's height at the scale in force.
@@ -164,6 +194,13 @@ impl PlayerView {
         // (a length of the tile's, or the panel's)
         let len = |tile: f32, panel: f32| px(if compact { panel } else { tile });
         let levels = self.teacher_levels();
+        // (the play column's tile, P57.19: no song − / +, no Auto | By hand, no speed: Controls › Practise has them;
+        // the phrase's − / + and lock under the pointer)
+        let tile = id == "tile";
+        let hover = !tile
+            || ctx
+                .pointer_hover_pos()
+                .is_some_and(|m| card.contains(m) && ui.clip_rect().contains(m));
         let mut yy = card.min.y + len(PAD_Y, PAD_C);
         if !(compact && levels) {
             caps(&p, "TEACHER", pos2(lx, yy), 12.0, Align2::LEFT_TOP, None);
@@ -197,6 +234,12 @@ impl PlayerView {
                 vec2(d, d),
             )
         };
+        // a stepper (qrs_ui's, P57.13b) whose right edge is `right`, centred on a key's row at `y`
+        let step_at = |right: f32, y: f32, value_w: f32| -> Rect {
+            let h = px(PillSize::Compact.h());
+            let w = widgets::stepper_width(PillSize::Compact, value_w);
+            Rect::from_min_size(pos2(whole(right - w), whole(y + (px(KEY) - h) / 2.0)), vec2(w, h))
+        };
         let now = self.now();
         let here = self.dd_here();
         if levels && let Some(d) = &self.dd {
@@ -216,19 +259,37 @@ impl PlayerView {
                 None,
             );
             let tx = nr.max.x + px(10.0);
-            let room = key_at(rx, yy, 1).min.x - px(8.0) - tx;
+            let room = if tile {
+                rx
+            } else {
+                key_at(rx, yy, 1).min.x - px(8.0)
+            } - tx;
+            let half_apart = text::apart(
+                &ctx,
+                Style::new(10.0, 800, th.caption),
+                Style::new(11.5, 600, th.text),
+                px(18.0),
+            ) / 2.0;
             caps(
                 &p,
                 if compact { "TEACHER · LEVEL" } else { "LEVEL" },
-                pos2(tx, cy - px(8.0)),
+                // (4 px between the two lines' ink, R2 M16)
+                pos2(tx, cy - half_apart),
                 10.0,
                 Align2::LEFT_CENTER,
                 Some(room),
             );
+            let learned = learned_forms(done, of);
+            let learned = text::first_fit(
+                &ctx,
+                &[learned[0].as_str(), learned[1].as_str()],
+                Style::new(11.5, 600, th.text),
+                room,
+            );
             txt(
                 &p,
-                &format!("{done} of {of} mastered"),
-                pos2(tx, cy + px(8.0)),
+                &learned,
+                pos2(tx, cy + half_apart),
                 11.5,
                 if done > 0 { th.text_2 } else { th.caption },
                 600,
@@ -237,20 +298,36 @@ impl PlayerView {
             );
             let full = d.engine.full();
             let floor = levels.iter().all(|&l| l == 0);
-            for (k, name, icon, enabled, tip) in [
-                (0, "harder", Icon::Plus, !full, "Every phrase a step harder"),
-                (1, "easier", Icon::Minus, !floor, "Every phrase a step easier"),
-            ] {
-                let r = key_at(rx, yy + half(row - px(KEY)), k);
-                let resp = small(r, name, icon, false, enabled, ui);
-                if resp.clicked() && enabled {
-                    self.acts.push(name.into());
+            if !tile {
+                // (− easier, + harder: the whole song a step; no value cell, the figure at the left says it)
+                let r = step_at(rx, yy + half(row - px(KEY)), 0.0);
+                let o = widgets::Stepper {
+                    value: "",
+                    value_w: 0.0,
+                    down: "\u{2212}",
+                    up: "+",
+                    lit: false,
+                    can_down: !floor,
+                    can_up: !full,
+                    size: PillSize::Compact,
+                };
+                let resp = widgets::stepper(ui, r, ("teacher", id, "song-step"), &o);
+                if resp.down {
+                    self.acts.push("easier".into());
                 }
-                if resp.hovered() {
+                if resp.up {
+                    self.acts.push("harder".into());
+                }
+                if let Some(part @ (StepPart::Down | StepPart::Up)) = resp.hovered {
+                    let k = if part == StepPart::Down { 0 } else { 2 };
+                    let at = resp.rects.get(k).copied().unwrap_or(r);
                     self.tip = Some((
-                        tip.into(),
-                        String::new(),
-                        pos2(r.center().x, r.min.y - px(6.0)),
+                        Tip::new(if part == StepPart::Down {
+                            "Every phrase a step easier"
+                        } else {
+                            "Every phrase a step harder"
+                        }),
+                        pos2(at.center().x, r.min.y - px(6.0)),
                         Align2::CENTER_BOTTOM,
                     ));
                 }
@@ -273,12 +350,7 @@ impl PlayerView {
             // whole words or none)
             let room = keys_left - cr.max.x - px(10.0);
             let value = if top > 0 {
-                let forms = [
-                    format!("Level {level} of {top}"),
-                    format!("Level {level}/{top}"),
-                    format!("Lvl {level}/{top}"),
-                    format!("{level}/{top}"),
-                ];
+                let forms = level_forms(level, top);
                 text::first_fit(
                     &ctx,
                     &forms.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -299,46 +371,54 @@ impl PlayerView {
                 Some(room),
             );
             let in_play = top > 0;
-            for (k, name, icon, on, enabled, tip) in [
-                (
-                    0,
-                    "dd_lock",
-                    Icon::Lock,
-                    locked,
-                    in_play,
-                    if locked {
-                        "Locked: free this phrase"
-                    } else {
-                        "Lock this phrase at its level"
-                    },
-                ),
-                (
-                    1,
-                    "dd_up",
-                    Icon::Plus,
-                    false,
-                    in_play && level < top,
-                    "This phrase a step harder",
-                ),
-                (
-                    2,
-                    "dd_down",
-                    Icon::Minus,
-                    false,
-                    in_play && level > 0,
-                    "This phrase a step easier",
-                ),
-            ] {
-                let r = key_at(rx, yy, k);
-                let resp = small(r, name, icon, on, enabled, ui);
-                if resp.clicked() && enabled {
-                    self.acts.push(name.into());
+            // the lock, a key of its own (a state), and − + as one stepper left of it (P57.13b)
+            if hover || locked {
+                let r = key_at(rx, yy, 0);
+                let resp = small(r, "dd_lock", Icon::Lock, locked, in_play, ui);
+                if resp.clicked() && in_play {
+                    self.acts.push("dd_lock".into());
                 }
                 if resp.hovered() {
                     self.tip = Some((
-                        tip.into(),
-                        String::new(),
+                        Tip::new(if locked {
+                            "Locked: free this phrase"
+                        } else {
+                            "Lock this phrase at its level"
+                        }),
                         pos2(r.center().x, r.min.y - px(6.0)),
+                        Align2::CENTER_BOTTOM,
+                    ));
+                }
+            }
+            if hover {
+                let r = step_at(key_at(rx, yy, 0).min.x - px(6.0), yy, 0.0);
+                let o = widgets::Stepper {
+                    value: "",
+                    value_w: 0.0,
+                    down: "\u{2212}",
+                    up: "+",
+                    lit: false,
+                    can_down: in_play && level > 0,
+                    can_up: in_play && level < top,
+                    size: PillSize::Compact,
+                };
+                let resp = widgets::stepper(ui, r, ("teacher", id, "phrase-step"), &o);
+                if resp.down {
+                    self.acts.push("dd_down".into());
+                }
+                if resp.up {
+                    self.acts.push("dd_up".into());
+                }
+                if let Some(part @ (StepPart::Down | StepPart::Up)) = resp.hovered {
+                    let k = if part == StepPart::Down { 0 } else { 2 };
+                    let at = resp.rects.get(k).copied().unwrap_or(r);
+                    self.tip = Some((
+                        Tip::new(if part == StepPart::Down {
+                            "This phrase a step easier"
+                        } else {
+                            "This phrase a step harder"
+                        }),
+                        pos2(at.center().x, r.min.y - px(6.0)),
                         Align2::CENTER_BOTTOM,
                     ));
                 }
@@ -365,8 +445,7 @@ impl PlayerView {
                 let r = Rect::from_min_max(pos2(lx, yy), pos2(keys_left, yy + px(KEY)));
                 if interact(ui, r, ("teacher", id, "phrase"), Sense::hover()).hovered() {
                     self.tip = Some((
-                        words,
-                        String::new(),
+                        Tip::new(words),
                         pos2(r.center().x, r.min.y - px(6.0)),
                         Align2::CENTER_BOTTOM,
                     ));
@@ -400,7 +479,11 @@ impl PlayerView {
             yy += px(18.0 + 2.0);
             txt(
                 &p,
-                "This chart has one level: slow it down or loop",
+                if self.levels_on {
+                    "One level: slow it down or loop"
+                } else {
+                    "Difficulty levels are off"
+                },
                 pos2(lx, yy + px(8.0)),
                 12.0,
                 th.caption,
@@ -410,127 +493,118 @@ impl PlayerView {
             );
             yy += px(16.0) + len(10.0, 6.0);
         }
-        // -- replay a bar, loop the phrase
-        let gap = px(6.0);
-        let kw = whole((rx - lx - gap) / 2.0);
+        // -- replay a bar, loop the phrase: one actions pill (P57.13b), the loop's word amber while it loops
         let looping = self.teacher_loop_on();
         let long = ["Replay bar", "Loop phrase"];
+        let pr = Rect::from_min_size(pos2(whole(lx), whole(yy)), vec2(whole(rx - lx), len(30.0, 26.0)));
+        let half_w = (pr.width() - 2.0 * px(3.0)) / 2.0;
         let fits = long
             .iter()
-            .all(|l| widgets::button_width(&ctx, l, "", 12.0, false) <= kw);
+            .all(|l| text::width(&ctx, l, Style::new(12.0, 800, th.text)) + px(24.0) <= half_w);
         let labels = if fits { long } else { ["Bar", "Loop"] };
-        for (k, (name, tip)) in [
-            ("dd_bar", "Back to the start of this bar and play it again"),
-            (
-                "dd_loop",
-                if looping {
-                    "Stop looping this phrase"
-                } else {
-                    "Loop the phrase being played"
-                },
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let r = Rect::from_min_size(
-                pos2(whole(lx + k as f32 * (kw + gap)), whole(yy)),
-                vec2(kw, len(30.0, 26.0)),
-            );
-            let resp = widgets::button(
-                ui,
-                r,
-                ("teacher", id, name),
-                labels[k],
-                "",
-                ButtonStyle {
-                    size: 12.0,
-                    r: Some(10.0),
-                    active: name == "dd_loop" && looping,
-                    align: widgets::Align::Center,
-                    ..Default::default()
-                },
-            );
-            if resp.clicked() {
-                self.acts.push(name.into());
-            }
-            if resp.hovered() {
-                self.tip = Some((
-                    tip.into(),
-                    if name == "dd_bar" { "Z" } else { "Shift L" }.into(),
-                    pos2(r.center().x, r.min.y - px(6.0)),
-                    Align2::CENTER_BOTTOM,
-                ));
-            }
+        let inks = [None, looping.then_some(th.accent_ink)];
+        let seg = widgets::Segmented {
+            size: 12.0,
+            inks: Some(&inks),
+            ..widgets::Segmented::actions(&labels, PillSize::Regular)
+        };
+        let resp = widgets::pill(ui, pr, ("teacher", id, "practise"), &seg);
+        match resp.clicked {
+            Some(0) => self.acts.push("dd_bar".into()),
+            Some(1) => self.acts.push("dd_loop".into()),
+            _ => {}
+        }
+        if let Some(k) = resp.hovered {
+            let r = resp.rects.get(k).copied().unwrap_or(pr);
+            let (tip, key) = if k == 0 {
+                ("Back to the start of this bar and play it again", "Z")
+            } else if looping {
+                ("Stop looping this phrase", "Shift L")
+            } else {
+                ("Loop the phrase being played", "Shift L")
+            };
+            self.tip = Some((
+                Tip::new(tip).keys(key),
+                pos2(r.center().x, r.min.y - px(6.0)),
+                Align2::CENTER_BOTTOM,
+            ));
         }
         yy += len(30.0, 26.0) + len(10.0, 6.0);
+        if tile {
+            return;
+        }
         // -- Auto | By hand, and the speed
         let cy = yy + half(px(KEY));
         let speed = self.pending_speed.unwrap_or_else(|| self.speed());
-        let d = px(KEY);
-        let vw = px(46.0);
-        let plus = key_at(rx, yy, 0);
-        let minus = Rect::from_min_size(pos2(plus.min.x - vw - d, plus.min.y), vec2(d, d));
-        for (r, name, icon, tip) in [
-            (minus, "slower", Icon::Minus, "Slower"),
-            (plus, "faster", Icon::Plus, "Faster"),
-        ] {
-            let resp = small(r, name, icon, false, true, ui);
-            if resp.clicked() {
-                self.acts.push(name.into());
-            }
-            if resp.hovered() {
+        let vw = px(52.0);
+        let value = format!("{}%", (speed * 100.0).round() as i64);
+        let o = widgets::Stepper {
+            value: &value,
+            value_w: vw,
+            down: "\u{2212}",
+            up: "+",
+            lit: (speed - 1.0).abs() > 1e-6,
+            can_down: true,
+            can_up: true,
+            size: PillSize::Compact,
+        };
+        let sr = step_at(rx, yy, vw);
+        let resp = widgets::stepper(ui, sr, ("teacher", id, "speed"), &o);
+        if resp.down {
+            self.acts.push("slower".into());
+        }
+        if resp.up {
+            self.acts.push("faster".into());
+        }
+        if resp.reset {
+            self.acts.push("speed_set:1".into());
+        }
+        if let Some(part) = resp.hovered {
+            let tip = match part {
+                StepPart::Down => Some(Tip::new("Slower").keys("−")),
+                StepPart::Up => Some(Tip::new("Faster").keys("=")),
+                StepPart::Value if o.lit => {
+                    Some(Tip::new("Full speed").how(&[(Gesture::Click, "back to 100%")]))
+                }
+                StepPart::Value => None,
+            };
+            if let Some(tip) = tip {
+                let at = resp.rects.get(part as usize).copied().unwrap_or(sr);
                 self.tip = Some((
-                    tip.into(),
-                    String::new(),
-                    pos2(r.center().x, r.min.y - px(6.0)),
+                    tip,
+                    pos2(at.center().x, sr.min.y - px(6.0)),
                     Align2::CENTER_BOTTOM,
                 ));
             }
         }
-        txt(
-            &p,
-            &format!("{}%", (speed * 100.0).round() as i64),
-            pos2(minus.max.x + half(vw), cy),
-            13.0,
-            if (speed - 1.0).abs() > 1e-6 {
-                th.accent_ink
-            } else {
-                th.text_2
-            },
-            800,
-            Align2::CENTER_CENTER,
-            None,
-        );
         if levels {
             let auto = self.dd.as_ref().is_some_and(|d| d.engine.auto);
             let labels = ["AUTO", "BY HAND"];
-            let sw = labels
-                .iter()
-                .map(|l| text::width(&ctx, l, Style::caps(10.0, th.caption)) + px(16.0))
-                .sum::<f32>()
-                + px(6.0);
+            let seg = widgets::Segmented {
+                caps: true,
+                size: 10.0,
+                ..widgets::Segmented::pill(&labels, Some(if auto { 0 } else { 1 }), PillSize::Compact)
+            };
+            let h = px(PillSize::Compact.h());
+            let sw = widgets::pill_width(&ctx, &seg);
             let r = Rect::from_min_size(
-                pos2(lx, whole(cy - px(11.0))),
-                vec2(whole(sw.min(minus.min.x - px(10.0) - lx)), px(22.0)),
+                pos2(lx, whole(cy - h / 2.0)),
+                vec2(whole(sw.min(sr.min.x - px(10.0) - lx)), h),
             );
-            self.mini_switch(&p, r, &labels, if auto { 0 } else { 1 });
-            let resp = interact(ui, r, ("teacher", id, "auto"), Sense::click());
-            if resp.hovered() {
-                ctx.set_cursor_icon(CursorIcon::PointingHand);
+            let resp = widgets::pill(ui, r, ("teacher", id, "auto"), &seg);
+            if let Some(k) = resp.hovered {
+                let at = resp.rects.get(k).copied().unwrap_or(r);
                 self.tip = Some((
-                    if auto {
+                    Tip::new(if k == 0 {
                         "Auto: clean passes raise a phrase, rough ones ease it"
                     } else {
                         "By hand: the level stays where you put it"
-                    }
-                    .into(),
-                    String::new(),
-                    pos2(r.center().x, r.min.y - px(6.0)),
+                    }),
+                    pos2(at.center().x, r.min.y - px(6.0)),
                     Align2::CENTER_BOTTOM,
                 ));
             }
-            if resp.clicked() {
+            if resp.clicked.is_some_and(|k| (k == 0) != auto) {
                 self.acts.push("dd_auto".into());
             }
         } else {
@@ -576,6 +650,10 @@ impl PlayerView {
             if mouse.is_some_and(|m| m.x >= x0 && m.x < x1.max(x0 + one)) {
                 hovered = Some(i);
             }
+            // (a phrase under 4 px wide read as a leftover stub, R1 L5)
+            if here != Some(i) && x1 - x0 < px(4.0) {
+                continue;
+            }
             let (level, top) = (d.engine.level(i), d.engine.top(i));
             if top <= 0 {
                 // one level: nothing to pick, a low step
@@ -604,35 +682,39 @@ impl PlayerView {
                 }
             }
             if here == Some(i) {
+                // (the cursor: a soft-cornered box, no line through it, R1 L5)
                 p.rect_stroke(
-                    col.expand(one),
-                    0.0,
-                    egui::Stroke::new(one.max(px(1.0)), th.text),
+                    col.expand(one).intersect(bar),
+                    2.0,
+                    egui::Stroke::new(1.5 * one, th.text),
                     egui::StrokeKind::Outside,
                 );
             }
         }
-        // the playhead
-        let x = whole(xt(now));
-        p.rect_filled(
-            Rect::from_min_max(pos2(x, bar.min.y + px(2.0)), pos2(x + one, bar.max.y - px(2.0))),
-            0.0,
-            th.text,
-        );
+        // the playhead, where no phrase's box marks the place
+        if here.is_none() {
+            let x = whole(xt(now));
+            p.rect_filled(
+                Rect::from_min_max(pos2(x, bar.min.y + px(2.0)), pos2(x + one, bar.max.y - px(2.0))),
+                0.0,
+                th.text,
+            );
+        }
         if let Some(i) = hovered {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             let (level, top) = (d.engine.level(i), d.engine.top(i));
             let what = if top > 0 {
-                format!(
-                    "Phrase {}  ·  level {level} of {top}  ·  click to go there",
-                    i + 1
-                )
+                let at = if level >= top {
+                    "all notes".to_string()
+                } else {
+                    format!("level {level} of {top}")
+                };
+                format!("Phrase {}  ·  {at}  ·  click to go there", i + 1)
             } else {
                 format!("Phrase {}  ·  one level  ·  click to go there", i + 1)
             };
             self.tip = Some((
-                what,
-                String::new(),
+                Tip::parse(&what),
                 pos2(bar.center().x, bar.min.y - px(6.0)),
                 Align2::CENTER_BOTTOM,
             ));
@@ -763,6 +845,13 @@ mod tests {
                 easing: false
             })
         );
+    }
+
+    #[test]
+    fn the_top_level_is_all_notes_and_the_count_says_parts() {
+        assert_eq!(level_forms(29, 29)[0], "All notes");
+        assert_eq!(level_forms(13, 26)[0], "Level 13 of 26");
+        assert_eq!(learned_forms(12, 17)[0], "12 of 17 parts learned");
     }
 
     #[test]

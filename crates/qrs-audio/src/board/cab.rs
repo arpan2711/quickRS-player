@@ -192,20 +192,46 @@ struct Cab {
     horn: f32,
     di_lp: Biquad,
     di: f32,
+    /// The DI delayed to meet the cab's filters where they overlap (P58.11: undelayed, half and half dipped 8.6 dB
+    /// at 4.25 kHz on the 8x10).
+    di_line: Line,
+    di_d: usize,
     /// The floor reflection: a short delay mixed in as the mic moves away.
     refl: Line,
     refl_d: usize,
+    /// Where the reflection's tap is: it glides to `refl_d` (P58.8: a tap that jumped clicked).
+    refl_at: f32,
     refl_g: f32,
     trim: f32,
 }
 
 fn new(voice: Voice, rate: f32) -> Box<dyn Pedal> {
+    // (the speaker and box's delay at the model's own knobs: a bass cab's DI waits for it; guitar cabs have none)
+    let di_d = if voice.bass {
+        // (the cab knobs' defaults: mic 4, distance 2, dynamic, cuts at 40 Hz and 12 kHz)
+        let mut v = [0.0; MAX_KNOBS];
+        v[..5].copy_from_slice(&[4.0, 2.0, 0.0, 40.0, 12000.0]);
+        let mut f: Vec<Biquad> = filters(voice, &v, rate).map(|k| Biquad::new(rate, k)).to_vec();
+        let mut lp = di_lp(rate);
+        let n = (rate * 0.02) as usize;
+        let imp = |i: usize| if i == 0 { 1.0 } else { 0.0 };
+        let h: Vec<f32> = (0..n)
+            .map(|i| f.iter_mut().fold(imp(i), |s, b| b.tick(s)))
+            .collect();
+        let d: Vec<f32> = (0..n).map(|i| lp.tick(imp(i))).collect();
+        super::dsp::di_delay(&h, &d, rate, (rate * 0.005) as usize)
+    } else {
+        0
+    };
     Box::new(Cab {
+        di_line: Line::new((rate * 0.005) as usize + 2),
+        di_d,
         voice,
         rate,
         f: [Biquad::default(); 12],
         refl: Line::new((rate * 0.004) as usize + 4),
         refl_d: 1,
+        refl_at: 0.0,
         refl_g: 0.0,
         trim: 1.0,
         horn_f: [
@@ -219,15 +245,20 @@ fn new(voice: Voice, rate: f32) -> Box<dyn Pedal> {
             ),
         ],
         horn: 0.0,
-        di_lp: Biquad::new(
-            rate,
-            Filter::LowPass {
-                f: (9000.0f32).min(rate * 0.45),
-                q: 0.7,
-            },
-        ),
+        di_lp: di_lp(rate),
         di: 0.0,
     })
+}
+
+/// The DI's gentle 9 kHz low-pass.
+fn di_lp(rate: f32) -> Biquad {
+    Biquad::new(
+        rate,
+        Filter::LowPass {
+            f: (9000.0f32).min(rate * 0.45),
+            q: 0.7,
+        },
+    )
 }
 
 /// The cab's response in dB at `f` (for the big view's picture).
@@ -365,7 +396,18 @@ impl Pedal for Cab {
             }
             self.refl.push(s);
             let x0 = *v;
-            let mut y = (s + self.refl.at(self.refl_d) * self.refl_g) * self.trim;
+            let want = self.refl_d as f32;
+            let refl = if self.refl_at == want {
+                self.refl.at(self.refl_d)
+            } else {
+                self.refl_at = if (want - self.refl_at).abs() <= 0.05 {
+                    want
+                } else {
+                    self.refl_at + 0.05 * (want - self.refl_at).signum()
+                };
+                self.refl.linear(self.refl_at)
+            };
+            let mut y = (s + refl * self.refl_g) * self.trim;
             if self.horn > 0.0 {
                 let h = self.horn_f[0].tick(x0);
                 y += self.horn_f[1].tick(h) * self.horn;
@@ -373,7 +415,8 @@ impl Pedal for Cab {
             if self.di > 0.0 {
                 // the mic and the DI are only partly alike: a plain mix dipped 2.5 dB at half and half
                 let k = 1.0 + 0.33 * 4.0 * self.di * (1.0 - self.di);
-                y = (y * (1.0 - self.di) + self.di_lp.tick(x0) * self.di) * k;
+                self.di_line.push(self.di_lp.tick(x0));
+                y = (y * (1.0 - self.di) + self.di_line.at(self.di_d) * self.di) * k;
             }
             *v = y;
         }
@@ -387,6 +430,10 @@ impl Pedal for Cab {
         }
         // the floor bounce: 0.3 ms close up to 2.6 ms at arm's length, getting louder with distance
         self.refl_d = ((0.3 + 2.3 * dist) * 1e-3 * r).round().max(1.0) as usize;
+        if self.refl_at == 0.0 {
+            // (made: there at once)
+            self.refl_at = self.refl_d as f32;
+        }
         self.refl_g = 0.45 * dist;
         self.trim = 10f32.powf((self.voice.trim_db - 2.0 * dist) / 20.0) / (1.0 + self.refl_g * 0.5);
         // a bass cab's horn (0..10: up to about the cone's level in its band) and DI share (guitar cabs: none)

@@ -14,6 +14,8 @@ pub const LEGEND: &str = "h hammer-on  p pull-off  / \\ slide  b bend  ~ vibrato
 <n> harmonic  n* pinch harmonic  t tap  PM palm mute";
 /// Events closer than this share a column.
 const SAME_TIME: f64 = 0.002;
+/// Beats added at most before and after a chart's own to reach its notes (10,000: over an hour at 120 bpm).
+const MAX_PAD: usize = 10_000;
 
 pub fn note_token(n: &Note) -> String {
     let t = n.techniques;
@@ -181,7 +183,8 @@ fn beat_grid(arr: &Arrangement, cols: &[Column]) -> Vec<(f64, bool)> {
     let last = cols.last().map(|c| c.time).unwrap_or(beats[n - 1].0);
     let mut pickup = Vec::new();
     let mut t = beats[0].0;
-    while t > first + SAME_TIME {
+    // (at most `MAX_PAD` beats either way: an absurd time would pad for ever, P61)
+    while t > first + SAME_TIME && pickup.len() < MAX_PAD {
         t -= first_step;
         pickup.push((t, false));
     }
@@ -196,7 +199,8 @@ fn beat_grid(arr: &Arrangement, cols: &[Column]) -> Vec<(f64, bool)> {
         .max()
         .unwrap_or(0);
     let mut since_down = beats.len() - 1 - last_down;
-    while beats.last().unwrap().0 <= last + last_step {
+    let most = beats.len() + MAX_PAD;
+    while beats.last().unwrap().0 <= last + last_step && beats.len() < most {
         since_down += 1;
         let t = beats.last().unwrap().0 + last_step;
         beats.push((t, since_down % per_bar.max(1) == 0));
@@ -217,7 +221,8 @@ fn assign(cols: &[Column], times: &[f64], resolution: usize) -> HashMap<usize, V
         } else {
             0.0
         };
-        let mut slot = py_round(frac * resolution as f64).max(0) as usize;
+        // (a time past the padded beats stays in the last one: its slot would be billions, P61)
+        let mut slot = (py_round(frac * resolution as f64).max(0) as usize).min(2 * resolution);
         if slot >= resolution && j + 2 < times.len() {
             j += 1;
             slot = 0;
@@ -682,5 +687,27 @@ mod tests {
         let mut a = Arrangement::new("Lead");
         a.notes = vec![Note::new(3.0, 2, 4)];
         assert!(render(&a, 100, 4, false).contains('4'));
+    }
+
+    /// P61: an absurd note time doesn't pad beats up to it (it never ended, or filled the memory).
+    #[test]
+    fn an_absurd_note_time_ends() {
+        use crate::model::{Arrangement, Beat, Note};
+        for t in [1e7, 1e18, f64::INFINITY] {
+            let mut a = Arrangement::new("Lead");
+            a.beats = vec![
+                Beat {
+                    time: 0.0,
+                    measure: 1,
+                },
+                Beat {
+                    time: 0.5,
+                    measure: -1,
+                },
+            ];
+            a.notes = vec![Note::new(0.0, 0, 1), Note::new(t, 0, 3)];
+            let tab = render(&a, 100, 4, true);
+            assert!(tab.len() < 2_000_000, "{t}: {} bytes", tab.len());
+        }
     }
 }

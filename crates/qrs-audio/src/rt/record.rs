@@ -3,7 +3,7 @@
 //! its own thread. New for quickRS (P23.9).
 //!
 //! One frame is one `AtomicU32` (left in the low 16 bits, right in the high, 16-bit PCM), addressed by its absolute
-//! frame index since the tap was made. Like the Rewind ring, the writer publishes the total with Release and a
+//! frame index since the tap was made. The writer publishes the total with Release and a
 //! reader copies, then checks nothing it copied was overwritten. The tap is made off the audio thread; writing is
 //! a store per frame (no allocation, no locks, no I/O).
 
@@ -16,9 +16,13 @@ pub struct RecordTap {
     written: AtomicU64,
 }
 
+/// To 16 bits, TPDF-dithered (P58.11): rounded plainly, quiet takes and fade-outs kept a distortion at -96 dBFS that
+/// followed the music.
 #[inline]
 fn q(x: f32) -> u16 {
-    ((x.clamp(-1.0, 1.0) * 32767.0).round() as i16) as u16
+    ((x.clamp(-1.0, 1.0) * 32767.0 + super::tpdf(1.0))
+        .round()
+        .clamp(-32768.0, 32767.0) as i16) as u16
 }
 
 impl RecordTap {
@@ -123,5 +127,24 @@ mod tests {
         assert!(!t.read_into(from - 1, i, &mut none), "overwritten");
         assert!(!t.read_into(i - 10, i + 1, &mut none), "not yet written");
         assert_eq!(none, [7], "a failed read leaves the buffer as it was");
+    }
+
+    /// P58.11 (D885): a tone under half a bit isn't lost to the 16-bit take: dithered, it's still there on average
+    /// (rounded plainly it was all zeros), and the rounding error no longer follows the music.
+    #[test]
+    fn a_take_is_dithered_to_16_bits() {
+        let n = 48000 * 2;
+        let lsb = 1.0 / 32767.0;
+        let sine = |i: usize| (std::f32::consts::TAU * 441.0 * i as f32 / 48000.0).sin();
+        let (mut corr, mut energy) = (0.0f64, 0.0f64);
+        for i in 0..n {
+            let x = 0.4 * lsb * sine(i);
+            let y = q(x) as i16 as f64;
+            corr += y * sine(i) as f64;
+            energy += (sine(i) as f64).powi(2);
+        }
+        let got = corr / energy;
+        println!("a 0.4-bit tone comes back at {got:.3} bits (rounded plainly: 0)");
+        assert!((got - 0.4).abs() < 0.08, "{got}");
     }
 }

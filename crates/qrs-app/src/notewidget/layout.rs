@@ -35,7 +35,7 @@ const BLOCK_GAP: f32 = 8.0;
 pub const PILL_H: f32 = 20.0;
 
 /// The widget's three views (config: `note_widget_scale` and `note_widget_more`, as before; D404).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum View {
     Note,
     Neck,
@@ -310,11 +310,6 @@ pub fn cents_bar(bx: Rect) -> Rect {
     )
 }
 
-/// The low-latency pill, right of the title.
-pub fn fast_rect() -> Rect {
-    Rect::from_min_size(pos2(PAD + 72.0, PAD - 1.0), vec2(52.0, PILL_H))
-}
-
 /// The views' pill (NOTE | NECK | ALL) at the top right, segment `i`.
 pub fn view_rect(w: f32, i: usize) -> Rect {
     let sw = 38.0;
@@ -433,8 +428,8 @@ mod tests {
         assert_eq!((neck.w, neck.h), (WIDE, H));
         assert_eq!(box_rect(2).max.x + PAD, WIDE);
         assert_eq!(View::Note.next().next().next(), View::Note);
-        // the pills fit the narrowest view: the views' right of FAST, in the window
-        assert!(view_rect(W, 0).min.x > fast_rect().max.x + 4.0);
+        // the views' pill fits the narrowest view: clear of the title (FAST went to the menu, P57.26), in the window
+        assert!(view_rect(W, 0).min.x > PAD + 72.0);
         assert!(view_rect(W, 2).max.x <= W - PAD + 0.01);
         // the config: two keys, as before
         let mut cfg = qrs_library::Config::default();

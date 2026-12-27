@@ -80,7 +80,7 @@ pub fn parts_tip(e: &SongEntry) -> String {
 
 /// The difficulty's tooltip: "Easy (2/10), Rhythm: 1.4 notes a second, up to fret 5, ..." and whether the chart
 /// can be played easier.
-pub fn level_tip(e: &SongEntry, bass: bool) -> String {
+pub fn level_tip(e: &SongEntry, bass: bool, levels: bool) -> String {
     let Some(a) = level_part(e, bass) else {
         return "Difficulty: worked out when the library reads the song".into();
     };
@@ -94,7 +94,7 @@ pub fn level_tip(e: &SongEntry, bass: bool) -> String {
         a.name,
         l.summary()
     );
-    if l.dd {
+    if l.dd && levels {
         s += ". Has difficulty levels: Easier in Controls thins it out";
     }
     s
@@ -176,7 +176,7 @@ mod tests {
             parts_tip(&e),
             "Lead: 7/10  ·  Rhythm: 4/10  ·  Rhythm (bonus): 2/10  ·  Bass: 3/10"
         );
-        assert!(level_tip(&e, false).starts_with("Medium (4/10), Rhythm: "));
+        assert!(level_tip(&e, false, true).starts_with("Medium (4/10), Rhythm: "));
         // only a bonus part: it counts
         let b = SongEntry {
             arrangements: vec![part("Lead", true, Some(5))],
@@ -189,7 +189,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(song_level(&n, false), None);
-        assert!(level_tip(&n, false).starts_with("Difficulty: worked out"));
+        assert!(level_tip(&n, false, true).starts_with("Difficulty: worked out"));
     }
 
     #[test]

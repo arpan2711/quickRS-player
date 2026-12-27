@@ -4,19 +4,21 @@
 //! - one set up for the song; for an amp, the amp on the song's record; the capture of that very unit (`Item::rs` has
 //!   the gear key; a cab by its body, "GB412CMKII"); for an amp, the real gear behind RS's by the capture's own gear
 //!   words (P41.1, D164); else the capture standing in for the same model of ours (`Item::skin`), bass gear for a bass
-//!   tone (`pick_why`, which says why: `why_of`);
+//!   tone (`pick_for`);
 //! - of those, the one whose gain is nearest the block's (a capture is one setting of the real knobs), ties to the
-//!   lowest id, so a tone always gets the same captures;
+//!   lowest id, so a tone always gets the same captures; one further away than `GAIN_WINDOW` isn't taken at all, and
+//!   with none near enough anywhere our own model plays (P56.2, D711);
 //! - an amp capture with its cab in it turns the cab off; nothing found leaves our block; an amp capture's post-EQ
 //!   gets the song's Bass, Mid and Treble (`song_eq`, P41.1);
-//! - only a capture whose file loaded is picked, and the unit of ours it replaces stays, off, after it (P38.2, D153).
+//! - only a capture that loads and builds is picked, and the unit of ours it replaces stays, off, after it (P38.2, D153).
 //!
 //! Delay, reverb, modulation, EQ, gate and compression stay ours: NAM can't capture time-based effects. At most
 //! `MAX_CAPTURES` captures a board (each is ~15-20% of a core).
 
-use qrs_audio::board::{Block, Board, Kind, MAX_BLOCKS, rs_gear};
+use qrs_audio::board::{Block, Board, Kind, MAX_BLOCKS, loudness, nam, rs_gear};
 use qrs_formats::rig::RigTone;
 
+use super::quiet::Skip;
 use super::{Item, Kind as CKind, Library};
 
 /// Captures on one board at most (amps and pedals; IRs are cheap): two keeps a board under ~45% of a core (the
@@ -28,6 +30,41 @@ pub fn gain_of(b: &Block) -> Option<f32> {
     ["gain", "drive", "dist", "fuzz", "sustain", "volume"]
         .iter()
         .find_map(|k| b.get(k))
+}
+
+/// How far a capture's gain may be from the song's (points of 10) for it to play the song's part (P56.2, D711): a
+/// capture is one setting, and one further off is another sound (a clean Twin for a lead channel). One set up for the
+/// song gets a little more.
+pub const GAIN_WINDOW: f32 = 2.5;
+pub const GAIN_WINDOW_SONG: f32 = 3.5;
+/// A clean block never gets a capture over this, by the library's gain or as measured (a “clean” one that's
+/// squashed flat is there in real libraries), a driven one (`DRIVEN`) never one under `DRIVEN_MIN`.
+const CLEAN_MAX: f32 = 5.0;
+const DRIVEN: f32 = 6.0;
+const DRIVEN_MIN: f32 = 3.0;
+
+/// The gain a block asks for, 0-10 (a boost's dB on the same scale; 5 when it has no such knob).
+pub fn gain_asked(b: &Block) -> f32 {
+    match (b.def().id, gain_of(b)) {
+        ("boost", Some(db)) => db / 2.0,
+        (_, g) => g.unwrap_or(5.0),
+    }
+}
+
+/// Whether capture `it` drives about as hard as block `b` asks: within the window. A capture whose gain isn't known
+/// (nothing in the library, not measured yet) doesn't; an IR always does.
+pub fn gain_fits(b: &Block, it: &Item, for_song: bool) -> bool {
+    if it.kind == CKind::Ir {
+        return true;
+    }
+    let Some(has) = it.drives() else { return false };
+    let asks = gain_asked(b);
+    let window = if for_song { GAIN_WINDOW_SONG } else { GAIN_WINDOW };
+    // (asked of the block as it plays: kept off beside its capture, it would count as no amp at all)
+    let clean = b.def().kind == Kind::Amp && rs_gear::clean_tone(&Board::new(vec![Block { on: true, ..*b }]));
+    (has - asks).abs() <= window + 1e-3
+        && !(clean && has.max(it.drive.unwrap_or(0.0)) > CLEAN_MAX)
+        && !(asks >= DRIVEN && has < DRIVEN_MIN)
 }
 
 /// The library kind that stands in for a block of ours, if any.
@@ -57,47 +94,6 @@ impl SongHint {
         SongHint {
             title: title.trim().to_lowercase(),
             artist: artist.trim().to_lowercase(),
-        }
-    }
-}
-
-/// Why a capture was picked for a block (P41.1, D164): the room's "why this capture".
-#[derive(Clone, Debug, PartialEq)]
-pub enum Why {
-    /// It's set up for this song.
-    Song,
-    /// The amp on the record (the artist's, `RECORDS`): the words that matched.
-    Record(&'static str),
-    /// It is the very unit RS's gear stands for (`Item::rs`).
-    Unit,
-    /// Its gear is the real amp behind RS's (`REAL_GEAR`): the words that matched.
-    Gear(&'static str),
-    /// It stands in for the same model of ours, nearest in gain.
-    Model,
-}
-
-impl Why {
-    /// A short line ("the amp on the record: hot rod deville (gain 3.0 for 3.0)").
-    pub fn line(&self, key: Option<&str>, b: &Block, it: &Item) -> String {
-        let rs = key
-            .and_then(rs_gear::real_gear)
-            .map(|r| r.split(':').next().unwrap_or(r).trim().to_string());
-        let gain = match (gain_of(b), it.gain) {
-            (Some(o), Some(c)) => format!(" (gain {c:.1} for {o:.1})"),
-            _ => String::new(),
-        };
-        match self {
-            Why::Song => "set up for this song".into(),
-            Why::Record(w) => format!("the amp on the record: {w}{gain}"),
-            Why::Unit => match rs {
-                Some(r) => format!("the unit RS's {r} stands for{gain}"),
-                None => format!("the unit the song's gear stands for{gain}"),
-            },
-            Why::Gear(w) => match rs {
-                Some(r) => format!("the real gear behind RS's {r} ({w}){gain}"),
-                None => format!("the real gear ({w}){gain}"),
-            },
-            Why::Model => format!("sounds like our {}, nearest in gain{gain}", b.def().name),
         }
     }
 }
@@ -196,31 +192,32 @@ fn words_of(table: &'static [(&str, &'static [&'static str])], key: &str) -> &'s
         .unwrap_or(&[])
 }
 
-/// The first of `words` a capture's gear or name says (lower case).
-fn says(i: &Item, words: &'static [&'static str]) -> Option<&'static str> {
+/// A capture's gear or name says one of `words` (lower case).
+fn says(i: &Item, words: &[&str]) -> bool {
     let hay = format!("{} {} ", i.gear.as_deref().unwrap_or(""), i.name).to_lowercase();
-    words.iter().copied().find(|w| hay.contains(w))
+    words.iter().any(|w| hay.contains(w))
 }
 
 #[cfg(feature = "shots")]
 /// The capture for block `b` (from gear `key`, if known) on a bass tone or not.
 pub fn pick<'a>(lib: &'a Library, b: &Block, key: Option<&str>, bass: bool) -> Option<&'a Item> {
-    pick_why(lib, b, key, bass, &SongHint::default(), &|_| true).map(|p| p.0)
+    pick_for(lib, b, key, bass, &SongHint::default(), &|_| true)
 }
 
-/// `pick` for a song, among the captures `usable` lets through (P38.2: one whose file loaded), and why (P41.1, D164):
+/// `pick` for a song, among the captures `usable` lets through (P38.2: one that loads; asked of the nearest first, as
+/// it may read a file; P41.1, D164):
 /// a capture set up for the song; for an amp, the amp on the record (`RECORDS`, by the artist); the unit RS's gear
 /// stands for (`Item::rs`; a cab by its body); for an amp, the real gear behind RS's (`REAL_GEAR`, by the capture's
-/// own gear words); else one standing in for the same model of ours. Each time the nearest in gain, ties to the
-/// lowest id.
-pub fn pick_why<'a>(
+/// own gear words); else one standing in for the same model of ours. Each time the nearest in gain within `gain_fits`,
+/// ties to the lowest id; none there, the next of these.
+pub fn pick_for<'a>(
     lib: &'a Library,
     b: &Block,
     key: Option<&str>,
     bass: bool,
     song: &SongHint,
     usable: &dyn Fn(&Item) -> bool,
-) -> Option<(&'a Item, Why)> {
+) -> Option<&'a Item> {
     let kind = kind_for(b)?;
     let id = b.def().id;
     let body = key.filter(|_| kind == CKind::Ir).map(rs_gear::cab_body);
@@ -229,41 +226,38 @@ pub fn pick_why<'a>(
             || body.is_some_and(|bd| i.rs.iter().any(|r| r.eq_ignore_ascii_case(bd)))
     };
     let of_model = |i: &&Item| i.skin.as_deref() == Some(id);
-    let fits = |i: &&Item| {
-        i.kind == kind && (kind == CKind::Pedal || i.bass == bass || id == "amp_bass") && usable(i)
-    };
-    let nearest = |c: Vec<&'a Item>| {
-        let g = gain_of(b).unwrap_or(5.0);
-        c.into_iter().min_by(|x, y| {
-            let dx = (x.gain.unwrap_or(5.0) - g).abs();
-            let dy = (y.gain.unwrap_or(5.0) - g).abs();
-            dx.total_cmp(&dy).then(x.id.cmp(&y.id))
-        })
+    let fits = |i: &&Item| i.kind == kind && (kind == CKind::Pedal || i.bass == bass || id == "amp_bass");
+    let nearest = |mut c: Vec<&'a Item>, for_song: bool| {
+        let g = gain_asked(b);
+        let off = |i: &Item| (i.drives().unwrap_or(5.0) - g).abs();
+        c.retain(|i| gain_fits(b, i, for_song));
+        c.sort_by(|x, y| off(x).total_cmp(&off(y)).then(x.id.cmp(&y.id)));
+        c.into_iter().find(|i| usable(i))
     };
     let all = || lib.items.iter().filter(fits);
     if !song.title.is_empty()
-        && let Some(i) = nearest(all().filter(|i| i.songs.contains(&song.title)).collect())
+        && let Some(i) = nearest(all().filter(|i| i.songs.contains(&song.title)).collect(), true)
     {
-        return Some((i, Why::Song));
+        return Some(i);
     }
     if kind == CKind::Nam && !bass {
         let words = words_of(RECORDS, &song.artist);
-        if let Some(i) = nearest(all().filter(|i| says(i, words).is_some()).collect()) {
-            return Some((i, Why::Record(says(i, words).unwrap_or(""))));
+        if let Some(i) = nearest(all().filter(|i| says(i, words)).collect(), false) {
+            return Some(i);
         }
     }
-    if let Some(i) = nearest(all().filter(of_unit).collect()) {
-        return Some((i, Why::Unit));
+    if let Some(i) = nearest(all().filter(of_unit).collect(), false) {
+        return Some(i);
     }
     if kind == CKind::Nam
         && let Some(k) = key
     {
         let words = words_of(REAL_GEAR, k);
-        if let Some(i) = nearest(all().filter(|i| says(i, words).is_some()).collect()) {
-            return Some((i, Why::Gear(says(i, words).unwrap_or(""))));
+        if let Some(i) = nearest(all().filter(|i| says(i, words)).collect(), false) {
+            return Some(i);
         }
     }
-    nearest(all().filter(of_model).collect()).map(|i| (i, Why::Model))
+    nearest(all().filter(of_model).collect(), false)
 }
 
 /// The song tone's EQ carried onto a capture's post-EQ (P41.1, D164; the tech's #6): our amp's Bass, Mid and Treble as
@@ -289,30 +283,9 @@ pub fn song_eq(ours: &Block) -> [f32; 3] {
     [r(bass), r(mid), r(treble)]
 }
 
-/// Why the captures on the song tones' boards were picked: (the tone's key, the capture, the line), for the last boards
-/// made (`nam_board_song`); the room reads it (`why_of`).
-static WHY: std::sync::Mutex<Vec<(String, u32, String)>> = std::sync::Mutex::new(Vec::new());
-
-/// Why capture `asset` is on song tone `tone_key`'s board (P41.1, D164), when a NAM board picked it.
-pub fn why_of(tone_key: &str, asset: u32) -> Option<String> {
-    let w = WHY.lock().unwrap_or_else(|e| e.into_inner());
-    w.iter()
-        .rev()
-        .find(|(k, a, _)| k == tone_key && *a == asset)
-        .map(|(_, _, l)| l.clone())
-}
-
-fn keep_why(tone_key: &str, lines: Vec<(u32, String)>) {
-    let mut w = WHY.lock().unwrap_or_else(|e| e.into_inner());
-    w.retain(|(k, _, _)| k != tone_key);
-    w.extend(lines.into_iter().map(|(a, l)| (tone_key.to_string(), a, l)));
-    let over = w.len().saturating_sub(512);
-    w.drain(..over);
-}
-
-/// Whether a capture's file is loaded (registered with the board): one that isn't would play nothing.
+/// Whether a capture plays: its file is there and its model builds (P56.2: one that doesn't would pass the guitar dry).
 fn loaded(i: &Item) -> bool {
-    qrs_audio::board::nam::is_registered(i.id)
+    nam::runnable(i.id)
 }
 
 #[cfg(any(test, feature = "shots"))]
@@ -321,9 +294,12 @@ pub fn nam_board(tone: &RigTone, lib: &Library) -> Board {
     nam_board_with(tone, lib, &loaded)
 }
 
-/// `nam_board` for a song: its own captures and the amp on its record first (P41.1).
-pub fn nam_board_for(tone: &RigTone, song: &SongHint, lib: &Library) -> Board {
-    nam_board_song(tone, song, lib, &loaded)
+/// `nam_board` for a song: its own captures and the amp on its record first (P41.1), without what `skip` leaves out. The
+/// library is held for the picking only.
+pub fn nam_board_for(tone: &RigTone, song: &SongHint, skip: &Skip) -> Swapped {
+    let (board, keys) = ungated(tone);
+    let bass = rs_gear::is_bass_tone(tone);
+    super::with(|l| swap(board, &keys, bass, l, song, &loaded, skip))
 }
 
 #[cfg(any(test, feature = "shots"))]
@@ -332,29 +308,63 @@ pub fn nam_board_with(tone: &RigTone, lib: &Library, usable: &dyn Fn(&Item) -> b
     nam_board_song(tone, &SongHint::default(), lib, usable)
 }
 
-/// `nam_board_for` with the captures `usable` lets through.
+#[cfg(any(test, feature = "shots"))]
+/// `nam_board_for` with the captures `usable` lets through. Its level and gate are still to be set from the board as it
+/// plays (`captures::song_board_in`): the gate our modelled board got for its own hiss isn't on it.
 pub fn nam_board_song(
     tone: &RigTone,
     song: &SongHint,
     lib: &Library,
     usable: &dyn Fn(&Item) -> bool,
 ) -> Board {
-    let (board, keys) = rs_gear::board_keyed(tone);
-    let (b, why) = swap(board, &keys, rs_gear::is_bass_tone(tone), lib, song, usable);
-    keep_why(&tone.key, why);
+    let (board, keys) = ungated(tone);
+    let bass = rs_gear::is_bass_tone(tone);
+    swap(board, &keys, bass, lib, song, usable, &Skip::default()).board
+}
+
+/// Our modelled board without the gate it got for its own hiss, and its blocks' gear.
+fn ungated(tone: &RigTone) -> (Board, Vec<Option<String>>) {
+    let (mut board, mut keys) = rs_gear::board_keyed(tone);
+    while let Some(i) = (0..keys.len()).find(|&i| keys[i].is_none() && board.blocks[i].def().id == "gate") {
+        board.blocks.remove(i);
+        keys.remove(i);
+    }
+    (board, keys)
+}
+
+/// One of our boards (a tone kept as our models, the gear index's) as a NAM board, by model alone. Nothing is read or
+/// rendered: the level moves by what its amp's capture was measured louder or quieter than our amp (P56.2).
+pub fn nam_of(board: Board, bass: bool, lib: &Library) -> Board {
+    let keys = vec![None; board.blocks.len()];
+    let there = |i: &Item| nam::is_registered(i.id);
+    let ours = board
+        .blocks
+        .iter()
+        .find(|b| b.on && b.def().kind == Kind::Amp)
+        .copied();
+    let (none, all) = (SongHint::default(), Skip::default());
+    let mut b = swap(board, &keys, bass, lib, &none, &there, &all).board;
+    let amp = b.blocks.iter().find(|b| b.on && b.def().id == "amp_nam");
+    if let (Some(ours), Some(amp)) = (ours, amp)
+        && let Some(was) = loudness::block_lufs(&ours)
+        && let Some(now) = lib.get(amp.asset).and_then(|i| i.lufs)
+    {
+        b.level_db = (b.level_db + (was - now).clamp(-12.0, 12.0)).clamp(-24.0, 12.0);
+    }
     b
 }
 
-/// One of our boards (a tone kept as our models, the gear index's) as a NAM board, by model alone.
-pub fn nam_of(board: Board, bass: bool, lib: &Library) -> Board {
-    let keys = vec![None; board.blocks.len()];
-    swap(board, &keys, bass, lib, &SongHint::default(), &loaded).0
+/// A board with captures swapped in.
+pub struct Swapped {
+    pub board: Board,
+    /// The amp and pedal captures that play: the block's place on the board as it was, the capture (`quiet`).
+    pub picks: Vec<(usize, u32)>,
 }
 
 /// Our blocks swapped for captures. (P38.2, D153) The unit of ours a capture replaces stays on the board, off,
-/// right after it: MODELLED / NAM flips between the two, the song's own model and knobs are there to flip to, and a
+/// right after it: the song's own model and knobs are there to go back to, and a
 /// capture whose file goes missing falls back to it (`captures::heal`). A capture with its cab in it turns our cab
-/// off (kept, for MODELLED). A full board (`MAX_BLOCKS`) keeps the capture alone.
+/// off (kept, to go back to). A full board (`MAX_BLOCKS`) keeps the capture alone.
 fn swap(
     mut board: Board,
     keys: &[Option<String>],
@@ -362,23 +372,30 @@ fn swap(
     lib: &Library,
     song: &SongHint,
     usable: &dyn Fn(&Item) -> bool,
-) -> (Board, Vec<(u32, String)>) {
-    let mut why = Vec::new();
+    skip: &Skip,
+) -> Swapped {
+    let mut picks = Vec::new();
     let mut captures = 0;
     let mut cab_inside = false;
     let mut out: Vec<(Block, bool)> = Vec::with_capacity(board.blocks.len() * 2);
-    for (b, key) in board.blocks.iter().zip(keys.iter()) {
+    for (at, (b, key)) in board.blocks.iter().zip(keys.iter()).enumerate() {
         let k = kind_for(b);
         let costly = matches!(k, Some(CKind::Nam | CKind::Pedal));
         let item = (!costly || captures < MAX_CAPTURES)
-            .then(|| pick_why(lib, b, key.as_deref(), bass, song, usable))
+            .then(|| {
+                let usable = |i: &Item| !skip.has(at, i.id) && usable(i);
+                pick_for(lib, b, key.as_deref(), bass, song, &usable)
+            })
             .flatten();
         match item {
-            Some((it, w)) => {
+            Some(it) => {
                 let mut nb = Block::of(it.kind.model()).expect("file model");
                 nb.set_asset(it.id);
+                // (two captures of one unit at the same gain: the Gain knob would play the other one)
+                if nam::ladder_pick(it.id, nb.get("gain").unwrap_or(-1.0)) != it.id {
+                    nb.set("gain", -1.0);
+                }
                 nb.on = b.on;
-                why.push((it.id, w.line(key.as_deref(), b, it)));
                 // (P41.1: the song's EQ on the capture's post-EQ, not the capture's defaults)
                 if it.kind == CKind::Nam && b.def().kind == Kind::Amp {
                     let [lo, mi, hi] = song_eq(b);
@@ -386,11 +403,14 @@ fn swap(
                 }
                 if costly {
                     captures += 1;
+                    if b.on {
+                        picks.push((at, it.id));
+                    }
                 }
                 // (the library's word, else the file's own "has a cab" metadata, P38.2)
                 let cab_in = it
                     .cab
-                    .or_else(|| qrs_audio::board::nam::capture_info(it.id).and_then(|i| i.includes_cab));
+                    .or_else(|| nam::capture_info(it.id).and_then(|i| i.includes_cab));
                 if it.kind == CKind::Nam && cab_in == Some(true) && b.on {
                     cab_inside = true;
                 }
@@ -403,8 +423,11 @@ fn swap(
         }
     }
     // (over the board's size: the kept units of ours go, the drives' first, then the cabs', then the amps')
+    // (P56.2: and a place kept for the gate the captures may need)
+    let gated = out.iter().any(|(b, _)| b.def().id == "gate");
+    let room = MAX_BLOCKS - usize::from(!gated);
     for kind in [Kind::Drive, Kind::Fuzz, Kind::Cab, Kind::Amp] {
-        while out.len() > MAX_BLOCKS {
+        while out.len() > room {
             match out.iter().rposition(|(b, kept)| *kept && b.def().kind == kind) {
                 Some(i) => {
                     out.remove(i);
@@ -415,7 +438,7 @@ fn swap(
     }
     let mut blocks: Vec<Block> = out.into_iter().map(|(b, _)| b).collect();
     if cab_inside {
-        // (the capture has its cab: no second one; ours stays, off, for MODELLED)
+        // (the capture has its cab: no second one; ours stays, off, to go back to)
         for b in blocks.iter_mut() {
             if b.def().kind == Kind::Cab {
                 b.on = false;
@@ -424,7 +447,7 @@ fn swap(
     }
     blocks.truncate(MAX_BLOCKS);
     board.blocks = blocks;
-    (board, why)
+    Swapped { board, picks }
 }
 
 #[cfg(test)]
@@ -463,6 +486,7 @@ mod tests {
                     knobs: knobs.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
                 })
                 .collect(),
+            played: None,
         }
     }
 
@@ -529,6 +553,8 @@ mod tests {
             rs_gear::board_for(&t)
                 .blocks
                 .iter()
+                // (its gate is put on as it's finished)
+                .filter(|x| x.def().id != "gate")
                 .map(|x| x.def().id)
                 .collect::<Vec<_>>()
         );
@@ -604,41 +630,36 @@ mod tests {
     }
 
     /// P41.1 (D164): a Dual Rec song gets the Recto capture, not the Diezel nearer in gain; the Strokes get the Hot Rod
-    /// DeVille over RS's Laney; each says why.
+    /// DeVille over RS's Laney.
     #[test]
-    fn captures_are_matched_by_the_real_gear_and_say_why() {
+    fn captures_are_matched_by_the_real_gear() {
         let l = lib(vec![
             named(1, "amp_modern", "Diezel VH4", 8.0),
             named(2, "amp_modern", "Mesa Boogie Single Rectifier 50", 6.0),
             named(3, "amp_lead", "Laney Ironheart IRT120", 3.0),
             named(4, "amp_clean", "Fender Hot Rod DeVille", 3.0),
         ]);
-        let mut t = tone(vec![
+        let t = tone(vec![
             ("Amp", "Amp_CA100", &[("Gain", 85.0)]),
             ("Cabinet", "Cab_CA412C_57_Cone", &[]),
         ]);
-        t.key = "DualRec_dist".into();
         let b = nam_board_song(&t, &SongHint::default(), &l, &|_| true);
         assert!(
             b.blocks.iter().any(|x| x.def().id == "amp_nam" && x.asset == 2),
             "{:?}",
             b.to_json()
         );
-        let why = why_of("DualRec_dist", 2).unwrap();
-        assert!(why.contains("rectifier") && why.contains("Cali-100"), "{why}");
         // Last Nite: RS's Laney, the record's Hot Rod DeVille
-        let mut t = tone(vec![
+        let t = tone(vec![
             ("Amp", "Amp_GB100", &[("Gain", 30.0)]),
             ("Cabinet", "Cab_TW112C_57_Edge", &[]),
         ]);
-        t.key = "LastNite_clean".into();
         let b = nam_board_song(&t, &SongHint::new("The Strokes", "Last Nite"), &l, &|_| true);
         assert!(
             b.blocks.iter().any(|x| x.def().id == "amp_nam" && x.asset == 4),
             "{:?}",
             b.to_json()
         );
-        assert!(why_of("LastNite_clean", 4).unwrap().contains("record"));
         // another band on the same Laney: the Laney capture, by its gear words
         let b = nam_board_song(&t, &SongHint::new("Someone", "Else"), &l, &|_| true);
         assert!(
@@ -671,5 +692,230 @@ mod tests {
         assert_eq!(c.get("treble"), Some(0.0));
         let tw = Block::of("amp_tweed").unwrap().with("tone", 10.0);
         assert_eq!(song_eq(&tw), [0.0, 0.0, 6.0]);
+    }
+
+    // -- P56.2: song tones finished on captures, the gain window (synthetic captures: half-wave rectifiers) ------
+
+    use super::super::levels;
+    use qrs_audio::board::{effective_asset, level, render};
+
+    /// A one-weight capture `up_db` louder than the guitar, its file saying how loud it is or not.
+    fn synthetic(up_db: f32, loudness: Option<f32>) -> String {
+        let md = loudness.map_or(String::new(), |l| format!(r#""metadata": {{"loudness": {l}}},"#));
+        format!(
+            r#"{{"version": "0.5.4", "architecture": "WaveNet", "sample_rate": 48000, {md}
+            "config": {{"layers": [{{"input_size": 1, "condition_size": 1, "channels": 1, "head_size": 1,
+                "kernel_size": 1, "dilations": [1], "activation": "ReLU", "gated": false, "head_bias": false}}],
+                "head": null, "head_scale": 1.0}},
+            "weights": [1.0, 2.0, 0.0, 0.0, 1.0, 0.0, 1.0, {}]}}"#,
+            10f32.powf(up_db / 20.0)
+        )
+    }
+
+    fn jcm(gain: f32) -> RigTone {
+        tone(vec![
+            ("Amp", "Amp_MarshallJCM800", &[("Gain", gain)]),
+            ("Cabinet", "Cab_GB412CMKII_57_Cap", &[]),
+        ])
+    }
+
+    /// Louder and quieter captures, saying how loud they are or not, with their cab or without: all at the loudness
+    /// a song tone has.
+    #[test]
+    fn a_song_tone_on_any_capture_comes_out_at_one_loudness() {
+        let mut id = 930_000;
+        for up in [-20.0, 0.0, 20.0] {
+            for says in [None, Some(-40.0), Some(-5.0)] {
+                for cab in [Some(true), Some(false), None] {
+                    id += 1;
+                    nam::register_nam(id, &synthetic(up, says)).unwrap();
+                    let mut it = item(id, CKind::Nam, "amp_lead", &["Amp_MarshallJCM800"], 8.0, cab);
+                    it.skin = None;
+                    // (as the app does before it plays: a file may state any loudness)
+                    nam::set_trim(id, crate::namcheck::measure_trim(&it, 0.0).unwrap().0);
+                    let t = jcm(80.0);
+                    let mut b = nam_board_song(&t, &SongHint::default(), &lib(vec![it]), &loaded);
+                    assert!(
+                        b.blocks.iter().any(|x| x.on && x.asset == id),
+                        "{:?}",
+                        b.to_json()
+                    );
+                    let cabs = b
+                        .blocks
+                        .iter()
+                        .filter(|x| x.on && x.def().kind == Kind::Cab)
+                        .count();
+                    assert_eq!(cabs, usize::from(cab != Some(true)));
+                    let r = levels::finish(&mut b, &qrs_audio::board::played::Di::of(&t));
+                    let l = level::lufs(&render(&b, 48000, level::reference(false)));
+                    let want = level::TARGET_LUFS;
+                    // (0.75: through the limiter, which takes more of a real string's sharper peaks, round 3)
+                    assert!(
+                        (l - want).abs() < 0.75,
+                        "{up} dB, says {says:?}, cab {cab:?}: {l} ({r:?})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_capture_too_far_from_the_songs_gain_leaves_our_model() {
+        let unit = ["Amp_MarshallJCM800"];
+        let at = |g: f32| lib(vec![item(1, CKind::Nam, "amp_lead", &unit, g, Some(false))]);
+        let asks = gain_asked(
+            rs_gear::board_for(&jcm(80.0))
+                .blocks
+                .iter()
+                .find(|b| b.def().kind == Kind::Amp)
+                .unwrap(),
+        );
+        let has = |l: &Library, t: &RigTone, s: &SongHint| {
+            nam_board_song(t, s, l, &|_| true)
+                .blocks
+                .iter()
+                .any(|b| b.def().id == "amp_nam")
+        };
+        let none = SongHint::default();
+        assert!(has(&at(asks - 2.5), &jcm(80.0), &none));
+        assert!(!has(&at(asks - 2.6), &jcm(80.0), &none));
+        // one set up for the song may be a little further
+        let song = SongHint::new("x", "Reptilia");
+        let mut l = at(asks - 3.4);
+        assert!(!has(&l, &jcm(80.0), &song));
+        l.items[0].songs = vec!["reptilia".into()];
+        assert!(has(&l, &jcm(80.0), &song));
+        // nothing near in the unit: the next class's nearest
+        let mut l = at(1.0);
+        l.items
+            .push(item(2, CKind::Nam, "amp_lead", &[], 8.0, Some(false)));
+        let b = nam_board_song(&jcm(80.0), &none, &l, &|_| true);
+        assert!(b.blocks.iter().any(|b| b.asset == 2), "{:?}", b.to_json());
+        // a clean amp never gets a driven one, even set up for the song; a driven one never a clean one
+        let clean = Block::of("amp_clean").unwrap().with("gain", 3.0);
+        assert!(gain_fits(
+            &clean,
+            &item(1, CKind::Nam, "amp_clean", &[], 5.0, None),
+            true
+        ));
+        assert!(!gain_fits(
+            &clean,
+            &item(1, CKind::Nam, "amp_clean", &[], 5.5, None),
+            true
+        ));
+        let hot = Block::of("amp_lead").unwrap().with("gain", 6.0);
+        assert!(!gain_fits(
+            &hot,
+            &item(1, CKind::Nam, "amp_lead", &[], 2.9, None),
+            true
+        ));
+        // (a block that's off asks the same as on)
+        let off = Block { on: false, ..hot };
+        assert!(gain_fits(
+            &off,
+            &item(1, CKind::Nam, "amp_lead", &[], 8.0, None),
+            false
+        ));
+        // the library says clean, the capture doesn't
+        let mut it = item(1, CKind::Nam, "amp_clean", &[], 3.0, None);
+        assert!(gain_fits(&clean, &it, false));
+        it.drive = Some(6.0);
+        assert!(!gain_fits(&clean, &it, false));
+        // an IR has no gain to be far from
+        let cab = Block::of("cab_4x12").unwrap();
+        assert!(gain_fits(
+            &cab,
+            &item(1, CKind::Ir, "cab_4x12", &[], 0.0, None),
+            false
+        ));
+    }
+
+    #[test]
+    fn a_capture_with_no_gain_waits_to_be_measured() {
+        let mut it = item(
+            1,
+            CKind::Nam,
+            "amp_lead",
+            &["Amp_MarshallJCM800"],
+            0.0,
+            Some(false),
+        );
+        it.gain = None;
+        let picked = |it: &Item| {
+            nam_board_song(&jcm(80.0), &SongHint::default(), &lib(vec![it.clone()]), &|_| {
+                true
+            })
+            .blocks
+            .iter()
+            .any(|b| b.def().id == "amp_nam")
+        };
+        assert!(!picked(&it));
+        it.drive = Some(8.0);
+        assert!(picked(&it));
+        it.drive = Some(1.0);
+        assert!(!picked(&it));
+    }
+
+    #[test]
+    fn of_two_captures_at_one_gain_the_picked_one_plays() {
+        for id in [911_001, 911_002] {
+            nam::register_nam(id, &synthetic(0.0, None)).unwrap();
+            nam::set_ladder(id, 911_000, 8.0);
+        }
+        // (the other one has the lower id, which the Gain knob's ladder would take)
+        let l = lib(vec![item(
+            911_002,
+            CKind::Nam,
+            "amp_lead",
+            &["Amp_MarshallJCM800"],
+            8.0,
+            Some(false),
+        )]);
+        let b = nam_board_song(&jcm(80.0), &SongHint::default(), &l, &loaded);
+        let c = b.blocks.iter().find(|b| b.def().id == "amp_nam").unwrap();
+        assert_eq!(effective_asset(c), 911_002);
+    }
+
+    /// Listed, its metadata known from before, its file broken since: never on a board, where it would play the
+    /// guitar dry.
+    #[test]
+    fn a_capture_that_will_not_build_is_never_picked() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.nam");
+        std::fs::write(&p, synthetic(0.0, None)).unwrap();
+        let info = nam::register_nam_file(912_001, &p, None).unwrap();
+        std::fs::write(&p, "{\"broken\": ").unwrap();
+        nam::register_nam_file(912_002, &p, Some(info)).unwrap();
+        assert!(nam::is_registered(912_002));
+        let unit = ["Amp_MarshallJCM800"];
+        let bad = item(912_002, CKind::Nam, "amp_lead", &unit, 8.0, Some(false));
+        let b = nam_board_song(&jcm(80.0), &SongHint::default(), &lib(vec![bad.clone()]), &loaded);
+        assert!(
+            !b.blocks.iter().any(|b| b.def().id == "amp_nam"),
+            "{:?}",
+            b.to_json()
+        );
+        // the next nearest that does build
+        nam::register_nam(912_003, &synthetic(0.0, None)).unwrap();
+        let good = item(912_003, CKind::Nam, "amp_lead", &unit, 7.0, Some(false));
+        let b = nam_board_song(&jcm(80.0), &SongHint::default(), &lib(vec![bad, good]), &loaded);
+        assert!(b.blocks.iter().any(|b| b.asset == 912_003), "{:?}", b.to_json());
+    }
+
+    /// The room's Songs list: the level moved by the captures' measured loudness, nothing rendered.
+    #[test]
+    fn a_listed_tone_takes_its_level_from_the_captures_loudness() {
+        nam::register_nam(913_001, &synthetic(0.0, None)).unwrap();
+        let mut it = item(913_001, CKind::Nam, "amp_lead", &[], 5.0, Some(false));
+        it.lufs = Some(-28.1);
+        let mut board = Board::new(vec![
+            Block::of("amp_lead").unwrap().with("gain", 5.0),
+            Block::of("cab_4x12").unwrap(),
+        ]);
+        board.level_db = 1.0;
+        let b = nam_of(board, false, &lib(vec![it]));
+        assert!(b.blocks.iter().any(|b| b.asset == 913_001));
+        // (our 800 at 5 plays at -22.1: the capture is 6 dB quieter)
+        assert!((b.level_db - 7.0).abs() < 0.01, "{}", b.level_db);
     }
 }

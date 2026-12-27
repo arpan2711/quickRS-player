@@ -6,6 +6,8 @@
 //! Every layout number is the Python app's, in its whole pixels (`px(n)` = `int(n * s)`, `snap(v)` = `int(v)`), so
 //! each edge lands on the pixel it has there.
 
+use crate::textfield::{Edit, Field};
+use qrs_ui::tip::TipExt;
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -19,44 +21,8 @@ use qrs_ui::theme::{self, fmt_time, t};
 use qrs_ui::units::{self, pixels, px, to_px};
 use qrs_ui::widgets::{self, ButtonStyle, RoundKind, button, button_width, interact};
 
-use crate::state::AppState;
+use crate::state::{AppState, SongRef};
 
-#[cfg(feature = "lessons")]
-mod lessons;
-/// Without the `lessons` feature (every build for now, D152) there's no Lessons page: `go` never shows it, so these
-/// stand in for its calls (P54.3, D203).
-#[cfg(not(feature = "lessons"))]
-mod lessons {
-    use super::LibView;
-    use crate::state::AppState;
-    use eframe::egui::{self, Key, Rect, Ui};
-
-    impl LibView {
-        pub(super) fn refresh_lessons(&mut self, _: &AppState) {}
-        pub(super) fn first_unfinished(&self, _: &AppState) -> usize {
-            0
-        }
-        pub(super) fn lessons_count(&self, _: &AppState) -> String {
-            String::new()
-        }
-        pub(super) fn lesson_verb(&self, _: &AppState) -> &'static str {
-            ""
-        }
-        pub(super) fn open_riff(&mut self, _: &mut AppState) {}
-        pub(super) fn restart_riff(&mut self, _: &mut AppState) {}
-        pub fn select_riff(&mut self, _: &mut AppState, _: &str, _: &str) {}
-        pub(super) fn handle_lessons_key(
-            &mut self,
-            _: &mut AppState,
-            _: Rect,
-            _: Key,
-            _: egui::Modifiers,
-        ) -> bool {
-            false
-        }
-        pub(super) fn draw_lessons(&mut self, _: &Ui, _: &mut AppState, _: Rect, _: Rect) {}
-    }
-}
 pub mod levels;
 mod licks;
 
@@ -162,8 +128,6 @@ pub enum View {
     Home,
     /// Saved licks (stretches of songs saved from the player).
     Licks,
-    /// Lessons (P13.4): each lesson's notes beside its riffs.
-    Lessons,
     All,
     Fav,
     Recent,
@@ -314,7 +278,7 @@ pub fn random_key(ui: &Ui, rect: Rect, id: impl egui::AsId, tip: &str) -> egui::
     let down = resp.is_pointer_button_down_on();
     let c = rect.center() + vec2(0.0, if down { pixels(1.0) } else { 0.0 });
     icons::icon(p, Icon::Shuffle, c, 17.0, if hot { th.text } else { th.text_2 });
-    resp.on_hover_text(qrs_ui::text::os_keys(tip).into_owned())
+    resp.tip(qrs_ui::tip::Tip::with_keys_in_brackets(tip))
 }
 
 impl View {
@@ -322,11 +286,10 @@ impl View {
         match self {
             View::Home => "Home".into(),
             View::Licks => "Saved licks".into(),
-            View::Lessons => "Lessons".into(),
             View::All => "All songs".into(),
             View::Fav => "Favourites".into(),
             View::Recent => "Recently played".into(),
-            View::Played => "Played".into(),
+            View::Played => "Finished".into(),
             View::Unplayed => "Not played yet".into(),
             View::Due => "Due again".into(),
             View::Tuning(t) => t.clone(),
@@ -366,14 +329,8 @@ pub enum Req {
         start: f64,
         end: f64,
         name: String,
-    },
-    /// Open the player on a lesson's riff: row g's part `part` (its key), with the coach.
-    #[cfg(feature = "lessons")]
-    Lesson {
-        g: usize,
-        part: String,
-        lesson: String,
-        riff: String,
+        /// The speed it was left at (Home's "Loop bars … again", D1074).
+        speed: Option<f64>,
     },
     Settings(&'static str),
     /// The system's folder picker, and the folder picked joins the library (the empty library's key, P54.7).
@@ -399,12 +356,13 @@ pub struct TextBox {
     pub verb: String,
     pub skip: Option<char>,
     pub then: TextThen,
+    pub field: Field,
 }
 
 #[derive(Clone, Debug)]
 pub enum TextThen {
     NewPlaylist {
-        add: Option<usize>,
+        add: Option<SongRef>,
     },
     Rename(String),
     /// "Delete Warm-ups?": a question, not a name box (P53.2: Delete playlist went at one click, no undo).
@@ -666,6 +624,10 @@ pub struct LibView {
     pub shot_empty: bool,
     pub query: String,
     pub skip_text: Option<char>,
+    /// Where you are in the search (P61.R3 M2), and the pass it was last drawn in: coming back to it selects the old
+    /// words, so typing replaces them.
+    field: Field,
+    drawn_pass: Option<u64>,
     pub sort: usize,
     pub view: View,
     pub items: Vec<usize>,
@@ -714,20 +676,6 @@ pub struct LibView {
     /// The Saved licks page: indices into `userdata.licks` (newest first, searched), and each one's row.
     pub lick_items: Vec<usize>,
     lick_rows: Vec<Option<usize>>,
-    /// The Lessons page: (lesson, riff) of each riff listed, its song's row, and how far each list is scrolled
-    /// (the riffs, the lesson's notes beside them; points), with their most.
-    #[cfg(feature = "lessons")]
-    pub lesson_items: Vec<(usize, usize)>,
-    #[cfg(feature = "lessons")]
-    lesson_rows: Vec<Option<usize>>,
-    lesson_scroll: f32,
-    lesson_max: f32,
-    /// The selection moved by a key: scroll it into view when next drawn.
-    #[cfg(feature = "lessons")]
-    lesson_follow: bool,
-    notes_scroll: f32,
-    notes_max: f32,
-    notes_rect: Rect,
     /// The AMP ROOM button pinned at the sidebar's foot (P22.1).
     pub amp: crate::ampbutton::Amp,
     pub reqs: Vec<Req>,
@@ -743,7 +691,6 @@ pub struct Counts {
     /// Songs due again (`View::Due`).
     pub due: usize,
     pub licks: usize,
-    pub lessons: usize,
     pub playlists: Vec<(String, usize)>,
     /// Songs in each automatic playlist (`OVER`).
     pub over: [usize; 3],
@@ -763,6 +710,8 @@ impl Default for LibView {
             shot_empty: false,
             query: String::new(),
             skip_text: None,
+            field: Field::default(),
+            drawn_pass: None,
             sort: 0,
             view: View::Home,
             items: Vec::new(),
@@ -796,17 +745,6 @@ impl Default for LibView {
             tunings: None,
             lick_items: Vec::new(),
             lick_rows: Vec::new(),
-            #[cfg(feature = "lessons")]
-            lesson_items: Vec::new(),
-            #[cfg(feature = "lessons")]
-            lesson_rows: Vec::new(),
-            lesson_scroll: 0.0,
-            lesson_max: 0.0,
-            #[cfg(feature = "lessons")]
-            lesson_follow: false,
-            notes_scroll: 0.0,
-            notes_max: 0.0,
-            notes_rect: Rect::NOTHING,
             amp: Default::default(),
             reqs: Vec::new(),
         }
@@ -832,6 +770,9 @@ impl LibView {
         let mut order: Vec<String> = Vec::new();
         for g in Self::rows(st) {
             let tn = shown_tuning(st, st.song(g));
+            if tn == "?" {
+                continue; // (a song waiting for keys has no tuning to filter by)
+            }
             if !m.contains_key(&tn) {
                 order.push(tn.clone());
             }
@@ -856,7 +797,6 @@ impl LibView {
         let ud = &st.userdata;
         let mut c = Counts {
             licks: ud.licks.len(),
-            lessons: st.lessons.len(),
             ..Default::default()
         };
         let mut row_ids: Vec<Vec<String>> = Vec::new();
@@ -946,10 +886,6 @@ impl LibView {
         self.key = Some(key);
         if self.view == View::Licks {
             self.refresh_licks(st);
-            return;
-        }
-        if self.view == View::Lessons {
-            self.refresh_lessons(st);
             return;
         }
         let ud = &st.userdata;
@@ -1207,12 +1143,13 @@ impl LibView {
         ));
     }
 
-    fn new_playlist(&mut self, add: Option<usize>, skip: Option<char>) {
+    fn new_playlist(&mut self, add: Option<SongRef>, skip: Option<char>) {
         self.text_box = Some(TextBox {
             title: "New playlist name".into(),
             text: String::new(),
             verb: "Create".into(),
             skip,
+            field: Field::default(),
             then: TextThen::NewPlaylist { add },
         });
     }
@@ -1232,7 +1169,7 @@ impl LibView {
             }
             TextThen::NewPlaylist { add } => {
                 let name = st.userdata.create_playlist(&text);
-                if let Some(g) = add {
+                if let Some(g) = add.and_then(|s| st.row_of_ref(&s)) {
                     let ids = st.ids(g);
                     st.userdata.toggle_in_playlist(&name, &ids);
                     let title = st.song(g).display_title();
@@ -1275,6 +1212,7 @@ impl LibView {
                 }
             }
             "sort" => self.sort_by(st, area, (self.sort + 1) % SORTS.len()),
+            "findkeys" => st.find_keys(None, false),
             "fav" => self.toggle_favorite(st, song),
             "addto" => self.menu = song,
             "remove" => {
@@ -1287,7 +1225,10 @@ impl LibView {
             }
             "rename_pl" => {
                 if let View::Playlist(name) = &self.view {
+                    let mut field = Field::default();
+                    field.select_all(name);
                     self.text_box = Some(TextBox {
+                        field,
                         title: "Rename playlist".into(),
                         text: name.clone(),
                         verb: "Rename".into(),
@@ -1303,18 +1244,10 @@ impl LibView {
                         text: "The playlist goes; its songs stay in the library.".into(),
                         verb: "Delete".into(),
                         skip: None,
+                        field: Field::default(),
                         then: TextThen::Delete(name),
                     });
                 }
-            }
-            "new_pl" => self.new_playlist(None, None),
-            "rescan" if self.view == View::Lessons => {
-                st.reload_lessons();
-                let n = st.lessons.len();
-                st.say(format!(
-                    "Lessons read again: {n} lesson{}",
-                    if n == 1 { "" } else { "s" }
-                ));
             }
             "rescan" => {
                 st.library
@@ -1330,12 +1263,10 @@ impl LibView {
                 }
                 self.ensure_visible(st, area);
             }
-            "settings" => self.reqs.push(Req::Settings("audio")),
+            "settings" => self.reqs.push(Req::Settings(crate::settings::nav::LAST)),
             "fullscreen" => self.reqs.push(Req::Fullscreen),
             "lick_open" => self.open_lick(st),
             "lick_delete" => self.delete_lick(st),
-            "lesson_open" => self.open_riff(st),
-            "lesson_restart" => self.restart_riff(st),
             _ => {}
         }
     }
@@ -1367,7 +1298,7 @@ impl LibView {
             }
             return;
         }
-        if matches!(self.view, View::Home | View::Lessons) {
+        if self.view == View::Home {
             return;
         }
         let ud = &st.userdata;
@@ -1416,37 +1347,29 @@ impl LibView {
                 }
             )
         };
-        format!("Random {noun}: pick one from {from} (Ctrl+R)")
+        format!("Random {noun}: pick one from {from} (Ctrl R)")
     }
 
     /// Open a sidebar page (Home included).
     pub fn go(&mut self, st: &mut AppState, v: View) {
-        // (no Lessons page without the `lessons` feature, D50)
-        let v = if v == View::Lessons && !cfg!(feature = "lessons") {
-            View::Home
-        } else {
-            v
-        };
         if v == View::Home {
             self.query.clear();
             st.previewer.stop();
         }
-        if v == View::Lessons && self.view != View::Lessons {
-            self.lesson_scroll = 0.0;
-            self.notes_scroll = 0.0;
-        }
         self.view = v;
         self.sel = 0;
         self.top = 0;
-        if self.view == View::Lessons {
-            self.sel = self.first_unfinished(st);
-        }
     }
 
     // -- keys ---------------------------------------------------------------------------------------------------
 
     /// Keyboard and wheel input for the library page (and its dialogs). Returns true if it was used.
     pub fn handle(&mut self, st: &mut AppState, area: Rect, ev: &Event) -> bool {
+        // (the library may have been read again since the last frame drew: the rows held here follow first)
+        // (nothing to follow before the list was first worked out)
+        if self.key.is_some() {
+            self.refresh(st);
+        }
         if self.text_box.is_some() {
             self.handle_text(st, ev);
             return true;
@@ -1460,25 +1383,24 @@ impl LibView {
             return true;
         }
         match ev {
-            Event::Text(_) if self.view == View::Lessons => false, // (nothing to search)
             Event::Text(s) => {
-                let skip = self.skip_text.take();
-                let was = self.query.len();
-                for c in s.chars() {
-                    if skip.is_some_and(|k| c.to_ascii_lowercase() == k) {
-                        continue; // the letter of the key that opened the library (L on Home)
-                    }
-                    if c.is_whitespace() && self.query.is_empty() {
-                        continue; // (a Space for play or preview isn't a search, P53.2)
-                    }
-                    self.query.push(c);
+                let mut skip = self.skip_text.take(); // (the first letter only: "Reptilia" lost its l)
+                let mut typed: String = s
+                    .chars()
+                    // (the letter of the key that opened the library: L on Home)
+                    .filter(|c| !skip.take().is_some_and(|k| c.to_ascii_lowercase() == k))
+                    .collect();
+                // (a Space for play or preview isn't a search, P53.2: nor over words that are selected)
+                if self.query.is_empty() || self.field.all_selected(&self.query) {
+                    typed = typed.trim_start().to_string();
                 }
-                if self.query.len() != was {
+                if self.field.insert(&mut self.query, &typed, QUERY_MAX) {
                     self.sel = 0;
                     self.top = 0;
                 }
                 true
             }
+            Event::Paste(_) | Event::Copy | Event::Cut => self.search_key(st, ev),
             Event::Key {
                 key,
                 pressed: true,
@@ -1487,24 +1409,20 @@ impl LibView {
             } => {
                 let ctrl = modifiers.command;
                 self.skip_text = None;
+                // (the search box's own keys first; Ctrl F opens it: the old words selected)
+                if *key == Key::F && ctrl {
+                    self.field.select_all(&self.query);
+                    return true;
+                }
+                if self.search_key(st, ev) {
+                    return true;
+                }
                 if self.view == View::Licks {
                     return self.handle_licks_key(st, area, *key, *modifiers);
-                }
-                if self.view == View::Lessons {
-                    return self.handle_lessons_key(st, area, *key, *modifiers);
                 }
                 let n = self.items.len();
                 match key {
                     Key::Backspace if self.query.is_empty() => self.view = View::All,
-                    Key::Backspace => {
-                        if ctrl {
-                            self.query.clear()
-                        } else {
-                            self.query.pop();
-                        }
-                        self.sel = 0;
-                        self.top = 0;
-                    }
                     Key::Escape => {
                         if !self.query.is_empty() {
                             self.query.clear();
@@ -1541,13 +1459,6 @@ impl LibView {
                 let pos = st.ctx.input(|i| i.pointer.hover_pos()).unwrap_or_default();
                 if self.side_rect.contains(pos) {
                     self.side_scroll = (self.side_scroll - notches * 40.0).clamp(0.0, self.side_max);
-                } else if self.view == View::Lessons {
-                    if self.notes_rect.contains(pos) {
-                        self.notes_scroll = (self.notes_scroll - notches * 40.0).clamp(0.0, self.notes_max);
-                    } else {
-                        self.lesson_scroll =
-                            (self.lesson_scroll - notches * 40.0).clamp(0.0, self.lesson_max);
-                    }
                 } else {
                     let n = if self.view == View::Licks {
                         self.lick_items.len()
@@ -1567,6 +1478,16 @@ impl LibView {
             }
             _ => false,
         }
+    }
+
+    /// An event for the search box (the songs' and the licks'). True: it took it.
+    fn search_key(&mut self, st: &mut AppState, ev: &Event) -> bool {
+        let done = self.field.event(&st.ctx, &mut self.query, ev, QUERY_MAX);
+        if done == Some(Edit::Changed) {
+            self.sel = 0;
+            self.top = 0;
+        }
+        done.is_some()
     }
 
     fn handle_picker(&mut self, st: &mut AppState, ev: &Event) {
@@ -1617,7 +1538,7 @@ impl LibView {
                 Key::Escape | Key::Enter | Key::Backspace => self.menu = None,
                 Key::N => {
                     self.menu = None;
-                    self.new_playlist(Some(g), Some('n'));
+                    self.new_playlist(Some(SongRef::of(st.song(g))), Some('n'));
                 }
                 k => {
                     let names: Vec<String> = st.userdata.playlists.iter().map(|p| p.0.clone()).collect();
@@ -1636,34 +1557,32 @@ impl LibView {
     fn handle_text(&mut self, st: &mut AppState, ev: &Event) {
         let Some(tb) = &mut self.text_box else { return };
         match ev {
-            Event::Text(_)
-            | Event::Key {
-                key: Key::Backspace, ..
-            } if tb.asks() => {}
-            Event::Text(s) => {
-                let skip = tb.skip.take();
-                for c in s.chars() {
-                    if skip.is_some_and(|k| c.to_ascii_lowercase() == k) {
-                        continue;
-                    }
-                    tb.text.push(c);
+            Event::Key {
+                key: Key::Escape,
+                pressed: true,
+                ..
+            } => self.text_box = None,
+            Event::Key {
+                key: Key::Enter,
+                pressed: true,
+                ..
+            } => {
+                if let Some(tb) = self.text_box.take() {
+                    self.text_ok(st, tb);
                 }
             }
-            Event::Key {
-                key, pressed: true, ..
-            } => match key {
-                Key::Backspace => {
-                    tb.text.pop();
-                }
-                Key::Escape => self.text_box = None,
-                Key::Enter => {
-                    if let Some(tb) = self.text_box.take() {
-                        self.text_ok(st, tb);
-                    }
-                }
-                _ => {}
-            },
-            _ => {}
+            _ if tb.asks() => {}
+            Event::Text(s) => {
+                let mut skip = tb.skip.take();
+                let typed: String = s
+                    .chars()
+                    .filter(|c| !skip.take().is_some_and(|k| c.to_ascii_lowercase() == k))
+                    .collect();
+                tb.field.insert(&mut tb.text, &typed, QUERY_MAX);
+            }
+            _ => {
+                tb.field.event(&st.ctx, &mut tb.text, ev, QUERY_MAX);
+            }
         }
     }
 
@@ -1736,7 +1655,16 @@ impl LibView {
         }
     }
 
+    /// Drawn in this pass. Coming back from elsewhere selects the old search.
+    fn seen(&mut self, pass: u64) {
+        if self.drawn_pass.is_some_and(|was| pass > was + 1) {
+            self.field.select_all(&self.query);
+        }
+        self.drawn_pass = Some(pass);
+    }
+
     pub fn ui(&mut self, ui: &mut Ui, st: &mut AppState, area: Rect) {
+        self.seen(ui.ctx().cumulative_pass_nr());
         self.ui_part(ui, st, area, Part::All);
     }
 
@@ -1771,7 +1699,6 @@ impl LibView {
             Some(snap(main.width() / 3.0)),
         );
         let licks = self.view == View::Licks;
-        let lessons = self.view == View::Lessons;
         let total = if licks {
             st.userdata.licks.len()
         } else {
@@ -1783,9 +1710,7 @@ impl LibView {
             self.items.len()
         };
         let noun = if licks { "licks" } else { "songs" };
-        let mut count = if lessons {
-            self.lessons_count(st)
-        } else if shown != total {
+        let mut count = if shown != total {
             format!("{} of {}", fmt_int(shown as i64), fmt_int(total as i64))
         } else if licks && total == 1 {
             "1 lick".to_string()
@@ -1808,7 +1733,6 @@ impl LibView {
         let sw = button_width(&st.ctx, &sort_label, "Tab", 14.0, false);
         let sort = Rect::from_min_size(pos2(main.max.x - sw, hy - px(24.0)), vec2(sw, px(48.0)));
         if !licks
-            && !lessons
             && button(
                 ui,
                 sort,
@@ -1826,13 +1750,9 @@ impl LibView {
             self.act(st, area, "sort");
         }
         let bw = trunc_px((380.0 * scale()).min(ipx(main.width()) * 0.34));
-        let box_right = if licks || lessons {
-            main.max.x
-        } else {
-            sort.min.x - px(18.0)
-        };
+        let box_right = if licks { main.max.x } else { sort.min.x - px(18.0) };
         let boxr = Rect::from_min_size(pos2(box_right - bw, hy - px(26.0)), vec2(bw, px(52.0)));
-        if !lessons {
+        {
             // a click on Clear empties the search (as Esc does)
             let mut hot = (false, false);
             if !self.query.is_empty() {
@@ -1852,6 +1772,7 @@ impl LibView {
                 &p,
                 boxr,
                 &self.query,
+                &self.field,
                 // (the songs it searches: this view's, not the whole library's, P53.2; the hint shows only with
                 // nothing typed, when the list is the whole view)
                 &match (licks, shown) {
@@ -1883,8 +1804,6 @@ impl LibView {
         let well = Rect::from_min_max(pos2(main.min.x, top), pos2(main.max.x, bar.min.y - px(20.0)));
         if licks {
             self.draw_licks(ui, st, area, well);
-        } else if lessons {
-            self.draw_lessons(ui, st, area, well);
         } else {
             self.draw_list(ui, st, area, well);
         }
@@ -1922,16 +1841,10 @@ impl LibView {
         let fav_on = self
             .selected()
             .is_some_and(|g| st.userdata.is_favorite(&st.ids(g)));
-        let lesson_verb = self.lesson_verb(st);
         let mut left: Vec<(&str, Vec<&str>, &str, &str)> = if self.view == View::Licks {
             vec![
                 ("Play the lick", vec!["Enter"], "lick_open", ""),
                 ("Delete", vec!["Del"], "lick_delete", "danger"),
-            ]
-        } else if self.view == View::Lessons {
-            vec![
-                (lesson_verb, vec!["Enter"], "lesson_open", ""),
-                ("Start the riff over", vec![], "lesson_restart", ""),
             ]
         } else {
             vec![
@@ -1949,20 +1862,11 @@ impl LibView {
             left.push(("Rename", vec![], "rename_pl", ""));
             left.push(("Delete playlist", vec![], "delete_pl", "danger"));
         }
-        if self.view != View::Licks && self.view != View::Lessons {
+        if self.view != View::Licks {
             left.push(("Preview the selected song", vec![], "select_preview", "switch"));
         }
         let mut right: Vec<(&str, Vec<&str>, &str, &str)> = vec![
-            (
-                if self.view == View::Lessons {
-                    "Read the lessons again"
-                } else {
-                    "Rescan"
-                },
-                vec!["F5"],
-                "rescan",
-                "dim",
-            ),
+            ("Rescan", vec!["F5"], "rescan", "dim"),
             ("Fullscreen", vec!["F11"], "fullscreen", "dim"),
             ("Settings", vec!["F2"], "settings", "dim"),
         ];
@@ -2134,13 +2038,23 @@ impl LibView {
         } else {
             "or drop a song file or a folder on this window"
         };
-        let h = pad + head_h + px(10.0) + lines.len() as f32 * lh + px(18.0) + bh + px(12.0) + px(18.0) + pad;
+        // (a crate of records over the words, D1033, where the window has room for it)
+        let words_h =
+            pad + head_h + px(10.0) + lines.len() as f32 * lh + px(18.0) + bh + px(12.0) + px(18.0) + pad;
+        let pic_h = (r.height() - px(40.0) - words_h - px(20.0)).min(px(130.0));
+        let pic_h = if pic_h >= px(60.0) { pic_h } else { 0.0 };
+        let h = words_h + if pic_h > 0.0 { pic_h + px(20.0) } else { 0.0 };
         let card = Rect::from_min_size(
             pos2(r.center().x - w / 2.0, r.min.y + px(30.0)),
             vec2(w, h.min(r.height() - px(40.0)).max(px(160.0))),
         );
         paint::card(p, card, 20.0, false);
         let mut y = card.min.y + pad;
+        if pic_h > 0.0 {
+            let at = pos2(card.center().x - pic_h * 0.65, y);
+            crate::drawn::crate_of_records(p, Rect::from_min_size(at, vec2(pic_h * 1.3, pic_h)));
+            y += pic_h + px(20.0);
+        }
         text::draw(
             p,
             "No songs yet",
@@ -2196,7 +2110,11 @@ impl LibView {
             px(70.0),
         );
         let level_w = if inner > px(560.0) { px(84.0) } else { 0.0 };
-        let parts_w = if inner > px(720.0) { px(78.0) } else { 0.0 };
+        let parts_w = match inner {
+            w if w > px(PARTS_WORDS_FROM) => px(PARTS_WORDS_W),
+            w if w > px(720.0) => px(PARTS_LETTERS_W),
+            _ => 0.0,
+        };
         let length = x + inner;
         let best = length - len_w - best_w;
         let level = best - level_w;
@@ -2210,6 +2128,7 @@ impl LibView {
     /// artist, tuning, your best, length); the selected song raised out of it, opened up with its cover, preview and
     /// Play when expanding is on.
     fn draw_list(&mut self, ui: &Ui, st: &mut AppState, area: Rect, well: Rect) {
+        let _steady = qrs_ui::text::steady();
         let p = ui.painter().clone();
         let th = t();
         let bass_input = st.instrument().is_bass();
@@ -2222,7 +2141,10 @@ impl LibView {
         // the part badges' legend in a band at the well's foot, while the PARTS column shows (P54.6)
         // (not over an empty list: nothing for it to explain, P54.13)
         let empty = self.items.is_empty() || self.shot_empty;
-        let legend_h = if c_tun > c_parts && !empty {
+        // (names in every row or letters in every row, by whether three names fit the column at this text size)
+        let room = c_tun - c_parts - px(CHIP_GAP * 2.0);
+        let words = words_width(&st.ctx, &['L', 'R', 'B']) <= room;
+        let legend_h = if c_tun > c_parts && !words && !empty {
             px(LEGEND_H)
         } else {
             0.0
@@ -2242,7 +2164,7 @@ impl LibView {
             let resp = interact(ui, hit, ("lib-head", label), Sense::click());
             let Some((a, b)) = sorts else {
                 if !tip.is_empty() {
-                    resp.on_hover_text(tip);
+                    resp.tip(tip);
                 }
                 return;
             };
@@ -2258,7 +2180,7 @@ impl LibView {
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
-            if resp.on_hover_text(format!("Sort by {then}")).clicked() {
+            if resp.tip(format!("Sort by {then}")).clicked() {
                 sort_to = Some(sort_index(then));
             }
         };
@@ -2310,6 +2232,11 @@ impl LibView {
             pos2(well.max.x - px(6.0), snap(well.max.y - px(14.0) - legend_h)),
         ));
         let lp = p.with_clip_rect(clip);
+        // (never past the end while there are rows above: songs found later left the list scrolled past its first,
+        // half of it empty)
+        self.top = self
+            .top
+            .min(self.items.len().saturating_sub(self.visible_rows(st, area)));
         self.ease_scroll(st);
         let layout = self.row_layout(st, r);
         let mut acts: Vec<String> = Vec::new();
@@ -2410,7 +2337,7 @@ impl LibView {
                 draw_rank(&lp, bc, *tier);
                 let hit = Rect::from_center_size(bc, vec2(px(20.0), px(20.0)));
                 if hot && ui.rect_contains_pointer(hit.intersect(clip)) {
-                    resp.clone().on_hover_text(rank_tip(*acc, part));
+                    resp.clone().tip(rank_tip(*acc, part));
                 }
             }
             // the album and year on the title (P37.6b: review 3 #8)
@@ -2427,7 +2354,7 @@ impl LibView {
                 .filter(|v| !v.is_empty())
                 .collect();
                 if !about.is_empty() {
-                    resp.clone().on_hover_text(about.join("  ·  "));
+                    resp.clone().tip(about.join("  ·  "));
                 }
             }
             let sub = if e.needs_keys {
@@ -2438,6 +2365,7 @@ impl LibView {
             // the artist, then the format's mark
             let fmt = format_label(st, g);
             let fw = format_mark_width(&st.ctx, &fmt, 10.0) + px(8.0);
+            // (the name has the whole cell: the mark shows after it where there's still room, D1002)
             let sr = txt(
                 &lp,
                 &sub,
@@ -2446,7 +2374,7 @@ impl LibView {
                 if e.needs_keys { th.miss } else { th.caption },
                 500,
                 Align2::LEFT_CENTER,
-                Some((tw - fw).max(px(40.0))),
+                Some(tw.max(px(40.0))),
             );
             let mx = if sub.is_empty() {
                 c_song
@@ -2464,31 +2392,16 @@ impl LibView {
                 format_mark(&lp, "NO BASS", pos2(mx, cy + px(10.0)), 10.0);
             }
             if c_tun > c_parts {
-                // the parts it has, as letters
-                let (lsz, mut lx) = (levels::letter_size(), c_parts);
-                for ch in levels::part_letters(&e) {
-                    let lr = Rect::from_min_size(pos2(lx, cy - snap(lsz.y / 2.0)), lsz);
-                    lp.rect_stroke(
-                        lr,
-                        px(4.0),
-                        Stroke::new(pixels(1.0), th.caption.gamma_multiply(0.5)),
-                        egui::StrokeKind::Inside,
-                    );
-                    txt(
-                        &lp,
-                        &ch.to_string(),
-                        lr.center(),
-                        10.0,
-                        th.text_2,
-                        800,
-                        Align2::CENTER_CENTER,
-                        None,
-                    );
-                    lx = snap(lr.max.x + px(3.0));
+                // the parts it has, by name where the column holds them, else as letters (P61.22)
+                let (letters, mut lx) = (levels::part_letters(&e), c_parts);
+                // (four names are too many: that row keeps letters, its tip names them)
+                let spell = words && words_width(&st.ctx, &letters) <= room;
+                for ch in letters {
+                    lx = part_chip(&lp, ch, spell, pos2(lx, cy)) + px(CHIP_GAP);
                 }
                 let cell = Rect::from_min_max(pos2(c_parts, row.min.y), pos2(c_tun - px(6.0), row.max.y));
                 if hot && ui.rect_contains_pointer(cell.intersect(clip)) {
-                    resp.clone().on_hover_text(levels::parts_tip(&e));
+                    resp.clone().tip(levels::parts_tip(&e));
                 }
             }
             txt(
@@ -2531,7 +2444,11 @@ impl LibView {
                     }
                 }
                 if hot && ui.rect_contains_pointer(cell.intersect(clip)) {
-                    resp.clone().on_hover_text(levels::level_tip(&e, bass));
+                    resp.clone().tip(levels::level_tip(
+                        &e,
+                        bass,
+                        crate::experimental::levels(&st.config),
+                    ));
                 }
             }
             let best = st.userdata.best(&ids, None);
@@ -2595,7 +2512,11 @@ impl LibView {
                 );
                 txt(
                     &lp,
-                    &fmt_time(e.length),
+                    &if e.needs_keys {
+                        "\u{2013}".to_string()
+                    } else {
+                        fmt_time(e.length)
+                    },
                     pos2(c_len, cy),
                     13.0,
                     th.text_2,
@@ -2628,9 +2549,9 @@ impl LibView {
                 "No songs match your search.".to_string()
             } else {
                 match self.view {
-                    View::Fav => "No favourites yet: click a song's star (or Ctrl+D) to add it.".into(),
+                    View::Fav => "No favourites yet: click a song's star (or Ctrl D) to add it.".into(),
                     View::Playlist(_) => {
-                        "This playlist is empty: select a song and press Ctrl+P (or Add to playlist).".into()
+                        "This playlist is empty: select a song and press Ctrl P (or Add to playlist).".into()
                     }
                     View::Recent => "Nothing played yet.".into(),
                     View::Played => "No finished songs yet.".into(),
@@ -2941,7 +2862,7 @@ impl LibView {
             let bc = pos2(tr.max.x + px(13.0), centery(tr));
             draw_rank(p, bc, *tier);
             let hit = Rect::from_center_size(bc, vec2(px(22.0), px(22.0)));
-            interact(ui, hit, ("lib-open-rank", g), Sense::hover()).on_hover_text(rank_tip(*acc, part));
+            interact(ui, hit, ("lib-open-rank", g), Sense::hover()).tip(rank_tip(*acc, part));
         }
         let tr = tr.union(Rect::from_min_size(tr.min, vec2(tr.width() + rw, tr.height())));
         let star = draw_star(p, pos2(tr.max.x + px(16.0), centery(tr)), 8.0, fav);
@@ -2964,7 +2885,13 @@ impl LibView {
         } else {
             String::new()
         };
-        let details: Vec<String> = [e.artist.clone(), e.album.clone(), year, fmt_time(e.length)]
+        // (a locked song's length isn't known: no "0:00")
+        let length = if e.needs_keys {
+            String::new()
+        } else {
+            fmt_time(e.length)
+        };
+        let details: Vec<String> = [e.artist.clone(), e.album.clone(), year, length]
             .into_iter()
             .filter(|v| !v.is_empty())
             .collect();
@@ -2996,6 +2923,10 @@ impl LibView {
         } else {
             "not played yet".into()
         });
+        // (nor its parts, level or plays: the line under them says why)
+        if e.needs_keys {
+            bits.clear();
+        }
         txt(
             p,
             &bits.join("  ·  "),
@@ -3007,15 +2938,31 @@ impl LibView {
             Some(tw),
         );
         if e.needs_keys {
+            // (what's wrong and, as on Home, the quiet key that fixes it, D1080)
+            let looking = st.key_find.running();
+            let label = if looking { "Looking…" } else { "Find my keys" };
+            let fw = button_width(ctx, "Find my keys", "", 13.0, false);
+            let at = pos2(x, tr.max.y + px(52.0));
+            let br = Rect::from_min_size(at, vec2(fw, px(30.0)));
+            let style = ButtonStyle {
+                size: 13.0,
+                r: Some(10.0),
+                plain: true,
+                enabled: !looking,
+                ..Default::default()
+            };
+            if button(ui, br, ("lib-findkeys", g), label, "", style).clicked() {
+                acts.push("findkeys".into());
+            }
             txt(
                 p,
-                "This psarc needs RS's keys: Settings > Library (F2) > Find my keys, or paste them there.",
-                pos2(x, tr.max.y + px(56.0)),
+                "This psarc needs RS's keys",
+                pos2(br.max.x + px(12.0), br.center().y),
                 13.0,
                 th.miss,
                 700,
-                Align2::LEFT_TOP,
-                Some(tw),
+                Align2::LEFT_CENTER,
+                Some((tw - fw - px(12.0)).max(px(40.0))),
             );
             return acts;
         }
@@ -3186,26 +3133,26 @@ impl LibView {
             if let Some(View::Over(pc)) = &view {
                 let tier = OVER.iter().position(|o| o == pc).unwrap_or(0);
                 draw_rank(&sp, pos2(x + px(8.0), rcy), tier);
-                x += px(24.0);
             }
             if let Some(View::Level(b)) = &view {
                 // the band's colour as a dot (the rows' pips in that colour)
                 let lv = levels::BANDS[(*b).min(2)].1;
                 sp.circle_filled(pos2(x + px(8.0), rcy), px(4.5), levels::level_color(lv));
-                x += px(24.0);
             }
+            // one slot for every row's mark, filled or not, so the words start on one line (R1 L2)
             match icon {
                 Some(Icon::Star) => {
-                    draw_star(&sp, pos2(x + px(7.0), rcy), 7.0, true);
-                    x += px(22.0);
+                    draw_star(&sp, pos2(x + px(8.0), rcy), 7.0, true);
                 }
                 Some(ic) => {
                     let icol = if ic == Icon::Plus { th.accent_ink } else { col };
                     icons::icon(&sp, ic, pos2(x + px(8.0), rcy), 16.0, icol);
-                    x += px(24.0);
                 }
                 None => {}
             }
+            x = r.min.x + px(14.0) + px(SIDE_SLOT);
+            let count_w = count
+                .map(|n| qrs_ui::text::width(&st.ctx, &fmt_int(n as i64), Style::new(12.0, 700, th.caption)));
             txt(
                 &sp,
                 label,
@@ -3214,7 +3161,7 @@ impl LibView {
                 col,
                 if active { 800 } else { 600 },
                 Align2::LEFT_CENTER,
-                Some(r.max.x - px(56.0) - x),
+                Some(side_label_w(r.max.x - x, count_w)),
             );
             if let Some(n) = count {
                 txt(
@@ -3229,16 +3176,16 @@ impl LibView {
                 );
             }
             let resp = match &view {
-                Some(View::Over(pc)) => resp.on_hover_text(format!(
+                Some(View::Over(pc)) => resp.tip(format!(
                     "Songs you've played to {pc}% or more at full speed (the chevrons by their titles: one 65%, two 80%, three 90%)"
                 )),
-                Some(View::Due) => resp.on_hover_text(
+                Some(View::Due) => resp.tip(
                     "Songs you've played before but not for two weeks, not yet at 90% at full speed: the longest unplayed first",
                 ),
-                Some(View::Level(_)) => resp.on_hover_text(
+                Some(View::Level(_)) => resp.tip(
                     "By difficulty, worked out from each part's chart: notes a second, chords, techniques, how high up the neck, tempo (1 easiest, 10 hardest)",
                 ),
-                Some(View::Tag(_)) => resp.on_hover_text(if st.instrument().is_bass() {
+                Some(View::Tag(_)) => resp.tip(if st.instrument().is_bass() {
                     "Songs whose bass part has it: RS's own list for the part, or what its chart holds"
                 } else {
                     "Songs whose guitar part has it: RS's own list for the part, or what its chart holds"
@@ -3262,19 +3209,16 @@ impl LibView {
             Some(Icon::Note),
             36.0,
         );
-        if cfg!(feature = "lessons") {
-            item(
-                &mut y,
-                "Lessons",
-                Some(View::Lessons),
-                Some(counts.lessons),
-                Some(Icon::Lesson),
-                36.0,
-            );
-        }
         y += px(6.0);
         header(&mut y, "LIBRARY");
-        item(&mut y, "All songs", Some(View::All), Some(counts.all), None, 36.0);
+        item(
+            &mut y,
+            "All songs",
+            Some(View::All),
+            Some(counts.all),
+            Some(Icon::Records),
+            36.0,
+        );
         item(
             &mut y,
             "Favourites",
@@ -3288,7 +3232,7 @@ impl LibView {
             "Recently played",
             Some(View::Recent),
             Some(counts.recent),
-            None,
+            Some(Icon::Clock),
             36.0,
         );
         if st.instrument().is_bass() {
@@ -3366,7 +3310,8 @@ impl LibView {
                 if resp.clicked() && !on {
                     toggle = Some(key);
                 }
-                *y += px(20.0);
+                // (a folded group's heading has no rows under it: the next heading keeps the others' gap, R1 L2)
+                *y += px(if open { 20.0 } else { 28.0 });
                 open
             };
         // PROGRESS (P54.6, D224): played or not, and the automatic 65 / 80 / 90% playlists; folded, it says how many
@@ -3375,7 +3320,7 @@ impl LibView {
             self.view,
             View::Played | View::Unplayed | View::Due | View::Over(_)
         );
-        let played = format!("{} played", fmt_int(counts.played as i64));
+        let played = format!("{} finished", fmt_int(counts.played as i64));
         if fold(
             &mut y,
             "PROGRESS",
@@ -3386,7 +3331,7 @@ impl LibView {
         ) {
             item(
                 &mut y,
-                "Played",
+                "Finished",
                 Some(View::Played),
                 Some(counts.played),
                 None,
@@ -3489,8 +3434,17 @@ impl LibView {
         self.side_max = snap(content - list.height()).max(0.0);
         self.side_scroll = self.side_scroll.clamp(0.0, self.side_max);
         if self.side_max > 0.0 {
-            // (no fade at its edges: a rectangle, it showed past the well's round corners; the rows are cut at the
-            // well's inner edge. Owner report, 2026-11-03)
+            // the shared fade where rows run on (R2 H2: a heading lost its bottom pixels to the clip). Kept in from
+            // the well's sides: the full width showed past its round corners (owner report, 2026-11-03)
+            paint::fade_edges_in(
+                &p,
+                clip.shrink2(vec2(px(4.0), 0.0)),
+                self.side_scroll > 0.5,
+                self.side_scroll < self.side_max - 0.5,
+                24.0,
+                paint::FaceKind::Flat(paint::well_face()),
+                Some((list, px(26.0))),
+            );
             // where in the sidebar you are: a slim thumb down its right
             let track = Rect::from_min_max(
                 pos2(list.max.x - px(9.0), list.min.y + px(18.0)),
@@ -3692,7 +3646,8 @@ impl LibView {
                     &best_s,
                     pos2(rx, mid),
                     14.0,
-                    th.accent_ink,
+                    // (amber for the chosen row only, so it has an edge, R1 L7)
+                    if on { th.accent_ink } else { th.text_2 },
                     700,
                     Align2::RIGHT_BOTTOM,
                     None,
@@ -3976,7 +3931,7 @@ impl LibView {
             st.userdata.toggle_in_playlist(&name, &ids);
         } else if new_resp.clicked() {
             self.menu = None;
-            self.new_playlist(Some(g), None);
+            self.new_playlist(Some(SongRef::of(st.song(g))), None);
         } else if done_click || outside {
             self.menu = None;
         }
@@ -4031,22 +3986,20 @@ impl LibView {
         } else {
             paint::inset(&p, boxr, Some(16.0), 3.0, Fill::Base);
             paint::ring(&p, boxr, Some(16.0), 2.0, th.accent, true);
-            let tr = txt(
+            let x = pos2(boxr.min.x + px(18.0), centery(boxr));
+            let room = boxr.width() - px(42.0);
+            tb.field
+                .paint(&p, &tb.text, Style::new(17.0, 600, th.text), x.x, x.y, 20.0, room);
+            txt(
                 &p,
                 &tb.text,
-                pos2(boxr.min.x + px(18.0), centery(boxr)),
+                x,
                 17.0,
                 th.text,
                 600,
                 Align2::LEFT_CENTER,
-                Some(boxr.width() - px(42.0)),
+                Some(room),
             );
-            let x = if tb.text.is_empty() {
-                boxr.min.x + px(18.0)
-            } else {
-                tr.max.x
-            };
-            draw_caret(&p, x, centery(boxr), 20.0);
         }
         let verb = tb.verb.clone();
         let ow = button_width(&ctx, &verb, "Enter", 14.0, false);
@@ -4102,8 +4055,6 @@ fn static_str(s: &str) -> &'static str {
         "settings" => "settings",
         "lick_open" => "lick_open",
         "lick_delete" => "lick_delete",
-        "lesson_open" => "lesson_open",
-        "lesson_restart" => "lesson_restart",
         _ => "",
     }
 }
@@ -4187,25 +4138,16 @@ pub fn search_clear_rect(ctx: &egui::Context, boxr: Rect) -> Rect {
     )
 }
 
-/// A typing caret just right of `x` (text's right edge), `h` points tall and centred on `cy`: a thin accent line
-/// blinking twice a second (P53.2: a "|" in the text's font read as a letter, "the" as "thel").
-fn draw_caret(p: &Painter, x: f32, cy: f32, h: f32) {
-    p.ctx()
-        .request_repaint_after(std::time::Duration::from_millis(500));
-    if (p.ctx().input(|i| i.time) * 2.0) as i64 % 2 != 0 {
-        return;
-    }
-    let cx = snap(x + px(2.0));
-    let w = pixels(line_w().max(2) as f32);
-    p.rect_filled(
-        Rect::from_min_size(pos2(cx, snap(cy - px(h / 2.0))), vec2(w, snap(px(h)))),
-        0.0,
-        t().accent,
-    );
-}
-
 /// The search field; `clear` is the Clear key's (hovered, pressed) while something is typed.
-pub fn draw_search(p: &Painter, boxr: Rect, query: &str, hint: &str, keys: &[&str], clear: (bool, bool)) {
+pub fn draw_search(
+    p: &Painter,
+    boxr: Rect,
+    query: &str,
+    field: &Field,
+    hint: &str,
+    keys: &[&str],
+    clear: (bool, bool),
+) {
     let th = t();
     paint::inset(p, boxr, None, 6.0, Fill::Base);
     if !query.is_empty() {
@@ -4257,7 +4199,9 @@ pub fn draw_search(p: &Painter, boxr: Rect, query: &str, hint: &str, keys: &[&st
     }
     let room = right - px(8.0) - x;
     if !query.is_empty() {
-        let tr = txt(
+        let w = room - px(6.0);
+        field.paint(p, query, Style::new(15.0, 600, th.text), x, bcy, 18.0, w);
+        txt(
             p,
             query,
             pos2(x, bcy),
@@ -4265,9 +4209,8 @@ pub fn draw_search(p: &Painter, boxr: Rect, query: &str, hint: &str, keys: &[&st
             th.text,
             600,
             Align2::LEFT_CENTER,
-            Some(room - px(6.0)),
+            Some(w),
         );
-        draw_caret(p, tr.max.x, bcy, 18.0);
     } else {
         txt(
             p,
@@ -4285,34 +4228,71 @@ pub fn draw_search(p: &Painter, boxr: Rect, query: &str, hint: &str, keys: &[&st
 /// The part badges' legend band at the song list's foot (points).
 const LEGEND_H: f32 = 24.0;
 
-/// What the PARTS column's letters mean (P54.6; review-ux #10: "L R B" badges with no legend), as badges like the
-/// rows', each named, from `at` (its left middle).
+/// The most a search or a name holds.
+const QUERY_MAX: usize = 80;
+
+/// Space between two part chips in a row.
+const CHIP_GAP: f32 = 4.0;
+/// The PARTS column wide enough for three part names, and narrow, for letters.
+const PARTS_WORDS_W: f32 = 184.0;
+const PARTS_LETTERS_W: f32 = 78.0;
+/// The list's inner width from which the PARTS column spells the names (the titles keep their room under it).
+const PARTS_WORDS_FROM: f32 = 940.0;
+
+/// A part's name, from its letter ([`levels::part_letters`]).
+fn part_word(letter: char) -> &'static str {
+    match letter {
+        'L' => "Lead",
+        'R' => "Rhythm",
+        'C' => "Combo",
+        _ => "Bass",
+    }
+}
+
+fn chip_style() -> Style {
+    Style::new(10.5, 700, t().text_2)
+}
+
+/// A spelled chip's width.
+fn word_width(ctx: &egui::Context, letter: char) -> f32 {
+    snap(text::width(ctx, part_word(letter), chip_style()) + px(12.0))
+}
+
+/// The spelled chips of `letters` in a row.
+fn words_width(ctx: &egui::Context, letters: &[char]) -> f32 {
+    let gaps = letters.len().saturating_sub(1) as f32 * px(CHIP_GAP);
+    letters.iter().map(|&c| word_width(ctx, c)).sum::<f32>() + gaps
+}
+
+/// A part chip from `at` (its left middle): a recessed fill with no outline (P61.22: outlined, it read as a key cap,
+/// and L is a key), its name or its letter. Returns its right edge.
+fn part_chip(p: &Painter, letter: char, word: bool, at: Pos2) -> f32 {
+    let th = t();
+    let name = if word {
+        part_word(letter).to_string()
+    } else {
+        letter.to_string()
+    };
+    let st = chip_style();
+    let size = levels::letter_size();
+    let w = if word { word_width(p.ctx(), letter) } else { size.x };
+    let r = Rect::from_min_size(pos2(at.x, at.y - snap(size.y / 2.0)), vec2(w, size.y));
+    p.rect_filled(r, px(8.0), th.text.gamma_multiply(0.09));
+    text::draw(p, &name, r.center(), Align2::CENTER_CENTER, st, None);
+    r.max.x
+}
+
+/// What the PARTS column's letters mean (P54.6; review-ux #10: "L R B" badges with no legend), as chips like the
+/// rows', each named, from `at` (its left middle). Only where the column is too narrow for the names.
 fn draw_parts_legend(p: &Painter, at: Pos2) {
     let th = t();
-    let lsz = levels::letter_size();
     let mut x = at.x;
     for (ch, word) in [('L', "lead"), ('R', "rhythm"), ('C', "combo"), ('B', "bass")] {
-        let lr = Rect::from_min_size(pos2(x, at.y - snap(lsz.y / 2.0)), lsz);
-        p.rect_stroke(
-            lr,
-            px(4.0),
-            Stroke::new(pixels(1.0), th.caption.gamma_multiply(0.5)),
-            egui::StrokeKind::Inside,
-        );
-        txt(
-            p,
-            &ch.to_string(),
-            lr.center(),
-            10.0,
-            th.caption,
-            800,
-            Align2::CENTER_CENTER,
-            None,
-        );
+        let right = part_chip(p, ch, false, pos2(x, at.y));
         let wr = txt(
             p,
             word,
-            pos2(lr.max.x + px(5.0), at.y),
+            pos2(right + px(5.0), at.y),
             11.0,
             th.caption,
             600,
@@ -4322,6 +4302,18 @@ fn draw_parts_legend(p: &Painter, at: Pos2) {
         x = snap(wr.max.x + px(12.0));
     }
 }
+
+/// The width a sidebar row's words have, of the `room` from their start to the row's end: all of it but the count
+/// (`count_w` wide), its inset and a small gap. (A fixed 56 for any count cut "Recently played" at 125% text.)
+fn side_label_w(room: f32, count_w: Option<f32>) -> f32 {
+    match count_w {
+        Some(w) => room - px(14.0) - w - px(6.0),
+        None => room - px(10.0),
+    }
+}
+
+/// The sidebar's mark slot: every row's words start this far in (scale 1).
+const SIDE_SLOT: f32 = 31.0;
 
 /// The screen's colour from clear to solid, top to bottom, over `rect` (whole pixels): rows slide out under it. Each
 /// pixel row has its own alpha, `(k / (h - 1)) ** 1.6`, as the Python app's fade surface.
@@ -4393,6 +4385,31 @@ mod tests {
         assert!(!super::folds(0));
     }
 
+    /// P61: "Recently played" (the longest of the fixed rows with a count), in bold at 125% text, is whole.
+    #[test]
+    fn recently_played_is_whole_at_the_largest_text() {
+        use qrs_ui::text::{self, Style};
+        let ctx = egui::Context::default();
+        text::install(&ctx);
+        ctx.set_pixels_per_point(0.7);
+        let mut out = ctx.run_ui(Default::default(), |_| {});
+        out.textures_delta.clear();
+        qrs_ui::units::with_scale(0.7, || {
+            // the row's words start 14 + the mark's slot in, in a row 250 - 24 wide
+            let room = super::px(250.0 - 24.0 - 14.0 - super::SIDE_SLOT);
+            let big = |s: &str, size: f32, weight| {
+                text::width(&ctx, s, Style::new(size * 1.25, weight, egui::Color32::WHITE))
+            };
+            let count = big("24", 12.0, 700);
+            let label = big("Recently played", 14.0, 800);
+            assert!(
+                label <= super::side_label_w(room, Some(count)),
+                "{label} in {}",
+                super::side_label_w(room, Some(count))
+            );
+        });
+    }
+
     /// P53.2: a Space typed in the song list isn't a search; inside one it is.
     #[test]
     fn a_space_alone_is_not_a_search() {
@@ -4412,6 +4429,58 @@ mod tests {
             lv.handle(&mut st, area, &egui::Event::Text(t.into()));
         }
         assert_eq!(lv.query, "the b");
+        // the key that opened the library is dropped once, not from every place it is in the words
+        (lv.query, lv.skip_text) = (String::new(), Some('l'));
+        lv.handle(&mut st, area, &egui::Event::Text("lola".into()));
+        assert_eq!(lv.query, "ola");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P61.R3 M2: Ctrl F and coming back select the old search, so typing replaces it; the keys of a text box work.
+    #[test]
+    fn the_search_is_a_text_box() {
+        use egui::{Event, Key, Modifiers};
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("qrs-lib-search-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut st = crate::state::AppState::for_test(&ctx, dir.clone(), Default::default());
+        let mut lv = super::LibView {
+            view: super::View::All,
+            ..Default::default()
+        };
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0));
+        let key = |key, modifiers| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let mut go = |lv: &mut super::LibView, ev: Event| {
+            lv.handle(&mut st, area, &ev);
+        };
+        let text = |s: &str| Event::Text(s.into());
+        go(&mut lv, text("drone"));
+        go(&mut lv, key(Key::F, Modifiers::COMMAND));
+        go(&mut lv, text("mixed"));
+        assert_eq!(lv.query, "mixed", "Ctrl F selects the old words");
+        go(&mut lv, key(Key::A, Modifiers::COMMAND));
+        go(&mut lv, text("two words"));
+        assert_eq!(lv.query, "two words", "Ctrl A selects");
+        go(&mut lv, key(Key::Backspace, Modifiers::COMMAND));
+        assert_eq!(lv.query, "two ", "Ctrl Backspace takes a word");
+        go(&mut lv, key(Key::Home, Modifiers::NONE));
+        go(&mut lv, text("a "));
+        go(&mut lv, key(Key::End, Modifiers::SHIFT));
+        go(&mut lv, text("b"));
+        assert_eq!(lv.query, "a b", "Home, then Shift End");
+        // drawn, away for a while, drawn again
+        lv.seen(5);
+        lv.seen(6);
+        go(&mut lv, text("c"));
+        lv.seen(40);
+        go(&mut lv, text("new"));
+        assert_eq!(lv.query, "new", "coming back selects");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4513,6 +4582,75 @@ mod tests {
             "top {} rows {rows}",
             lv.top
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn two_songs(
+        tag: &str,
+    ) -> (
+        crate::state::AppState,
+        std::path::PathBuf,
+        [qrs_library::SongEntry; 2],
+    ) {
+        let dir = std::env::temp_dir().join(format!("qrs-lib-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let songs = ["a", "b"].map(|n| qrs_library::SongEntry {
+            path: format!("{n}.feedpak"),
+            artist: n.into(),
+            title: n.into(),
+            ..Default::default()
+        });
+        let ctx = egui::Context::default();
+        let mut st = crate::state::AppState::for_test(&ctx, dir.clone(), songs[0].clone());
+        st.set_songs_for_test(songs.to_vec());
+        (st, dir, songs)
+    }
+
+    fn press(lv: &mut super::LibView, st: &mut crate::state::AppState, key: egui::Key) {
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0));
+        let ev = egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        lv.handle(st, area, &ev);
+    }
+
+    /// P61: the library read again while "New playlist..." is up: the song it was opened for goes in, not the one
+    /// now on its row.
+    #[test]
+    fn new_playlist_keeps_its_song_when_the_rows_move() {
+        let (mut st, dir, [a, b]) = two_songs("newpl");
+        let mut lv = super::LibView {
+            view: super::View::All,
+            ..Default::default()
+        };
+        lv.refresh(&st);
+        lv.menu = Some(0);
+        press(&mut lv, &mut st, egui::Key::N);
+        st.set_songs_for_test(vec![b.clone(), a.clone()]);
+        lv.text_box.as_mut().unwrap().text = "Warm".into();
+        press(&mut lv, &mut st, egui::Key::Enter);
+        assert!(st.userdata.in_playlist("Warm", &[a.id()]));
+        assert!(!st.userdata.in_playlist("Warm", &[b.id()]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P61: a key pressed after the list got shorter, before it was drawn again, doesn't reach past its end.
+    #[test]
+    fn a_key_after_the_list_shrank_is_safe() {
+        let (mut st, dir, [a, _]) = two_songs("shrink");
+        let mut lv = super::LibView {
+            view: super::View::All,
+            ..Default::default()
+        };
+        lv.refresh(&st);
+        lv.sel = 1;
+        st.set_songs_for_test(vec![a]);
+        press(&mut lv, &mut st, egui::Key::Enter);
+        assert!(lv.picker.is_none_or(|g| g == 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

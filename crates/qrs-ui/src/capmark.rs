@@ -27,7 +27,7 @@ const LAVENDER_LO: Color32 = Color32::from_rgb(0x8f, 0x7f, 0xe6);
 const VIOLET_INK: Color32 = Color32::from_rgb(0x5a, 0x46, 0xb5);
 
 fn dark_for(name: ThemeName) -> bool {
-    name != ThemeName::Daylight
+    name.is_dark()
 }
 
 /// The mark's ink (text, glyph) in a theme: 7.8:1 on Midnight's base, 5.6:1 on Daylight's.
@@ -314,7 +314,7 @@ fn rounded_path(r: Rect, rad: f32, k: usize) -> Vec<Pos2> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::{DAYLIGHT, GRAPHITE, MIDNIGHT};
+    use crate::theme::ThemeName;
 
     fn lum(c: Color32) -> f64 {
         let f = |v: u8| {
@@ -336,7 +336,7 @@ mod tests {
     #[test]
     fn the_violet_reads_in_every_theme() {
         // the word on a transparent pill sits on the surface under it: 4.5:1 for small text (WCAG 1.4.3)
-        for th in [MIDNIGHT, GRAPHITE, DAYLIGHT] {
+        for th in ThemeName::ALL.map(|n| *n.palette()) {
             let ink = ink_for(th.name);
             for bg in [th.base, th.base_hi, th.base_lo] {
                 assert!(
@@ -361,7 +361,7 @@ mod tests {
             let (br, bg, bb) = (b.r() as f32, b.g() as f32, b.b() as f32);
             ((ar - br).powi(2) + (ag - bg).powi(2) + (ab - bb).powi(2)).sqrt()
         };
-        for th in [MIDNIGHT, GRAPHITE, DAYLIGHT] {
+        for th in ThemeName::ALL.map(|n| *n.palette()) {
             let ink = ink_for(th.name);
             for c in [th.accent, th.hit, th.miss, th.warn] {
                 assert!(d(ink, c) > 90.0, "{:?}", th.name);

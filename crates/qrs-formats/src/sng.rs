@@ -11,12 +11,17 @@ use crate::crypto;
 use crate::error::{Error, Result};
 use crate::keys::Keys;
 use crate::ladder::{Ladder, LadderLevel, LadderPhrase, cap_level};
+use crate::limits::{self, MAX_LADDER_EVENTS, MAX_LEVELS, MAX_PHRASES};
 use crate::model::{Anchor, Arrangement, Beat, Chord, Dna, HandShape, Note, Section, Techs, ToneChange};
 use crate::psarc::{Platform, inflate_limited};
 
 pub const SNG_MAGIC: u32 = 0x4A;
 /// The largest plain SNG `decrypt_sng` accepts (real charts are well under 1 MB).
 pub const MAX_SNG: usize = 64 << 20;
+/// Anchors, or hand shapes, one level may hold (each phrase iteration looks through them all).
+const MAX_PER_LEVEL: usize = 50_000;
+/// Anchors and hand shapes a ladder may look through, over all its phrases and levels.
+const MAX_LADDER_SCAN: usize = 200_000_000;
 
 // --- note mask bits ---------------------------------------------------------------------------------------
 pub const MASK_CHORD: u32 = 0x2;
@@ -429,6 +434,13 @@ impl<'a> Reader<'a> {
         self.bytes(n).map(|_| ())
     }
     /// A record count, checked against what's left.
+    /// `count` that also holds to a limit of quickRS's own (`limits`).
+    fn capped(&mut self, record_size: usize, max: usize, what: &str) -> Result<usize> {
+        let n = self.count(record_size, what)?;
+        limits::count(n, max, what)?;
+        Ok(n)
+    }
+
     fn count(&mut self, record_size: usize, what: &str) -> Result<usize> {
         let n = self.u32()? as usize;
         if n.saturating_mul(record_size) > self.d.len() - self.pos {
@@ -473,7 +485,7 @@ pub fn parse_sng(data: &[u8]) -> Result<Sng> {
             mask,
         });
     }
-    for _ in 0..r.count(PHRASE_SIZE, "phrases")? {
+    for _ in 0..r.capped(PHRASE_SIZE, MAX_PHRASES, "phrases")? {
         let solo = r.i8()? != 0;
         r.skip(3)?; // disparity, ignore, padding
         let max_difficulty = r.i32()?;
@@ -523,7 +535,7 @@ pub fn parse_sng(data: &[u8]) -> Result<Sng> {
         r.skip_records(SYMBOLS_TEXTURE_SIZE, "symbol textures")?;
         r.skip_records(SYMBOL_DEFINITION_SIZE, "symbol definitions")?;
     }
-    for _ in 0..r.count(PHRASE_ITERATION_SIZE, "phrase iterations")? {
+    for _ in 0..r.capped(PHRASE_ITERATION_SIZE, MAX_PHRASES, "phrase iterations")? {
         let phrase_id = r.i32()?;
         let start = r.f32()?;
         let end = r.f32()?;
@@ -536,9 +548,12 @@ pub fn parse_sng(data: &[u8]) -> Result<Sng> {
         });
     }
     r.skip_records(PHRASE_EXTRA_INFO_SIZE, "phrase extra info")?;
-    for _ in 0..r.count(8, "linked difficulties")? {
+    let mut linked_ids = 0;
+    for _ in 0..r.capped(8, MAX_PHRASES, "linked difficulties")? {
         let level_break = r.i32()?;
         let n = r.count(4, "linked difficulty phrases")?;
+        linked_ids += n;
+        limits::count(linked_ids, limits::MAX_LINKED, "linked phrases")?;
         let mut phrases = Vec::with_capacity(n);
         for _ in 0..n {
             phrases.push(r.i32()?);
@@ -574,7 +589,7 @@ pub fn parse_sng(data: &[u8]) -> Result<Sng> {
             end,
         });
     }
-    for _ in 0..r.count(4, "levels")? {
+    for _ in 0..r.capped(4, MAX_LEVELS, "levels")? {
         sng.levels.push(read_level(&mut r)?);
     }
 
@@ -652,7 +667,7 @@ fn read_chord_notes(r: &mut Reader) -> Result<SngChordNotes> {
 fn read_level(r: &mut Reader) -> Result<SngLevel> {
     let difficulty = r.i32()?;
     let mut anchors = Vec::new();
-    for _ in 0..r.count(ANCHOR_SIZE, "anchors")? {
+    for _ in 0..r.capped(ANCHOR_SIZE, MAX_PER_LEVEL, "anchors")? {
         let start = r.f32()?;
         let end = r.f32()?;
         r.skip(8)?; // first / last note time
@@ -672,7 +687,7 @@ fn read_level(r: &mut Reader) -> Result<SngLevel> {
     for arpeggio in [false, true] {
         // "hand shapes", then "arpeggios" (shapes held while picking through)
         let what = if arpeggio { "arpeggios" } else { "hand shapes" };
-        for _ in 0..r.count(FINGERPRINT_SIZE, what)? {
+        for _ in 0..r.capped(FINGERPRINT_SIZE, MAX_PER_LEVEL, what)? {
             let chord_id = r.i32()?;
             let start = r.f32()?;
             let end = r.f32()?;
@@ -746,6 +761,21 @@ fn read_level(r: &mut Reader) -> Result<SngLevel> {
     })
 }
 
+/// Each phrase iteration's [lo, hi) of note times from their start times: the first from the beginning, the last to
+/// the end, and never overlapping (times out of order would pick the same notes again for every iteration, P61).
+pub(crate) fn phrase_ranges(starts: impl Iterator<Item = f64>) -> Vec<(f64, f64)> {
+    let mut starts = starts.skip(1);
+    let mut out = Vec::new();
+    let mut lo = f64::NEG_INFINITY;
+    for next in starts.by_ref() {
+        let hi = next.max(lo);
+        out.push((lo, hi));
+        lo = hi;
+    }
+    out.push((lo, f64::INFINITY));
+    out
+}
+
 // --- difficulty -------------------------------------------------------------------------------------------
 /// Python's round() for the level pick: round half to even.
 pub fn py_round(x: f64) -> i32 {
@@ -782,14 +812,8 @@ impl Sng {
         let pis = &self.phrase_iterations;
         let m = mastery.clamp(0.0, 1.0);
         pis.iter()
-            .enumerate()
-            .map(|(i, pi)| {
-                let lo = if i == 0 {
-                    f64::NEG_INFINITY
-                } else {
-                    pi.start as f64
-                };
-                let hi = pis.get(i + 1).map(|n| n.start as f64).unwrap_or(f64::INFINITY);
+            .zip(phrase_ranges(pis.iter().map(|p| p.start as f64)))
+            .map(|(pi, (lo, hi))| {
                 let max_diff = usize::try_from(pi.phrase_id)
                     .ok()
                     .and_then(|k| self.phrases.get(k))
@@ -1035,6 +1059,7 @@ pub fn sng_to_arrangement(sng: &Sng, meta: &ArrMeta, mastery: f64) -> Result<Arr
         .collect();
     arr.dna = dna_spans(sng.dna.iter().map(|&(t, id)| (t as f64, Dna::from_id(id))));
     arr.events = sng.events.iter().map(|(t, c)| (*t as f64, c.clone())).collect();
+    crate::sane::arrangement(&mut arr);
     Ok(arr)
 }
 
@@ -1060,13 +1085,8 @@ pub fn sng_ladder(sng: &Sng) -> Result<Option<Ladder>> {
     }
     let pis = &sng.phrase_iterations;
     let mut ladder = Ladder::default();
-    for (i, pi) in pis.iter().enumerate() {
-        let lo = if i == 0 {
-            f64::NEG_INFINITY
-        } else {
-            pi.start as f64
-        };
-        let hi = pis.get(i + 1).map(|n| n.start as f64).unwrap_or(f64::INFINITY);
+    let (mut events, mut scanned) = (0usize, 0usize);
+    for (pi, (lo, hi)) in pis.iter().zip(phrase_ranges(pis.iter().map(|p| p.start as f64))) {
         let phrase = usize::try_from(pi.phrase_id)
             .ok()
             .and_then(|k| sng.phrases.get(k));
@@ -1076,6 +1096,11 @@ pub fn sng_ladder(sng: &Sng) -> Result<Option<Ladder>> {
             let level = sng.level_for(d);
             let a = level.notes.partition_point(|n| (n.time as f64) < lo);
             let b = level.notes.partition_point(|n| (n.time as f64) < hi);
+            events += b.max(a) - a;
+            scanned += level.anchors.len() + level.handshapes.len();
+            if events > MAX_LADDER_EVENTS || scanned > MAX_LADDER_SCAN {
+                return Ok(None);
+            }
             let mut out = LadderLevel::default();
             for n in &level.notes[a..b.max(a)] {
                 if n.is_chord() {
@@ -1122,6 +1147,7 @@ pub fn sng_ladder(sng: &Sng) -> Result<Option<Ladder>> {
         .map(|l| (l.level_break, l.phrases.clone()))
         .collect();
     ladder.link_with_breaks(&linked);
+    crate::sane::ladder(&mut ladder);
     Ok(Some(ladder))
 }
 

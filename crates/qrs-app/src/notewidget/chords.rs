@@ -42,7 +42,6 @@ pub fn tone_color(iv: &str) -> Color32 {
 
 pub struct ChordStrip {
     listener: Listener,
-    buf: Vec<f32>,
     /// The shape shown, and the chord (and how many notes heard) it was found for.
     pub shape: Option<Shape>,
     shape_of: Option<(String, usize)>,
@@ -62,7 +61,6 @@ impl Default for ChordStrip {
     fn default() -> Self {
         ChordStrip {
             listener: Listener::default(),
-            buf: Vec::new(),
             shape: None,
             shape_of: None,
             now: 0.0,
@@ -75,16 +73,14 @@ impl Default for ChordStrip {
 }
 
 impl ChordStrip {
-    /// One frame of the input (`read` fills the buffer with the latest samples; false if there aren't enough), at
-    /// `t` seconds; `strings` is the neck's open strings.
-    pub fn listen(&mut self, read: impl FnOnce(&mut [f32]) -> bool, rate: u32, strings: &[i32], t: f64) {
+    /// One frame of the input as heard (`chordname::hear`, done off the widget's lock; None: not enough samples),
+    /// at `t` seconds; `strings` is the neck's open strings.
+    pub fn heard(&mut self, frame: Option<chordname::Frame>, strings: &[i32], t: f64) {
         self.now = t;
-        self.buf.resize(Listener::frame_len(rate), 0.0);
-        if !read(&mut self.buf) {
+        let Some(frame) = frame else {
             return;
-        }
-        let lowest = strings.iter().copied().min().unwrap_or(40);
-        self.listener.feed(&self.buf, rate, lowest, t);
+        };
+        self.listener.take(frame, t);
         let Some(c) = &self.listener.current else { return };
         let key = (c.guess.name(), c.heard.len());
         if self.shape_of.as_ref() == Some(&key) {
@@ -180,6 +176,20 @@ impl ChordStrip {
                 }
             }
         }
+    }
+
+    /// What the strip draws, into the widget's fingerprint (P57.4): the window is drawn again only when it changes.
+    pub fn picture(&self, h: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        (&self.shape, self.all, &self.alts, self.song, self.stale()).hash(h);
+        self.key.map(|(t, m)| (t, m == Mode::Major)).hash(h);
+        if let Some(c) = &self.listener.current {
+            (c.guess.root, c.guess.suffix, c.guess.bass, &c.guess.tones).hash(h);
+            for n in &c.heard {
+                n.midi.hash(h);
+            }
+        }
+        self.listener.history.hash(h);
     }
 
     fn stale(&self) -> bool {

@@ -23,6 +23,7 @@ use eframe::egui::{
 };
 use std::sync::{Arc, Mutex};
 
+use qrs_ui::knobs::KnobStyle;
 use qrs_ui::units::{px, px_line};
 
 use super::transport_room::Room;
@@ -37,21 +38,10 @@ macro_rules! sprite {
 }
 
 /// Every texture, in `Tex` field order.
-const FILES: [(&str, &[u8]); 36] = [
-    sprite!("gem_lit_pause_normal"),
-    sprite!("gem_lit_pause_hover"),
-    sprite!("gem_lit_pause_pressed"),
-    sprite!("gem_lit_play_normal"),
-    sprite!("gem_lit_play_hover"),
-    sprite!("gem_lit_play_pressed"),
+const FILES: [(&str, &[u8]); 25] = [
     sprite!("gem_dark_pause_normal"),
     sprite!("gem_dark_pause_hover"),
     sprite!("gem_dark_pause_pressed"),
-    sprite!("gem_dark_play_normal"),
-    sprite!("gem_dark_play_hover"),
-    sprite!("gem_dark_play_pressed"),
-    sprite!("gem_glow"),
-    sprite!("gem_glow_dark"),
     sprite!("key_base_normal"),
     sprite!("key_base_hover"),
     sprite!("key_base_pressed"),
@@ -100,17 +90,15 @@ const ROOM_GEM_DARK: usize = 1;
 const ROOM_STONE: usize = 2;
 const ROOM_THUMB: usize = 3;
 
-const GEM: usize = 0; // 12: lit/dark x pause/play x normal/hover/pressed
-// 12: gem_glow, the lit sign's glow on the panel (the room pack's lit sign carries its own since P34.5)
-// 13: gem_glow_dark, the dark sign's (both replaced by halo since P34.5)
-const KEY: usize = 14; // 3 states
-const KEY_DELTA: usize = 17;
-const THUMB: usize = 18; // 3 states
-const THUMB_DELTA: usize = 21; // 3 distances
-const SPILL: usize = 24;
-const TRACK: usize = 25; // left, tile, right
-const FILL: usize = 28; // left, tile, cut, lead
-const FILL_LIGHT: usize = 32; // the same pieces
+const GEM: usize = 0; // the dark pause sign's 3 states (the other signs are the room pack's, their glow `halo`, P34.5)
+const KEY: usize = 3; // 3 states
+const KEY_DELTA: usize = 6;
+const THUMB: usize = 7; // 3 states
+const THUMB_DELTA: usize = 10; // 3 distances
+const SPILL: usize = 13;
+const TRACK: usize = 14; // left, tile, right
+const FILL: usize = 17; // left, tile, cut, lead
+const FILL_LIGHT: usize = 21; // the same pieces
 
 /// The light's falloff (app points), the weight's exponent, and the stopped gem's glow.
 const D0: f32 = 120.0;
@@ -269,6 +257,11 @@ impl Glow {
 /// The packs' pixels a point (P34.7: 6x), and the one piece made at 1x.
 const PACK_K: f32 = 6.0;
 const ONE_X: &str = "panel_spill";
+/// Whether a new scale's art may come a moment later: `warm` is run (not for screenshots) and makes it.
+fn ahead() -> bool {
+    SCALE.get().is_some()
+}
+
 /// How many scales' textures are kept on the GPU (the current one and the last, for a resize back and forth).
 const KEEP_SCALES: usize = 2;
 
@@ -376,85 +369,169 @@ fn scaled_images(ppp: f32) -> Vec<ColorImage> {
     packs.chain(room).chain(grey_track).collect()
 }
 
-/// The images and the room made on another thread before the player first needs them (P54.39f, D634).
-type Warmed = (ScaleKey, Vec<ColorImage>, Room);
-static WARM: Mutex<Option<Warmed>> = Mutex::new(None);
+/// The images for a scale, made on another thread before the player needs them (P54.39f, D634), or when the window's
+/// scale has changed (D1068).
+struct Making {
+    key: ScaleKey,
+    rx: std::sync::mpsc::Receiver<Vec<ColorImage>>,
+}
 
 thread_local! {
     /// The art, one for every player of the app (built once, not per song).
     static SHARED: std::cell::RefCell<Option<std::rc::Rc<Art>>> = const { std::cell::RefCell::new(None) };
+    static MAKING: std::cell::RefCell<Option<Making>> = const { std::cell::RefCell::new(None) };
+    /// The scale last seen by `warm`, and since when.
+    static SCALE: std::cell::Cell<Option<(ScaleKey, std::time::Instant)>> = const { std::cell::Cell::new(None) };
 }
 
-/// Once the library is up (every frame; does something once): make the transport's images for this scale on another
-/// thread, and when they're made, upload them (the textures on the GPU, the images freed), so the first song's first
-/// frame doesn't decode them.
-pub fn warm(ctx: &Context) {
-    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !STARTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        let (ppp, scale, wake) = (ctx.pixels_per_point(), qrs_ui::units::scale(), ctx.clone());
-        let _ = std::thread::Builder::new()
-            .name("qrs-transport-art".into())
-            .spawn(move || {
-                let imgs = qrs_ui::units::with_scale(scale, || scaled_images(ppp));
-                let room = Room::load();
-                *WARM.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(((ppp.to_bits(), scale.to_bits()), imgs, room));
-                wake.request_repaint();
-            });
+/// The room's meshes, read on the first images' thread.
+static ROOM: Mutex<Option<Room>> = Mutex::new(None);
+/// A new scale is made once the window has kept it this long (a drag of its edge passes through dozens).
+const SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
+
+fn scale_key(ppp: f32) -> ScaleKey {
+    (ppp.to_bits(), qrs_ui::units::scale().to_bits())
+}
+
+/// Once the library is up, every frame: the transport's images for the window's scale made on another thread, and
+/// handed to the GPU when they're ready (the images freed), so neither the first song's first frame nor the first one
+/// after the window is resized decodes them (~90 ms). `knobs`: the page's, as they're set (each its style and turn).
+pub fn warm(ctx: &Context, knobs: impl FnOnce() -> Vec<(KnobStyle, f32)>) {
+    let key = scale_key(ctx.pixels_per_point());
+    let now = std::time::Instant::now();
+    let since = match SCALE.get() {
+        Some((k, at)) if k == key => at,
+        // (the first scale seen is the one the window opened at: at once)
+        was => {
+            let at = if was.is_none() {
+                now.checked_sub(SETTLE).unwrap_or(now)
+            } else {
+                now
+            };
+            SCALE.set(Some((key, at)));
+            at
+        }
+    };
+    let making = MAKING.with_borrow(|m| m.is_some());
+    if making {
+        let done = MAKING.with_borrow(|m| m.as_ref().and_then(|m| Some((m.key, m.rx.try_recv().ok()?))));
+        if let Some(made) = done {
+            MAKING.set(None);
+            Art::shared_from(ctx, Some(made));
+        }
         return;
     }
-    let ready = WARM.try_lock().is_ok_and(|w| w.is_some());
-    if ready && SHARED.with_borrow(|s| s.is_none()) {
-        Art::shared(ctx);
+    if SHARED.with_borrow(|s| s.as_ref().is_some_and(|a| a.has(key))) {
+        return;
+    }
+    let left = SETTLE.saturating_sub(now - since);
+    if !left.is_zero() {
+        ctx.request_repaint_after(left);
+        return;
+    }
+    let (ppp, scale, wake) = (ctx.pixels_per_point(), qrs_ui::units::scale(), ctx.clone());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let room = SHARED.with_borrow(|s| s.is_none());
+    let knobs = if room { knobs() } else { Vec::new() };
+    let started = std::thread::Builder::new()
+        .name("qrs-transport-art".into())
+        .spawn(move || {
+            if room {
+                let made = Room::load();
+                *ROOM.lock().unwrap_or_else(|e| e.into_inner()) = Some(made);
+                // (and what its knobs and glass need, with it in the song page's first frame: the room they reflect,
+                // the knobs' own pictures)
+                qrs_ui::hall::Hall::get(&wake);
+                qrs_ui::knob_art::warm(&knobs);
+            }
+            let _ = tx.send(qrs_ui::units::with_scale(scale, || scaled_images(ppp)));
+            wake.request_repaint();
+        });
+    if started.is_ok() {
+        MAKING.set(Some(Making { key, rx }));
     }
 }
 
 impl Art {
     /// The app's transport art (made now if `warm` hasn't finished).
     pub fn shared(ctx: &Context) -> std::rc::Rc<Art> {
-        SHARED.with_borrow_mut(|s| s.get_or_insert_with(|| std::rc::Rc::new(Art::load(ctx))).clone())
+        Art::shared_from(ctx, None)
     }
 
-    pub fn load(ctx: &Context) -> Art {
-        let warmed = WARM.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let (pre, room) = match warmed {
-            Some((key, imgs, room)) => (Some((key, imgs)), room),
-            None => (None, Room::load()),
-        };
-        let art = Art {
-            scaled: Mutex::new(Vec::new()),
-            room,
-        };
-        art.at_scale_from(ctx, ctx.pixels_per_point(), pre);
+    /// The same, with the images of a scale just made on `warm`'s thread, whichever scale the window has by now.
+    fn shared_from(ctx: &Context, made: Option<(ScaleKey, Vec<ColorImage>)>) -> std::rc::Rc<Art> {
+        let art = SHARED.with_borrow_mut(|s| s.get_or_insert_with(|| std::rc::Rc::new(Art::empty())).clone());
+        match made {
+            Some((key, imgs)) => {
+                art.put(ctx, key, imgs);
+            }
+            None if art.none() => {
+                // (being made right now: that's sooner than starting over)
+                let key = scale_key(ctx.pixels_per_point());
+                let m = MAKING.take().filter(|m| m.key == key);
+                let imgs = m.and_then(|m| m.rx.recv().ok());
+                art.put(
+                    ctx,
+                    key,
+                    imgs.unwrap_or_else(|| scaled_images(ctx.pixels_per_point())),
+                );
+            }
+            None => {}
+        }
         art
     }
 
-    /// The textures for `ppp` pixels a point at the app's current layout scale, made the first time it's seen (the
-    /// packs decoded and resampled once per scale, as `qrs_ui::glass` does: drawn 1:1, sharp, and only the pixels
-    /// on screen kept on the GPU).
-    fn at_scale(&self, ctx: &Context, ppp: f32) -> Arc<Scaled> {
-        self.at_scale_from(ctx, ppp, None)
+    fn empty() -> Art {
+        let room = ROOM.lock().unwrap_or_else(|e| e.into_inner()).take();
+        Art {
+            scaled: Mutex::new(Vec::new()),
+            room: room.unwrap_or_else(Room::load),
+        }
     }
 
-    /// `at_scale`, with images made ahead (used when they're for this scale).
-    fn at_scale_from(
-        &self,
-        ctx: &Context,
-        ppp: f32,
-        pre: Option<(ScaleKey, Vec<ColorImage>)>,
-    ) -> Arc<Scaled> {
-        let key: ScaleKey = (ppp.to_bits(), qrs_ui::units::scale().to_bits());
-        let mut cache = self.scaled.lock().unwrap_or_else(|e| e.into_inner());
+    fn cache(&self) -> std::sync::MutexGuard<'_, Vec<(ScaleKey, Arc<Scaled>)>> {
+        self.scaled.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn has(&self, key: ScaleKey) -> bool {
+        self.cache().iter().any(|c| c.0 == key)
+    }
+
+    fn none(&self) -> bool {
+        self.cache().is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn load(ctx: &Context) -> Art {
+        let art = Art::empty();
+        art.at_scale(ctx, ctx.pixels_per_point());
+        art
+    }
+
+    /// The textures for `ppp` pixels a point at the app's current layout scale (the packs decoded and resampled once
+    /// per scale, as `qrs_ui::glass` does: drawn 1:1, sharp, and only the pixels on screen kept on the GPU). Until
+    /// `warm` has made a new scale's, the last one's, stretched to fit: a moment a little soft, and no stop.
+    fn at_scale(&self, ctx: &Context, ppp: f32) -> Arc<Scaled> {
+        let key = scale_key(ppp);
+        let mut cache = self.cache();
         if let Some(i) = cache.iter().position(|(k, _)| *k == key) {
             let hit = cache.remove(i);
             let s = hit.1.clone();
             cache.push(hit);
             return s;
         }
-        let imgs = match pre {
-            Some((k, imgs)) if k == key => imgs,
-            _ => scaled_images(ppp),
-        };
+        if let Some((_, s)) = cache.last()
+            && ahead()
+        {
+            ctx.request_repaint();
+            return s.clone();
+        }
+        drop(cache);
+        self.put(ctx, key, scaled_images(ppp))
+    }
+
+    fn put(&self, ctx: &Context, key: ScaleKey, imgs: Vec<ColorImage>) -> Arc<Scaled> {
+        let ppp = f32::from_bits(key.0);
         let mut imgs = imgs.into_iter();
         let mut up = |label: String| {
             ctx.load_texture(
@@ -482,6 +559,7 @@ impl Art {
             grey_track,
             tile_step,
         });
+        let mut cache = self.cache();
         cache.push((key, s.clone()));
         while cache.len() > KEEP_SCALES {
             cache.remove(0);
@@ -558,7 +636,7 @@ impl Art {
         );
         if glow.pause {
             if lit < 1.0 {
-                image(p, s.id(GEM + 6 + state.i()), r, false, Color32::WHITE);
+                image(p, s.id(GEM + state.i()), r, false, Color32::WHITE);
             }
             if lit > 0.0 {
                 image(
@@ -595,9 +673,9 @@ impl Art {
         let top = cy - h / 2.0;
         let piece = |left: f32, w: f32| Rect::from_min_size(pos2(left, top), vec2(px(w), h));
         let tile = |left: f32| Rect::from_min_size(pos2(left, top), vec2(s.tile_step, h));
-        // the channel: its ends, and tiles between them (clipped to them); on Graphite without the navy
+        // the channel: its ends, and tiles between them (clipped to them); on Graphite and Black without the navy
         let track = |k: usize| {
-            if qrs_ui::theme::theme() == qrs_ui::theme::ThemeName::Graphite {
+            if qrs_ui::theme::t().neutral {
                 s.grey_track[k].id()
             } else {
                 s.id(TRACK + k)
@@ -815,6 +893,30 @@ mod tests {
         assert!(g.pause && g.lit() < 0.1);
     }
 
+    /// Each place in `FILES` is the picture its number says (11 went in P62.12, D1108).
+    #[test]
+    fn the_numbers_name_their_pictures() {
+        for (i, name) in [
+            (GEM + State::Normal.i(), "gem_dark_pause_normal"),
+            (GEM + State::Hover.i(), "gem_dark_pause_hover"),
+            (GEM + State::Pressed.i(), "gem_dark_pause_pressed"),
+            (KEY + State::Pressed.i(), "key_base_pressed"),
+            (KEY_DELTA, "key_delta"),
+            (THUMB + State::Pressed.i(), "thumb_base_pressed"),
+            (THUMB_DELTA, "thumb_delta_139"),
+            (THUMB_DELTA + 2, "thumb_delta_587"),
+            (SPILL, ONE_X),
+            (TRACK, "track_left"),
+            (TRACK + 2, "track_right"),
+            (FILL, "fill_left"),
+            (FILL + 3, "fill_lead"),
+            (FILL_LIGHT, "fill_light_left"),
+            (FILL_LIGHT + 3, "fill_light_lead"),
+        ] {
+            assert_eq!(FILES[i].0, name);
+        }
+    }
+
     #[test]
     fn every_asset_loads_at_its_size() {
         let size = |i: usize| {
@@ -870,5 +972,40 @@ mod tests {
         assert!(additive);
         let r = qrs_ui::glass::resample(&im, 141, 141, true);
         assert!(r.pixels().all(|p| p[3] == 0) && r.pixels().any(|p| p[0] > 0));
+    }
+
+    /// F18: a window whose size changed after the art was made ahead doesn't stop to make it again: the last scale's
+    /// is drawn until another thread has made the new one's.
+    #[test]
+    fn a_new_scale_is_made_on_another_thread() {
+        let ctx = Context::default();
+        let at = |ppp: f32| {
+            ctx.set_pixels_per_point(ppp);
+            for _ in 0..2 {
+                ctx.begin_pass(Default::default());
+                warm(&ctx, Vec::new);
+                ctx.end_pass().textures_delta.clear();
+            }
+            assert_eq!(ctx.pixels_per_point(), ppp);
+        };
+        let until_made = |ppp: f32| {
+            let t = std::time::Instant::now();
+            while !SHARED.with_borrow(|s| s.as_ref().is_some_and(|a| a.has(scale_key(ppp)))) {
+                assert!(t.elapsed().as_secs() < 60, "never made");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                at(ppp);
+            }
+        };
+        at(1.0);
+        until_made(1.0);
+        let art = Art::shared(&ctx);
+        let first = art.at_scale(&ctx, 1.0);
+        at(1.5);
+        let meanwhile = art.at_scale(&ctx, 1.5);
+        assert!(Arc::ptr_eq(&first, &meanwhile), "made on the window's thread");
+        until_made(1.5);
+        let then = art.at_scale(&ctx, 1.5);
+        assert!(!Arc::ptr_eq(&first, &then));
+        assert!(then.tex[GEM].size()[0] > first.tex[GEM].size()[0]);
     }
 }

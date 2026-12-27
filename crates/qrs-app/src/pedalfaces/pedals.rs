@@ -10,11 +10,13 @@ use qrs_ui::raster::Image;
 
 use super::{Detail, Hot, Layout};
 
+mod bassbox;
 mod boxes;
 pub(crate) mod compact;
 mod consoles;
 pub(crate) mod face;
 pub(crate) mod kit;
+mod metal;
 mod shapes;
 
 /// A pedal's spec, when it's been drawn.
@@ -23,6 +25,7 @@ fn spec(id: &str) -> Option<face::Spec> {
         .or_else(|| boxes::of(id))
         .or_else(|| shapes::of(id))
         .or_else(|| consoles::of(id))
+        .or_else(|| bassbox::of(id))
 }
 
 /// Whether a model has its own drawn pedal face.
@@ -30,15 +33,10 @@ pub(super) fn has_spec(id: &str) -> bool {
     spec(id).is_some()
 }
 
-/// Whether a pedal has its own drawn face (else the legacy one).
-pub(super) fn designed(b: &Block) -> bool {
-    spec(b.def().id).is_some()
-}
-
 pub(super) fn layout(b: &Block, r: Rect, detail: Detail) -> Layout {
     match spec(b.def().id) {
         Some(s) => face::layout(&s, r),
-        None => super::legacy_layout(b, r, detail),
+        None => super::silver::layout(b, r, detail),
     }
 }
 
@@ -46,7 +44,7 @@ pub(super) fn layout(b: &Block, r: Rect, detail: Detail) -> Layout {
 pub(super) fn body(b: &Block, r: Rect, l: &Layout, ppp: f32) -> Image {
     match spec(b.def().id) {
         Some(s) => face::body(&s, r, ppp),
-        None => super::legacy_body(b, r, l, ppp),
+        None => super::silver::body(b, r, l, ppp),
     }
 }
 
@@ -54,7 +52,7 @@ pub(super) fn body(b: &Block, r: Rect, l: &Layout, ppp: f32) -> Image {
 pub(super) fn mini_body(b: &Block, r: Rect, l: &Layout, ppp: f32) -> Image {
     match spec(b.def().id) {
         Some(s) => face::body_bare(&s, r, ppp),
-        None => super::legacy_body(b, r, l, ppp),
+        None => super::silver::body(b, r, l, ppp),
     }
 }
 
@@ -62,13 +60,19 @@ pub(super) fn mini_body(b: &Block, r: Rect, l: &Layout, ppp: f32) -> Image {
 pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Detail, hot: Hot) {
     match spec(b.def().id) {
         Some(s) => face::controls(&s, p, r, b, detail, hot),
-        None => super::legacy_controls(p, r, b, l, detail, hot),
+        None => super::silver::controls(p, r, b, l, detail, hot),
     }
 }
 
 pub(super) fn board_size(b: &Block) -> Vec2 {
     match spec(b.def().id) {
         Some(s) => face::board_size(&s),
-        None => super::legacy_board_size(b),
+        None => super::silver::board_size(b),
     }
+}
+
+/// What this face prints for knob `k` (None: it isn't one of these faces; Some(None): it prints nothing).
+#[cfg(test)]
+pub(super) fn printed(b: &Block, k: usize) -> Option<Option<String>> {
+    spec(b.def().id).map(|s| face::printed(&s, b, k))
 }

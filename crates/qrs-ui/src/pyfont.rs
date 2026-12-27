@@ -4,8 +4,11 @@
 //! - The size: `FT_Set_Char_Size(px * 64)` at 72 dpi, so the scale is `FT_DivFix(px * 64, upem)`; ascent, descent and
 //!   height are `FT_CEIL(FT_MulFix(...))` of the font's hhea numbers (the height is of ascender - descender, not the
 //!   sum of the rounded two).
-//! - Each glyph advances by its hinted advance (FreeType rounds the scaled advance to whole pixels; Manrope has no
-//!   glyph instructions, so nothing else moves) plus HarfBuzz's GPOS kerning scaled to 26.6 (`em_mult`).
+//! - Each glyph advances by its scaled advance plus HarfBuzz's GPOS kerning (26.6), the two rounded together to
+//!   whole pixels, so each gap between letters is within half a pixel of the font's own (R2 M3; pygame rounds the
+//!   advance alone and floors the pen, which cut a kerning of a tenth of a pixel to a whole one: "Every thing"). A
+//!   second change from pygame (D930): the word space rounds up where rounding would cut it under 90% of the font's (Manrope's 2.4 px
+//!   at 12 px came out 2: "Savedlicks").
 //! - A glyph is drawn with its origin on the whole pixel `FT_FLOOR(pen)`; the line's box spans every glyph's ink box
 //!   (the control box, floored and ceiled as FreeType presets a bitmap) and the pen's end, from x 0 and y 0 to at
 //!   least the font's height.
@@ -25,6 +28,8 @@ pub struct Face {
     upem: i64,
     asc: i64,
     desc: i64,
+    /// U+0020's glyph.
+    space: GlyphId,
 }
 
 /// A line of text laid out: its box in whole pixels, its baseline from the box's top, and each glyph's origin from
@@ -72,11 +77,13 @@ impl Face {
         let font = FontRef::new(bytes).ok()?;
         let m = font.metrics(Size::unscaled(), LocationRef::default());
         let shaper = ShaperData::new(&font);
+        let space = font.charmap().map(' ').unwrap_or_default();
         Some(Face {
             upem: m.units_per_em as i64,
             asc: m.ascent as i64,
             desc: m.descent as i64,
             shaper,
+            space,
             font,
         })
     }
@@ -96,14 +103,37 @@ impl Face {
         )
     }
 
-    /// A glyph's hinted advance in 26.6: the scaled advance rounded to whole pixels.
+    /// A glyph's advance in 26.6 before any rounding.
+    fn raw_advance(&self, glyph: GlyphId, scale: i64) -> i64 {
+        let adv = self
+            .font
+            .glyph_metrics(Size::unscaled(), LocationRef::default())
+            .advance_width(glyph)
+            .unwrap_or(0.0) as i64;
+        mul_fix(adv, scale)
+    }
+
+    /// A glyph's hinted advance in 26.6: the scaled advance rounded to whole pixels (the space's up, D930, where the
+    /// rounded one would be under 90% of it, and never under 3 px below 13 px: D978, "CARRYON").
     fn advance(&self, glyph: GlyphId, scale: i64) -> i64 {
         let adv = self
             .font
             .glyph_metrics(Size::unscaled(), LocationRef::default())
             .advance_width(glyph)
             .unwrap_or(0.0) as i64;
-        (mul_fix(adv, scale) + 32) & !63
+        let adv = mul_fix(adv, scale);
+        let rounded = (adv + 32) & !63;
+        if glyph != self.space {
+            return rounded;
+        }
+        let space = if rounded * 10 < adv * 9 {
+            (adv + 63) & !63
+        } else {
+            rounded
+        };
+        // (the size in pixels, back from the scale)
+        let px = (scale * self.upem + (1 << 21)) >> 22;
+        if px < 13 { space.max(3 * 64) } else { space }
     }
 
     /// A glyph's ink box in pixels from its origin, (left, width, top, rows), as FreeType presets its bitmap.
@@ -135,6 +165,13 @@ impl Face {
 
     /// `text` at `px` pixels, laid out as pygame lays it out (`bold`: SDL_ttf's synthetic bold).
     pub fn layout(&self, text: &str, px: i32, bold: bool) -> Line {
+        self.layout_digits(text, px, bold, false)
+    }
+
+    /// `layout`, or (`steady`, D935) with every digit in a cell of one width, centred in it, so a changing number
+    /// keeps still. The cell is the "0"'s advance, the widest digit's in every weight (Manrope's own tabular cell is
+    /// narrower, for narrower figures that egui can't draw: in it, bold zeros almost touched).
+    pub fn layout_digits(&self, text: &str, px: i32, bold: bool, steady: bool) -> Line {
         let scale = self.scale(px as i64);
         let (ascent, _, height) = self.metrics(px);
         let overhang = if bold { (px / 10) as i64 } else { 0 };
@@ -154,6 +191,11 @@ impl Face {
                 .scale(Some(hb_scale))
                 .font_funcs(Some(&mut funcs)),
         );
+        let digits: [GlyphId; 10] = std::array::from_fn(|d| {
+            let c = char::from(b'0' + d as u8);
+            self.font.charmap().map(c).unwrap_or_default()
+        });
+        let cell = self.advance(digits[0], scale) + overhang * 64;
         // char index of each byte offset (clusters are byte offsets)
         let starts: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
         let (mut minx, mut maxx, mut miny, mut maxy) = (0i64, 0i64, 0i64, height as i64);
@@ -161,8 +203,23 @@ impl Face {
         let mut pens = Vec::new();
         for (info, pos) in out.glyph_infos().iter().zip(out.glyph_positions()) {
             let gid = GlyphId::new(info.glyph_id);
-            let pen = x + pos.x_offset as i64;
-            x += pos.x_advance as i64;
+            let pen = if steady && digits.contains(&gid) {
+                // (its cell instead of its advance and kerning)
+                let own = self.advance(gid, scale) + overhang * 64;
+                let pen = x + (cell - own) / 2;
+                x += cell;
+                pen
+            } else {
+                // (the shaper's advance is the hinted one plus kerning: the two parts rounded as one, so the pen
+                // stays on whole pixels and no gap is off by more than half of one)
+                let mut adv = pos.x_advance as i64;
+                if gid != self.space {
+                    adv += self.raw_advance(gid, scale) - self.advance(gid, scale);
+                }
+                let pen = x + ((pos.x_offset as i64 + 32) & !63);
+                x += (adv + 32) & !63;
+                pen
+            };
             let (left, mut width, top, rows) = self.ink(gid, scale);
             if width > 0 || rows > 0 {
                 width += overhang;
@@ -205,88 +262,106 @@ mod tests {
         let _ = BOLD;
     }
 
-    /// Every case pygame recorded (tools: scratch `textprobe/probe.py` writes truth.json), when QRS_TEXT_TRUTH names
-    /// the file.
+    /// R2 M3: every step from a letter to the next is within half a pixel of the font's own (advance plus kerning,
+    /// unrounded): no gap a whole pixel wider or narrower than its neighbours'.
     #[test]
-    #[ignore]
-    fn truth_file() {
-        let Ok(path) = std::env::var("QRS_TEXT_TRUTH") else {
-            return;
-        };
-        let t: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        let files: [(u16, &'static [u8]); 4] = [
-            (500, MEDIUM),
-            (600, include_bytes!("../../../assets/fonts/Manrope-SemiBold.ttf")),
-            (700, BOLD),
-            (800, include_bytes!("../../../assets/fonts/Manrope-ExtraBold.ttf")),
+    fn letter_gaps_are_even() {
+        let words = [
+            "Everything",
+            "rhythm",
+            "Condenser",
+            "Master",
+            "Clean low",
+            "Script Phase",
         ];
-        let strings: Vec<&str> = t["strings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|s| s.as_str().unwrap())
-            .collect();
-        let (mut bad, mut n) = (0, 0);
-        for (w, bytes) in files {
-            let face = Face::new(bytes).unwrap();
-            for px in t["sizes"].as_array().unwrap() {
-                let px = px.as_i64().unwrap() as i32;
-                let f = &t["fonts"][format!("{w}/{px}")];
-                let (a, d, h) = face.metrics(px);
-                assert_eq!(
-                    (a as i64, d as i64, h as i64),
-                    (
-                        f["asc"].as_i64().unwrap(),
-                        f["desc"].as_i64().unwrap(),
-                        f["h"].as_i64().unwrap()
-                    ),
-                    "{w}/{px} metrics"
+        for bytes in [MEDIUM, BOLD] {
+            let f = Face::new(bytes).unwrap();
+            for px in 9..=24 {
+                let scale = f.scale(px as i64);
+                let shaper = f.shaper.shaper(&f.font).build();
+                let hb_scale = ((scale * f.upem + 32768) >> 16) as i32;
+                for word in words {
+                    let mut buf = UnicodeBuffer::new();
+                    buf.push_str(word);
+                    buf.guess_segment_properties();
+                    let mut funcs = Hinted {
+                        face: &f,
+                        scale,
+                        bold: 0,
+                    };
+                    let out = shaper.shape(
+                        buf,
+                        ShapeOptions::new()
+                            .scale(Some(hb_scale))
+                            .font_funcs(Some(&mut funcs)),
+                    );
+                    let got = f.layout(word, px, false).glyphs;
+                    for (i, (info, pos)) in out.glyph_infos().iter().zip(out.glyph_positions()).enumerate() {
+                        let gid = GlyphId::new(info.glyph_id);
+                        if i + 1 == got.len() || gid == f.space {
+                            continue;
+                        }
+                        let kern = pos.x_advance as i64 - f.advance(gid, scale);
+                        let own = (f.raw_advance(gid, scale) + kern) as f64 / 64.0;
+                        let step = (got[i + 1].1 - got[i].1) as f64;
+                        assert!(
+                            (step - own).abs() <= 0.5 + 1e-6,
+                            "{word} at {px} px, letter {i}: {step} px for {own:.2}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// D930: no word gap is drawn under 90% of the font's space (0.2 em in Manrope), at 9-24 px, in any weight; a
+    /// space that rounds close enough keeps pygame's width, and the letters inside a word stand as the word's own do.
+    #[test]
+    fn word_gaps_are_never_cut_short() {
+        let text = "Saved licks, all songs: 4 of 6 missed in the last run";
+        let weights: [&'static [u8]; 4] = [
+            MEDIUM,
+            include_bytes!("../../../assets/fonts/Manrope-SemiBold.ttf"),
+            BOLD,
+            include_bytes!("../../../assets/fonts/Manrope-ExtraBold.ttf"),
+        ];
+        for bytes in weights {
+            let f = Face::new(bytes).unwrap();
+            let mut old = Face::new(bytes).unwrap();
+            old.space = GlyphId::new(u32::MAX); // (no glyph: no space is rounded up)
+            for px in 9..=24 {
+                let font_space = 0.2 * px as f64;
+                let gap = f.advance_px(' ', px, false);
+                assert!(
+                    gap as f64 >= 0.9 * font_space,
+                    "{px} px: a {gap} px space for {font_space}"
                 );
-                for (s, want) in strings.iter().zip(f["sizes"].as_array().unwrap()) {
-                    let l = face.layout(s, px, false);
-                    let want = (want[0].as_i64().unwrap() as i32, want[1].as_i64().unwrap() as i32);
-                    n += 1;
-                    if (l.w, l.h) != want {
-                        bad += 1;
-                        if bad <= 40 {
-                            eprintln!("{w}/{px} {s:?}: ours {:?} pygame {want:?}", (l.w, l.h));
-                        }
+                // (only ever up, and only where rounding to the nearest is too little)
+                let nearest = font_space.round() as i32;
+                if px < 13 {
+                    assert_eq!(gap, 3, "{px} px");
+                } else if nearest as f64 >= 0.9 * font_space {
+                    assert_eq!(gap, nearest, "{px} px");
+                }
+                // against the same face without the rule (pygame's layout): each word moves as one, by the pixels
+                // its spaces gained
+                let x = f.layout(text, px, false).glyphs;
+                let was = old.layout(text, px, false).glyphs;
+                assert_eq!(x.len(), text.len());
+                let step = gap - old.advance_px(' ', px, false);
+                let mut spaces = 0;
+                for (i, c) in text.chars().enumerate() {
+                    assert_eq!(x[i].1 - was[i].1, spaces * step, "{px} px: {c:?} at {i}");
+                    if c == ' ' {
+                        spaces += 1;
+                        let drawn = x[i + 1].1 - x[i].1;
+                        assert!(
+                            drawn as f64 >= 0.9 * font_space,
+                            "{px} px: a {drawn} px gap at {i}"
+                        );
                     }
                 }
             }
         }
-        // Segoe UI Symbol (regular, and pygame's synthetic bold), when installed
-        let sys = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-        if let Ok(bytes) = std::fs::read(std::path::Path::new(&sys).join("Fonts").join("seguisym.ttf")) {
-            let face = Face::new(Box::leak(bytes.into_boxed_slice())).unwrap();
-            let sym: Vec<&str> = t["symbol_strings"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|s| s.as_str().unwrap())
-                .collect();
-            for bold in [false, true] {
-                for px in t["sizes"].as_array().unwrap() {
-                    let px = px.as_i64().unwrap() as i32;
-                    let f = &t["fonts"][format!("sym{}/{px}", bold as u8)];
-                    for (s, want) in sym.iter().zip(f["sizes"].as_array().unwrap()) {
-                        let l = face.layout(s, px, bold);
-                        let want = (want[0].as_i64().unwrap() as i32, want[1].as_i64().unwrap() as i32);
-                        n += 1;
-                        if (l.w, l.h) != want {
-                            bad += 1;
-                            if bad <= 60 {
-                                eprintln!(
-                                    "sym bold={bold} {px} {s:?}: ours {:?} pygame {want:?}",
-                                    (l.w, l.h)
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        eprintln!("{bad} of {n} differ");
-        assert_eq!(bad, 0);
     }
 }

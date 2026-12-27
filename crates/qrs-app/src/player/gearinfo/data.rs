@@ -26,8 +26,8 @@ const fn s(name: &'static str, knobs: &'static [(&'static str, f32)]) -> Start {
 const CAB_TIPS: &[KnobTip] = &[
     t(
         "mic",
-        "Where the mic points on the speaker: at the centre (0) it's brightest and most cutting, towards the edge \
-         (10) darker, rounder and softer.",
+        "Where the mic points on the speaker: at the centre (10) it's brightest and most cutting, towards the edge \
+         (0) darker, rounder and softer.",
         (3.0, 5.0),
         "the cap edge, the classic studio spot; move out if it fizzes",
     ),
@@ -89,7 +89,7 @@ const CAB_STARTS: &[Start] = &[
     s(
         "Bright and cutting",
         &[
-            ("mic", 1.0),
+            ("mic", 8.0),
             ("distance", 1.0),
             ("mic_type", 0.0),
             ("low_cut", 100.0),
@@ -112,7 +112,7 @@ const BASS_CAB_STARTS: &[Start] = &[
     s(
         "Round and deep",
         &[
-            ("mic", 5.0),
+            ("mic", 3.0),
             ("distance", 2.0),
             ("mic_type", 0.0),
             ("low_cut", 30.0),
@@ -122,7 +122,7 @@ const BASS_CAB_STARTS: &[Start] = &[
     s(
         "Growl up front",
         &[
-            ("mic", 2.0),
+            ("mic", 7.0),
             ("distance", 1.0),
             ("mic_type", 0.0),
             ("low_cut", 40.0),
@@ -132,7 +132,7 @@ const BASS_CAB_STARTS: &[Start] = &[
     s(
         "Vintage thump",
         &[
-            ("mic", 7.0),
+            ("mic", 2.0),
             ("distance", 3.0),
             ("mic_type", 1.0),
             ("low_cut", 35.0),

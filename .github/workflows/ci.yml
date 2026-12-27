@@ -74,6 +74,11 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # the release build: no default features (no `shots` harness, no brand names). Default-feature checks don't
+      # notice a call into the harness that breaks it (P61)
+      - name: Clippy, as released
+        run: cargo clippy --locked -p qrs-app --no-default-features --features qrs-app/nam -p qrs-cli --all-targets -- -D warnings
+
       # (saved even if a later step fails, unless the cache already had it; a missing folder is only a warning.
       # hashFiles() can't test it: it only sees files inside the workspace)
       - name: ASIO SDK into the cache

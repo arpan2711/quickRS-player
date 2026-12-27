@@ -27,6 +27,12 @@ mod app_shots;
 // `--selftest` (0.6.0 QA, D697): in every build, as the release check runs the downloads
 #[path = "app_selftest.rs"]
 mod app_selftest;
+// saving, a restart where you were, sleep (D968-D970)
+#[path = "app_recover.rs"]
+mod app_recover;
+// the amp room's doors (P63.7)
+#[path = "app_doors.rs"]
+pub(crate) mod app_doors;
 pub use app_selftest::exit_code as selftest_exit_code;
 
 #[derive(Clone, Debug, Default)]
@@ -45,18 +51,15 @@ pub struct Args {
     /// `--songs DIR`: the folder the self-test adds in the setup and plays a song from.
     pub songs: Option<PathBuf>,
     pub theme: Option<String>,
-    /// The knob style (amp, pedal, chrome, vintage), as Settings > Display sets it.
-    pub knobs: Option<String>,
     /// Run the engine on no sound devices (nothing is heard).
     pub silent: bool,
     /// Open the first song whose title has this in it and play it (tests, measurements).
     pub play: Option<String>,
     /// Started by the updater (P20.1): the old app's process id, waited for.
     pub after_update: Option<u32>,
-    /// A new dev build swapped in (D67): the file saying where the old one was, and what it said (main reads it).
-    #[cfg(feature = "shots")]
+    /// Started again (a new dev build swapped in, D67; a lost GPU, D968): the file saying where the old one was,
+    /// and what it said (main reads it).
     pub resume: Option<PathBuf>,
-    #[cfg(feature = "shots")]
     pub resumed: Option<crate::devswap::Resume>,
 }
 
@@ -88,15 +91,13 @@ impl Args {
                     std::process::exit(0);
                 }
                 "--theme" => a.theme = it.next(),
-                "--knobs" => a.knobs = it.next(),
                 "--silent" => a.silent = true,
                 "--play" => a.play = it.next(),
                 "--after-update" => a.after_update = it.next().and_then(|p| p.parse().ok()),
-                #[cfg(feature = "shots")]
                 "--resume" => a.resume = it.next().map(PathBuf::from),
                 "-h" | "--help" => {
                     println!(
-                        "quickrs [--silent] [--play TITLE] [--gallery] [--screenshots DIR [--size WxH]] [--theme midnight|graphite|daylight] [--knobs amp|pedal|chrome|vintage] [--version]
+                        "quickrs [--silent] [--play TITLE] [--gallery] [--screenshots DIR [--size WxH]] [--theme midnight|graphite|daylight] [--version]
         [--selftest [--screen WxH] [--songs DIR]]   a first start on a fresh data folder, checked; exit 0 = passed
         [--screen WxH]                             a screen of WxH pixels, simulated: the first window fits to it"
                     );
@@ -109,6 +110,18 @@ impl Args {
             a.screen = Some((1366, 768));
         }
         Ok(a)
+    }
+}
+
+/// How this run uses sound. `drive`: drive mode without its own audio. The self-test too is on no device: it opens a
+/// song and plays it, and the release check ran it on the PC's own speakers and drivers (P61).
+fn audio_mode(args: &Args, drive: bool) -> AudioMode {
+    if args.screenshots.is_some() || args.selftest || drive {
+        AudioMode::Shots
+    } else if args.silent {
+        AudioMode::Silent
+    } else {
+        AudioMode::Devices
     }
 }
 
@@ -129,6 +142,8 @@ fn parse_wxh(v: &str, flag: &str) -> anyhow::Result<(u32, u32)> {
 /// time probe, P54.17).
 struct FrameTimer {
     at: std::time::Instant,
+    #[cfg_attr(not(feature = "shots"), allow(dead_code))]
+    own: f64,
     zoom: f32,
     ctx: egui::Context,
 }
@@ -136,9 +151,10 @@ struct FrameTimer {
 impl FrameTimer {
     fn new(ctx: &egui::Context) -> Option<FrameTimer> {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        ON.get_or_init(|| std::env::var("QUICKRS_FRAMES").is_ok_and(|v| v == "1" || v == "all"))
+        ON.get_or_init(|| std::env::var("QUICKRS_FRAMES").is_ok_and(|v| v == "1" || v == "all" || v == "mem"))
             .then(|| FrameTimer {
                 at: std::time::Instant::now(),
+                own: crate::perf::own_ms(),
                 zoom: ctx.zoom_factor(),
                 ctx: ctx.clone(),
             })
@@ -149,13 +165,36 @@ impl Drop for FrameTimer {
     fn drop(&mut self) {
         let ms = self.at.elapsed().as_secs_f64() * 1000.0;
         let (made, made_ms) = qrs_ui::paint::take_made();
+        #[cfg(feature = "shots")]
+        crate::perf::tally(&self.ctx);
+        #[cfg(feature = "shots")]
+        if frames_mem() {
+            keep_frame(self.at, self.own, ms, made, made_ms);
+            return;
+        }
         static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
         if *ALL.get_or_init(|| std::env::var("QUICKRS_FRAMES").is_ok_and(|v| v == "all")) {
             let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
             let gap = last.map_or(0.0, |l| (self.at - l).as_secs_f64() * 1000.0);
             *last = Some(self.at);
-            crate::applog::write(&format!("frame-all: ui {ms:.2} ms, gap {gap:.2} ms"));
+            // (and what asked for the frame, P57.8: egui's own record of the calls)
+            let why: Vec<String> = self
+                .ctx
+                .repaint_causes()
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{}:{}",
+                        c.file.rsplit(['/', '\\']).next().unwrap_or(c.file),
+                        c.line
+                    )
+                })
+                .collect();
+            crate::applog::write(&format!(
+                "frame-all: ui {ms:.2} ms, gap {gap:.2} ms, asked by {}",
+                why.join(" ")
+            ));
             return;
         }
         if ms > 12.0 {
@@ -173,6 +212,76 @@ impl Drop for FrameTimer {
             ));
         }
     }
+}
+
+/// QUICKRS_FRAMES=mem: every frame kept in memory (logging one costs more than some frames), written by drive mode's
+/// `perf NAME` (`take_frames`): tools/perfcheck.py.
+pub fn frames_mem() -> bool {
+    static MEM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MEM.get_or_init(|| cfg!(feature = "shots") && std::env::var("QUICKRS_FRAMES").is_ok_and(|v| v == "mem"))
+}
+
+/// What a one-off piece of UI-thread work took, in the log (QUICKRS_FRAMES=mem only).
+pub fn perf_note(what: &str, since: std::time::Instant) {
+    if frames_mem() {
+        crate::applog::write(&format!(
+            "perf: {what} {:.1} ms",
+            since.elapsed().as_secs_f64() * 1000.0
+        ));
+    }
+}
+
+/// One frame: when it began (ms since the start), `App::ui`'s ms, textures made and their ms, and the whole frame's
+/// ms (UI, tessellation, encoding; not the wait for vsync), which eframe only knows in the next frame. The `own` ones
+/// are the CPU the thread itself used (`perf::own_ms`), the frame's up to the start of the next.
+#[cfg(feature = "shots")]
+struct FrameRec {
+    at: f64,
+    ui: f64,
+    made: u64,
+    made_ms: f64,
+    cpu: f64,
+    own_at: f64,
+    ui_own: f64,
+    own: f64,
+    pieces: String,
+}
+
+#[cfg(feature = "shots")]
+static FRAMES: std::sync::Mutex<Vec<FrameRec>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(feature = "shots")]
+fn keep_frame(at: std::time::Instant, own_at: f64, ui: f64, made: u64, made_ms: f64) {
+    let ui_own = crate::perf::own_ms() - own_at;
+    let pieces = crate::perf::take_pieces();
+    let at = crate::applog::since_start_ms() as f64 - at.elapsed().as_secs_f64() * 1000.0;
+    if let Ok(mut f) = FRAMES.lock() {
+        f.push(FrameRec {
+            at,
+            ui,
+            made,
+            made_ms,
+            cpu: f64::NAN,
+            own_at,
+            ui_own,
+            own: f64::NAN,
+            pieces,
+        });
+    }
+}
+
+/// The frames kept since the last call, as CSV.
+#[cfg(feature = "shots")]
+pub fn take_frames() -> String {
+    let f = std::mem::take(&mut *FRAMES.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut out = String::from("at_ms,ui_ms,cpu_ms,made,made_ms,ui_own_ms,own_ms,pieces\n");
+    for r in f {
+        out += &format!(
+            "{:.2},{:.3},{:.3},{},{:.3},{:.3},{:.3},{}\n",
+            r.at, r.ui, r.cpu, r.made, r.made_ms, r.ui_own, r.own, r.pieces
+        );
+    }
+    out
 }
 
 /// The window's inside, in pixels (Windows: its client rect; elsewhere unknown here).
@@ -227,15 +336,22 @@ pub struct QuickRs {
     pub player: Option<PlayerView>,
     /// The settings panel, floating over the page it was opened from.
     pub settings: Option<SettingsView>,
-    /// The amp room (P22.2), over Home.
+    /// The page Settings was on when last closed: where F2 and the gear open it (P61.12).
+    settings_page: &'static str,
+    /// The amp room (P22.2), over the page or the song it was opened from; the dark of its door while one goes through.
     pub room: Option<crate::room::RoomView>,
+    dim: Option<crate::room::door::Dim>,
+    /// A rig to try over the song being opened (the room's "In your songs").
+    tryout: Option<app_doors::Tryout>,
     backdrop: Backdrop,
     /// The library page under its dialogs, for glass dialogs (dark themes, round 3 look).
     dlg_backdrop: Backdrop,
     devstatus: DevStatus,
     /// The guitar input last seen and its tone (each input keeps its own tone, D26).
     board_input: Option<(String, String)>,
-    notewidget: NoteWidget,
+    notewidget: std::sync::Arc<std::sync::Mutex<NoteWidget>>,
+    /// The main window's screenshots that arrived in one of the note widget's passes, for its own next one.
+    held_shots: Vec<egui::Event>,
     #[cfg(feature = "shots")]
     shot_applied: Option<usize>,
     /// Screenshot mode: the pointer's button is held down (a pressed control's shot).
@@ -244,6 +360,12 @@ pub struct QuickRs {
     /// Screenshot mode: settings a shot changed, as they were (put back before the next shot).
     #[cfg(feature = "shots")]
     shot_saved: Vec<(&'static str, Option<serde_json::Value>)>,
+    /// Screenshot mode: the songs and folders put aside while a shot shows quickRS with none.
+    #[cfg(feature = "shots")]
+    shot_songs: Option<(std::sync::Arc<Vec<qrs_library::SongEntry>>, Vec<PathBuf>)>,
+    /// Screenshot mode: since when a shot has waited on a library that was read and empty (`shot_no_songs`).
+    #[cfg(feature = "shots")]
+    shot_empty_since: Option<std::time::Instant>,
     /// Startup timings logged: the first frame, the library ready.
     timed: (bool, bool),
     /// Frames left to size the first window to its screen once egui knows the screen (off Windows, where
@@ -271,15 +393,13 @@ pub struct QuickRs {
     /// When this app, a new build started, began closing for it.
     #[cfg(feature = "shots")]
     swap_closing: Option<std::time::Instant>,
-    #[cfg(feature = "shots")]
     resume_song: Option<crate::devswap::ResumeSong>,
-    #[cfg(feature = "shots")]
     resume_at: Option<(f64, bool)>,
+    /// Started again in the amp room, and after how many lost GPUs in a row (0: none).
+    resume_room: bool,
+    resume_gpu: u32,
     /// A saved lick being opened: its loop (start, end) and name, set on the player once the song is open.
-    lick: Option<(f64, f64, String)>,
-    /// A lesson's riff being opened (the lesson and the riff's id), handed to the player once the song is open.
-    #[cfg(feature = "lessons")]
-    lesson: Option<(std::sync::Arc<qrs_library::Lesson>, String)>,
+    lick: Option<(f64, f64, String, Option<f64>)>,
     /// The first-time setup over the page (P23.14), and whether the first-run check has been made.
     pub setup: Option<crate::settings::FirstSetup>,
     setup_checked: bool,
@@ -338,7 +458,6 @@ impl QuickRs {
         let shooting = args.screenshots.is_some();
         // the first window fitted to its screen off Windows (not for --size, drive mode or a dev build's resume)
         let fit = !cfg!(windows) && args.size.is_none() && !crate::drive::on();
-        #[cfg(feature = "shots")]
         let fit = fit && args.resumed.is_none();
         // (a simulated screen fits always: drive mode, screenshot mode and the self-test see a first start, D697)
         let fit = fit || args.screen.is_some();
@@ -347,15 +466,20 @@ impl QuickRs {
         // (nor does drive mode, D180: a test copy beside the owner's quickRS mustn't take the owner's interface;
         // QUICKRS_DRIVE_AUDIO=1 does, on a machine handed over for tests: the real output's timing, P51.4)
         let drive_audio = std::env::var("QUICKRS_DRIVE_AUDIO").is_ok_and(|v| v == "1");
-        let mode = if shooting || (crate::drive::on() && !drive_audio) {
-            AudioMode::Shots
-        } else if args.silent {
-            AudioMode::Silent
-        } else {
-            AudioMode::Devices
-        };
+        let mode = audio_mode(&args, crate::drive::on() && !drive_audio);
         let mut state = AppState::new(&cc.egui_ctx, mode);
+        #[cfg(windows)]
+        {
+            // no `on_exit` at a log-off: the scan is told there (the files it is reading are not to blame)
+            let library = state.library.clone();
+            let takes = state.takes.clone();
+            crate::endsession::on_end(move |left| {
+                library.closing();
+                takes.wait(left); // (still being written past the frame's time)
+            });
+        }
         crate::captures::init(&state.data.root, &state.config);
+        crate::songlevel::init(&state.data.cache());
         crate::applog::write(&format!(
             "startup: window and GPU ready at {t_new} ms, state at {} ms",
             crate::applog::since_start_ms()
@@ -363,14 +487,18 @@ impl QuickRs {
         if !shooting {
             // a recording a crash left in the airlock goes to the recordings folder (P23.13)
             crate::recording::recover_on_start(&mut state);
+            // and a loop take it was still recording (D1066)
+            state.takes.to(state.config.takes_dir(&state.data.root)).recover();
         }
         if let Some(name) = &args.theme {
             theme::set_theme(ThemeName::parse(name));
         }
-        if let Some(k) = &args.knobs {
-            qrs_ui::knobs::set_style(qrs_ui::knobs::KnobStyle::parse(k));
-        }
+        crate::gpu::watch(cc);
+        crate::sleep::watch(&cc.egui_ctx);
+        crate::endsession::watch(&cc.egui_ctx);
         QuickRs {
+            resume_room: args.resumed.as_ref().is_some_and(|r| r.room),
+            resume_gpu: args.resumed.as_ref().map_or(0, |r| r.gpu),
             cap_drop: None,
             hwnd,
             dlg_gave_up: false,
@@ -397,20 +525,28 @@ impl QuickRs {
             loading: None,
             player: None,
             settings: None,
+            settings_page: crate::settings::nav::SOUND,
             room: None,
+            dim: None,
+            tryout: None,
             backdrop: Backdrop::default(),
             dlg_backdrop: Backdrop::default(),
             devstatus: DevStatus::default(),
             awake: Default::default(),
             lag_jumps_logged: (0, std::time::Instant::now()),
             board_input: None,
-            notewidget: NoteWidget::default(),
+            notewidget: Default::default(),
+            held_shots: Vec::new(),
             #[cfg(feature = "shots")]
             shot_applied: None,
             #[cfg(feature = "shots")]
             shot_pressed: false,
             #[cfg(feature = "shots")]
             shot_saved: Vec::new(),
+            #[cfg(feature = "shots")]
+            shot_songs: None,
+            #[cfg(feature = "shots")]
+            shot_empty_since: None,
             timed: (false, false),
             fit_window: if fit { 120 } else { 0 },
             glitches_logged: (std::time::Instant::now(), 0),
@@ -425,13 +561,9 @@ impl QuickRs {
             swap_said: false,
             #[cfg(feature = "shots")]
             swap_closing: None,
-            #[cfg(feature = "shots")]
             resume_song: args.resumed.as_ref().and_then(|r| r.song.clone()),
-            #[cfg(feature = "shots")]
             resume_at: None,
             lick: None,
-            #[cfg(feature = "lessons")]
-            lesson: None,
             setup: None,
             setup_checked: false,
             sim_screen: args.screen,
@@ -542,21 +674,10 @@ impl QuickRs {
                     start,
                     end,
                     name,
+                    speed,
                 } => {
                     self.open_song(g, &part);
-                    self.lick = Some((start, end, name));
-                }
-                #[cfg(feature = "lessons")]
-                Req::Lesson {
-                    g,
-                    part,
-                    lesson,
-                    riff,
-                } => {
-                    if let Some(l) = self.state.lesson(&lesson) {
-                        self.open_song(g, &part);
-                        self.lesson = Some((l, riff));
-                    }
+                    self.lick = Some((start, end, name, speed));
                 }
                 Req::Settings(section) => self.open_settings(section),
                 Req::AddFolder => {
@@ -572,86 +693,6 @@ impl QuickRs {
                 }
                 Req::Setup => self.open_setup(),
                 Req::Room => self.open_room(),
-            }
-        }
-    }
-
-    /// What the downloads card asked for: Open in the amp room shows the room's catalogue on the new capture.
-    fn download_act(&mut self, act: crate::downloads::Act) {
-        let crate::downloads::Act::OpenRoom(it) = act;
-        if self.settings.is_some() {
-            self.close_settings();
-        }
-        if self.room.is_none() {
-            if self.player.is_some() {
-                self.open_room_song();
-            } else {
-                self.open_room();
-            }
-        }
-        if let Some(r) = &mut self.room {
-            r.show_capture(&mut self.state, &it.name);
-        }
-    }
-
-    /// The amp room (from Home's AMP ROOM button or A).
-    fn open_room(&mut self) {
-        if self.room.is_none() && self.player.is_none() && self.loading.is_none() {
-            self.state.previewer.stop();
-            self.room = Some(crate::room::RoomView::open(&mut self.state));
-        }
-    }
-
-    /// The amp room over the player, in the song's context (its Pedalboard tile's expand key, D102): the song
-    /// pauses; leaving goes back to it with the tone the room left playing.
-    fn open_room_song(&mut self) {
-        if self.room.is_some() || self.loading.is_some() {
-            return;
-        }
-        let Some(p) = &mut self.player else { return };
-        p.hold();
-        let song = p.rack.song.clone();
-        let (pick, tone) = (p.rack.board.pick, p.rack.board.song_tone);
-        self.room = Some(crate::room::RoomView::open_song(
-            &mut self.state,
-            song,
-            pick,
-            tone,
-        ));
-    }
-
-    fn close_room(&mut self) {
-        crate::recording::leaving(&mut self.state, crate::recording::Page::Room);
-        if let Some(mut r) = self.room.take() {
-            r.leave(&mut self.state);
-            if r.song
-                && let Some(p) = &mut self.player
-            {
-                p.rack.reload_song(&self.state, r.rack.board.pick);
-                return;
-            }
-        }
-        self.lib.view = View::Home;
-    }
-
-    /// A frame of the room: its keys, then it; Esc or Home leaves it.
-    fn room_frame(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
-        let ctx = ui.ctx().clone();
-        let events = ctx.input(|i| i.events.clone());
-        if let Some(r) = &mut self.room {
-            for ev in &events {
-                r.handle(&mut self.state, ev);
-            }
-            r.ui(ui, &mut self.state, rect);
-            let want = r.want_settings.take();
-            if let Some(sec) = want {
-                self.open_settings(sec);
-                return;
-            }
-            let Some(r) = &mut self.room else { return };
-            if r.closed {
-                self.close_room();
-                ctx.request_repaint();
             }
         }
     }
@@ -693,25 +734,31 @@ impl QuickRs {
 
     pub fn open_song(&mut self, g: usize, part: &str) {
         self.state.previewer.stop();
+        // (you chose: a song waiting to be resumed after a long scan no longer opens over it, round 2 L7)
+        (self.resume_song, self.resume_at, self.resume_room) = (None, None, false);
         let e = self.state.song(g).clone();
         let rate = self.state.audio.as_ref().map(|a| a.engine.rate());
         self.lick = None;
-        #[cfg(feature = "lessons")]
-        {
-            self.lesson = None;
-        }
+        self.tryout = None;
         self.open_paused = false;
         self.open_review = false;
-        self.loading = Some(Loading::start(g, &e, part, &self.state.keys, rate));
+        crate::player::warm_highway(&self.state.ctx);
+        self.loading = Some(Loading::start(
+            g,
+            &e,
+            part,
+            &self.state.keys,
+            rate,
+            &self.state.userdata,
+            crate::experimental::levels(&self.state.config),
+        ));
     }
 
     /// A new dev build at the exe's path (D67): swap it in, unless a song is playing or a recording running; then
     /// close for it.
     #[cfg(feature = "shots")]
     fn devswap_step(&mut self, ctx: &egui::Context) {
-        if let Some(ds) = &mut self.devswap
-            && ds.poll()
-        {
+        if self.devswap.as_mut().is_some_and(crate::devswap::DevSwap::poll) {
             let playing = self.player.as_ref().is_some_and(|p| p.transport.playing());
             if playing || self.state.rec.status().is_some() {
                 if !self.swap_said {
@@ -723,31 +770,16 @@ impl QuickRs {
                     });
                 }
             } else {
-                let z = ctx.zoom_factor();
-                let (outer, inner, maximized, fullscreen) = ctx.input(|i| {
-                    let v = i.viewport();
-                    (v.outer_rect, v.inner_rect, v.maximized, v.fullscreen)
-                });
-                let resume = crate::devswap::Resume {
-                    song: self.player.as_ref().map(|p| crate::devswap::ResumeSong {
-                        path: p.entry.path.clone(),
-                        part: p.part_key.clone(),
-                        at: p.transport.position(),
-                        playing: false,
-                    }),
-                    window: outer
-                        .zip(inner)
-                        .map(|(o, i)| [o.min.x * z, o.min.y * z, i.width() * z, i.height() * z]),
-                    maximized: maximized.unwrap_or(false),
-                    fullscreen: fullscreen.unwrap_or(false),
-                };
+                let resume = self.resume_now(ctx);
                 let file = crate::devswap::resume_file(&self.state.data.cache());
-                let exe = ds.exe().to_path_buf();
+                let Some(exe) = self.devswap.as_ref().map(|d| d.exe().to_path_buf()) else {
+                    return;
+                };
                 self.devswap = None; // (once)
                 match crate::devswap::write_resume(&file, &resume)
-                    .and_then(|()| crate::devswap::relaunch(&exe, &file))
+                    .and_then(|()| crate::devswap::relaunch(&exe, Some(&file), false))
                 {
-                    Ok(()) => {
+                    Ok(_) => {
                         crate::applog::write("devswap: new build started, closing this one");
                         self.swap_closing = Some(std::time::Instant::now());
                     }
@@ -771,101 +803,27 @@ impl QuickRs {
         }
     }
 
-    /// A new dev build swapped in (D67): the song that was open, then the time it was at.
-    #[cfg(feature = "shots")]
-    fn resume_step(&mut self) {
-        if let Some(song) = self.resume_song.clone()
-            && !self.state.scanning()
-            && !self.state.groups.is_empty()
-        {
-            self.resume_song = None;
-            let songs = self.state.songs.clone();
-            match (0..self.state.groups.len()).find(|&g| {
-                self.state.groups[g]
-                    .members
-                    .iter()
-                    .any(|&i| songs[i].path == song.path)
-            }) {
-                Some(g) => {
-                    self.open_song(g, &song.part);
-                    self.resume_at = Some((song.at, song.playing));
-                }
-                None => self
-                    .state
-                    .say("New build in: couldn't find the song you had open"),
-            }
-        }
-        if let Some((at, playing)) = self.resume_at
-            && let Some(p) = &mut self.player
-        {
-            self.resume_at = None;
-            p.seek(at);
-            if playing {
-                p.start_now();
-            }
-        }
-    }
-
     fn close_player(&mut self) {
         crate::recording::leaving(&mut self.state, crate::recording::Page::Player);
         if let Some(mut p) = self.player.take() {
+            p.held_drop();
+            p.take_keep(true);
             p.board_leave(&mut self.state);
-            #[cfg(feature = "lessons")]
-            let riff = p.coach.as_ref().map(|c| (c.lesson.id.clone(), c.riff.id.clone()));
-            #[cfg(feature = "lessons")]
-            p.coach_close(&mut self.state);
-            #[cfg(not(feature = "lessons"))]
-            let riff: Option<(String, String)> = None;
+            p.keep_timing(&mut self.state, false); // (what was played since the last run kept; set at a song's end)
+            p.keep_left_loop(&mut self.state.config);
             p.close();
-            if let Some((lesson, riff)) = riff {
-                // a lesson's riff: back on the Lessons page, with that riff selected
-                self.lib.select_riff(&mut self.state, &lesson, &riff);
-            } else {
-                // back on the library with the song you played selected (its row now: the library may have been
-                // read again while it played)
-                self.lib.refresh(&self.state);
-                let g = self.state.row_of(&p.entry).unwrap_or(p.g);
-                if let Some(i) = self.lib.items.iter().position(|&x| x == g) {
-                    self.lib.sel = i;
-                    self.lib.top = i.saturating_sub(2);
-                }
+            crate::captures::levels::song_gone();
+            // back on the library with the song you played selected (its row now: the library may have been
+            // read again while it played)
+            self.lib.refresh(&self.state);
+            let g = self.state.row_of(&p.entry);
+            if let Some(i) = self.lib.items.iter().position(|&x| Some(x) == g) {
+                self.lib.sel = i;
+                self.lib.top = i.saturating_sub(2);
             }
         }
         self.state.save_config();
         self.state.version += 1; // the scores may have changed
-    }
-
-    /// Open a lesson's riff: its song on the riff's part, then the coach (as the Lessons page does).
-    #[cfg(feature = "lessons")]
-    fn open_riff(&mut self, lesson: &str, riff: &str) {
-        let Some(l) = self.state.lesson(lesson) else {
-            return;
-        };
-        let Some(r) = l.riff(riff).cloned() else {
-            return;
-        };
-        self.lib.select_riff(&mut self.state, lesson, riff);
-        let Some(g) = self.state.riff_row(&r) else {
-            self.state
-                .say(format!("{} by {} isn't in your library", r.title, r.artist));
-            return;
-        };
-        let e = self.state.song(g);
-        if e.needs_keys {
-            self.state.say(format!(
-                "{} needs RS's keys: add them in Settings > Library",
-                r.title
-            ));
-            return;
-        }
-        let part = r
-            .part_of(&e.arrangements)
-            .map(|i| &e.arrangements[i])
-            .or_else(|| crate::library::last_part(&self.state, e))
-            .map(|a| a.key.clone());
-        let Some(part) = part else { return };
-        self.open_song(g, &part);
-        self.lesson = Some((l, r.id));
     }
 
     fn player_requests(&mut self) {
@@ -877,32 +835,8 @@ impl QuickRs {
         for r in reqs {
             match r {
                 PlayerReq::Library => self.close_player(),
-                #[cfg(feature = "lessons")]
-                PlayerReq::Lessons => self.close_player(),
                 PlayerReq::Settings(section) => self.open_settings(section),
-                PlayerReq::Room => self.open_room_song(),
-                #[cfg(feature = "lessons")]
-                PlayerReq::Riff { lesson, riff } => {
-                    self.close_player();
-                    self.open_riff(&lesson, &riff);
-                }
-                PlayerReq::Song { id } => {
-                    // (a song from the pedalboard editor's "in your library")
-                    let row = self
-                        .state
-                        .songs
-                        .iter()
-                        .position(|e| e.id() == id)
-                        .and_then(|i| self.state.groups.iter().position(|g| g.members.contains(&i)));
-                    if let Some(g) = row {
-                        let e = self.state.song(g).clone();
-                        if let Some(part) = crate::library::last_part(&self.state, &e).map(|a| a.key.clone())
-                        {
-                            self.close_player();
-                            self.open_song(g, &part);
-                        }
-                    }
-                }
+                PlayerReq::Room => self.open_room(),
             }
         }
     }
@@ -915,15 +849,33 @@ impl QuickRs {
             p.hold(); // (a drag's button-up would go to the panel)
         }
         self.backdrop.clear();
+        let section = if section == crate::settings::nav::LAST {
+            self.settings_page
+        } else {
+            section
+        };
+        // (an input quickRS can't name: Sound opens at the question)
+        let section = if self.state.input_unsure()
+            && crate::settings::nav::resolve(section) == Some(crate::settings::nav::SOUND)
+        {
+            "audio_ask"
+        } else {
+            section
+        };
         self.settings = Some(SettingsView::new(section));
     }
 
     fn close_settings(&mut self) {
-        self.settings = None;
+        if let Some(s) = self.settings.take() {
+            self.settings_page = s.section;
+        }
         self.backdrop.clear();
         self.state.save_config();
         if let Some(p) = &mut self.player {
             p.reload_settings(&self.state);
+        }
+        if let Some(r) = &mut self.room {
+            r.settings_closed(&mut self.state);
         }
     }
 
@@ -954,7 +906,10 @@ impl QuickRs {
             }
             true
         } else {
-            if let Some(p) = &mut self.player {
+            if let Some(r) = &mut self.room {
+                r.ui(ui, &mut self.state, rect); // (F2 in the amp room: the room behind the panel)
+                r.want_settings = None;
+            } else if let Some(p) = &mut self.player {
                 p.ui_behind(ui, &mut self.state, rect);
             } else {
                 self.pages(ui, rect, false);
@@ -966,20 +921,25 @@ impl QuickRs {
         };
         if let Some(s) = &mut self.settings {
             s.ui(ui, &mut self.state, self.player.as_mut(), rect, draw_panel);
+            let song_hint = s.song_hint.take().filter(|_| self.player.is_some());
+            s.closed |= song_hint.is_some();
             if s.closed {
                 let setup = s.first_setup;
                 let at = s.first_setup_at.take();
-                let room = s.open_room;
-                self.close_settings();
-                if room {
-                    // (Settings › Tone's "Edit in the amp room": over the song when one is open)
-                    if self.player.is_some() {
-                        self.open_room_song();
-                    } else {
-                        self.open_room();
-                    }
+                if s.open_room {
+                    self.open_room(); // (which closes Settings: Back opens this page of it again)
+                } else {
+                    self.close_settings();
+                }
+                if let Some(words) = song_hint
+                    && let Some(p) = &mut self.player
+                {
+                    p.say_for(words, "", 5.0);
                 }
                 if setup {
+                    if self.room.is_some() {
+                        self.close_room(); // (its rig kept before the setup takes over)
+                    }
                     self.open_setup();
                     if let Some(page) = at
                         && self.setup.is_some()
@@ -1038,7 +998,7 @@ impl QuickRs {
     }
 
     fn close_setup(&mut self) {
-        let room = self.setup.take().is_some_and(|s| s.room);
+        let (room, play) = self.setup.take().map_or((false, None), |s| (s.room, s.play));
         self.backdrop.clear();
         self.state.save_config();
         if let Some(p) = &mut self.player {
@@ -1048,7 +1008,23 @@ impl QuickRs {
             if self.player.is_some() {
                 self.close_player();
             }
+            self.lib.view = View::Home;
             self.open_room();
+        } else if let Some(g) = play {
+            // (the setup's last page: "Play an easy song", opened as Home opens one)
+            if self.player.is_some() {
+                self.close_player();
+            }
+            if self.room.is_some() {
+                self.close_room();
+            }
+            let part = crate::library::last_part(&self.state, self.state.song(g))
+                .map(|a| (a.name.to_lowercase(), a.key.clone()));
+            if let Some((name, key)) = part {
+                self.state.config.set("last_arrangement", name);
+                self.lib.view = View::All;
+                self.open_song(g, &key);
+            }
         }
     }
 
@@ -1103,11 +1079,24 @@ impl QuickRs {
             Vec::new()
         };
         for ev in &events {
-            let at_home = self.lib.view == View::Home
-                && self.lib.picker.is_none()
-                && self.lib.menu.is_none()
-                && self.lib.text_box.is_none();
-            if at_home {
+            let nothing_over =
+                self.lib.picker.is_none() && self.lib.menu.is_none() && self.lib.text_box.is_none();
+            // F3: the amp room, from every list as from Home and a song (P63.7)
+            if nothing_over
+                && matches!(
+                    ev,
+                    Event::Key {
+                        key: Key::F3,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            {
+                self.lib.reqs.push(Req::Room);
+                continue;
+            }
+            if self.lib.view == View::Home && nothing_over {
                 self.home.handle(&mut self.lib, &mut self.state, ev);
             } else {
                 self.lib.handle(&mut self.state, area, ev);
@@ -1186,6 +1175,17 @@ impl eframe::App for QuickRs {
     /// Screenshot mode: the real mouse and keyboard don't reach the app (a shot shows only what it stages, like the
     /// Python tool's off-screen window); the shots of something under the pointer get a pointer there.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // (the rest is the main window's only: the note widget's own passes come through here too)
+        if raw_input.viewport_id != egui::ViewportId::ROOT {
+            crate::notewidget::hold_screenshots(&mut self.held_shots, &mut raw_input.events);
+            if !self.held_shots.is_empty() {
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+            return;
+        }
+        raw_input.events.append(&mut self.held_shots);
+        // (egui's guess is 1/60 s: what eased by it ran more than twice too fast at 144 frames a second, D966)
+        raw_input.predicted_dt = crate::repaint::frame_secs();
         #[cfg(feature = "shots")]
         if let Some(d) = &mut self.driver {
             d.input(ctx, raw_input);
@@ -1218,19 +1218,37 @@ impl eframe::App for QuickRs {
         self.shot_input(ctx, raw_input);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let _ = &frame; // (only the dev builds' probes use it)
+        #[cfg(feature = "shots")]
+        if crate::drive::GPU_LOST.swap(false, std::sync::atomic::Ordering::Relaxed)
+            && let Some(rs) = frame.wgpu_render_state()
+        {
+            rs.device.destroy();
+        }
+        // (the last frame's whole CPU time, known now)
+        #[cfg(feature = "shots")]
+        if frames_mem()
+            && let Some(s) = frame.info().cpu_usage
+            && let Ok(mut f) = FRAMES.lock()
+            && let Some(last) = f.last_mut()
+        {
+            last.cpu = s as f64 * 1000.0;
+            last.own = crate::perf::own_ms() - last.own_at;
+        }
         let _timer = FrameTimer::new(&ctx);
-        crate::repaint::begin_frame(&ctx);
+        crate::repaint::begin_frame(&ctx, frame);
+        let _end = crate::repaint::EndFrame;
         // a board set before the captures library opened gets its NAM blocks once it has (P37.2, AUDIT B11)
         if crate::captures::is_ready()
             && let Some(a) = self.state.audio.as_ref()
         {
             a.engine.refresh_files();
         }
+        crate::gpu::drawn(&ctx);
         if !self.timed.0 {
             self.timed.0 = true;
-            crate::gpu::drawn();
             let px = ctx.content_rect().size() * ctx.pixels_per_point();
             crate::applog::write(&format!(
                 "startup: first frame at {} ms, window {:.0} x {:.0} pixels",
@@ -1252,8 +1270,11 @@ impl eframe::App for QuickRs {
         self.apply_shot();
         self.fit_to_screen(&ctx);
         self.update_scale(&ctx);
-        if self.timed.1 {
-            crate::player::transport_art::warm(&ctx); // (the player's art made ahead, D634)
+        // (not for screenshots: each shows its page as it ends up)
+        if self.timed.1 && !self.shooting() {
+            // (the player's art made ahead, D634)
+            let cfg = &self.state.config;
+            crate::player::transport_art::warm(&ctx, || crate::player::knobs_at_rest(cfg));
         }
         self.log_glitches();
         if self.styled != Some(theme::theme()) {
@@ -1290,9 +1311,10 @@ impl eframe::App for QuickRs {
             self.play_pending = false;
             p.start_now();
         }
-        // a new dev build swapped in (D67): the song that was open, at the time it was at
-        #[cfg(feature = "shots")]
+        // started again (D67, D968): the song that was open, at the time it was at
         self.resume_step();
+        // a lost GPU, the PC going to sleep
+        self.recover_step(&ctx);
         // captures dropped earlier, added on their thread: what happened
         if let Some(rx) = &self.cap_drop {
             match rx.try_recv() {
@@ -1364,22 +1386,42 @@ impl eframe::App for QuickRs {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::W)) {
             crate::notewidget::toggle_lock(&mut self.state);
         }
-        // F2: the settings panel, over whatever page is showing (not while a song is loading, nor the first-time
-        // setup)
+        // Esc gives up on a song that's still loading (its thread finishes on its own, unheard)
+        if self.loading.is_some() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+            (self.loading, self.tryout) = (None, None);
+            (self.open_paused, self.open_review) = (false, false);
+        }
+        // F2: the settings panel, over whatever page is showing, the amp room too (not while a song is loading, nor
+        // the first-time setup)
         if ctx.input(|i| i.key_pressed(Key::F2))
             && self.loading.is_none()
             && self.screen == Screen::Pages
-            && self.room.is_none()
             && self.setup.is_none()
         {
             if self.settings.is_some() {
                 self.close_settings();
             } else {
-                self.open_settings("audio");
+                // (an input to sort out: Sound, whatever page was last)
+                let sound = crate::player::f2_opens_sound(
+                    self.state.input_unsure(),
+                    self.player.as_ref().map(|p| p.hearing()),
+                );
+                self.open_settings(if sound {
+                    crate::settings::nav::SOUND
+                } else {
+                    crate::settings::nav::LAST
+                });
             }
         }
+        let piece = crate::perf::piece("app refresh");
         self.state.refresh();
+        drop(piece);
         self.check_setup();
+        #[cfg(feature = "shots")]
+        crate::perf::PLAYING.store(
+            self.player.as_ref().is_some_and(|p| p.transport.playing()),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         // the screen stays on while a song plays or a recording runs (issue #7: it went dark mid-song)
         let busy =
             self.player.as_ref().is_some_and(|p| p.transport.playing()) || self.state.rec.status().is_some();
@@ -1411,11 +1453,14 @@ impl eframe::App for QuickRs {
         if let Some(t) = crate::pedalboard::follow_input(&mut self.state, &mut self.board_input)
             && let Some(p) = &mut self.player
         {
+            p.rack.tone_in_step(&self.state);
             p.say(
                 format!("Tone: {}", crate::tones::label(&t)),
                 "  \u{b7}  this input's tone",
             );
         }
+        // how hard the guitar is played into the pedalboard (P56.5)
+        crate::inputguard::frame(&mut self.state);
         // the sound devices: lost, back, switched, the channel found (told where you are)
         for (msg, tail) in self.devstatus.poll(&self.state) {
             if let Some(s) = &mut self.setup {
@@ -1437,6 +1482,19 @@ impl eframe::App for QuickRs {
             && let Some((msg, at)) = self.state.toast.take()
         {
             self.devstatus.notice_since(msg, at);
+        }
+        // the old chart sync for every song, told of once, when Home is clear to say it
+        if self.lib.view == View::Home
+            && self.player.is_none()
+            && self.loading.is_none()
+            && self.setup.is_none()
+            && self.settings.is_none()
+            && !self.shooting()
+            && self.devstatus.quiet()
+            && let Some((msg, tail)) = crate::timing_cal::take_sync_notice(&mut self.state.config)
+        {
+            self.devstatus.notice(msg, tail);
+            self.state.save_config();
         }
         let rect = ctx.content_rect();
         ui.painter().rect_filled(rect, 0.0, t().base);
@@ -1461,19 +1519,21 @@ impl eframe::App for QuickRs {
                         loaded.part,
                         took.as_millis()
                     ));
+                    self.state.rec.leave_take();
+                    let t0 = std::time::Instant::now();
                     let mut p = PlayerView::new(&mut self.state, loaded);
+                    perf_note("PlayerView::new", t0);
                     if std::mem::take(&mut self.open_paused) {
-                        p.open_paused();
+                        p.open_paused(&mut self.state);
                     }
                     if std::mem::take(&mut self.open_review) {
                         p.show_review();
                     }
-                    if let Some((a, b, name)) = self.lick.take() {
+                    if let Some((a, b, name, speed)) = self.lick.take() {
                         p.set_lick_loop(a, b, &name);
-                    }
-                    #[cfg(feature = "lessons")]
-                    if let Some((lesson, riff)) = self.lesson.take() {
-                        p.start_lesson(&mut self.state, lesson, &riff);
+                        if name.is_empty() {
+                            p.left_loop_speed(speed);
+                        }
                     }
                     #[cfg(feature = "shots")]
                     let shot_page = self.shots.as_ref().and_then(|s| s.current()).map(|s| s.page);
@@ -1482,6 +1542,7 @@ impl eframe::App for QuickRs {
                         p.prepare_shot(&mut self.state, Some(page));
                     }
                     self.player = Some(p);
+                    self.try_out();
                     // (a settings shot taken first: its panel over the song just opened)
                     #[cfg(feature = "shots")]
                     if let Some(shots::Page::Settings(sec)) = shot_page {
@@ -1490,10 +1551,7 @@ impl eframe::App for QuickRs {
                 }
                 Err(e) => {
                     self.lick = None;
-                    #[cfg(feature = "lessons")]
-                    {
-                        self.lesson = None;
-                    }
+                    self.tryout = None;
                     self.open_review = false;
                     self.state.say_error(format!("Couldn't open {title}: {e}"))
                 }
@@ -1524,6 +1582,9 @@ impl eframe::App for QuickRs {
                 } else {
                     self.pages(ui, rect, true);
                 }
+                if self.room.is_none() {
+                    self.dim_frame(ui, rect);
+                }
                 if self.loading.is_none() && self.setup.is_none() {
                     self.devstatus.ui(ui, &mut self.state, rect);
                 }
@@ -1531,16 +1592,23 @@ impl eframe::App for QuickRs {
                 if self.loading.is_none() {
                     let room = self.room.is_some();
                     let song = self.player.is_some() && self.settings.is_none() && self.setup.is_none();
-                    let compact = (room || song) && self.settings.is_none() && self.setup.is_none();
-                    let gap = if song && !room { 150.0 } else { 110.0 };
-                    // (in the room, its drawer's header when it's shown)
-                    let at = self
-                        .room
+                    // (with Settings open, a badge at the foot of its nav column, opening into the card there; in the
+                    // amp room, at the foot of its list)
+                    let dock = self
+                        .settings
                         .as_ref()
-                        .and_then(|r| r.t3k_at)
-                        .filter(|_| room && compact);
-                    if let Some(act) = crate::downloads::ui(ui, rect, compact, self.setup.is_none(), gap, at)
-                    {
+                        .and_then(|s| s.dock)
+                        .or(self
+                            .room
+                            .as_ref()
+                            .and_then(|r| r.t3k_at)
+                            .filter(|_| self.settings.is_none()))
+                        .filter(|_| self.setup.is_none());
+                    let compact =
+                        (room || song) && self.settings.is_none() && self.setup.is_none() || dock.is_some();
+                    let gap = if song && !room { 150.0 } else { 110.0 };
+                    let place = crate::downloads::Place { gap, dock };
+                    if let Some(act) = crate::downloads::ui(ui, rect, compact, self.setup.is_none(), place) {
                         self.download_act(act);
                     }
                 }
@@ -1556,12 +1624,17 @@ impl eframe::App for QuickRs {
                 // (over the song, centred on the tab and no wider: centred on the window it ran over the console)
                 let area = match self.player.as_ref().and_then(|p| p.well_rect()) {
                     Some(w) => egui::Rect::from_min_max(
-                        egui::pos2(w.min.x, rect.min.y),
+                        egui::pos2(w.min.x, w.min.y),
                         egui::pos2(w.max.x, rect.max.y),
                     ),
                     None => rect,
                 };
-                crate::recording::saved_notice(ui, &mut self.state, area, gap);
+                let over_song = self.player.as_ref().and_then(|p| p.well_rect()).is_some();
+                // (the amp room has the take in its foot, to hear at once: a card there lay over the knobs, P63.11)
+                match self.room.as_mut().filter(|_| self.settings.is_none()) {
+                    Some(r) => r.recorded(&mut self.state),
+                    None => crate::recording::saved_notice(ui, &mut self.state, area, gap, over_song),
+                }
                 // a newer version (P20.1): its notice, not over a song
                 if self.loading.is_none() && self.player.is_none() && !self.shooting() && self.setup.is_none()
                 {
@@ -1595,7 +1668,7 @@ impl eframe::App for QuickRs {
                 .as_ref()
                 .map(|p| (&p.chart.arr, p.now(), p.transport.playing()));
             let key = self.player.as_ref().and_then(|p| p.chart.key);
-            self.notewidget.ui(&ctx, &mut self.state, song, key);
+            NoteWidget::ui(&self.notewidget, &ctx, &mut self.state, song, key);
         }
         #[cfg(feature = "shots")]
         self.notewidget_shot(ui, rect);
@@ -1616,25 +1689,8 @@ impl eframe::App for QuickRs {
     }
 
     fn on_exit(&mut self) {
-        let _ = crate::recording::stop(&mut self.state); // (a recording running: saved)
-        if let Some(p) = &mut self.player {
-            p.log_practice(None); // (the time played, into practice.jsonl)
-        }
-        #[cfg(feature = "lessons")]
-        if let Some(p) = &mut self.player {
-            p.coach_close(&mut self.state); // a lesson's riff: where it got to
-        }
-        if let Some(mut r) = self.room.take() {
-            r.leave(&mut self.state); // the room's rig and scenes kept
-        }
-        self.state.save_config();
-        // progress.json's writes still queued (a run, dd levels: they're written off the frame, round-3 E8)
-        crate::player::progress::flush(std::time::Duration::from_secs(3));
-        // a save that failed this session: tried once more (P54.39c, D596); the reviews and practice log written
-        if qrs_library::paths::save_failing(&self.state.userdata.path) {
-            self.state.userdata.save();
-        }
-        crate::player::history::flush_all();
+        crate::gpu::closing();
+        self.save_everything();
     }
 }
 
@@ -1663,5 +1719,18 @@ mod tests {
         // a screen egui hasn't measured: nothing yet
         assert_eq!(first_window_size(egui::Vec2::ZERO), None);
         assert_eq!(first_window_size(egui::vec2(f32::INFINITY, 900.0)), None);
+    }
+
+    /// P61: `--selftest` opened the PC's sound devices (and loaded its ASIO drivers) and played its song on them.
+    #[test]
+    fn the_self_test_uses_no_sound_device() {
+        let mode = |args: &[&str], drive| {
+            audio_mode(&Args::parse(args.iter().map(|a| a.to_string())).unwrap(), drive)
+        };
+        assert_eq!(mode(&["--selftest"], false), AudioMode::Shots);
+        assert_eq!(mode(&["--selftest", "--silent"], false), AudioMode::Shots);
+        assert_eq!(mode(&[], true), AudioMode::Shots);
+        assert_eq!(mode(&["--silent"], false), AudioMode::Silent);
+        assert_eq!(mode(&[], false), AudioMode::Devices);
     }
 }

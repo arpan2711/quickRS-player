@@ -1,9 +1,9 @@
-//! Display's quickRS Widget card (P52.3, new in quickRS; its own page until P54.5, D188 -> D208): what the
+//! The Widget page (P52.3, new in quickRS; a card on Display from P54.5 to P62.7, D188 -> D208 -> D1103): what the
 //! always-on-top note widget shows, and what it's doing. At the left the window on or off, its All view, and its lock
 //! (clicks go through it: unlocked here or with Ctrl+Shift+W, P54.25); at the right each of the All view's strips,
 //! CHORD, HOLD and HEAT (HEAT off for a new user, D408). "quickRS Widget" is its one name (D188, P54.25). Folded under them, WHAT IT'S DOING: the work those
 //! settings leave running (`notewidget::Work`): a strip that's off does none, and with the drawer shut only the note
-//! and the key are worked out. The scale box (`note_widget_scale`) is the widget's own right-click menu's, and HOLD's
+//! and the key are worked out. With the widget off the card is its switch alone (P61.18). The scale box (`note_widget_scale`) is the widget's own right-click menu's, and HOLD's
 //! two rows (`note_widget_hold_rs`, `_qrs`) keep their stored values (both on unless changed before P54.5).
 
 use eframe::egui;
@@ -23,7 +23,7 @@ const STRIPS: [(&str, &str, &str, bool); 3] = [
     (
         "note_widget_chords",
         "Chord names",
-        "the chord you strum, named from the sound, on a neck",
+        "the chord you strum, named, on a neck",
         true,
     ),
     (
@@ -35,13 +35,18 @@ const STRIPS: [(&str, &str, &str, bool); 3] = [
     (
         "note_widget_heat",
         "Heat trail",
-        "where the tab's notes and yours land on the neck, fading",
+        "the tab's notes and yours on the neck, fading",
         crate::notewidget::HEAT_DEFAULT,
     ),
 ];
 /// Under the strips.
 const NOTE: &str = "A strip that's off does no work: switch off what you don't look at. Holds come from the open \
                     song's chart (the sound can't say which string a note was on).";
+
+/// From one line of that note to the next.
+fn note_step(ctx: &egui::Context) -> f32 {
+    text::line_step(ctx, Style::new(12.0, 500, t().caption), px(17.0))
+}
 
 /// What the widget is doing, line by line: (what, how it stands, running).
 pub fn doing(work: Option<Work>, input: bool, song: bool) -> Vec<(&'static str, String, bool)> {
@@ -96,7 +101,7 @@ pub fn doing(work: Option<Work>, input: bool, song: bool) -> Vec<(&'static str, 
 }
 
 impl SettingsView {
-    /// The quickRS WIDGET card across the page at `y` (Display's). Returns its bottom.
+    /// The WIDGET card across the page at `y`; its options only while the widget is on. Returns its bottom.
     pub(super) fn draw_widget_card(&mut self, ui: &mut Ui, st: &mut AppState, body: Rect, y: f32) -> f32 {
         let th = t();
         let p = ui.painter().clone();
@@ -105,6 +110,30 @@ impl SettingsView {
         let hh = Self::h_heading(&ctx);
         let md = Self::h_switch("md", true);
         let colw = snap((body.width() - 2.0 * pad - gap) / 2.0);
+        let on = crate::notewidget::enabled(&st.config);
+        const WHAT: &str = "shows the note and key when you play outside a song"; // (D895)
+        // off: the switch alone, saying what it is (P61.18, D948)
+        self.named = Some(("WIDGET", "quickRS Widget"));
+        if !on {
+            let card = Rect::from_min_size(pos2(body.min.x, y), vec2(body.width(), 2.0 * pad + hh + md));
+            paint::card(&p, card, 24.0, false);
+            let x = card.min.x + pad;
+            let top = self.heading(&p, "WIDGET", x, card.min.y + pad, None, "", "");
+            self.switch_row(
+                ui,
+                x,
+                top,
+                card.width() - 2.0 * pad,
+                "quickRS Widget",
+                WHAT,
+                false,
+                "notewidget",
+                "md",
+                "",
+                700,
+            );
+            return card.max.y;
+        }
         let note = text::wrap(&ctx, NOTE, Style::new(12.0, 500, th.caption), colw);
         let input = st
             .audio
@@ -114,14 +143,16 @@ impl SettingsView {
         let lh = line_h(&ctx, 14.0) + px(4.0) + line_h(&ctx, 12.0);
         let n = lines.len() as f32;
         let doing_open = self.folds.is_open("widget-doing");
-        let left_h = 3.0 * md + 2.0 * px(12.0);
-        let right_h = 3.0 * md + 2.0 * px(12.0) + px(14.0) + note.len() as f32 * px(17.0);
+        let left_h = 2.0 * md + px(12.0);
+        let right_h = 3.0 * md + 2.0 * px(12.0) + px(14.0) + note.len() as f32 * note_step(&ctx);
         let card = Rect::from_min_size(
             pos2(body.min.x, y),
             vec2(
                 body.width(),
                 2.0 * pad
                     + hh
+                    + md
+                    + px(12.0)
                     + left_h.max(right_h)
                     + px(10.0)
                     + px(widgets::FOLD_ROW_H)
@@ -136,45 +167,47 @@ impl SettingsView {
         let x = card.min.x + pad;
         let top = self.heading(
             &p,
-            "quickRS WIDGET",
+            "WIDGET",
             x,
             card.min.y + pad,
             Some(card.max.x - pad),
             "always on top: drag it to move it, double-click its top to switch views, right-click for its menu",
             "",
         );
-        // the window, its All view, its lock
+        // the window across the card; under it its All view and lock at the left, the strips at the right
+        self.switch_row(
+            ui,
+            x,
+            top,
+            card.width() - 2.0 * pad,
+            "quickRS Widget",
+            WHAT,
+            on,
+            "notewidget",
+            "md",
+            "",
+            700,
+        );
+        let top = top + md + px(12.0);
         let mut ly = top;
-        let rows: [(&str, &str, bool, &str); 3] = [
-            (
-                "quickRS Widget",
-                "the note and key you play, over any app",
-                crate::notewidget::enabled(&st.config),
-                "notewidget",
-            ),
+        for (label, hint, key) in [
             (
                 "All view",
-                "the scale, chord, hold and heat strips under the note",
-                st.config.bool("note_widget_more", false),
-                "toggle:note_widget_more:off",
+                "scale, chord, hold and heat strips",
+                "note_widget_more",
             ),
-            (
-                "Locked",
-                "clicks go through it to what's under it (Ctrl+Shift+W)",
-                st.config.bool("note_widget_lock", false),
-                "toggle:note_widget_lock:off",
-            ),
-        ];
-        for (i, (label, hint, on, act)) in rows.into_iter().enumerate() {
-            ly += self.switch_row(ui, x, ly, colw, label, hint, on, act, "md", "", 700);
-            if i < 2 {
-                ly += px(12.0);
-            }
+            ("Locked", "Ctrl Shift W: clicks go through it", "note_widget_lock"),
+        ] {
+            self.named = Some(("WIDGET", label));
+            let act = format!("toggle:{key}:off");
+            let set = st.config.bool(key, false);
+            ly += self.switch_row(ui, x, ly, colw, label, hint, set, &act, "md", "", 700) + px(12.0);
         }
         // the drawer's strips
         let x2 = x + colw + gap;
         let mut ry = top;
         for (i, (key, label, hint, dflt)) in STRIPS.into_iter().enumerate() {
+            self.named = Some(("WIDGET", label));
             let on = st.config.bool(key, dflt);
             ry += self.switch_row(
                 ui,
@@ -203,9 +236,10 @@ impl SettingsView {
                 Style::new(12.0, 500, th.caption),
                 None,
             );
-            ry += px(17.0);
+            ry += note_step(&ctx);
         }
         // what it's doing, folded
+        self.named = Some(("WIDGET", "What it's doing"));
         let fy = top + left_h.max(right_h) + px(10.0);
         let running = lines.iter().filter(|l| l.2).count();
         let (h, open) = self.fold(

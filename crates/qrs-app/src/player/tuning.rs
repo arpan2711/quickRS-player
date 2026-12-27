@@ -115,8 +115,8 @@ pub struct Offer {
 /// The offer for a part tuned `offsets` (per string, from E standard) heard with `pitch`, or None when it's in E
 /// already, isn't a standard or drop tuning (an open tuning is retuned for), or the shift would go past an octave.
 pub fn offer(offsets: &[i32], is_bass: bool, pitch: i32, max: i32) -> Option<Offer> {
-    let n = if is_bass { 4 } else { 6 };
-    let mut o: Vec<i32> = offsets.to_vec();
+    let mut o: Vec<i32> = qrs_formats::model::offsets_from_standard(offsets, is_bass);
+    let n = if is_bass { 4 } else { o.len().max(6) };
     o.resize(o.len().max(n), 0);
     o.truncate(n);
     let k = o[1] + pitch;
@@ -198,6 +198,22 @@ pub struct Drift {
     cents: std::collections::VecDeque<f64>,
     /// The chart notes they matched (group indices), for "heard on enough different notes".
     notes: std::collections::VecDeque<usize>,
+    /// The latest readings' whole semitones from the note due nearest them (0: on it), and which note.
+    semis: std::collections::VecDeque<(i32, usize)>,
+}
+
+/// The Tuner card while the song plays (P61.R3 M5).
+#[derive(Clone, Debug, PartialEq)]
+pub struct InSong {
+    /// The needle's cents.
+    pub cents: f64,
+    /// Semitones the guitar is out (the whole guitar, from what's been heard), 0 else.
+    pub semis: i32,
+    pub words: String,
+    /// The note due, played.
+    pub right: bool,
+    /// The guitar is out of tune: the only time the card says to tune.
+    pub out: bool,
 }
 
 impl Drift {
@@ -213,6 +229,17 @@ impl Drift {
             return;
         };
         let d = midi - m as f64;
+        if d.abs() <= 2.5 {
+            let k = if d.abs() < DRIFT_MATCH {
+                0
+            } else {
+                d.round() as i32
+            };
+            self.semis.push_back((k, gi));
+            if self.semis.len() > Self::KEEP {
+                self.semis.pop_front();
+            }
+        }
         if d.abs() >= DRIFT_MATCH {
             return;
         }
@@ -236,6 +263,70 @@ impl Drift {
         Some(v[v.len() / 2])
     }
 
+    /// The whole guitar semitones out: most of what's heard (7 in 10) sits the same number of semitones from the
+    /// notes due, over `DRIFT_NOTES` different ones.
+    pub fn semitones_off(&self) -> Option<i32> {
+        (-2..=2).filter(|&k| k != 0).find(|&k| {
+            let at: Vec<usize> = self.semis.iter().filter(|s| s.0 == k).map(|s| s.1).collect();
+            let notes: std::collections::BTreeSet<usize> = at.iter().copied().collect();
+            notes.len() >= DRIFT_NOTES && at.len() * 10 >= self.semis.len() * 7
+        })
+    }
+
+    /// The card's reading of `midi` while `due` are the notes near now (`hear`'s).
+    pub fn in_song(&self, midi: f64, due: &[(usize, i32, bool)], song_cents: f64) -> InSong {
+        let hit = due
+            .iter()
+            .map(|&(_, m, open)| (midi - m as f64, open))
+            .min_by(|a, b| a.0.abs().total_cmp(&b.0.abs()))
+            .filter(|(d, _)| d.abs() < DRIFT_MATCH);
+        let cents = hit.map_or((midi - midi.round()) * 100.0, |(d, _)| d * 100.0);
+        let way = |sharp: bool| {
+            if sharp {
+                ("sharp", "tune down")
+            } else {
+                ("flat", "tune up")
+            }
+        };
+        if let Some(k) = self.semitones_off() {
+            let (side, then) = way(k > 0);
+            let n = k.unsigned_abs();
+            let what = if n == 1 { "semitone" } else { "semitones" };
+            return InSong {
+                cents: if k > 0 { 50.0 } else { -50.0 },
+                semis: k,
+                words: format!("{n} {what} {side}  \u{b7}  {then}"),
+                right: false,
+                out: true,
+            };
+        }
+        let far = |c: &f64| c.abs() >= DRIFT_WARN && (c - song_cents).abs() >= DRIFT_WARN;
+        if let Some(c) = self.offset().filter(far) {
+            let (side, then) = way(c > 0.0);
+            return InSong {
+                cents: c.clamp(-50.0, 50.0),
+                semis: 0,
+                words: format!("{:.0}\u{a2} {side}  \u{b7}  {then}", c.abs()),
+                right: false,
+                out: true,
+            };
+        }
+        // (a fretted note reads a little sharp of the string it's on)
+        let right =
+            hit.is_some_and(|(d, open)| (d * 100.0 - if open { 0.0 } else { FRET_SHARP }).abs() < DRIFT_WARN);
+        InSong {
+            cents,
+            semis: 0,
+            words: if right {
+                "right note".into()
+            } else {
+                format!("{cents:+.0}\u{a2}")
+            },
+            right,
+            out: false,
+        }
+    }
+
     /// The warning's words, when the guitar is `DRIFT_WARN` or more out.
     #[cfg(test)] // (the player asks `warning_for` its song)
     pub fn warning(&self) -> Option<(String, String)> {
@@ -245,6 +336,22 @@ impl Drift {
     /// `warning`, for a song tuned `song_cents` off A440 (its chart's cent offset): a guitar tuned to the record
     /// isn't out of tune either, so it warns only when far from both.
     pub fn warning_for(&self, song_cents: f64) -> Option<(String, String)> {
+        if let Some(k) = self.semitones_off() {
+            let (side, then) = if k > 0 {
+                ("sharp", "tune down")
+            } else {
+                ("flat", "tune up")
+            };
+            let by = if k.abs() == 1 {
+                "a semitone"
+            } else {
+                "two semitones"
+            };
+            return Some((
+                format!("Your guitar sounds {by} {side}"),
+                format!("  \u{b7}  {then} (the Tuner card, U)"),
+            ));
+        }
         let c = self.offset()?;
         if c.abs() < DRIFT_WARN || (c - song_cents).abs() < DRIFT_WARN {
             return None;
@@ -256,7 +363,7 @@ impl Drift {
         };
         Some((
             format!("Your guitar sounds {:.0}\u{a2} {side}", c.abs()),
-            format!("  \u{b7}  {then} a little (the Tuner tile)"),
+            format!("  \u{b7}  {then} a little (the Tuner card, U)"),
         ))
     }
 }
@@ -299,11 +406,43 @@ mod tests {
         let (text, tail) = d.warning().unwrap();
         assert_eq!(
             format!("{text}{tail}"),
-            "Your guitar sounds 32\u{a2} flat  \u{b7}  tune up a little (the Tuner tile)"
+            "Your guitar sounds 32\u{a2} flat  \u{b7}  tune up a little (the Tuner card, U)"
         );
         // the same guitar on a song recorded 32 cents flat of A440 (a chart's cent offset): tuned to the record
         assert_eq!(d.warning_for(-32.0), None);
         assert!(d.warning_for(0.0).is_some());
+    }
+
+    /// P61.R3 M5: while the song plays, right notes on fretted strings never say to tune; a guitar really out does.
+    #[test]
+    fn right_notes_in_a_song_are_never_told_to_tune() {
+        let play = |off: f64| {
+            let mut d = Drift::default();
+            for i in 0..12 {
+                d.hear(46.0 + i as f64 + off, &[(i, 46 + i as i32, false)]);
+            }
+            d
+        };
+        // in tune, fretted (a little sharp, as they read)
+        let d = play(0.1);
+        let c = d.in_song(46.12, &[(0, 46, false)], 0.0);
+        assert!(c.right && !c.out && c.words == "right note", "{c:?}");
+        // before anything is known, and on a note that isn't due: no advice either way
+        let c = Drift::default().in_song(47.0, &[(0, 52, false)], 0.0);
+        assert!(!c.right && !c.out && !c.words.contains("tune"), "{c:?}");
+        // the whole guitar out: cents, then a semitone and two
+        for (off, word) in [
+            (0.55, "tune down"),
+            (-0.25, "tune up"),
+            (-1.0, "tune up"),
+            (2.0, "tune down"),
+        ] {
+            let d = play(off);
+            let c = d.in_song(46.0 + off, &[(0, 46, false)], 0.0);
+            assert!(c.out && c.words.ends_with(word), "{off}: {c:?}");
+            assert!(d.warning().is_some(), "{off}");
+        }
+        assert_eq!(play(-1.0).semitones_off(), Some(-1));
     }
 
     #[test]

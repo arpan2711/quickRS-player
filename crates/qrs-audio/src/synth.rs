@@ -39,6 +39,17 @@ const HARMONIC_NODES: [(i32, f64); 10] = [
     (15, 31.0),
 ];
 
+/// How long an open or fretted string rings (s to 60 dB down), and how bright it's picked.
+pub(crate) fn ring(f_hz: f64, bass: bool) -> (f64, f64) {
+    let t60 = match f_hz {
+        _ if bass => return (3.5, 0.35),
+        f if f < 200.0 => 4.0,
+        f if f < 500.0 => 2.6,
+        _ => 1.6,
+    };
+    (t60, 0.6)
+}
+
 /// A note as the tab draws it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SynthNote {
@@ -113,9 +124,97 @@ impl Rng {
     }
 }
 
+/// How a string is plucked (`pluck_voiced`): how long it rings (s to 60 dB down), where the pick burst's high end rolls
+/// off (Hz), how fast its harmonics fall (their number to minus this), and how far apart their phases are (0: all in step,
+/// the sharp peak of a real pluck; 1: anywhere).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Voice {
+    pub t60: f64,
+    pub cut: f64,
+    pub tilt: f64,
+    pub spread: f64,
+    /// How steeply the burst rolls off above `cut` (6 dB an octave times this).
+    pub steep: f64,
+}
+
+impl Voice {
+    /// The synth's own: `bright` (0..1) is how much of the pick's high end the burst keeps.
+    pub fn of(t60: f64, bright: f64) -> Voice {
+        Voice {
+            t60,
+            cut: 900.0 + 4500.0 * bright,
+            tilt: 0.9,
+            spread: 1.0,
+            steep: 2.0,
+        }
+    }
+}
+
+/// A guitar string as a pickup hears it, by pitch (MIDI): fitted to recorded clean DI notes (EGFxSet's Stratocaster,
+/// bridge and middle pickups, 276 notes: each one's loudness against its peak over 0.1, 0.3 and 1 s, how far it has died
+/// after 0.75 and 1.25 s, and its shares under 250 Hz, over 1.2 kHz, at 0.8 to 2 and at 2 to 4 kHz, most within 1 dB,
+/// the shares within 2). Against the synth's own voice a real note has a sharper peak (2 to 3 dB less loudness for the
+/// same peak), rings longer (low strings 7 dB a second, not 15; high ones 22, not 45), is darker on the wound strings and
+/// keeps more at 2 to 4 kHz on the plain ones, where a bright clean amp is loudest. Song tones are levelled on it
+/// (`board::played`, P61 round 3): a clean amp follows all of these, a driven one hardly any, so on the synth's voice
+/// the two came out apart.
+pub fn real_voice(midi: f64) -> Voice {
+    // (pitch, t60, cut, tilt, spread)
+    const FIT: [(f64, f64, f64, f64, f64); 8] = [
+        (40.0, 6.85, 695.0, 1.0, 0.2),
+        (46.0, 6.5, 20000.0, 1.32, 0.22),
+        (52.0, 5.7, 20000.0, 1.32, 0.22),
+        (58.0, 4.4, 441.0, 0.52, 0.26),
+        (64.0, 4.85, 20000.0, 1.02, 0.43),
+        (70.0, 4.5, 4232.0, 0.75, 0.43),
+        (76.0, 7.5, 20000.0, 0.62, 0.65),
+        (82.0, 12.0, 5913.0, 0.48, 0.76),
+    ];
+    voice_of(&FIT, midi)
+}
+
+/// The same string on the neck pickup (fitted as `real_voice`, to that pickup's 138 notes): rounder, with more of the
+/// fundamental. Nothing is levelled on it: `--tone-steps` plays every tone on it, so the survey hears strings the levels
+/// weren't set with (`board::played::judged`).
+pub fn other_voice(midi: f64) -> Voice {
+    const FIT: [(f64, f64, f64, f64, f64); 8] = [
+        (40.0, 5.9, 892.0, 0.79, 0.27),
+        (46.0, 6.95, 20000.0, 1.27, 0.24),
+        (52.0, 5.9, 20000.0, 1.26, 0.26),
+        (58.0, 5.1, 20000.0, 1.26, 0.34),
+        (64.0, 6.1, 15800.0, 0.97, 0.43),
+        (70.0, 5.7, 20000.0, 0.62, 0.64),
+        (76.0, 6.95, 20000.0, 0.69, 0.56),
+        (82.0, 6.4, 12400.0, 0.48, 0.85),
+    ];
+    voice_of(&FIT, midi)
+}
+
+/// A fitted table (pitch, t60, cut, tilt, spread; 6 half steps apart) at a pitch.
+fn voice_of(fit: &[(f64, f64, f64, f64, f64); 8], midi: f64) -> Voice {
+    let m = midi.clamp(fit[0].0, fit[7].0);
+    let i = (((m - fit[0].0) / 6.0) as usize).min(6);
+    let (a, b) = (fit[i], fit[i + 1]);
+    let f = (m - a.0) / 6.0;
+    let mix = |x: f64, y: f64| x + (y - x) * f;
+    Voice {
+        t60: mix(a.1, b.1),
+        cut: mix(a.2.ln(), b.2.ln()).exp(),
+        tilt: mix(a.3, b.3),
+        spread: mix(a.4, b.4),
+        steep: 1.0,
+    }
+}
+
 /// Karplus-Strong: n samples of a string whose loop is `period` samples, ringing down 60 dB in t60 s. `bright`
 /// (0..1) is how much of the pick's high end the burst keeps.
 pub fn pluck(period: usize, n: usize, t60: f64, bright: f64, rng: &mut Rng, rate: u32) -> Vec<f64> {
+    pluck_voiced(period, n, Voice::of(t60, bright), rng, rate)
+}
+
+/// `pluck`, the string as `v` has it.
+pub fn pluck_voiced(period: usize, n: usize, v: Voice, rng: &mut Rng, rate: u32) -> Vec<f64> {
+    let t60 = v.t60;
     let period = period.max(2);
     let f0 = rate as f64 / (period as f64 + 0.5);
     // the pick burst from its harmonics: falling off like a plucked string, rolled off above a cutoff set by
@@ -124,9 +223,9 @@ pub fn pluck(period: usize, n: usize, t60: f64, bright: f64, rng: &mut Rng, rate
     let mut exc = vec![0.0f64; period];
     for k in 1..=half {
         let kf = k as f64;
-        let mut amp = kf.powf(-0.9) / (1.0 + (kf * f0 / (900.0 + 4500.0 * bright)).powi(2));
+        let mut amp = kf.powf(-v.tilt) / (1.0 + (kf * f0 / v.cut).powi(2)).powf(0.5 * v.steep);
         amp *= 0.4 + 0.6 * (std::f64::consts::PI * kf * 0.14).sin().abs();
-        let ph = std::f64::consts::TAU * rng.uniform();
+        let ph = std::f64::consts::TAU * v.spread * rng.uniform();
         for (i, e) in exc.iter_mut().enumerate() {
             *e += amp * (std::f64::consts::TAU * kf * i as f64 / period as f64 + ph).cos();
         }
@@ -158,6 +257,18 @@ pub fn string_tone(
     bright: f64,
     rng: &mut Rng,
 ) -> Vec<f64> {
+    string_tone_voiced(f_hz, seconds, rate, semis, Voice::of(t60, bright), rng)
+}
+
+/// `string_tone`, the string as `v` has it.
+pub fn string_tone_voiced(
+    f_hz: f64,
+    seconds: f64,
+    rate: u32,
+    semis: Option<&[f64]>,
+    v: Voice,
+    rng: &mut Rng,
+) -> Vec<f64> {
     let n = ((seconds * rate as f64) as usize).max(1);
     let period = ((rate as f64 / f_hz - 0.5) as usize).max(2);
     let ratio = f_hz * (period as f64 + 0.5) / rate as f64;
@@ -172,7 +283,7 @@ pub fn string_tone(
             }
         }
     }
-    let src = pluck(period, *pos.last().unwrap() as usize + 3, t60, bright, rng, rate);
+    let src = pluck_voiced(period, *pos.last().unwrap() as usize + 3, v, rng, rate);
     pos.iter()
         .map(|&p| {
             let i = p.floor() as usize;
@@ -229,7 +340,7 @@ pub fn pitch_curve(g: &SynthNote, dur: f64, rate: u32) -> Option<Vec<f64>> {
     )
 }
 
-fn note_pitch(g: &SynthNote, opens: &[i32]) -> f64 {
+pub(crate) fn note_pitch(g: &SynthNote, opens: &[i32]) -> f64 {
     let open = opens.get(g.string.max(0) as usize).copied().unwrap_or(40) as f64;
     if g.tech.has(Techs::HARMONIC) {
         return open
@@ -286,6 +397,7 @@ pub fn render(
         rate,
         &mut rng,
         o.cancel,
+        None,
         None,
         |k, v| {
             if let Some(slot) = buf.get_mut(k) {
@@ -344,6 +456,60 @@ pub fn render(
     Some(out.iter().flat_map(|&v| [v, v]).collect())
 }
 
+/// The notes from 0 to `end` seconds as a dry mono guitar, not scaled: a part's strums and single notes keep their
+/// levels against each other whatever is in it (`board::played` levels song tones on it). Off the audio thread.
+pub fn dry_mono(notes: &[SynthNote], opens: &[i32], end: f64, bass: bool, rate: u32) -> Vec<f32> {
+    dry_strings(notes, opens, end, bass, rate, None)
+}
+
+/// `dry_mono` on strings as a pickup hears them (`real_voice`; a bass keeps the synth's): what tones are levelled on.
+pub fn dry_real(notes: &[SynthNote], opens: &[i32], end: f64, bass: bool, rate: u32) -> Vec<f32> {
+    dry_voiced(notes, opens, end, bass, rate, real_voice)
+}
+
+/// `dry_mono` on strings as `voice` has them by pitch (MIDI; a bass keeps the synth's).
+pub fn dry_voiced(
+    notes: &[SynthNote],
+    opens: &[i32],
+    end: f64,
+    bass: bool,
+    rate: u32,
+    voice: fn(f64) -> Voice,
+) -> Vec<f32> {
+    dry_strings(notes, opens, end, bass, rate, (!bass).then_some(voice))
+}
+
+fn dry_strings(
+    notes: &[SynthNote],
+    opens: &[i32],
+    end: f64,
+    bass: bool,
+    rate: u32,
+    real: Option<fn(f64) -> Voice>,
+) -> Vec<f32> {
+    let mut sel: Vec<&SynthNote> = notes.iter().collect();
+    sel.sort_by(|a, b| a.t.total_cmp(&b.t).then(a.string.cmp(&b.string)));
+    let mut buf = vec![0.0f32; (end * rate as f64) as usize];
+    pluck_notes(
+        &sel,
+        opens,
+        0.0,
+        1.0,
+        bass,
+        rate,
+        &mut Rng::new(7),
+        &AtomicBool::new(false),
+        None,
+        real,
+        |k, v| {
+            if let Some(slot) = buf.get_mut(k) {
+                *slot += v as f32;
+            }
+        },
+    );
+    buf
+}
+
 /// Plucks each of `sel` (in time order) into `add(sample, value)`: a note at chart time t lands at
 /// (t - start) / speed seconds (a chord's notes strummed). `progress` (if any) counts up to 1000 as it goes. False
 /// if cancelled.
@@ -358,6 +524,7 @@ fn pluck_notes(
     rng: &mut Rng,
     cancel: &AtomicBool,
     progress: Option<&AtomicU32>,
+    real: Option<fn(f64) -> Voice>,
     mut add: impl FnMut(usize, f64),
 ) -> bool {
     let rf = rate as f64;
@@ -409,20 +576,12 @@ fn pluck_notes(
             if tech.has(Techs::SLAP) || tech.has(Techs::POP) {
                 (3.5, 0.85, 1.2)
             } else {
-                (3.5, 0.35, 1.0)
+                let (t60, bright) = ring(f, true);
+                (t60, bright, 1.0)
             }
         } else {
-            (
-                if f < 200.0 {
-                    4.0
-                } else if f < 500.0 {
-                    2.6
-                } else {
-                    1.6
-                },
-                0.6,
-                1.0,
-            )
+            let (t60, bright) = ring(f, false);
+            (t60, bright, 1.0)
         };
         if g.in_chord {
             gain *= 0.7;
@@ -435,6 +594,19 @@ fn pluck_notes(
             t60 = 0.22;
             bright = 0.2;
         }
+        // (the string itself: the synth's, or a real one's with the same done to it)
+        let voice = if let Some(of) = real {
+            let mut v = of(note_pitch(g, opens));
+            if legato {
+                v.cut *= 0.6;
+            }
+            if tech.has(Techs::PALM_MUTE) {
+                (v.t60, v.cut) = (0.22, v.cut.min(1800.0));
+            }
+            v
+        } else {
+            Voice::of(t60, bright)
+        };
         if tech.has(Techs::ACCENT) {
             gain *= 1.3;
         }
@@ -448,7 +620,7 @@ fn pluck_notes(
         } else if tech.has(Techs::TREMOLO) {
             let hits = ((dur_s / 0.075) as usize).max(1);
             (0..hits)
-                .flat_map(|_| string_tone(f, 0.075, rate, None, t60, bright, rng))
+                .flat_map(|_| string_tone_voiced(f, 0.075, rate, None, voice, rng))
                 .map(|v| v * gain)
                 .collect()
         } else {
@@ -459,7 +631,7 @@ fn pluck_notes(
                     .map(|v| v * 0.7 * gain)
                     .collect::<Vec<_>>()
             } else {
-                let mut t: Vec<f64> = string_tone(f, dur_s, rate, semis.as_deref(), t60, bright, rng)
+                let mut t: Vec<f64> = string_tone_voiced(f, dur_s, rate, semis.as_deref(), voice, rng)
                     .iter()
                     .map(|v| v * gain)
                     .collect();
@@ -674,15 +846,29 @@ impl SynthPlayer {
 
     /// Where in the chart the synth is (seconds), or None when it isn't playing.
     pub fn position(&self, engine: &crate::Engine) -> Option<f64> {
+        self.heard_at(engine, crate::clock::now_ns() as f64)
+            .map(|c| c.song_time)
+    }
+
+    /// Its clock in chart time at wall time `t_ns`, for drawing (which smooths it, as the song's).
+    pub fn heard_at(&self, engine: &crate::Engine, t_ns: f64) -> Option<crate::clock::SongClock> {
         if self.state != SynthState::Playing {
             return None;
         }
         match engine.preview_state(self.clip_id) {
-            crate::PreviewState::Pending => Some(self.a),
+            crate::PreviewState::Pending => Some(crate::clock::SongClock {
+                wall_ns: t_ns.max(0.0) as u64,
+                song_time: self.a,
+                rate: 0.0,
+                limit: self.a,
+                playing: false,
+            }),
             crate::PreviewState::Playing => {
-                let (pos, _) = engine.preview_position();
-                let t = self.a + pos * self.speed;
-                (t <= self.b).then_some(t)
+                let mut c = engine.preview_heard_at(t_ns).0;
+                c.song_time = self.a + c.song_time * self.speed;
+                c.limit = self.a + c.limit * self.speed;
+                c.rate = self.speed;
+                (c.song_time <= self.b).then_some(c)
             }
             crate::PreviewState::Over => None,
         }
@@ -788,6 +974,7 @@ pub fn render_part(
         &mut rng,
         cancel,
         Some(progress),
+        None,
         |k, v| {
             if let Some(slot) = buf.get_mut(k) {
                 *slot += v as f32;
@@ -836,7 +1023,7 @@ pub fn track_clip(
     let i1 = ((t1 * rate).max(0.0) as usize).clamp(i0, song.frames());
     let mut clip: Vec<f32> = song.samples[2 * i0..2 * i1]
         .iter()
-        .map(|&s| s as f32 / 32768.0)
+        .map(|&s| s as f32 * (crate::decode::SONG_MAKEUP / 32768.0))
         .collect();
     // slower or faster (a take listened back at 105-150% too), and shifted
     if ((speed - 1.0).abs() > 1e-3 || semitones != 0.0) && !clip.is_empty() {
@@ -895,40 +1082,10 @@ mod tests {
         assert!((1200.0 * (f / 110.0).log2()).abs() < 5.0, "{f}");
     }
 
-    /// A recording that grows as it's "played in".
-    struct Rec {
-        rate: u32,
-        data: Vec<f32>,
-        written: u64,
-    }
-
-    impl qrs_analysis::SampleSource for Rec {
-        fn rate(&self) -> u32 {
-            self.rate
-        }
-        fn written(&self) -> u64 {
-            self.written
-        }
-        fn read(&self, start: u64, out: &mut [f32]) -> bool {
-            let end = start as usize + out.len();
-            if end as u64 > self.written || end > self.data.len() {
-                return false;
-            }
-            out.copy_from_slice(&self.data[start as usize..end]);
-            true
-        }
-        fn latest(&self, out: &mut [f32]) -> bool {
-            let w = self.written as usize;
-            w >= out.len() && self.read((w - out.len()) as u64, out)
-        }
-    }
-
-    /// The ear trainer's pluck reader (qrs-analysis ear.rs, P13.2) on plucked strings through the clean amp: Smoke
-    /// on the Water's riff on the G string (lesson 1's first, at its chart's timing, the quick 6-5 included), the
-    /// sound coming in 10 ms at a time and each onset reported 8 ms late, as the engine's are. Every pluck is read
-    /// once, as its note.
+    /// Plucked strings through the clean amp, each read as its note just after it: Smoke on the Water's riff on the G
+    /// string at a chart's timing, the quick 6-5 included.
     #[test]
-    fn the_ear_reader_hears_a_plucked_riff() {
+    fn a_plucked_riff_reads_as_its_notes() {
         let rate = 48000;
         let riff: [(f64, i32); 12] = [
             (0.0, 0),
@@ -966,28 +1123,15 @@ mod tests {
         let opens = [40, 45, 50, 55, 59, 64];
         let clip = render(&notes, &opens, 1.0, 9.0, &o).unwrap();
         let mono: Vec<f32> = clip.chunks(2).map(|f| f[0]).collect();
-        let mut rec = Rec {
-            rate,
-            data: mono,
-            written: 0,
-        };
-        let mut reader = qrs_analysis::ear::PluckReader::default();
-        let mut read: Vec<(u64, Option<f64>)> = Vec::new();
-        let onsets: Vec<u64> = riff.iter().map(|&(t, _)| (t * rate as f64) as u64).collect();
-        let (step, late) = (rate as u64 / 100, (0.008 * rate as f64) as u64);
-        let mut next = 0;
-        while rec.written < rec.data.len() as u64 {
-            rec.written = (rec.written + step).min(rec.data.len() as u64);
-            while next < onsets.len() && onsets[next] + late <= rec.written {
-                reader.push(onsets[next], rate);
-                next += 1;
-            }
-            read.extend(reader.poll(&rec));
-        }
-        assert_eq!(read.len(), riff.len(), "{read:?}");
-        for ((index, midi), &(t, fret)) in read.iter().zip(&riff) {
-            assert_eq!(*index, (t * rate as f64) as u64);
-            let m = midi.unwrap_or_else(|| panic!("the pluck at {t} s wasn't read"));
+        let mut sp = qrs_analysis::Spectra::new();
+        for &(t, fret) in &riff {
+            // (past the pick's attack; again a little later while it isn't clear)
+            let heard = (0..3).map(|k| t + 0.03 + 0.05 * k as f64).find_map(|t| {
+                let i = (t * rate as f64) as usize;
+                let (hz, clarity) = qrs_analysis::pitch::pitch(&mut sp, &mono[i..i + 4080], rate);
+                (clarity >= 0.8).then(|| qrs_analysis::pitch::hz_to_midi(hz))
+            });
+            let m = heard.unwrap_or_else(|| panic!("the pluck at {t} s wasn't read"));
             assert_eq!(m.round() as i32, 55 + fret, "the pluck at {t} s read as {m:.2}");
         }
     }

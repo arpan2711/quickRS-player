@@ -1,5 +1,8 @@
 //! The component gallery (P5.7): every part of the kit in its states, on one page, in the current theme. A debug
-//! screen (`quickrs --gallery`) and the first thing screenshot mode captures.
+//! screen (`quickrs --gallery`) and the first thing screenshot mode captures. With QUICKRS_GALLERY_ROOM set it is the
+//! amp room's look instead (`room`).
+
+pub(crate) mod room;
 
 use eframe::egui;
 use egui::{Align2, Pos2, Rect, Sense, Ui, Vec2, pos2, vec2};
@@ -19,6 +22,8 @@ pub struct Gallery {
     vol: f32,
     eq: f32,
     knob_u: [f32; 4],
+    src: usize,
+    room: Option<room::Show>,
 }
 
 impl Default for Gallery {
@@ -30,6 +35,8 @@ impl Default for Gallery {
             vol: 0.62,
             eq: 0.35,
             knob_u: [0.7, 0.45, 0.55, 0.3],
+            src: 1,
+            room: room::Show::asked(),
         }
     }
 }
@@ -40,6 +47,9 @@ fn heading(p: &egui::Painter, label: &str, at: Pos2) {
 
 impl Gallery {
     pub fn ui(&mut self, ui: &mut Ui, area: Rect) {
+        if let Some(r) = &mut self.room {
+            return r.ui(ui, area);
+        }
         let p = ui.painter().clone();
         let th = t();
         let o = area.min;
@@ -73,14 +83,6 @@ impl Gallery {
         );
         if let Some(i) = hit {
             theme::set_theme(ThemeName::ALL[i]);
-        }
-        let ks: Vec<&str> = KnobStyle::ALL.iter().map(|k| k.key()).collect();
-        let kcur = KnobStyle::ALL.iter().position(|k| *k == knobs::style());
-        let mut seg = Segmented::new(&ks, kcur);
-        seg.size = 13.0;
-        let (_, hit) = widgets::segmented(ui, r(1096.0, 22.0, 280.0, 50.0), "g-knobs", &seg);
-        if let Some(i) = hit {
-            knobs::set_style(KnobStyle::ALL[i]);
         }
 
         // -- surfaces --------------------------------------------------------------------------------------
@@ -584,5 +586,50 @@ impl Gallery {
             None,
         );
         widgets::toast(&p, "Loop on: ", at(1050.0, 780.0), "bars 12-16");
+
+        // -- the pill family (P57.9, D739): choice, actions (one disabled), steppers at rest and lit ------------
+        heading(&p, "PILLS", at(28.0, 822.0));
+        use widgets::{PillSize, Segmented as Seg};
+        let px = qrs_ui::units::px;
+        let mut x = 28.0;
+        let row = |x: f32, w: f32, size: PillSize| r(x, 862.0 - size.h() / 2.0, w / px(1.0), size.h());
+        let src = ["Song tone", "My sound", "Blank"];
+        let seg = Seg::pill(&src, Some(self.src), PillSize::Regular);
+        let w = widgets::pill_width(ui.ctx(), &seg);
+        if let Some(i) = widgets::pill(ui, row(x, w, PillSize::Regular), "g-pill-src", &seg).clicked {
+            self.src = i;
+        }
+        x += w / px(1.0) + 16.0;
+        let ur = ["Undo", "Redo"];
+        let ui_ = [Icon::Undo, Icon::Redo];
+        let on = [true, false];
+        let seg = Seg {
+            icons: Some(&ui_),
+            enabled: Some(&on),
+            ..Seg::actions(&ur, PillSize::Regular)
+        };
+        let w = widgets::pill_width(ui.ctx(), &seg);
+        widgets::pill(ui, row(x, w, PillSize::Regular), "g-pill-undo", &seg);
+        x += w / px(1.0) + 16.0;
+        let (flat, sharp) = widgets::flat_sharp();
+        for (k, (v, lit)) in [("0", false), ("+2", true)].into_iter().enumerate() {
+            let o = widgets::Stepper {
+                value: v,
+                value_w: px(34.0),
+                down: flat,
+                up: sharp,
+                lit,
+                can_down: true,
+                can_up: true,
+                size: PillSize::Compact,
+            };
+            let w = widgets::stepper_width(o.size, o.value_w);
+            widgets::stepper(ui, row(x, w, PillSize::Compact), ("g-pill-step", k), &o);
+            x += w / px(1.0) + 16.0;
+        }
+        let pn = ["PIANO", "NECK"];
+        let seg = Seg::pill(&pn, Some(1), PillSize::Compact);
+        let w = widgets::pill_width(ui.ctx(), &seg);
+        widgets::pill(ui, row(x, w, PillSize::Compact), "g-pill-pn", &seg);
     }
 }

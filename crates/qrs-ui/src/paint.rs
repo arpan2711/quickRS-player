@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
-use egui::{Color32, Mesh, Painter, Pos2, Rect, Shape, TextureHandle, TextureOptions, Vec2, pos2};
+use egui::{Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, TextureHandle, TextureOptions, Vec2, pos2};
 
 use crate::raster::{Image, Layers, Mask};
 use crate::theme::{self, t};
@@ -22,6 +22,14 @@ static MADE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 pub fn take_made() -> (u64, f64) {
     use std::sync::atomic::Ordering::Relaxed;
     (MADE.swap(0, Relaxed), MADE_US.swap(0, Relaxed) as f64 / 1000.0)
+}
+
+/// Where textures were made since the last `take_made_by`: the caller's file and line, how many, microseconds.
+static MADE_BY: std::sync::Mutex<Vec<(&std::panic::Location<'static>, u64, u64)>> =
+    std::sync::Mutex::new(Vec::new());
+
+pub fn take_made_by() -> Vec<(&'static std::panic::Location<'static>, u64, u64)> {
+    std::mem::take(&mut *MADE_BY.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 struct Entry {
@@ -58,6 +66,7 @@ impl Cache {
         ctx: &egui::Context,
         key: u64,
         frame: u64,
+        at: &'static std::panic::Location<'static>,
         make: impl FnOnce() -> Image,
     ) -> (egui::TextureId, [usize; 2]) {
         if let Some(e) = self.map.get_mut(&key) {
@@ -66,6 +75,13 @@ impl Cache {
         }
         let t0 = std::time::Instant::now();
         let img = make();
+        if let Ok(mut by) = MADE_BY.lock() {
+            let us = t0.elapsed().as_micros() as u64;
+            match by.iter_mut().find(|b| b.0 == at) {
+                Some(b) => (b.1, b.2) = (b.1 + 1, b.2 + us),
+                None => by.push((at, 1, us)),
+            }
+        }
         MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         MADE_US.fetch_add(
             t0.elapsed().as_micros() as u64,
@@ -142,47 +158,73 @@ pub enum Store {
 }
 
 /// A cached texture: built by `make` (physical pixels) the first time `key` is seen at this scale and theme.
+#[track_caller]
 pub fn texture(
     ctx: &egui::Context,
     store: Store,
     key: u64,
     make: impl FnOnce() -> Image,
 ) -> (egui::TextureId, [usize; 2]) {
-    let ppp = ctx.pixels_per_point();
-    let pass = ctx.cumulative_pass_nr();
+    let at = std::panic::Location::caller();
     KIT.with(|k| {
         let mut k = k.borrow_mut();
-        if k.last_pass != pass {
-            k.last_pass = pass;
-            k.frame += 1;
-        }
-        let tg = theme::generation();
-        if k.theme_gen != tg {
-            k.theme_gen = tg;
-            k.patches.clear();
-            k.small.clear();
-            k.faces.clear();
-        }
-        if (k.ppp - ppp).abs() > 1e-4 {
-            k.ppp = ppp;
-            k.patches.clear();
-            k.small.clear();
-            k.bodies.clear();
-            k.faces.clear();
-        }
+        k.fit(ctx);
         let frame = k.frame;
-        match store {
-            Store::Patch => k.patches.get_or(ctx, key, frame, make),
-            Store::Small => k.small.get_or(ctx, key, frame, make),
-            Store::Body => k.bodies.get_or(ctx, key, frame, make),
-            Store::Face => k.faces.get_or(ctx, key, frame, make),
-        }
+        k.store(store).get_or(ctx, here(key), frame, at, make)
     })
 }
 
-thread_local! {
-    /// Patches kept on the CPU to build faces from (keyed with the theme and scale they were made in).
-    static CPU_PATCHES: RefCell<HashMap<u64, std::sync::Arc<Image>>> = RefCell::new(HashMap::new());
+/// Whether `texture` has `key` now, and wouldn't make it.
+pub fn has(ctx: &egui::Context, store: Store, key: u64) -> bool {
+    KIT.with(|k| {
+        let mut k = k.borrow_mut();
+        k.fit(ctx);
+        k.store(store).map.contains_key(&here(key))
+    })
+}
+
+/// The key as kept: in a unit's art on a light theme, apart from the page's.
+fn here(key: u64) -> u64 {
+    if theme::dark_in_art() {
+        key_of((key, "in-art"))
+    } else {
+        key
+    }
+}
+
+impl Kit {
+    /// This frame counted, and everything made for another scale or theme gone.
+    fn fit(&mut self, ctx: &egui::Context) {
+        let (ppp, pass) = (ctx.pixels_per_point(), ctx.cumulative_pass_nr());
+        if self.last_pass != pass {
+            self.last_pass = pass;
+            self.frame += 1;
+        }
+        // (drawing in a unit's art on a light theme doesn't drop the page's caches: its own keys are kept apart)
+        let tg = theme::generation() & !theme::ART_BIT;
+        if self.theme_gen != tg {
+            self.theme_gen = tg;
+            self.patches.clear();
+            self.small.clear();
+            self.faces.clear();
+        }
+        if (self.ppp - ppp).abs() > 1e-4 {
+            self.ppp = ppp;
+            self.patches.clear();
+            self.small.clear();
+            self.bodies.clear();
+            self.faces.clear();
+        }
+    }
+
+    fn store(&mut self, s: Store) -> &mut Cache {
+        match s {
+            Store::Patch => &mut self.patches,
+            Store::Small => &mut self.small,
+            Store::Body => &mut self.bodies,
+            Store::Face => &mut self.faces,
+        }
+    }
 }
 
 pub fn key_of(v: impl Hash) -> u64 {
@@ -531,7 +573,7 @@ pub enum Fill {
 
 /// How deep every well is pressed into the rubber (the mock's 0-1 `--depth`; the owner picked Shallow).
 const RUBBER_DEPTH: f64 = 0.12;
-/// How much lighter than the material a raised pad's face is (round 3).
+/// How much lighter than its colour a coloured raised pad's face is (round 3; the material's own is `Theme::card`).
 const PAD_LIGHTER: f32 = 0.05;
 /// How high glass panels float (the mock's 0-1 `--lift`; the owner wanted less depth than full).
 const GLASS_LIFT: f64 = 0.3;
@@ -625,12 +667,115 @@ fn frost(ctx: &egui::Context) -> Option<(egui::TextureId, Rect)> {
         .map(|f| (f.0, f.1))
 }
 
+/// How much of the theme's face lies over the blurred page on a dark theme: a floating panel's, and a read dialog's
+/// (D933: fuller, for its captions; 0.62 is as far as it goes with the covers still showing through, and over the
+/// brightest of them a caption on the bare face stays under 4.5:1).
+const FLOAT_FACE: f32 = 0.42 + 0.14 * (1.0 - GLASS_LIFT as f32);
+pub const DIALOG_FACE: f32 = 0.62;
+
+/// What the frosted page has to keep to under the theme now: the glass's face and how much of it lies over the
+/// page, and the luminance the two together may not pass.
+#[derive(Clone, Copy)]
+pub struct Frost {
+    face: Color32,
+    tint: f32,
+    dark: bool,
+    /// The most (dark theme) or least (light) the glass over the page may be: the faintest words still 4.6:1.
+    limit: f32,
+}
+
+/// The bounds now, on the thinnest glass (`FLOAT_FACE`), for the faintest of the quiet inks.
+pub fn frost_bounds() -> Frost {
+    let th = t();
+    let inks = [th.caption, th.text_3, th.text_2].map(luminance);
+    let limit = if th.dark {
+        inks.iter().fold(1.0_f32, |m, y| m.min((y + 0.05) / 4.6 - 0.05))
+    } else {
+        inks.iter().fold(0.0_f32, |m, y| m.max((y + 0.05) * 4.6 - 0.05))
+    };
+    Frost {
+        face: th.base_hi,
+        tint: dialog_tint(true, FLOAT_FACE),
+        dark: th.dark,
+        limit,
+    }
+}
+
+/// A pixel of the frosted page kept where the captions on the glass still read at 4.5:1 (R2 H1: over a bright cover
+/// they were 2.3:1), its hue kept: moved towards black (or white) until the glass over it keeps to the bounds, worked
+/// out once for a whole picture. (Judged on the two laid together: a strong colour under the glass is
+/// darker than a grey of its own brightness would be.)
+pub fn legible_frost_in(c: Color32, f: Frost) -> Color32 {
+    let mut out = c;
+    for _ in 0..48 {
+        let y = luminance(mix(out, f.face, f.tint));
+        if (f.dark && y <= f.limit) || (!f.dark && y >= f.limit) {
+            break;
+        }
+        out = if f.dark {
+            let k = |v: u8| (f32::from(v) * 0.92) as u8;
+            Color32::from_rgb(k(out.r()), k(out.g()), k(out.b()))
+        } else {
+            mix(out, Color32::WHITE, 0.1)
+        };
+    }
+    out
+}
+
+/// `c` as an ink on `on`: its hue kept, moved towards black or white (as `on` is light or dark) until it reads at
+/// 4.6:1 (D1087: a kind's gold was 1.6:1 on Daylight's paper).
+pub fn ink_on(c: Color32, on: Color32) -> Color32 {
+    let ground = luminance(on);
+    let to = if ground > 0.18 {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    };
+    let mut out = c;
+    for _ in 0..60 {
+        let y = luminance(out);
+        if (y.max(ground) + 0.05) / (y.min(ground) + 0.05) >= 4.6 {
+            break;
+        }
+        out = mix(out, to, 0.05);
+    }
+    out
+}
+
+/// WCAG relative luminance.
+fn luminance(c: Color32) -> f32 {
+    let lin = |v: u8| {
+        let v = v as f32 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+}
+
+/// WCAG contrast of two colours.
+#[cfg(test)]
+fn ratio(a: Color32, b: Color32) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// How much of the theme's face a glass panel lays over what's behind it (`dark_a` on a dark theme's blurred page).
+fn dialog_tint(frosted: bool, dark_a: f32) -> f32 {
+    match (frosted, t().dark) {
+        (true, false) => 0.8,
+        (true, true) => dark_a,
+        (false, _) => 0.9,
+    }
+}
+
 /// A floating panel in liquid glass (P54.17, D292): the blurred page bent by the panel's lens (`liquid::lens`, the
 /// frosted capture behind it) through a tinted face (a nearly solid one where nothing blurred is behind it, since
 /// egui can't sample the live page), then the glass's rim light, sheen and shadow.
-fn glass_px(p: &Painter, pr: PxRect, r: Option<f64>) {
+fn glass_px(p: &Painter, pr: PxRect, r: Option<f64>, dark_a: f32, face: Color32) {
     let s = p.pixels_per_point();
-    let th = t();
     let rr = radius_px(pr.w, pr.h, r, s);
     let rect = pr.to_rect(s);
     let rad = rr as f32 / s;
@@ -641,19 +786,8 @@ fn glass_px(p: &Painter, pr: PxRect, r: Option<f64>) {
     }
     // (a light page's covers and text are bright against its face: a light theme's glass is more frosted, as
     // Apple's bigger glass is, so the panel's own words stay clear)
-    let a = if frosted.is_some() && !th.dark {
-        0.8
-    } else if frosted.is_some() {
-        0.42 + 0.14 * (1.0 - GLASS_LIFT as f32)
-    } else {
-        0.9
-    };
-    let tint = Color32::from_rgba_unmultiplied(
-        th.base_hi.r(),
-        th.base_hi.g(),
-        th.base_hi.b(),
-        (a * 255.0).round() as u8,
-    );
+    let a = dialog_tint(frosted.is_some(), dark_a);
+    let tint = Color32::from_rgba_unmultiplied(face.r(), face.g(), face.b(), (a * 255.0).round() as u8);
     rrect_mesh(p, pr, rr as f32, |_, _| tint, None);
     crate::liquid::plate(p, rect, rad, &prm);
 }
@@ -690,10 +824,10 @@ pub(crate) fn raised_px(p: &Painter, pr: PxRect, r: Option<f64>, _depth: f32, fi
     let rr = radius_px(pr.w, pr.h, r, ppp);
     let th = t();
     let face = match fill {
-        Fill::Base => th.base,
-        Fill::Color(col) => col,
+        Fill::Base => th.card,
+        Fill::Color(col) if col == th.base => th.card,
+        Fill::Color(col) => mix(col, th.hilite, PAD_LIGHTER),
     };
-    let face = mix(face, th.hilite, PAD_LIGHTER);
     let rec = rec_pad(s64);
     let m = (rec.0 as f64 + 3.0 * rec.1).ceil() as i32 + 1;
     let pr = pr.moved(0, -lift);
@@ -771,18 +905,32 @@ pub(crate) fn quiet_well_px(p: &Painter, pr: PxRect, r: Option<f64>, d: f32, flo
     );
 }
 
-fn sunk(p: &Painter, pr: PxRect, r: Option<f64>, fill: Fill) {
-    let ppp = p.pixels_per_point();
-    if pr.w < 1 || pr.h < 1 {
-        return;
+/// A well's floor cut into `face`: part of the way to the theme's screen; on a light theme all of it, since the pale
+/// shadow of its lip can't carry the step on its own (P61 R2, A3).
+fn sunk_floor(face: Color32) -> Color32 {
+    let th = t();
+    if !th.dark && face == th.base {
+        return th.screen;
     }
-    let rr = radius_px(pr.w, pr.h, r, ppp);
+    mix(face, th.screen, 0.25 + 0.35 * RUBBER_DEPTH as f32)
+}
+
+fn sunk(p: &Painter, pr: PxRect, r: Option<f64>, fill: Fill) {
     let th = t();
     let face = match fill {
         Fill::Base => th.base,
         Fill::Color(col) => col,
     };
-    let floor = mix(face, th.screen, 0.25 + 0.35 * RUBBER_DEPTH as f32);
+    inset_floor_px(p, pr, r, sunk_floor(face));
+}
+
+/// A well with exactly this `floor` (a key's on a tinted plate).
+pub(crate) fn inset_floor_px(p: &Painter, pr: PxRect, r: Option<f64>, floor: Color32) {
+    let ppp = p.pixels_per_point();
+    if pr.w < 1 || pr.h < 1 {
+        return;
+    }
+    let rr = radius_px(pr.w, pr.h, r, ppp);
     let rec = rec_rubber(sc(ppp));
     let c = rr + (rec.0 as f64 + 3.0 * rec.1).ceil() as i32 + 2;
     let key = ("rubber", rr, rec.0, rec.1.to_bits(), theme::generation());
@@ -900,6 +1048,15 @@ pub fn rrect(p: &Painter, rect: Rect, r: f32, color: Color32) {
     rrect_px(p, PxRect::of(rect, ppp), ipx(r, ppp), color);
 }
 
+/// A rounded rect shaded from `top` to `foot`.
+pub fn rrect_shade(p: &Painter, rect: Rect, r: f32, top: Color32, foot: Color32) {
+    let ppp = p.pixels_per_point();
+    let pr = PxRect::of(rect, ppp);
+    let (y0, h) = (pr.y as f32, pr.h.max(1) as f32);
+    let at = |_: f32, y: f32| crate::raster::mix(top, foot, (y - y0) / h);
+    rrect_mesh(p, pr, r * ppp, at, None);
+}
+
 /// `pygame.draw.rect(screen, color, r, border_radius=radius)` on whole pixels.
 pub(crate) fn rrect_px(p: &Painter, r: PxRect, radius: i32, color: Color32) {
     use crate::raster::pg;
@@ -918,8 +1075,29 @@ pub(crate) fn rrect_px(p: &Painter, r: PxRect, radius: i32, color: Color32) {
 /// A judgement told by shape as well as colour (P54.7, D240), over a mark (a tab chip, a notehead, a mini tab's
 /// number) in `r`: a hit is the plain mark; late and early get a short bar along the mark's foot (late from the
 /// middle to the right, early to the left: the side the note came on); a miss is struck through, bottom left to
-/// top right. `kind` is "hit", "late", "early" or "miss" (anything else: nothing).
+/// top right. `kind` is "hit", "late", "early" or "miss" (anything else: nothing). With the shapes off
+/// (`set_judge_shapes`, P60.3) nothing: the mark keeps only its colour, as before P54.7.
 pub fn judge_mark(p: &Painter, r: Rect, kind: &str, color: Color32) {
+    judge_mark_with(p, r, kind, color, judge_shapes());
+}
+
+/// Whether judgements are told by shape on the tab, the staff and the review's mini tab (P60.3, D868; config
+/// `tab_judge_marks`, Controls › View, on by default): off, by colour alone, the look before P54.7.
+static JUDGE_SHAPES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_judge_shapes(on: bool) {
+    JUDGE_SHAPES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn judge_shapes() -> bool {
+    JUDGE_SHAPES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `judge_mark` with the shapes on or off given.
+pub fn judge_mark_with(p: &Painter, r: Rect, kind: &str, color: Color32, shapes: bool) {
+    if !shapes {
+        return;
+    }
     let w = crate::units::px_line(1.6).max(1.0);
     match kind {
         "late" | "early" => {
@@ -943,10 +1121,20 @@ pub fn judge_mark(p: &Painter, r: Rect, kind: &str, color: Color32) {
 }
 
 /// A judged note too small for its number (a dot in a dense run), by shape as well as colour (D240): a hit a solid
-/// dot, late or early a ring, a miss a small cross.
+/// dot, late or early a ring, a miss a small cross. With the shapes off (P60.3) every one a solid dot in its colour.
 pub fn judge_dot(p: &Painter, center: Pos2, radius: f32, kind: &str, color: Color32) {
+    judge_dot_with(p, center, radius, kind, color, judge_shapes());
+}
+
+/// The dot a judgement draws: its own, or with the shapes off every one a hit's plain dot.
+fn dot_kind(kind: &str, shapes: bool) -> &str {
+    if shapes { kind } else { "hit" }
+}
+
+/// `judge_dot` with the shapes on or off given.
+pub fn judge_dot_with(p: &Painter, center: Pos2, radius: f32, kind: &str, color: Color32, shapes: bool) {
     let w = crate::units::px_line(1.2).max(1.0);
-    match kind {
+    match dot_kind(kind, shapes) {
         "late" | "early" => {
             p.circle_stroke(center, radius + w / 2.0, egui::Stroke::new(w, color));
         }
@@ -1091,6 +1279,26 @@ pub fn led(p: &Painter, center: Pos2, size: f32, color: Color32) {
     led_px(p, ipx(center.x, ppp), ipx(center.y, ppp), size, color);
 }
 
+/// An on / off lamp: lit green while on, a hollow ring while off (R2 M6: a grey dot said neither).
+pub fn lamp(p: &Painter, center: Pos2, size: f32, on: bool) {
+    if on {
+        led(p, center, size, t().hit);
+    } else {
+        hollow(p, center, size / 2.0, t().text_3);
+    }
+}
+
+/// A hollow 1 px ring of `radius` points: an unlit lamp or step dot that still shows on any face.
+pub fn hollow(p: &Painter, center: Pos2, radius: f32, color: Color32) {
+    let ppp = p.pixels_per_point();
+    let w = 1.0_f32.max(ppp.round()) / ppp;
+    let at = pos2(
+        ((center.x * ppp).floor() + 0.5) / ppp,
+        ((center.y * ppp).floor() + 0.5) / ppp,
+    );
+    p.circle_stroke(at, radius, Stroke::new(w, color));
+}
+
 /// `led` centred on whole pixels.
 pub(crate) fn led_px(p: &Painter, cx: i32, cy: i32, size: f32, color: Color32) {
     use crate::raster::pg;
@@ -1155,7 +1363,7 @@ pub fn floating(p: &Painter, rect: Rect, r: Option<f32>) {
 /// dark themes let the text under it read through, words over words (P37.4b), so the page's base goes under it first.
 pub fn floating_opaque(p: &Painter, rect: Rect, r: Option<f32>) {
     let rr = crate::units::px(r.unwrap_or(16.0));
-    p.rect_filled(rect.shrink(1.0), rr, t().base);
+    p.rect_filled(rect.shrink(1.0), rr, if t().dark { t().base } else { t().card });
     floating(p, rect, r);
 }
 
@@ -1164,7 +1372,20 @@ pub(crate) fn floating_px(p: &Painter, pr: PxRect, r: Option<f64>) {
     if pr.w < 1 || pr.h < 1 {
         return;
     }
-    glass_px(p, pr, r);
+    // (a light theme's menus, notices and results card are its lightest paper; a dialog's glass is a step darker, so
+    // the cards on it stand up)
+    let th = t();
+    glass_px(p, pr, r, FLOAT_FACE, if th.dark { th.base_hi } else { th.card });
+}
+
+/// `floating` for the dialogs that are read (Settings, its questions, Set up): the same glass with a fuller face on
+/// the dark themes (`DIALOG_FACE`).
+pub fn dialog(p: &Painter, rect: Rect, r: Option<f32>) {
+    let pr = PxRect::of(rect, p.pixels_per_point());
+    if pr.w < 1 || pr.h < 1 {
+        return;
+    }
+    glass_px(p, pr, r.map(f64::from), DIALOG_FACE, t().base_hi);
 }
 
 /// Album art (a texture) in a sunken frame with rounded, anti-aliased corners (just the frame while there's none).
@@ -1219,22 +1440,31 @@ pub fn art_with(
     }
 }
 
-/// Band overlays for scroll areas that fade at their edges: `face` is the surface the content sits on; a band of
-/// `size` points at the top and/or bottom of `area` is painted with that face's colours, solid at the edge and
-/// clear inwards (smoothstep), over the content. Draw the surface's shadow layer again afterwards if it has one.
+/// The one fade of a scrolling list (R1 H3, M14): where rows run on past `area` (the list's own clip), the surface
+/// they sit on is laid back over them, clear inwards (smoothstep) to whole at the edge, so no line shows where the
+/// band ends. `face` must be that surface's own colour: a raised pad's (`Flat(pad_face())`), a screen's, or a
+/// dialog's glass (`Glass`, the frosted page under the same tint). Keep `area` inside the surface's rim and lens.
 pub fn fade_edges(p: &Painter, area: Rect, top: bool, bottom: bool, size: f32, face: FaceKind) {
+    fade_edges_in(p, area, top, bottom, size, face, None);
+}
+
+/// `fade_edges` for an area that reaches into the round corners of the surface it's on (`within`: that surface and
+/// its corners' radius): the band keeps inside the corners' curve (R3 C3: Daylight's sidebar grew square ones).
+pub fn fade_edges_in(
+    p: &Painter,
+    area: Rect,
+    top: bool,
+    bottom: bool,
+    size: f32,
+    face: FaceKind,
+    within: Option<(Rect, f32)>,
+) {
     let s = p.pixels_per_point();
     let ar = PxRect::of(area, s);
     let h = (px(size, s)).min(ar.h / 3).max(2);
     let fr = match face {
         FaceKind::Base { rect, .. } => PxRect::of(rect, s),
-        FaceKind::Flat(_) => ar,
-    };
-    let color = |x: f32, y: f32| -> Color32 {
-        match face {
-            FaceKind::Base { sunk, .. } => face_color(fr, x, y, sunk),
-            FaceKind::Flat(c) => c,
-        }
+        FaceKind::Flat(_) | FaceKind::Glass => ar,
     };
     let steps = 12;
     for (on, at_top) in [(top, true), (bottom, false)] {
@@ -1242,23 +1472,70 @@ pub fn fade_edges(p: &Painter, area: Rect, top: bool, bottom: bool, size: f32, f
             continue;
         }
         let y0 = if at_top { ar.y } else { ar.y + ar.h - h };
-        let mut mesh = Mesh::default();
-        for i in 0..=steps {
-            let f = i as f32 / steps as f32;
-            let y = y0 as f32 + f * h as f32;
-            let mut k = if at_top { 1.0 - f } else { f };
-            k = k * k * (3.0 - 2.0 * k);
-            for x in [ar.x as f32, (ar.x + ar.w) as f32] {
-                let c = color(x, y).gamma_multiply(k);
-                mesh.colored_vertex(pos2(x / s, y / s), c);
+        // a band of `color(x, y, k)`, `k` 0 at the inner end and 1 at the edge
+        let band = |tex: Option<(egui::TextureId, Rect)>, color: &dyn Fn(f32, f32, f32) -> Color32| {
+            let mut mesh = tex.map_or_else(Mesh::default, |(id, _)| Mesh::with_texture(id));
+            for i in 0..=steps {
+                let f = i as f32 / steps as f32;
+                let y = y0 as f32 + f * h as f32;
+                let mut k = if at_top { 1.0 - f } else { f };
+                k = k * k * (3.0 - 2.0 * k);
+                // (the sides at this height, in from the curve by its lip)
+                let (mut x0, mut x1) = (ar.x as f32, (ar.x + ar.w) as f32);
+                if let Some((outer, r)) = within {
+                    let to_edge = (y / s - outer.min.y).min(outer.max.y - y / s);
+                    let into = (r - to_edge).clamp(0.0, r);
+                    let cut = r - (r * r - into * into).sqrt() + 3.0;
+                    x0 = x0.max((outer.min.x + cut) * s);
+                    x1 = x1.min((outer.max.x - cut) * s);
+                }
+                for x in [x0, x1] {
+                    let pos = pos2(x / s, y / s);
+                    let uv = tex.map_or(egui::epaint::WHITE_UV, |(_, win)| {
+                        pos2(
+                            (pos.x - win.min.x) / win.width().max(1.0),
+                            (pos.y - win.min.y) / win.height().max(1.0),
+                        )
+                    });
+                    mesh.vertices.push(egui::epaint::Vertex {
+                        pos,
+                        uv,
+                        color: color(x, y, k),
+                    });
+                }
+            }
+            for i in 0..steps as u32 {
+                let a = 2 * i;
+                mesh.add_triangle(a, a + 1, a + 2);
+                mesh.add_triangle(a + 1, a + 3, a + 2);
+            }
+            p.add(Shape::mesh(mesh));
+        };
+        match face {
+            FaceKind::Base { sunk, .. } => {
+                band(None, &|x, y, k| face_color(fr, x, y, sunk).gamma_multiply(k));
+            }
+            FaceKind::Flat(c) => band(None, &|_, _, k| c.gamma_multiply(k)),
+            FaceKind::Glass => {
+                let th = t();
+                let frosted = frost(p.ctx());
+                let a = dialog_tint(frosted.is_some(), DIALOG_FACE);
+                let tint = |alpha: f32| {
+                    let b = th.base_hi;
+                    Color32::from_rgba_unmultiplied(b.r(), b.g(), b.b(), (alpha * 255.0).round() as u8)
+                };
+                match frosted {
+                    // the page's picture, then its tint: together exactly `k` of the bare glass over the rows
+                    Some(f) => {
+                        band(Some(f), &|_, _, k| {
+                            Color32::from_white_alpha((k * (1.0 - a) / (1.0 - k * a) * 255.0).round() as u8)
+                        });
+                        band(None, &|_, _, k| tint(k * a));
+                    }
+                    None => band(None, &|_, _, k| tint(k)),
+                }
             }
         }
-        for i in 0..steps as u32 {
-            let a = 2 * i;
-            mesh.add_triangle(a, a + 1, a + 2);
-            mesh.add_triangle(a + 1, a + 3, a + 2);
-        }
-        p.add(Shape::mesh(mesh));
     }
 }
 
@@ -1271,6 +1548,18 @@ pub enum FaceKind {
         sunk: bool,
     },
     Flat(Color32),
+    /// A `dialog`'s glass, away from its edge (no lens or rim there).
+    Glass,
+}
+
+/// A sunken well's floor (`inset`, `well`).
+pub fn well_face() -> Color32 {
+    sunk_floor(t().base)
+}
+
+/// A raised pad's face (a card, a panel, the console): flat, a little lighter than the page's base.
+pub fn pad_face() -> Color32 {
+    t().card
 }
 
 /// A full-window image (e.g. the blurred page behind a floating panel), stretched over `rect`.
@@ -1283,11 +1572,60 @@ pub fn image(p: &Painter, tex: egui::TextureId, rect: Rect, tint: Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D1087: a swatch colour as words reads at 4.5:1 on light and dark ground, and one that already does is kept.
+    #[test]
+    fn an_ink_made_from_a_swatch_reads_on_its_ground() {
+        for on in [Color32::from_rgb(218, 211, 202), Color32::from_rgb(8, 20, 32)] {
+            for c in [
+                Color32::from_rgb(214, 170, 60),
+                Color32::from_rgb(70, 110, 200),
+                Color32::from_rgb(120, 120, 120),
+            ] {
+                assert!(ratio(ink_on(c, on), on) >= 4.5, "{c:?} on {on:?}");
+            }
+        }
+        let gold = Color32::from_rgb(214, 170, 60);
+        assert_eq!(ink_on(gold, Color32::from_rgb(8, 20, 32)), gold);
+    }
     use crate::theme::ThemeName;
 
     fn rgba(img: &Image, x: usize, y: usize) -> [u8; 4] {
         let i = (y * img.w + x) * 4;
         [img.rgba[i], img.rgba[i + 1], img.rgba[i + 2], img.rgba[i + 3]]
+    }
+
+    /// R2 H1: every caption on glass reads at 4.5:1 or better, whatever cover is behind it (white, black, or a
+    /// strong colour), on the floating panel's face and the dialog's.
+    #[test]
+    fn captions_on_glass_read_over_any_cover() {
+        let _lock = crate::raster::THEME_LOCK.lock();
+        let covers = [
+            Color32::WHITE,
+            Color32::BLACK,
+            Color32::from_rgb(255, 230, 0),
+            Color32::from_rgb(0, 220, 255),
+            Color32::from_rgb(255, 40, 40),
+            Color32::from_rgb(20, 0, 120),
+        ];
+        for name in ThemeName::ALL {
+            crate::theme::set_theme(name);
+            let th = t();
+            for face in [FLOAT_FACE, DIALOG_FACE] {
+                for cover in covers {
+                    let back = mix(
+                        legible_frost_in(cover, frost_bounds()),
+                        th.base_hi,
+                        dialog_tint(true, face),
+                    );
+                    for ink in [th.caption, th.text_3, th.text_2] {
+                        let c = ratio(ink, back);
+                        assert!(c >= 4.5, "{name:?} {face} {cover:?} {c:.2}");
+                    }
+                }
+            }
+        }
+        crate::theme::set_theme(ThemeName::Midnight);
     }
 
     /// Round 3: a rubber well is darkest under its top lip, its floor flat, its bottom lip caught by the light.
@@ -1304,46 +1642,78 @@ mod tests {
         assert!(rgba(&img, 40, h - 1)[2] > mid[2]);
     }
 
-    const MIDNIGHT_FLOOR: Color32 = Color32::from_rgb(15, 28, 39);
-
-    /// The glows against rsplay.neu's own (QRS_NEU_DUMPS, see keys.rs).
+    /// A dialog's caption holds 4.5:1 on its face over the page and its cards (D933), and its face is fuller than a
+    /// floating panel's but never past 0.62 (the page still shows through).
     #[test]
-    fn neu_parity_surfaces() {
-        let Ok(dir) = std::env::var("QRS_NEU_DUMPS") else {
-            return;
-        };
-        let _lock = crate::raster::THEME_LOCK.lock();
-        let s = 1440.0f64 / 1400.0;
-        let mut bad = Vec::new();
-        let mut n = 0;
-        for thn in ThemeName::ALL {
-            theme::set_theme(thn);
-            let th = t();
-            let tk = thn.key();
-            for (w, h, spread, r) in [
-                (9, 9, 5.0f32, None),
-                (160, 3, 4.0, None),
-                (40, 22, 6.0, Some(11.0f64)),
-            ] {
-                let sg = (pxr(spread, s) as f64 / 2.0).max(0.8);
-                let rr = match r {
-                    None => w.min(h) / 2,
-                    Some(r) => (w.min(h) / 2).min(pxd(r, s)),
-                };
-                let name = format!(
-                    "{tk}_glow_{w}_{h}_{}_{}",
-                    spread as i32,
-                    r.map(|v| (v as i32).to_string()).unwrap_or_else(|| "None".into())
-                );
-                n += 1;
-                let got = make_glow(w, h, rr, sg, th.glow_a, th.accent);
-                if let Some(e) = crate::raster::tests_cmp(&dir, &name, &got) {
-                    bad.push(e);
-                }
+    fn a_dialog_face_carries_its_captions() {
+        const { assert!(DIALOG_FACE > FLOAT_FACE && DIALOG_FACE <= 0.62) };
+        for n in [ThemeName::Midnight, ThemeName::Graphite, ThemeName::Black] {
+            let th = n.palette();
+            for page in [th.base, crate::raster::mix(th.base, th.hilite, 0.05)] {
+                let face = crate::raster::mix(page, th.base_hi, DIALOG_FACE);
+                let c = crate::theme::contrast(th.caption, face);
+                assert!(c >= 4.5, "{n:?} {c:.2}");
             }
         }
-        theme::set_theme(ThemeName::Midnight);
-        eprintln!("neu surfaces parity: {n} cases");
-        assert!(bad.is_empty(), "{} of {n} differ:\n{}", bad.len(), bad.join("\n"));
+    }
+
+    const MIDNIGHT_FLOOR: Color32 = Color32::from_rgb(15, 28, 39);
+
+    /// The shapes one call paints: (lines, circles).
+    fn judged_shapes(f: impl FnOnce(&Painter)) -> (usize, usize) {
+        let ctx = egui::Context::default();
+        ctx.begin_pass(Default::default());
+        let p = ctx.layer_painter(egui::LayerId::background());
+        f(&p);
+        let mut out = ctx.end_pass();
+        out.textures_delta.clear();
+        let lines = out
+            .shapes
+            .iter()
+            .filter(|s| matches!(s.shape, egui::Shape::LineSegment { .. }))
+            .count();
+        let circles = out
+            .shapes
+            .iter()
+            .filter(|s| matches!(s.shape, egui::Shape::Circle(_)))
+            .count();
+        (lines, circles)
+    }
+
+    /// P60.3 (D868): with the judgement shapes off, a miss isn't struck through and late or early gets no bar (the
+    /// mark keeps its colour alone, as before P54.7); a dense run's dots are all plain dots. On, as P54.7 drew them.
+    #[test]
+    fn judgement_shapes_can_be_turned_off() {
+        let r = Rect::from_min_size(pos2(10.0, 10.0), egui::vec2(20.0, 14.0));
+        let c = Color32::RED;
+        for k in ["miss", "late", "early"] {
+            assert_eq!(
+                judged_shapes(|p| judge_mark_with(p, r, k, c, true)).0,
+                1,
+                "{k} on"
+            );
+            assert_eq!(
+                judged_shapes(|p| judge_mark_with(p, r, k, c, false)),
+                (0, 0),
+                "{k} off"
+            );
+        }
+        assert_eq!(judged_shapes(|p| judge_mark_with(p, r, "hit", c, true)), (0, 0));
+        let at = pos2(40.0, 40.0);
+        assert_eq!(
+            judged_shapes(|p| judge_dot_with(p, at, 3.0, "miss", c, true)).0,
+            2,
+            "a cross"
+        );
+        assert_eq!(
+            judged_shapes(|p| judge_dot_with(p, at, 3.0, "late", c, true)).1,
+            1,
+            "a ring"
+        );
+        // (off: every one the hit's plain dot, drawn from the dot cache, not a cross or a ring)
+        for k in ["miss", "late", "early", "hit"] {
+            assert_eq!(dot_kind(k, false), "hit", "{k} off");
+            assert_eq!(dot_kind(k, true), k);
+        }
     }
 }

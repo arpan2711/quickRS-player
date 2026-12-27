@@ -110,6 +110,47 @@ pub const NOTE_NAMES: [&str; 12] = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "
 pub const GUITAR_OPEN_MIDI: [i32; 6] = [40, 45, 50, 55, 59, 64];
 /// E1 A1 D2 G2 (+ B, E for the unused upper strings)
 pub const BASS_OPEN_MIDI: [i32; 6] = [28, 33, 38, 43, 47, 52];
+/// F#1 B1 E2 A2 D3 G3 B3 E4: an 8-string guitar in standard tuning (a 7-string is its top seven; P62.18).
+pub const GUITAR8_OPEN_MIDI: [i32; 8] = [30, 35, 40, 45, 50, 55, 59, 64];
+
+/// The open strings of a part with `n` strings in standard tuning, low to high (P62.18): a 7- or 8-string guitar has
+/// its extra strings under the low E. (A bass, or a guitar with six or fewer, is the first `n` of its six.)
+pub fn standard_opens(n: usize, is_bass: bool) -> &'static [i32] {
+    if is_bass {
+        &BASS_OPEN_MIDI[..n.min(6)]
+    } else if n > 6 {
+        &GUITAR8_OPEN_MIDI[8 - n.min(8)..]
+    } else {
+        &GUITAR_OPEN_MIDI[..n]
+    }
+}
+
+/// The open strings (MIDI, low to high) a chart's tuning offsets mean for a part with `n` strings.
+///
+/// feedpak counts the offsets from `E A D G B E` string by string, with no rule for a 7th and 8th string; the packs
+/// there are carry on from the top E (public issue #31's: E1 B1 E2 A2 D3 G3 B3 E4 is -12 -10 -10 -10 -9 -9 -5 0). Read
+/// that way, offsets counted from a real 7- or 8-string's own standard tuning (all 0 for F# B E A D G B E) would put
+/// strings on one pitch or out of order, which no guitar has: those are read from that tuning instead (P62.18).
+pub fn open_midis(tuning: &[i32], n: usize, is_bass: bool) -> Vec<i32> {
+    let base: &[i32] = if is_bass {
+        &BASS_OPEN_MIDI
+    } else {
+        &GUITAR_OPEN_MIDI
+    };
+    let off = |i: usize| tuning.get(i).copied().unwrap_or(0);
+    let plain: Vec<i32> = (0..n).map(|i| base[i.min(5)] + off(i)).collect();
+    // (six offsets for more strings are the usual six's: the extra strings go with the low E)
+    let carries_on = tuning.len() >= n && plain.windows(2).all(|w| w[0] < w[1]);
+    if is_bass || n <= 6 || carries_on {
+        return plain;
+    }
+    let extra = n - tuning.len().clamp(1, n);
+    standard_opens(n, false)
+        .iter()
+        .enumerate()
+        .map(|(i, m)| m + off(i.saturating_sub(extra)))
+        .collect()
+}
 
 /// The fret a chart note sounds at, counted from the nut (P54.14). RS charts number fretted notes from the nut and
 /// write an open string under a capo as 0, so only an open string moves: it sounds the capo's fret. (Checked on the
@@ -258,7 +299,7 @@ impl Note {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Chord {
     pub time: f64,
     pub chord_id: i32,
@@ -546,8 +587,14 @@ impl Arrangement {
         }
     }
 
+    /// How many strings the part is for: a guitar's six or a bass's four, or more when a note is on a higher one or
+    /// the tuning gives more (P62.18: a 7- or 8-string guitar's, a 5-string bass's; RS writes a bass's as six).
     pub fn string_count(&self) -> usize {
-        let base = if self.is_bass { 4 } else { 6 };
+        let base = match (self.is_bass, self.tuning.len()) {
+            (true, 5) => 5,
+            (true, _) => 4,
+            (false, n) => n.clamp(6, crate::sane::MAX_STRINGS as usize),
+        };
         let used = self
             .notes
             .iter()
@@ -607,16 +654,7 @@ impl Arrangement {
     }
 
     pub fn open_string_midi(&self) -> Vec<i32> {
-        let base = if self.is_bass {
-            BASS_OPEN_MIDI
-        } else {
-            GUITAR_OPEN_MIDI
-        };
-        let mut offsets = self.tuning.clone();
-        offsets.resize(offsets.len().max(6), 0);
-        (0..self.string_count())
-            .map(|i| base[i.min(5)] + offsets.get(i).copied().unwrap_or(0))
-            .collect()
+        open_midis(&self.tuning, self.string_count(), self.is_bass)
     }
 
     pub fn string_names(&self) -> Vec<&'static str> {
@@ -653,8 +691,36 @@ impl Arrangement {
     }
 }
 
-/// "E Standard", "Drop D", "Eb Standard" or "Custom".
+/// Each string's offset from its own string in standard tuning: a tuning's offsets as they are for up to six strings,
+/// a 7- or 8-string guitar's counted from F# B E A D G B E (P62.18).
+pub fn offsets_from_standard(tuning: &[i32], is_bass: bool) -> Vec<i32> {
+    let n = tuning.len().min(crate::sane::MAX_STRINGS as usize);
+    if is_bass || n <= 6 {
+        return tuning.to_vec();
+    }
+    let opens = open_midis(tuning, n, false);
+    opens
+        .iter()
+        .zip(standard_opens(n, false))
+        .map(|(a, b)| a - b)
+        .collect()
+}
+
+/// "E Standard", "Drop D", "Eb Standard" or "Custom"; a 7- or 8-string guitar's says so ("8-string Drop E", P62.18:
+/// a six-string can be in F# Standard too).
 pub fn tuning_name(tuning: &[i32], is_bass: bool) -> String {
+    let n = tuning.len().min(crate::sane::MAX_STRINGS as usize);
+    if !is_bass && n > 6 {
+        let offs = offsets_from_standard(tuning, false);
+        let low = note_name(standard_opens(n, false)[0] + offs[0]);
+        return if offs.iter().all(|&o| o == offs[0]) {
+            format!("{n}-string {low} Standard")
+        } else if offs[1..].iter().all(|&o| o == offs[1]) && offs[0] == offs[1] - 2 {
+            format!("{n}-string Drop {low}")
+        } else {
+            format!("{n}-string Custom")
+        };
+    }
     let n = if is_bass { 4 } else { 6 };
     let mut offs: Vec<i32> = tuning.to_vec();
     offs.resize(offs.len().max(6), 0);
@@ -768,6 +834,39 @@ mod tests {
         assert_eq!(spelled_label("Db", 49), "Db3");
     }
 
+    /// The tuning of public issue #31's 8-string chart: E1 B1 E2 A2 D3 G3 B3 E4, counted as its pack writes it.
+    const ISSUE_31: [i32; 8] = [-12, -10, -10, -10, -9, -9, -5, 0];
+
+    /// P62.18: a 7- or 8-string part has all its strings, each on its own pitch, whichever way its offsets count.
+    #[test]
+    fn seven_and_eight_strings_have_their_pitches() {
+        let part = |tuning: &[i32], top: i32| {
+            let mut a = Arrangement::new("Lead");
+            a.tuning = tuning.to_vec();
+            a.notes = vec![Note::new(0.0, top, 0)];
+            a
+        };
+        let a = part(&ISSUE_31, 7);
+        assert_eq!(a.open_string_midi(), [28, 35, 40, 45, 50, 55, 59, 64]);
+        assert_eq!(a.string_labels().join(" "), "E B E A D G B e");
+        // (counted from the 8-string's own standard tuning, a pack's way or the six usual offsets: the same guitar)
+        for t in [&[0; 8][..], &[-10, -10, -10, -10, -9, -9, -5, 0], &[0; 6]] {
+            assert_eq!(part(t, 7).open_string_midi(), GUITAR8_OPEN_MIDI, "{t:?}");
+        }
+        // (a drop tuning in six offsets: the E string's drop, the ones under it with it)
+        assert_eq!(part(&[-1; 6], 6).open_string_midi(), [34, 39, 44, 49, 54, 58, 63]);
+        assert_eq!(part(&[0; 7], 0).open_string_midi(), GUITAR8_OPEN_MIDI[1..]);
+        // the strings the tuning has are there though no note is on the top ones
+        assert_eq!(part(&ISSUE_31, 5).string_count(), 8);
+        // six strings and a bass as before
+        assert_eq!(part(&[0; 6], 5).open_string_midi(), GUITAR_OPEN_MIDI);
+        let mut b = part(&[0; 6], 3);
+        b.is_bass = true;
+        assert_eq!(b.open_string_midi(), BASS_OPEN_MIDI[..4]);
+        b.tuning = vec![-5, -5, -5, -5, -4];
+        assert_eq!(b.open_string_midi(), [23, 28, 33, 38, 43]);
+    }
+
     #[test]
     fn tuning_names() {
         assert_eq!(tuning_name(&[0; 6], false), "E Standard");
@@ -776,6 +875,20 @@ mod tests {
         assert_eq!(tuning_name(&[-4, -2, -2, -2, -2, -2], false), "Drop C");
         assert_eq!(tuning_name(&[0, 0, 0, 0], true), "E Standard");
         assert_eq!(tuning_name(&[-2, 0, 0, 1, 0, 0], false), "Custom");
+        // (P62.18: more strings than six)
+        assert_eq!(tuning_name(&[0; 8], false), "8-string F# Standard");
+        assert_eq!(tuning_name(&[0; 7], false), "7-string B Standard");
+        assert_eq!(tuning_name(&ISSUE_31, false), "8-string Drop E");
+        assert_eq!(
+            tuning_name(&[-5, -5, -5, -5, -4, -5, 0], false),
+            "7-string B Standard"
+        );
+        assert_eq!(
+            tuning_name(&[-7, -5, -5, -5, -4, -5, 0], false),
+            "7-string Drop A"
+        );
+        assert_eq!(tuning_name(&[0, 0, 0, 0, 0, 0, 1], false), "7-string Custom");
+        assert_eq!(tuning_name(&[0; 5], true), "E Standard");
     }
 
     #[test]

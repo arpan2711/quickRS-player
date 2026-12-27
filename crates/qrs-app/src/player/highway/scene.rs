@@ -22,8 +22,8 @@ const ZONE_NEAR: f32 = 50.0;
 /// The skin's images and lights for this frame (skin.rs).
 pub(super) struct Skin<'a> {
     pub tex: &'a skin::Tex,
-    /// The amp's glow (0..2).
-    pub glow: f32,
+    /// The last hit on the speakers' valves (`skin::hit_lift`).
+    pub hit: f32,
     pub clock: f64,
     /// The background (the setting).
     pub backdrop: skin::Backdrop,
@@ -54,7 +54,7 @@ pub(super) fn draw(p: &Painter, v: &View, c: &Cache, marks: &[Option<(Judgement,
         } else {
             c.look.gems(sk.colours).map(|m| sk.tex.gems(m))
         },
-        gem: sk.gem,
+        gem: sk.gem * v.row_fit(sk.gem),
         glow: sk.tune.glow,
         gem_k: sk.tune.val.min(1.0),
         ink: light,
@@ -62,6 +62,10 @@ pub(super) fn draw(p: &Painter, v: &View, c: &Cache, marks: &[Option<(Judgement,
     };
     skin::background(p, v.well, sk.tex, &c.look, backdrop);
     sk.tune.veil(p, v.well, light);
+    if !backdrop.bare() {
+        let dim = c.look.dim() * sk.tune.speaker_dim();
+        skin::speakers(p, v.well, sk.tex, &c.look, sk.hit, sk.tune.glow, dim);
+    }
     // RS's light show and crowd over the stage, under the floor (P54.29)
     if sk.stage.lights {
         stage::lights(p, v.well, &c.stage, v.now, light);
@@ -86,16 +90,6 @@ pub(super) fn draw(p: &Painter, v: &View, c: &Cache, marks: &[Option<(Judgement,
     }
     if sk.stage.beats {
         stage::beats(&pen, c);
-    }
-    if !backdrop.bare() {
-        skin::amp(
-            p,
-            v,
-            sk.tex,
-            sk.glow * sk.tune.glow,
-            c.look.dim() * sk.tune.amp_dim(),
-            live,
-        );
     }
     board(&pen, &frets, win);
     let out = notes::draw(&pen, c, marks);
@@ -349,7 +343,7 @@ fn strings(pen: &Pen, c: &Cache) {
         .map(|i| wire(NECK_FROM + (44.0 - NECK_FROM) * i as f32 / 72.0))
         .collect();
     for s in 0..v.n_str as i32 {
-        let k = si(s);
+        let k = pen.si(s);
         let (level, lit) = levels[(s as usize).min(super::MAX_STRINGS - 1)];
         let core = pen.pal.str_lit[k];
         // (a touch wider than the 4K deconvolved cores and halos: the footage at 1080-1440 reads thicker)

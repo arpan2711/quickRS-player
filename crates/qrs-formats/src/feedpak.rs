@@ -21,6 +21,7 @@ use serde_json::{Map, Value};
 
 use crate::error::{Error, Result};
 use crate::ladder::{Ladder, LadderLevel, LadderPhrase, cap_level};
+use crate::limits::{MAX_LADDER_EVENTS, MAX_PHRASES};
 use crate::lyrics::{Line, RawSyllable, build_lines};
 use crate::model::{Anchor, Arrangement, Beat, Chord, HandShape, Note, Section, Techs, ToneChange};
 use crate::package::ArrangementInfo;
@@ -291,6 +292,8 @@ fn pad6(v: Option<&Value>, fill: i32) -> Vec<i32> {
     if out.len() < 6 {
         out.resize(6, fill);
     }
+    // (a shape is copied into every chord that uses it: no longer than the strings there are)
+    out.truncate(crate::sane::MAX_STRINGS as usize);
     out
 }
 
@@ -309,6 +312,7 @@ fn templates(raw: Option<&Value>) -> Vec<Template> {
                 .map(|t| {
                     let t = t.as_object().unwrap_or(&empty);
                     let name = vstr(truthy(t.get("displayName")).or_else(|| truthy(t.get("name"))));
+                    let name = crate::sane::name(&name);
                     Template {
                         name,
                         frets: pad6(t.get("frets"), -1),
@@ -404,12 +408,23 @@ pub struct FeedpakPackage {
     pub path: PathBuf,
     store: Store,
     json_cache: HashMap<String, Value>,
+    /// Bytes and values of all the JSON parsed from this pack (what the cache holds).
+    json_total: (usize, usize),
     pub manifest: Map<String, Value>,
     pub version: String,
     pub newer_major: bool,
     pub arrangements: Vec<ArrangementInfo>,
     /// Parts skipped because their path was unsafe.
     pub problems: Vec<String>,
+}
+
+/// A read the system refused (a lock) stays an I/O error; anything else is the pack's fault.
+fn io_or(e: std::io::Error, why: String) -> crate::Error {
+    if e.raw_os_error().is_some() {
+        e.into()
+    } else {
+        ferr(format!("{why} ({e})"))
+    }
 }
 
 impl FeedpakPackage {
@@ -439,6 +454,7 @@ impl FeedpakPackage {
             path: path.to_path_buf(),
             store,
             json_cache: HashMap::new(),
+            json_total: (0, 0),
             manifest: Map::new(),
             version: "1.0.0".into(),
             newer_major: false,
@@ -511,7 +527,7 @@ impl FeedpakPackage {
                 (&mut f)
                     .take(declared + 1)
                     .read_to_end(&mut out)
-                    .map_err(|e| ferr(format!("{name}: can't read {rel} ({e})")))?;
+                    .map_err(|e| io_or(e, format!("{name}: can't read {rel}")))?;
                 if out.len() as u64 > declared {
                     return Err(ferr(format!(
                         "{name}: {rel} inflates past the {declared} bytes the zip says"
@@ -543,12 +559,26 @@ impl FeedpakPackage {
             return Ok(v.clone());
         }
         let bytes = self.read(rel)?;
+        let too_big = |e: Error| ferr(format!("{rel}: {e}"));
+        crate::limits::count(bytes.len(), crate::limits::MAX_JSON, "bytes of JSON").map_err(too_big)?;
         let text = String::from_utf8(bytes).map_err(|e| ferr(format!("{rel}: invalid JSON ({e})")))?;
         let mut text = text.trim_start_matches('\u{feff}').to_string();
         if rel.to_lowercase().ends_with(".jsonc") {
             text = strip_comments(&text);
         }
+        // (counted without the comments, whose quotes would hide what follows)
+        let values = crate::limits::check_json(text.as_bytes()).map_err(too_big)?;
+        let total = (self.json_total.0 + text.len(), self.json_total.1 + values);
+        crate::limits::count(total.0, crate::limits::MAX_PACK_JSON, "bytes of JSON in the pack")
+            .map_err(too_big)?;
+        crate::limits::count(
+            total.1,
+            crate::limits::MAX_PACK_VALUES,
+            "values in the pack's JSON",
+        )
+        .map_err(too_big)?;
         let v: Value = serde_json::from_str(&text).map_err(|e| ferr(format!("{rel}: invalid JSON ({e})")))?;
+        self.json_total = total;
         self.json_cache.insert(rel.to_string(), v.clone());
         Ok(v)
     }
@@ -558,6 +588,7 @@ impl FeedpakPackage {
         let bytes = self.read("manifest.yaml")?;
         let text = String::from_utf8(bytes)
             .map_err(|e| ferr(format!("{name}: manifest.yaml isn't valid YAML ({e})")))?;
+        crate::limits::check_yaml(&text).map_err(|e| ferr(format!("{name}: manifest.yaml: {e}")))?;
         let doc: Value = serde_norway::from_str(text.trim_start_matches('\u{feff}'))
             .map_err(|e| ferr(format!("{name}: manifest.yaml isn't valid YAML ({e})")))?;
         let Value::Object(map) = doc else {
@@ -604,7 +635,7 @@ impl FeedpakPackage {
         int32(self.manifest.get("year"), 0)
     }
     pub fn duration(&self) -> f64 {
-        num(self.manifest.get("duration"), 0.0).max(0.0)
+        crate::sane::time(num(self.manifest.get("duration"), 0.0)).max(0.0)
     }
     /// The conversion's provenance block (source .psarc, song key, rsplay_id), or empty.
     pub fn rs_block(&self) -> Map<String, Value> {
@@ -634,6 +665,11 @@ impl FeedpakPackage {
         let mut seen: HashMap<String, usize> = HashMap::new();
         let (title, artist, album, duration) = (self.title(), self.artist(), self.album(), self.duration());
         for e in self.entries() {
+            if self.arrangements.len() >= crate::limits::MAX_PARTS {
+                let max = crate::limits::MAX_PARTS;
+                self.problems.push(format!("only the first {max} parts are read"));
+                break;
+            }
             let file = vstr(e.get("file"));
             if let Err(err) = safe_relpath(&file) {
                 self.problems.push(err.to_string());
@@ -707,6 +743,9 @@ impl FeedpakPackage {
                 custom: flag(rs.get("custom")),
                 ..Default::default()
             });
+            if let Some(a) = self.arrangements.last_mut() {
+                crate::sane::info(a);
+            }
         }
     }
 
@@ -906,7 +945,7 @@ impl FeedpakPackage {
         };
         arr.handshapes.extend(shapes.iter().filter_map(&shape));
         let mut ladder = None;
-        if want_ladder && arr.has_levels {
+        if want_ladder && arr.has_levels && dicts(data.get("phrases")).len() <= MAX_PHRASES {
             let mut l = Ladder::default();
             // the converter's extension: which phrase each iteration is, its name and hero levels, the links
             let dd = own.get("dd").and_then(|v| v.as_object());
@@ -918,7 +957,12 @@ impl FeedpakPackage {
             } else {
                 Vec::new()
             };
+            // (what the ladder holds so far: a chart past the limit has none)
+            let mut events = 0usize;
             for (k, p) in phrases.into_iter().enumerate() {
+                if events > MAX_LADDER_EVENTS {
+                    break;
+                }
                 let e = ext.get(k).copied();
                 let mut levels = dicts(p.get("levels"));
                 levels.sort_by_key(|lv| int(lv.get("difficulty"), 0));
@@ -979,7 +1023,16 @@ impl FeedpakPackage {
                     hero,
                     group: 0,
                     link: None,
-                    levels: (0..=top).map(at).collect(),
+                    levels: (0..=top)
+                        .map_while(|d| {
+                            (events <= MAX_LADDER_EVENTS).then(|| {
+                                let l = at(d);
+                                // (the anchors and shapes are copied for every level too)
+                                events += l.count() + l.anchors.len() + l.handshapes.len();
+                                l
+                            })
+                        })
+                        .collect(),
                 });
             }
             l.phrases.sort_by(|a, b| a.start.total_cmp(&b.start));
@@ -994,7 +1047,7 @@ impl FeedpakPackage {
                 })
                 .collect();
             l.link_with_breaks(&linked);
-            ladder = l.has_levels().then_some(l);
+            ladder = (events <= MAX_LADDER_EVENTS && l.has_levels()).then_some(l);
         }
         if let Some(tones) = data.get("tones").and_then(|v| v.as_object()) {
             for c in dicts(tones.get("changes")) {
@@ -1005,6 +1058,10 @@ impl FeedpakPackage {
             }
             arr.base_tone = vstr(tones.get("base"));
             arr.rig = crate::rig::parse_tones(tones.get("definitions"));
+        }
+        crate::sane::arrangement(&mut arr);
+        if let Some(l) = &mut ladder {
+            crate::sane::ladder(l);
         }
         Ok((arr, ladder))
     }

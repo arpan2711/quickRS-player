@@ -39,34 +39,53 @@ pub const MAX_SEMITONES: i32 = 12;
 const SHIFT_BLOCK: f32 = 0.2;
 const SHIFT_HOP: f32 = 0.05;
 
-fn stretcher(rate: u32, semitones: f32) -> signalsmith_stretch::Stretch {
+/// A pitch shift keeps the song's formants (P58.4, D803): a voice shifted ±5 semitones stays the same voice instead
+/// of going chipmunk or "Darth". config.json `pitch_formants` (default on), so it can be compared by ear.
+static KEEP_FORMANTS: AtomicBool = AtomicBool::new(true);
+
+/// Whether pitch shifts started from now on keep the formants.
+pub fn set_keep_formants(on: bool) {
+    KEEP_FORMANTS.store(on, Ordering::Relaxed);
+}
+
+pub fn keep_formants() -> bool {
+    KEEP_FORMANTS.load(Ordering::Relaxed)
+}
+
+fn stretcher(rate: u32, semitones: f32, formants: bool) -> signalsmith_stretch::Stretch {
     let mut s = if semitones != 0.0 {
         let r = rate as f32;
         signalsmith_stretch::Stretch::new(2, (r * SHIFT_BLOCK) as usize, (r * SHIFT_HOP) as usize)
     } else {
         signalsmith_stretch::Stretch::preset_default(2, rate)
     };
-    transpose(&mut s, rate, semitones);
+    transpose(&mut s, rate, semitones, formants);
     s
 }
 
-fn transpose(s: &mut signalsmith_stretch::Stretch, rate: u32, semitones: f32) {
+fn transpose(s: &mut signalsmith_stretch::Stretch, rate: u32, semitones: f32, formants: bool) {
     if semitones != 0.0 {
         // above ~8 kHz the shifter stops keeping partials tonal (the library's advice for music)
         s.set_transpose_factor_semitones(semitones, Some(8000.0 / rate as f32));
+        // the spectral envelope where it was, the partials moved under it
+        s.set_formant_factor(1.0, formants);
     }
 }
 
 /// Stretch a short clip in one go (previews, the selection synth). `speed` < 1 slows down; `semitones` shifts the
 /// pitch (0: unchanged).
 pub fn stretch_clip(stereo: &[f32], rate: u32, speed: f64, semitones: f32) -> Vec<f32> {
+    stretch_clip_with(stereo, rate, speed, semitones, keep_formants())
+}
+
+fn stretch_clip_with(stereo: &[f32], rate: u32, speed: f64, semitones: f32, formants: bool) -> Vec<f32> {
     if ((speed - 1.0).abs() < 1e-6 && semitones == 0.0) || stereo.is_empty() {
         return stereo.to_vec();
     }
     let frames = stereo.len() / 2;
     let out_frames = (frames as f64 / speed).round() as usize;
     let mut out = vec![0.0f32; out_frames * 2];
-    stretcher(rate, semitones).exact(stereo, &mut out);
+    stretcher(rate, semitones, formants).exact(stereo, &mut out);
     out
 }
 
@@ -139,6 +158,7 @@ impl StretchJob {
         let next = Arc::new(AtomicUsize::new(0));
         let zones: Arc<Mutex<HashMap<usize, Zone>>> = Arc::new(Mutex::new(HashMap::new()));
         let cancel = Arc::new(AtomicBool::new(false));
+        let formants = keep_formants();
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(2)
@@ -158,7 +178,7 @@ impl StretchJob {
                 std::thread::Builder::new()
                     .name("qrs-stretch".into())
                     .spawn(move || {
-                        let mut stretch = stretcher(plan.rate, semitones);
+                        let mut stretch = stretcher(plan.rate, semitones, formants);
                         loop {
                             if cancel.load(Ordering::Acquire) {
                                 return;
@@ -166,7 +186,7 @@ impl StretchJob {
                             let i = next.fetch_add(1, Ordering::AcqRel);
                             let Some(&piece) = order.get(i) else { return };
                             stretch.reset();
-                            transpose(&mut stretch, plan.rate, semitones);
+                            transpose(&mut stretch, plan.rate, semitones, formants);
                             do_piece(&song, &plan, &buffer, &zones, &mut stretch, piece);
                         }
                     })
@@ -465,6 +485,87 @@ mod tests {
             let f = freq(|i| y[2 * i], 20000, 76000, 48000.0);
             let cents = 1200.0 * (f / (330.0 * 2f64.powf(st as f64 / 12.0))).log2();
             assert!(cents.abs() < 8.0, "{st}: {f} ({cents} cents)");
+        }
+    }
+
+    /// P58.4 (D803): a sung vowel (110 Hz pulses through formants at 700, 1220 and 2600 Hz) shifted ±5 semitones:
+    /// with the formants kept, its spectral envelope (mean |dB| from 300 to 3500 Hz) stays close to the original's.
+    #[test]
+    fn a_pitch_shift_keeps_a_voices_formants() {
+        let rate = 48000u32;
+        let r = rate as f32;
+        // the source: a band-limited pulse train (its first 40 harmonics, equal) through three resonators in series
+        let n = 2 * rate as usize;
+        let mut x: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f32 / r;
+                (1..=40)
+                    .map(|h| (std::f32::consts::TAU * 110.0 * h as f32 * t).cos())
+                    .sum::<f32>()
+                    / 40.0
+            })
+            .collect();
+        for (f, bw) in [(700.0f32, 90.0f32), (1220.0, 110.0), (2600.0, 160.0)] {
+            let rr = (-std::f32::consts::PI * bw / r).exp();
+            let (a1, a2) = (2.0 * rr * (std::f32::consts::TAU * f / r).cos(), -rr * rr);
+            let (mut y1, mut y2) = (0.0f32, 0.0f32);
+            for v in x.iter_mut() {
+                let y = *v * (1.0 - rr) + a1 * y1 + a2 * y2;
+                y2 = y1;
+                y1 = y;
+                *v = y;
+            }
+        }
+        let k = 0.3 / x.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let stereo: Vec<f32> = x.iter().flat_map(|v| [v * k, v * k]).collect();
+        // the envelope: an averaged power spectrum (4096-point Hann frames), smoothed over 300 Hz, in dB, its mean
+        // over the band taken off (a shift changes how many partials share the band, not the envelope)
+        let envelope = |st: &[f32]| -> Vec<f32> {
+            let mono: Vec<f32> = st.chunks(2).map(|f| f[0]).collect();
+            const N: usize = 4096;
+            let mut planner = realfft::RealFftPlanner::<f32>::new();
+            let fft = planner.plan_fft_forward(N);
+            let mut power = vec![0f32; N / 2 + 1];
+            let (mut buf, mut spec) = (fft.make_input_vec(), fft.make_output_vec());
+            for start in (rate as usize / 2..mono.len() - N - rate as usize / 4).step_by(N / 2) {
+                for (k, b) in buf.iter_mut().enumerate() {
+                    let w = 0.5 - 0.5 * (std::f32::consts::TAU * k as f32 / N as f32).cos();
+                    *b = mono[start + k] * w;
+                }
+                fft.process(&mut buf, &mut spec).unwrap();
+                for (p, c) in power.iter_mut().zip(&spec) {
+                    *p += c.norm_sqr();
+                }
+            }
+            let hz = r / N as f32;
+            let half = (150.0 / hz) as usize;
+            let (lo, hi) = ((300.0 / hz) as usize, (3500.0 / hz) as usize);
+            let db: Vec<f32> = (lo..hi)
+                .map(|b| {
+                    let s: f32 = power[b - half..=b + half].iter().sum();
+                    10.0 * (s / (2 * half + 1) as f32).max(1e-20).log10()
+                })
+                .collect();
+            let mean = db.iter().sum::<f32>() / db.len() as f32;
+            db.iter().map(|v| v - mean).collect()
+        };
+        let base = envelope(&stereo);
+        let err = |y: &[f32]| -> f32 {
+            let e = envelope(y);
+            e.iter().zip(&base).map(|(a, b)| (a - b).abs()).sum::<f32>() / e.len() as f32
+        };
+        for st in [5.0f32, -5.0] {
+            let off = err(&stretch_clip_with(&stereo, rate, 1.0, st, false));
+            let on = err(&stretch_clip_with(&stereo, rate, 1.0, st, true));
+            println!("{st:+} semitones: envelope error {off:.1} dB moved, {on:.1} dB kept");
+            assert!(
+                off > 6.0,
+                "{st}: the shift alone moves the formants ({off:.1} dB)"
+            );
+            assert!(
+                on < 4.0 && on < off / 2.0,
+                "{st}: formants kept to {on:.1} dB (moved: {off:.1})"
+            );
         }
     }
 

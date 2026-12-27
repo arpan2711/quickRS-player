@@ -18,7 +18,7 @@ use super::view::{FLOOR, V3, fret_w, slot, v3, wire};
 use super::{Cache, HwChord, HwNote, chord_span, sharp_name, window_at};
 
 const GEM_W: f32 = 1.9;
-const GEM_H: f32 = 0.8;
+pub(super) const GEM_H: f32 = 0.8;
 const GEM_D: f32 = 0.4;
 /// A hit's post flash and the hot gem (04 §4): flat top to 0.27 s, off by 0.30.
 const FLASH: f32 = 0.30;
@@ -31,6 +31,10 @@ const BOX_TOP: f32 = 1.2;
 const BOX_BOT: f32 = 0.7;
 const BOX_EDGE: Color32 = rgb(90, 230, 210);
 const BOX_GLASS: Color32 = rgb(10, 20, 30);
+const MUTE_EDGE: Color32 = rgb(146, 154, 166);
+const MUTE_EDGE_INK: Color32 = rgb(92, 100, 114);
+const MUTE_GLASS: Color32 = rgb(24, 28, 34);
+const MUTE_GLASS_INK: Color32 = rgb(110, 118, 130);
 
 /// The chord box's edge: RS's teal, deepened on a light stage (P54.29).
 fn box_edge(pen: &Pen) -> Color32 {
@@ -39,6 +43,11 @@ fn box_edge(pen: &Pen) -> Color32 {
     } else {
         BOX_EDGE
     }
+}
+
+/// A fret-hand mute chord's muted slate edge (no bright teal glare).
+fn mute_edge(pen: &Pen) -> Color32 {
+    if pen.ink { MUTE_EDGE_INK } else { MUTE_EDGE }
 }
 const GOLD: Color32 = rgb(230, 170, 40);
 /// Chord box fade over its last 15 game units; names clamped 5 units out (00 C1; `View::units`).
@@ -77,6 +86,13 @@ fn note_x(c: &Cache, n: &HwNote) -> f32 {
 fn bend_dir(string: i32, invert: bool) -> f32 {
     let toward_low = if invert { -1.0 } else { 1.0 };
     if string == 0 { -toward_low } else { toward_low }
+}
+
+/// How far a note is bent `w` (0..1) of the way through it: up over the first half, then held; a linked note goes on
+/// from where the one before left off (a release comes down, a held bend stays up).
+fn bent(n: &HwNote, w: f32) -> f32 {
+    let (from, to) = (n.from_bend as f32, n.bend as f32);
+    from + (to - from) * smooth(w * 2.0)
 }
 
 fn has(t: Techs, f: Techs) -> bool {
@@ -149,14 +165,15 @@ pub(super) fn draw(pen: &Pen, c: &Cache, marks: &[Option<(Judgement, f32)>]) -> 
             let x = note_x(c, n);
             out.bursts.push((
                 v3(x, pen.v.sy(n.string), -0.05),
-                pen.pal.str_game[si(n.string)],
+                pen.pal.str_game[pen.si(n.string)],
                 age,
             ));
         }
         if repeat {
             continue;
         }
-        if n.fret > 0 {
+        // (no frame waiting where nothing is picked)
+        if n.fret > 0 && !(n.linked && n.chord.is_none()) {
             container(pen, c, n, u, m);
         }
         if let Some((j, age)) = m {
@@ -266,20 +283,17 @@ fn gem(pen: &Pen, at: V3, roll: f32, s: usize, a: f32, lit: f32, size: f32) {
         [ml, mr, f[2], f[3]],
         [alpha(cm, a), alpha(cm, a), alpha(cb, a), alpha(cb, a)],
     );
-    // the pale inset outline
-    let px = v.scale(at) * GEM_H * size;
-    if px > 6.0 {
-        let ins = 0.065 * size;
-        let o = [
-            corner(-hw + ins, hh - ins, -hd - 0.01),
-            corner(hw - ins, hh - ins, -hd - 0.01),
-            corner(hw - ins, -hh + ins, -hd - 0.01),
-            corner(-hw + ins, -hh + ins, -hd - 0.01),
-        ];
-        let rim = alpha(lit_c(pen.pal.rim[s], 1.0), a);
-        for k in 0..4 {
-            pen.line(o[k], o[(k + 1) % 4], 0.08 * size, 0.01, rim, rim, 0.8);
-        }
+    // the pale inset outline (always drawn from spawn; `Pen::line` fades sub-pixel widths smoothly so it never pops in)
+    let ins = 0.065 * size;
+    let o = [
+        corner(-hw + ins, hh - ins, -hd - 0.01),
+        corner(hw - ins, hh - ins, -hd - 0.01),
+        corner(hw - ins, -hh + ins, -hd - 0.01),
+        corner(-hw + ins, -hh + ins, -hd - 0.01),
+    ];
+    let rim = alpha(lit_c(pen.pal.rim[s], 1.0), a);
+    for k in 0..4 {
+        pen.line(o[k], o[(k + 1) % 4], 0.08 * size, 0.01, rim, rim, 0.8);
     }
     // a soft halo of the string colour (more when lit)
     if let Some(sf) = f.iter().map(|q| v.pt(*q)).collect::<Option<Vec<_>>>() {
@@ -292,17 +306,19 @@ fn gem(pen: &Pen, at: V3, roll: f32, s: usize, a: f32, lit: f32, size: f32) {
 }
 
 /// The technique marks on a gem's face (02 §5), drawn in screen space over its front face.
-fn icons(pen: &Pen, at: V3, tech: Techs, s: usize, a: f32) {
+fn icons(pen: &Pen, at: V3, roll: f32, tech: Techs, s: usize, a: f32) {
     let v = pen.v;
     let Some(c) = v.pt(v3(at.x, at.y, at.z - GEM_D / 2.0)) else {
         return;
     };
     let k = v.scale(at) * pen.gem;
     let (w, h) = (GEM_W * k, GEM_H * k);
-    // (from 3.5 px: at 5 the marks only showed in the last moment before the strings at 1440 x 900, P37.6d)
-    if h < 3.5 {
+    if a <= 0.0 || h <= 0.0 {
         return;
     }
+    // Scale minimum stroke floors down below 3.5 px so marks stay crisp right from spawn at the far end
+    // without swallowing tiny distant gems, while staying unchanged once closer.
+    let min_k = (h / 3.5).clamp(0.45, 1.0);
     let p = pen.p;
     let white = alpha(Color32::WHITE, a);
     if has(tech, Techs::HAMMER_ON) {
@@ -331,24 +347,29 @@ fn icons(pen: &Pen, at: V3, tech: Techs, s: usize, a: f32) {
     }
     if has(tech, Techs::PALM_MUTE) {
         // a flat X across the face, dark-edged with a pale core (in the string's rim colour alone it vanished into
-        // the gem: the technique shots, P37.6d); the fret-hand mute's is taller and white
+        // the gem: the technique shots, P37.6d); rolled with the gem face so it fits cleanly right from spawn.
+        // The fret-hand mute's is taller and white.
         let (dx, dy) = (w * 0.42, h * 0.42);
+        let (sn, cs) = roll.sin_cos();
+        let rot = |x: f32, y: f32| vec2(x * cs - y * sn, -(x * sn + y * cs));
+        let (a0, a1) = (c + rot(-dx, dy), c + rot(dx, -dy));
+        let (b0, b1) = (c + rot(-dx, -dy), c + rot(dx, dy));
         for st in [
-            Stroke::new((h * 0.24).max(1.8), alpha(rgb(16, 12, 20), 0.75 * a)),
+            Stroke::new((h * 0.24).max(1.8 * min_k), alpha(rgb(16, 12, 20), 0.75 * a)),
             Stroke::new(
-                (h * 0.11).max(1.0),
+                (h * 0.11).max(1.0 * min_k),
                 alpha(mix(pen.pal.str_game[s], Color32::WHITE, 0.75), a),
             ),
         ] {
-            p.line_segment([c + vec2(-dx, -dy), c + vec2(dx, dy)], st);
-            p.line_segment([c + vec2(-dx, dy), c + vec2(dx, -dy)], st);
+            p.line_segment([a0, a1], st);
+            p.line_segment([b0, b1], st);
         }
     }
     if has(tech, Techs::FRET_HAND_MUTE) {
         let d = h * 0.6;
         for st in [
-            Stroke::new((h * 0.3).max(2.0), alpha(pen.pal.str_game[s], a)),
-            Stroke::new((h * 0.17).max(1.2), white),
+            Stroke::new((h * 0.3).max(2.0 * min_k), alpha(pen.pal.str_game[s], a)),
+            Stroke::new((h * 0.17).max(1.2 * min_k), white),
         ] {
             p.line_segment([c + vec2(-d, -d), c + vec2(d, d)], st);
             p.line_segment([c + vec2(-d, d), c + vec2(d, -d)], st);
@@ -363,17 +384,17 @@ fn icons(pen: &Pen, at: V3, tech: Techs, s: usize, a: f32) {
                 0.7
             };
         p.circle_filled(c, r, alpha(rgb(20, 16, 24), 0.6 * a));
-        p.circle_stroke(c, r, Stroke::new((h * 0.12).max(1.0), white));
+        p.circle_stroke(c, r, Stroke::new((h * 0.12).max(1.0 * min_k), white));
         p.circle_stroke(
             c,
             r * 0.6,
-            Stroke::new((h * 0.08).max(1.0), alpha(pen.pal.rim[s], a)),
+            Stroke::new((h * 0.08).max(1.0 * min_k), alpha(pen.pal.rim[s], a)),
         );
         p.circle_filled(c, r * 0.25, alpha(rgb(10, 8, 12), a));
     }
     if has(tech, Techs::TAP) {
         let hw = w * 0.45;
-        let st = Stroke::new((h * 0.22).max(1.5), white);
+        let st = Stroke::new((h * 0.22).max(1.5 * min_k), white);
         p.line_segment([c + vec2(-hw, -h * 0.9), c + vec2(0.0, h * 0.4)], st);
         p.line_segment([c + vec2(hw, -h * 0.9), c + vec2(0.0, h * 0.4)], st);
     }
@@ -385,9 +406,9 @@ fn icons(pen: &Pen, at: V3, tech: Techs, s: usize, a: f32) {
         };
         // a bar under the gem (slap: the thumb) or over it (pop), dark-edged so it reads on any string (it was a
         // thin white sliver, P37.6d)
-        let bar = egui::Rect::from_center_size(c + vec2(0.0, y), vec2(w * 0.7, (h * 0.26).max(2.0)));
+        let bar = egui::Rect::from_center_size(c + vec2(0.0, y), vec2(w * 0.7, (h * 0.26).max(2.0 * min_k)));
         p.rect_filled(
-            bar.expand((h * 0.08).max(1.0)),
+            bar.expand((h * 0.08).max(1.0 * min_k)),
             2.0,
             alpha(rgb(16, 12, 20), 0.7 * a),
         );
@@ -400,9 +421,11 @@ fn icons(pen: &Pen, at: V3, tech: Techs, s: usize, a: f32) {
 fn accent(pen: &Pen, at: V3, roll: f32, hw: f32, hh: f32, a: f32) {
     let v = pen.v;
     let k = v.scale(at);
-    if GEM_H * pen.gem * k < 3.5 {
+    let h = GEM_H * pen.gem * k;
+    if a <= 0.0 || h <= 0.0 {
         return;
     }
+    let min_k = (h / 3.5).clamp(0.45, 1.0);
     let (sn, cs) = roll.sin_cos();
     let Some(q) = [(-hw, hh), (hw, hh), (hw, -hh), (-hw, -hh)]
         .iter()
@@ -411,7 +434,7 @@ fn accent(pen: &Pen, at: V3, roll: f32, hw: f32, hh: f32, a: f32) {
     else {
         return;
     };
-    let w = (0.16 * k).max(1.5);
+    let w = (0.16 * k).max(1.5 * min_k);
     pen.p.add(egui::Shape::closed_line(
         q.clone(),
         Stroke::new(w * 1.9, alpha(rgb(10, 10, 14), 0.7 * a)),
@@ -434,21 +457,23 @@ fn gem_accent(pen: &Pen, at: V3, roll: f32, a: f32) {
 #[allow(clippy::too_many_arguments)]
 fn open_marks(pen: &Pen, l: f32, r: f32, y: f32, z: f32, tech: Techs, s: usize, a: f32) {
     let mid = (l + r) / 2.0;
-    icons(pen, v3(mid, y, z + GEM_D / 2.0), tech, s, a);
+    icons(pen, v3(mid, y, z + GEM_D / 2.0), 0.0, tech, s, a);
     if has(tech, Techs::ACCENT) {
         accent(pen, v3(mid, y, z - 0.01), 0.0, (r - l) / 2.0 + 0.15, 0.4, a);
     }
 }
 
 /// Bend chevrons stacked just above a gem, one per half step (02 §4).
-fn chevrons(pen: &Pen, at: V3, n: usize, s: usize, a: f32) {
+fn chevrons(pen: &Pen, at: V3, roll: f32, n: usize, s: usize, a: f32) {
     let v = pen.v;
     let k = v.scale(at) * pen.gem;
     let (hw, ch) = (GEM_W * 0.36 * k, GEM_H * 0.32 * k);
-    if ch < 1.5 {
+    if a <= 0.0 || ch <= 0.0 {
         return;
     }
-    let Some(top) = v.pt(v3(at.x, at.y + GEM_H * pen.gem / 2.0, at.z - GEM_D / 2.0)) else {
+    let (sn, cs) = roll.sin_cos();
+    let top_h = (GEM_W * sn.abs() + GEM_H * cs.abs()) * pen.gem / 2.0;
+    let Some(top) = v.pt(v3(at.x, at.y + top_h, at.z - GEM_D / 2.0)) else {
         return;
     };
     for i in 0..n.min(4) {
@@ -484,7 +509,7 @@ fn roll(u: f32) -> f32 {
 fn note(pen: &Pen, c: &Cache, n: &HwNote, marks: &[Option<(Judgement, f32)>], out: &mut Out) {
     let v = pen.v;
     let u = (n.t - v.now) as f32;
-    let s = si(n.string);
+    let s = pen.si(n.string);
     let z = v.z(n.t);
     let a = v.fade(z);
     let m = mark(n, marks);
@@ -496,12 +521,17 @@ fn note(pen: &Pen, c: &Cache, n: &HwNote, marks: &[Option<(Judgement, f32)>], ou
         return;
     }
     let y = v.sy(n.string);
+    // (rung into from the note before, not picked: no gem, open bar or marks. RS keeps a slide's landing its fret
+    // number and the stem to it, so those stay where the number shows: public issue #15's picture)
+    if n.linked && !n.num {
+        return;
+    }
     if n.fret <= 0 {
         open_bar(pen, c, n, z, a);
         return;
     }
     let x = slot(n.fret);
-    // the stem down to a teal plate on the floor, and the fret number there on the first note per fret per anchor
+    // the stem down to a teal plate on the floor (gone 0.25 s before the hit)
     let sf = a * smooth((u - 0.25) / 0.1);
     if sf > 0.0 {
         let col = alpha(scale(pen.pal.face_mid[s], 1.15), sf);
@@ -523,27 +553,33 @@ fn note(pen: &Pen, c: &Cache, n: &HwNote, marks: &[Option<(Judgement, f32)>], ou
             ],
             alpha(rgb(60, 140, 160), 0.5 * sf),
         );
-        if n.num {
-            pen.text(
-                &crate::player::shown_fret(c.capo, n.fret).to_string(),
-                v3(x, FLOOR + 0.05, z),
-                1.9,
-                Align2::CENTER_BOTTOM,
-                800,
-                alpha(rgb(240, 170, 40), sf),
-            );
-        }
     }
     let at = v3(x, y, z);
-    gem(pen, at, roll(u), s, a, 0.0, 1.0);
-    if has(n.tech, Techs::ACCENT) {
-        gem_accent(pen, at, roll(u), a);
+    let r = roll(u);
+    if !n.linked {
+        gem(pen, at, r, s, a, 0.0, 1.0);
+        if has(n.tech, Techs::ACCENT) {
+            gem_accent(pen, at, r, a);
+        }
+        finger_label(pen, at, n.finger, a);
+        icons(pen, at, r, n.tech, s, a);
+        if n.bend > 0.0 {
+            chevrons(pen, at, r, n.bend.round().max(1.0) as usize, s, a);
+            out.bends.push((at, n.bend, a));
+        }
     }
-    finger_label(pen, at, n.finger, a);
-    icons(pen, at, n.tech, s, a);
-    if n.bend > 0.0 {
-        chevrons(pen, at, n.bend.round().max(1.0) as usize, s, a);
-        out.bends.push((at, n.bend, a));
+    // the fret number on the first note per fret per anchor hangs just below the floor (matching chords and
+    // landing onto the neck's fret numbers at the strike line) so bottom-string gems (e.g. low E / A when
+    // inverted) never hide it, and stays visible all the way to the strike line
+    if n.num {
+        pen.text(
+            &crate::player::shown_fret(c.capo, n.fret).to_string(),
+            v3(x, FLOOR - 0.05, z),
+            1.35,
+            Align2::CENTER_TOP,
+            800,
+            alpha(rgb(240, 170, 40), a),
+        );
     }
 }
 
@@ -559,7 +595,7 @@ fn bend_text(bend: f64) -> String {
 }
 
 /// A bend's amount beside its chevrons (P43.3, a tester: bends were hard to see), white on a dark edge like the
-/// chevrons; too small to read in the distance, it waits until nearer (P53.4).
+/// chevrons; drawn as soon as the note spawns (matching `Pen::text`'s 4 px minimum).
 fn bend_label(pen: &Pen, at: V3, bend: f64, a: f32) {
     let v = pen.v;
     let x = at.x + GEM_W * 0.5 * pen.gem + 0.15;
@@ -567,7 +603,7 @@ fn bend_label(pen: &Pen, at: V3, bend: f64, a: f32) {
     let at = v3(x, y, at.z);
     let Some(pt) = v.pt(at) else { return };
     let size = 1.6 * pen.gem * v.scale(at);
-    if size < 13.0 || a <= 0.0 {
+    if size < 4.0 || a <= 0.0 {
         return;
     }
     let txt = bend_text(bend);
@@ -602,7 +638,7 @@ fn open_bar(pen: &Pen, c: &Cache, n: &HwNote, z: f32, a: f32) {
     let v = pen.v;
     let (wf, ww) = window_at(c, n.t).unwrap_or((1, 4));
     let (l, r) = (wire((wf - 1) as f32) + 0.3, wire((wf - 1 + ww) as f32) - 0.3);
-    let s = si(n.string);
+    let s = pen.si(n.string);
     let y = v.sy(n.string);
     pen.poly(
         &[
@@ -670,7 +706,7 @@ fn tail(pen: &Pen, c: &Cache, n: &HwNote, played: bool) {
     if z1 <= z0 {
         return;
     }
-    let s = si(n.string);
+    let s = pen.si(n.string);
     let y = v.sy(n.string);
     let sounding = played && v.now >= n.t && v.now <= n.t + n.sus;
     let k = if sounding { 1.0 } else { 0.0 };
@@ -740,10 +776,7 @@ fn tail(pen: &Pen, c: &Cache, n: &HwNote, played: bool) {
         let w = (tt / n.sus.max(1e-3)).clamp(0.0, 1.0) as f32;
         let mut x = from + (to - from) * smooth(w);
         let mut yy = y;
-        if n.bend > 0.0 {
-            // up and back like a bend curve: rise over the first half, hold
-            yy += up * 0.5 * n.bend as f32 * smooth(w * 2.0);
-        }
+        yy += up * 0.5 * bent(n, w);
         if vib {
             let cell = ((z - v.z(n.t)) / 0.85).floor() as i32;
             // (02: a stepped zigzag ≈0.25 of the tail width; on Cowboys it reads nearly straight: kept small)
@@ -840,9 +873,9 @@ fn container(pen: &Pen, c: &Cache, n: &HwNote, u: f32, m: Option<(Judgement, f32
         return;
     }
     let v = pen.v;
-    let s = si(n.string);
+    let s = pen.si(n.string);
     let (x, y) = (slot(n.fret), v.sy(n.string));
-    let sz = if n.chord.is_some() { 1.0 } else { size };
+    let sz = if n.chord.is_some() { 1.0 } else { size } * v.row_fit(1.0);
     let (hw, hh) = (GEM_W / 2.0 * sz, GEM_H / 2.0 * sz);
     let frame = alpha(scale(pen.pal.face_mid[s], 1.2), a);
     pen.poly(
@@ -916,7 +949,7 @@ fn container(pen: &Pen, c: &Cache, n: &HwNote, u: f32, m: Option<(Judgement, f32
 /// follows the slide / bend.
 fn hot(pen: &Pen, c: &Cache, n: &HwNote, age: f32, sounding: bool) {
     let v = pen.v;
-    let s = si(n.string);
+    let s = pen.si(n.string);
     let k = if sounding { 1.0 } else { flash_k(age) };
     if k <= 0.0 {
         return;
@@ -943,9 +976,8 @@ fn hot(pen: &Pen, c: &Cache, n: &HwNote, age: f32, sounding: bool) {
     if n.slide_to > 0 && sounding {
         x += (slot(n.slide_to) - x) * smooth(w);
     }
-    if n.bend > 0.0 && sounding {
-        let up = bend_dir(n.string, v.invert);
-        y += up * 0.5 * n.bend as f32 * smooth(w * 2.0);
+    if sounding {
+        y += bend_dir(n.string, v.invert) * 0.5 * bent(n, w);
     }
     gem(pen, v3(x, y, 0.0), 0.0, s, k, 0.85, 1.0);
 }
@@ -990,6 +1022,56 @@ fn box_edges(pen: &Pen, l: f32, r: f32, b: f32, t: f32, z: f32, a: f32, depth: f
     }
 }
 
+/// A fret-hand mute chord's understated frame: no bright glowing outer bar or 3D walls, just a quiet muted
+/// perimeter, a clear bottom strum bar so the beat reads cleanly, and a subtle X across empty repeat frames.
+#[allow(clippy::too_many_arguments)]
+fn muted_box_edges(pen: &Pen, l: f32, r: f32, b: f32, t: f32, z: f32, a: f32, with_x: bool) {
+    let edge = mute_edge(pen);
+    let side = alpha(edge, 0.45 * a);
+    let strum = alpha(edge, 0.8 * a);
+    // thin muted top and side edges (no bright outer bar or additive glow)
+    for (p0, p1) in [
+        (v3(l, t, z), v3(r, t, z)),
+        (v3(l, t, z), v3(l, b, z)),
+        (v3(r, t, z), v3(r, b, z)),
+    ] {
+        pen.line(p0, p1, 0.055, 0.02, side, side, 0.8);
+    }
+    // bottom strum bar so the strum timing plane stays clear
+    pen.line(v3(l, b, z), v3(r, b, z), 0.11, 0.02, strum, strum, 1.0);
+    if with_x {
+        let (px, py) = ((r - l) * 0.12, (t - b) * 0.12);
+        let xcol = alpha(edge, 0.65 * a);
+        pen.line(
+            v3(l + px, t - py, z),
+            v3(r - px, b + py, z),
+            0.07,
+            0.02,
+            xcol,
+            xcol,
+            1.0,
+        );
+        pen.line(
+            v3(l + px, b + py, z),
+            v3(r - px, t - py, z),
+            0.07,
+            0.02,
+            xcol,
+            xcol,
+            1.0,
+        );
+    }
+}
+
+/// Whether a chord note's sustain changes during the hold (slide to another fret, bend, vibrato, or tremolo).
+/// Static held chords skip individual sustain ribbons behind the chord box so long holds don't clutter the highway.
+fn chord_tail_moves(n: &HwNote) -> bool {
+    (n.slide_to > 0 && n.slide_to != n.fret)
+        || n.bend > 0.0
+        || has(n.tech, Techs::VIBRATO)
+        || has(n.tech, Techs::TREMOLO)
+}
+
 /// A chord on its way in (03): the glass box over the window at its depth, its gems and open bars inside, gold fret
 /// digits on its bottom edge, its name at its upper left (clamped near the line while held). Repeats: a half-height
 /// empty box.
@@ -999,10 +1081,11 @@ fn chord(pen: &Pen, c: &Cache, k: usize, marks: &[Option<(Judgement, f32)>], out
     let z = v.z(ch.t);
     let (l, r) = box_x(c, ch);
     let (bot, top) = (v.sy_bottom() - BOX_BOT, v.top() + BOX_TOP);
-    // sustains first (they run back from the box)
+    // sustains first (they run back from the box): only when the hold moves (slide, bend, vibrato, tremolo)
+    // or a string rings on into the next note, whose own tail goes on from it
     for &i in &c.chord_notes[k] {
         let n = &c.notes[i];
-        if n.sus > 0.05 && !ch.repeat {
+        if n.sus > 0.05 && !ch.repeat && (chord_tail_moves(n) || n.links) {
             let held = mark(n, marks).is_some_and(|(j, _)| j != Judgement::Miss);
             tail(pen, c, n, held);
         }
@@ -1017,16 +1100,22 @@ fn chord(pen: &Pen, c: &Cache, k: usize, marks: &[Option<(Judgement, f32)>], out
     }
     let t = if ch.repeat { bot + (top - bot) * 0.5 } else { top };
     let depth = 0.15 * fret_w(chord_span(c, ch).1 as f32);
-    pen.poly(
-        &[v3(l, t, z), v3(r, t, z), v3(r, bot, z), v3(l, bot, z)],
-        alpha(BOX_GLASS, 0.45 * a),
-    );
+    let glass = if ch.fret_mute {
+        if pen.ink {
+            alpha(MUTE_GLASS_INK, 0.16 * a)
+        } else {
+            alpha(MUTE_GLASS, 0.38 * a)
+        }
+    } else {
+        alpha(BOX_GLASS, 0.45 * a)
+    };
+    pen.poly(&[v3(l, t, z), v3(r, t, z), v3(r, bot, z), v3(l, bot, z)], glass);
     if !ch.repeat {
         // (P46.1: bends inside chords had no chevrons; the amount is written once, by the top bent note)
         let mut label: Option<(V3, f64)> = None;
         for &i in &c.chord_notes[k] {
             let n = &c.notes[i];
-            let s = si(n.string);
+            let s = pen.si(n.string);
             let y = v.sy(n.string);
             if n.fret <= 0 {
                 bar(pen, l + 0.2, r - 0.2, y, z, s, a);
@@ -1037,9 +1126,9 @@ fn chord(pen: &Pen, c: &Cache, k: usize, marks: &[Option<(Judgement, f32)>], out
                 if has(n.tech, Techs::ACCENT) {
                     gem_accent(pen, at, 0.0, a);
                 }
-                icons(pen, at, n.tech, s, a);
+                icons(pen, at, 0.0, n.tech, s, a);
                 if n.bend > 0.0 {
-                    chevrons(pen, at, n.bend.round().max(1.0) as usize, s, a);
+                    chevrons(pen, at, 0.0, n.bend.round().max(1.0) as usize, s, a);
                     if label.is_none_or(|(p, _)| at.y > p.y) {
                         label = Some((at, n.bend));
                     }
@@ -1050,7 +1139,11 @@ fn chord(pen: &Pen, c: &Cache, k: usize, marks: &[Option<(Judgement, f32)>], out
             out.bends.push((at, b, a));
         }
     }
-    box_edges(pen, l, r, bot, t, z, a, depth);
+    if ch.fret_mute {
+        muted_box_edges(pen, l, r, bot, t, z, a, ch.repeat || c.chord_notes[k].is_empty());
+    } else {
+        box_edges(pen, l, r, bot, t, z, a, depth);
+    }
     if !ch.repeat {
         let mut fr: Vec<i32> = ch.frets.iter().copied().filter(|&f| f > 0).collect();
         fr.sort_unstable();
@@ -1272,7 +1365,7 @@ fn held(pen: &Pen, c: &Cache, marks: &[Option<(Judgement, f32)>], out: &mut Out)
                 if n.fret > 0 {
                     continue;
                 }
-                let (y, s) = (v.sy(n.string), si(n.string));
+                let (y, s) = (v.sy(n.string), pen.si(n.string));
                 for (x0, x1) in [(l + 0.25, l + 1.0), (r - 1.0, r - 0.25)] {
                     pen.poly(
                         &[
@@ -1288,9 +1381,16 @@ fn held(pen: &Pen, c: &Cache, marks: &[Option<(Judgement, f32)>], out: &mut Out)
             let a = ((end - now) / 0.08).clamp(0.0, 1.0) as f32;
             pen.poly(
                 &[v3(l, top, 0.0), v3(r, top, 0.0), v3(r, bot, 0.0), v3(l, bot, 0.0)],
-                alpha(BOX_GLASS, 0.15 * a),
+                alpha(if ch.fret_mute { MUTE_GLASS } else { BOX_GLASS }, 0.15 * a),
             );
-            let e = alpha(box_edge(pen), 0.5 * a);
+            let e = alpha(
+                if ch.fret_mute {
+                    mute_edge(pen)
+                } else {
+                    box_edge(pen)
+                },
+                if ch.fret_mute { 0.35 } else { 0.5 } * a,
+            );
             for (p0, p1) in [
                 (v3(l, top, 0.0), v3(r, top, 0.0)),
                 (v3(l, bot, 0.0), v3(r, bot, 0.0)),
@@ -1485,7 +1585,7 @@ pub(super) fn overlays(pen: &Pen, _c: &Cache, out: &Out) {
         }
         placed.push((s, f));
         let a = (age / 0.03).min(1.0) * ((WORD - age) / 0.05).clamp(0.0, 1.0);
-        let col = pen.word(pen.pal.str_game[si(s)]);
+        let col = pen.word(pen.pal.str_game[pen.si(s)]);
         let at = v3(x, v.sy(s) - 0.25, -0.05);
         pen.text(word, at, 0.95, Align2::CENTER_BOTTOM, 800, alpha(col, a));
     }
@@ -1559,5 +1659,384 @@ mod tests {
         assert_eq!(bend_text(3.0), "1½");
         assert_eq!(bend_text(4.0), "2");
         assert_eq!(bend_text(0.1), "¼");
+    }
+
+    /// Note type marks (palm mute, hammer-on, accent, bends, etc.) draw right at the far spawn end without waiting
+    /// for the gem to reach a minimum screen height.
+    #[test]
+    fn note_marks_draw_immediately_at_spawn_distance() {
+        use super::super::view::View;
+        let well = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(960.0, 540.0));
+        let v = View::new(well, (5.0, 14.0), 1.0, 0.0, 0.49, 6, false);
+        // Just inside the far fade so a > 0, where the gem is still tiny (< 3.5 px tall).
+        let z = v.far() - 0.1 * v.d;
+        let at = v3(slot(5), v.sy(0), z);
+        let a = v.fade(z);
+        assert!(a > 0.0);
+        assert!(GEM_H * v.scale(at) < 3.5, "test must exercise the far spawn size");
+
+        let ctx = egui::Context::default();
+        qrs_ui::text::install(&ctx);
+        let count_shapes = |draw: &dyn Fn(&Pen)| -> usize {
+            ctx.begin_pass(Default::default());
+            let p = ctx.layer_painter(egui::LayerId::background());
+            let pen = Pen {
+                p: &p,
+                v: &v,
+                pal: &GAME,
+                gems: None,
+                gem: 1.0,
+                glow: 1.0,
+                gem_k: 1.0,
+                ink: false,
+                floor: &DARK_FLOOR,
+            };
+            draw(&pen);
+            let mut out = ctx.end_pass();
+            out.textures_delta.clear();
+            out.shapes.len()
+        };
+
+        for tech in [
+            Techs::PALM_MUTE,
+            Techs::FRET_HAND_MUTE,
+            Techs::HAMMER_ON,
+            Techs::PULL_OFF,
+            Techs::HARMONIC,
+            Techs::PINCH_HARMONIC,
+            Techs::TAP,
+            Techs::SLAP,
+            Techs::POP,
+        ] {
+            assert!(
+                count_shapes(&|pen| icons(pen, at, std::f32::consts::FRAC_PI_2, tech, 0, a)) > 0,
+                "tech {tech:?} should draw at spawn distance"
+            );
+        }
+        assert!(count_shapes(&|pen| gem_accent(pen, at, std::f32::consts::FRAC_PI_2, a)) > 0);
+        assert!(count_shapes(&|pen| chevrons(pen, at, std::f32::consts::FRAC_PI_2, 2, 0, a)) > 0);
+        assert!(count_shapes(&|pen| bend_label(pen, at, 2.0, a)) > 0);
+        // The Vivid gem's pale inset border also draws from spawn (2 gradient quads + 4 rim line meshes = >= 6 meshes).
+        let gem_meshes = {
+            ctx.begin_pass(Default::default());
+            let p = ctx.layer_painter(egui::LayerId::background());
+            let pen = Pen {
+                p: &p,
+                v: &v,
+                pal: &GAME,
+                gems: None,
+                gem: 1.0,
+                glow: 1.0,
+                gem_k: 1.0,
+                ink: false,
+                floor: &DARK_FLOOR,
+            };
+            gem(&pen, at, std::f32::consts::FRAC_PI_2, 0, a, 0.0, 1.0);
+            let mut out = ctx.end_pass();
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .filter(|s| matches!(s.shape, egui::Shape::Mesh(_)))
+                .count()
+        };
+        assert!(
+            gem_meshes >= 6,
+            "gem should draw its inset border at spawn ({gem_meshes} meshes)"
+        );
+    }
+
+    /// A single note's fret number stays visible all the way to the strike line, even after its stem/plate fade
+    /// out at 0.25 s.
+    #[test]
+    fn single_note_fret_number_stays_visible_near_strike_line() {
+        use super::super::skin::Look;
+        use super::super::stage::StageData;
+        use super::super::view::View;
+        use qrs_analysis::hwcamera::{CamOpts, CamPlan, RsCamera};
+        use qrs_formats::Arrangement;
+
+        let arr = Arrangement::default();
+        let cache = Cache {
+            id: 0,
+            camera: 0,
+            numerals: None,
+            every_number: false,
+            plan: CamPlan::new(&[], 10.0, &CamOpts::default()),
+            rs: RsCamera::new(&[], &[], 10.0),
+            notes: Vec::new(),
+            chords: Vec::new(),
+            arps: Vec::new(),
+            anchors: Vec::new(),
+            beats: Vec::new(),
+            group_t: Vec::new(),
+            group_order: Vec::new(),
+            chord_notes: Vec::new(),
+            phrase_masks: Vec::new(),
+            switch: Vec::new(),
+            density: 1.3,
+            look: Look::new(&arr),
+            capo: 0,
+            stage: StageData::new(&arr),
+        };
+        let well = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        // Inverted view (low E at bottom, y = 0), 0.05 s from the strike line (past the 0.25 s stem fade-out).
+        let v = View::new(well, (5.0, 14.0), 1.0, 1.0, 0.49, 6, true);
+        let n = HwNote {
+            t: 1.05,
+            string: 0,
+            fret: 7,
+            sus: 0.0,
+            group: None,
+            tech: Techs::NONE,
+            slide_to: 0,
+            bend: 0.0,
+            links: false,
+            linked: false,
+            from_bend: 0.0,
+            chord: None,
+            num: true,
+            finger: -1,
+        };
+        let ctx = egui::Context::default();
+        qrs_ui::text::install(&ctx);
+        ctx.begin_pass(Default::default());
+        let p = ctx.layer_painter(egui::LayerId::background());
+        let pen = Pen {
+            p: &p,
+            v: &v,
+            pal: &GAME,
+            gems: None,
+            gem: 1.0,
+            glow: 1.0,
+            gem_k: 1.0,
+            ink: false,
+            floor: &DARK_FLOOR,
+        };
+        let mut out = Out::default();
+        note(&pen, &cache, &n, &[], &mut out);
+        let mut pass = ctx.end_pass();
+        pass.textures_delta.clear();
+        let text_top_y = pass.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "7" => Some(t.pos.y),
+            _ => None,
+        });
+        let gem_bot_y = v.pt(v3(slot(7), v.sy(0) - GEM_H / 2.0, v.z(n.t))).unwrap().y;
+        let text_top_y = text_top_y.expect("fret number should still draw 0.05 s before the strike line");
+        assert!(
+            text_top_y > gem_bot_y,
+            "fret number ({text_top_y}) should sit below the bottom-string gem ({gem_bot_y})"
+        );
+    }
+
+    /// Fret-hand muted chord frames use muted slate edges with no bright teal outer glow, and repeat muted frames
+    /// include a strum bar and X cue.
+    #[test]
+    fn fret_mute_chord_frame_is_muted_without_bright_teal_outer_bar() {
+        use super::super::skin::Look;
+        use super::super::stage::StageData;
+        use super::super::view::View;
+        use qrs_analysis::hwcamera::{CamOpts, CamPlan, RsCamera};
+        use qrs_formats::Arrangement;
+
+        let arr = Arrangement::default();
+        let make_cache = |fret_mute: bool, repeat: bool| Cache {
+            id: 0,
+            camera: 0,
+            numerals: None,
+            every_number: false,
+            plan: CamPlan::new(&[], 10.0, &CamOpts::default()),
+            rs: RsCamera::new(&[], &[], 10.0),
+            notes: Vec::new(),
+            chords: vec![HwChord {
+                t: 1.5,
+                lo: 5,
+                hi: 7,
+                name: String::new(),
+                repeat,
+                fret_mute,
+                fingers: vec![-1; 6],
+                frets: vec![5, 7, 7, -1, -1, -1],
+                hold_end: 2.0,
+            }],
+            arps: Vec::new(),
+            anchors: vec![(0.0, 10.0, 5, 4)],
+            beats: Vec::new(),
+            group_t: Vec::new(),
+            group_order: Vec::new(),
+            chord_notes: vec![Vec::new()],
+            phrase_masks: Vec::new(),
+            switch: vec![f64::MIN],
+            density: 1.3,
+            look: Look::new(&arr),
+            capo: 0,
+            stage: StageData::new(&arr),
+        };
+        let render = |fret_mute: bool, repeat: bool| {
+            let cache = make_cache(fret_mute, repeat);
+            let well = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(1280.0, 720.0));
+            let v = View::new(well, (5.0, 14.0), 1.0, 1.0, 0.49, 6, false);
+            let ctx = egui::Context::default();
+            qrs_ui::text::install(&ctx);
+            ctx.begin_pass(Default::default());
+            let p = ctx.layer_painter(egui::LayerId::background());
+            let pen = Pen {
+                p: &p,
+                v: &v,
+                pal: &GAME,
+                gems: None,
+                gem: 1.0,
+                glow: 1.0,
+                gem_k: 1.0,
+                ink: false,
+                floor: &DARK_FLOOR,
+            };
+            let mut out = Out::default();
+            chord(&pen, &cache, 0, &[], &mut out);
+            let mut pass = ctx.end_pass();
+            pass.textures_delta.clear();
+            pass.shapes
+        };
+
+        let normal_shapes = render(false, true);
+        let mute_shapes = render(true, true);
+        // Normal chord uses 17 line meshes (5 depth + 4 glow + 4 outer + 4 inner) plus glass;
+        // muted repeat chord uses 6 line meshes (3 sides + 1 bottom strum bar + 2 X diagonals) plus glass.
+        let count_meshes = |shapes: &[egui::epaint::ClippedShape]| {
+            shapes
+                .iter()
+                .filter(|s| matches!(s.shape, egui::Shape::Mesh(_)))
+                .count()
+        };
+        assert_eq!(count_meshes(&normal_shapes), 17);
+        assert_eq!(count_meshes(&mute_shapes), 6);
+        // No additive glow (premultiplied alpha == 0 with non-zero RGB) in the muted frame.
+        let has_additive_glow = mute_shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Mesh(m) => m
+                .vertices
+                .iter()
+                .any(|v| v.color.a() == 0 && (v.color.r() > 0 || v.color.g() > 0 || v.color.b() > 0)),
+            _ => false,
+        });
+        assert!(
+            !has_additive_glow,
+            "muted chord frame should have no bright outer glow"
+        );
+    }
+
+    /// Static held chords skip sustain ribbons behind the chord box, while chords whose sustain moves (slide, bend,
+    /// vibrato, tremolo) still draw their sustain tails.
+    #[test]
+    fn static_held_chord_skips_sustain_tails_while_moving_chord_keeps_them() {
+        use super::super::skin::Look;
+        use super::super::stage::StageData;
+        use super::super::view::View;
+        use qrs_analysis::hwcamera::{CamOpts, CamPlan, RsCamera};
+        use qrs_formats::Arrangement;
+
+        let arr = Arrangement::default();
+        let make_note = |string: i32, fret: i32, sus: f64, slide_to: i32, bend: f64, tech: Techs| HwNote {
+            t: 1.5,
+            string,
+            fret,
+            sus,
+            group: None,
+            tech,
+            slide_to,
+            bend,
+            links: false,
+            linked: false,
+            from_bend: 0.0,
+            chord: Some(0),
+            num: false,
+            finger: -1,
+        };
+        assert!(!chord_tail_moves(&make_note(0, 5, 3.0, 0, 0.0, Techs::NONE)));
+        assert!(!chord_tail_moves(&make_note(0, 5, 3.0, 5, 0.0, Techs::NONE)));
+        assert!(chord_tail_moves(&make_note(0, 5, 3.0, 7, 0.0, Techs::NONE)));
+        assert!(chord_tail_moves(&make_note(0, 5, 3.0, 0, 1.0, Techs::BEND)));
+        assert!(chord_tail_moves(&make_note(0, 5, 3.0, 0, 0.0, Techs::VIBRATO)));
+        assert!(chord_tail_moves(&make_note(0, 5, 3.0, 0, 0.0, Techs::TREMOLO)));
+
+        let render_meshes = |notes: Vec<HwNote>| {
+            let idxs: Vec<usize> = (0..notes.len()).collect();
+            let cache = Cache {
+                id: 0,
+                camera: 0,
+                numerals: None,
+                every_number: false,
+                plan: CamPlan::new(&[], 10.0, &CamOpts::default()),
+                rs: RsCamera::new(&[], &[], 10.0),
+                notes,
+                chords: vec![HwChord {
+                    t: 1.5,
+                    lo: 5,
+                    hi: 7,
+                    name: String::new(),
+                    repeat: false,
+                    fret_mute: false,
+                    fingers: vec![-1; 6],
+                    frets: vec![5, 7, -1, -1, -1, -1],
+                    hold_end: 4.5,
+                }],
+                arps: Vec::new(),
+                anchors: vec![(0.0, 10.0, 5, 4)],
+                beats: Vec::new(),
+                group_t: Vec::new(),
+                group_order: Vec::new(),
+                chord_notes: vec![idxs],
+                phrase_masks: Vec::new(),
+                switch: vec![f64::MIN],
+                density: 1.3,
+                look: Look::new(&arr),
+                capo: 0,
+                stage: StageData::new(&arr),
+            };
+            let well = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(1280.0, 720.0));
+            let v = View::new(well, (5.0, 14.0), 1.0, 1.0, 0.49, 6, false);
+            let ctx = egui::Context::default();
+            qrs_ui::text::install(&ctx);
+            ctx.begin_pass(Default::default());
+            let p = ctx.layer_painter(egui::LayerId::background());
+            let pen = Pen {
+                p: &p,
+                v: &v,
+                pal: &GAME,
+                gems: None,
+                gem: 1.0,
+                glow: 1.0,
+                gem_k: 1.0,
+                ink: false,
+                floor: &DARK_FLOOR,
+            };
+            let mut out = Out::default();
+            chord(&pen, &cache, 0, &[], &mut out);
+            let mut pass = ctx.end_pass();
+            pass.textures_delta.clear();
+            pass.shapes
+                .iter()
+                .filter(|s| matches!(s.shape, egui::Shape::Mesh(_)))
+                .count()
+        };
+
+        let no_sus = render_meshes(vec![
+            make_note(0, 5, 0.0, 0, 0.0, Techs::NONE),
+            make_note(1, 7, 0.0, 0, 0.0, Techs::NONE),
+        ]);
+        let static_sus = render_meshes(vec![
+            make_note(0, 5, 3.0, 0, 0.0, Techs::NONE),
+            make_note(1, 7, 3.0, 0, 0.0, Techs::NONE),
+        ]);
+        let slide_sus = render_meshes(vec![
+            make_note(0, 5, 3.0, 7, 0.0, Techs::SLIDE),
+            make_note(1, 7, 3.0, 9, 0.0, Techs::SLIDE),
+        ]);
+        assert_eq!(
+            static_sus, no_sus,
+            "static held chord should not draw sustain tails"
+        );
+        assert!(
+            slide_sus > no_sus,
+            "sliding chord should still draw sustain tails"
+        );
     }
 }

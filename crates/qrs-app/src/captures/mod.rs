@@ -12,6 +12,8 @@
 //! The file is read again when it changes on disk (`sync`), so a set put there from outside shows up.
 
 pub mod auto;
+pub mod levels;
+pub mod quiet;
 pub mod suggest;
 pub use suggest::suggested_captures;
 pub mod tone3000;
@@ -83,12 +85,25 @@ pub struct Item {
     pub bass: bool,
     /// Its level trim, dB (measured against the model it stands in for: `calibrate`).
     pub trim: Option<f32>,
-    /// How its trim was measured (`TRIM_V`: 2 also levels a gain ladder's steps against each other, P37.6c).
+    /// How it was measured (`TRIM_V`).
     pub trim_v: u32,
+    /// Its loudness (LUFS) on the reference DI at its trim, through our home cab when it has none (P56.2; an amp's or a
+    /// pedal's, a pedal alone).
+    pub lufs: Option<f32>,
+    /// How hard it drives, 0-10, measured from how much it compresses (P56.2, D711): its gain when the library has none.
+    pub drive: Option<f32>,
 }
 
-/// The trim measurement's version: a capture trimmed by an older one is measured again at start.
-pub const TRIM_V: u32 = 2;
+impl Item {
+    /// Its gain on our knobs' scale, as the library says or, without that, as measured (None: not measured yet).
+    pub fn drives(&self) -> Option<f32> {
+        self.gain.or(self.drive)
+    }
+}
+
+/// The measurement's version: a capture measured by an older one is measured again at start. 2 levels a gain ladder's
+/// steps against each other (P37.6c); 3 adds `lufs` and `drive`, and trims captures with no skin (P56.2).
+pub const TRIM_V: u32 = 3;
 
 impl Item {
     fn to_json(&self) -> Value {
@@ -137,6 +152,11 @@ impl Item {
             m.insert("trim".into(), json!((t * 10.0).round() / 10.0));
             if self.trim_v > 0 {
                 m.insert("trim_v".into(), json!(self.trim_v));
+            }
+        }
+        for (k, v) in [("lufs", self.lufs), ("drive", self.drive)] {
+            if let Some(v) = v {
+                m.insert(k.into(), json!((v as f64 * 10.0).round() / 10.0));
             }
         }
         Value::Object(m)
@@ -264,6 +284,8 @@ impl Item {
             bass: v.get("bass").and_then(Value::as_bool).unwrap_or(false),
             trim: v.get("trim").and_then(Value::as_f64).map(|t| t as f32),
             trim_v: v.get("trim_v").and_then(Value::as_u64).unwrap_or(0) as u32,
+            lufs: v.get("lufs").and_then(Value::as_f64).map(|x| x as f32),
+            drive: v.get("drive").and_then(Value::as_f64).map(|x| x as f32),
         })
     }
 
@@ -312,8 +334,6 @@ pub struct Library {
     dir: PathBuf,
     next: u32,
     pub items: Vec<Item>,
-    /// captures.json's time when last read or written (`sync` reads it again when it differs).
-    stamp: Option<std::time::SystemTime>,
     /// captures.json was there but couldn't be read (locked by OneDrive or an antivirus, no permission): nothing is
     /// saved over it and no loose file adopted this session, or every saved tone's capture ids would be lost
     /// (P54.13, D410).
@@ -429,8 +449,18 @@ fn lib() -> &'static Mutex<Library> {
     L.get_or_init(|| Mutex::new(Library::default()))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's own library, seen by its thread alone (the one there is belongs to every test in the process).
+    pub static OF_TEST: std::cell::RefCell<Option<Library>> = const { std::cell::RefCell::new(None) };
+}
+
 /// The library, to read or change.
 pub fn with<R>(f: impl FnOnce(&mut Library) -> R) -> R {
+    #[cfg(test)]
+    if OF_TEST.with_borrow(Option::is_some) {
+        return OF_TEST.with_borrow_mut(|l| f(l.as_mut().expect("a library")));
+    }
     f(&mut lib().lock().unwrap_or_else(|e| e.into_inner()))
 }
 
@@ -506,20 +536,17 @@ impl Library {
             .map(|n| n as u32)
             .unwrap_or(1)
             .max(items.iter().map(|i| i.id + 1).max().unwrap_or(1));
-        let stamp = std::fs::metadata(dir.join("captures.json"))
-            .and_then(|m| m.modified())
-            .ok();
         let lib = Library {
             dir,
             next,
             items,
-            stamp,
             locked,
             was_bad,
             sums: Default::default(),
         };
         // (each capture by its metadata, cached by file name, size and time: its model is read when a board first
         // uses it, P54.39c, D602)
+        levels::forget_held();
         let mut infos = InfoCache::load(&lib.dir);
         for it in &lib.items {
             if let Err(e) = lib.register(it, &mut infos) {
@@ -573,53 +600,17 @@ impl Library {
             &self.dir.join("captures.json"),
             &serde_json::to_string_pretty(&v).unwrap_or_default(),
         )?;
-        self.stamp = std::fs::metadata(self.dir.join("captures.json"))
-            .and_then(|m| m.modified())
-            .ok();
         Ok(())
     }
 
-    /// Read captures.json again if it changed on disk since (a set added from outside the app).
-    pub fn sync(&mut self) {
-        if self.dir.as_os_str().is_empty() {
-            return;
-        }
-        let now = std::fs::metadata(self.dir.join("captures.json"))
-            .and_then(|m| m.modified())
-            .ok();
-        if now.is_some() && now != self.stamp {
-            let root = self.dir.parent().map(Path::to_path_buf).unwrap_or_default();
-            let l = Library::open(&root);
-            if l.locked.is_some() && self.locked.is_none() {
-                // (held by another program for a moment: keep what's open, try again on the next change)
-                self.stamp = now;
-                return;
-            }
-            *self = l;
-        }
-    }
-
-    /// What to put on a song's board: the newest of a kind set up for the song, else (`any`) the newest.
-    pub fn for_song(&self, kind: Kind, title: &str, any: bool) -> Option<&Item> {
-        let t = title.trim().to_lowercase();
-        let newest = |a: &&Item, b: &&Item| a.added.total_cmp(&b.added);
-        let tagged = self
-            .of(kind)
-            .filter(|i| !t.is_empty() && i.songs.contains(&t))
-            .max_by(newest);
-        if any {
-            tagged.or_else(|| self.of(kind).max_by(newest))
-        } else {
-            tagged
-        }
-    }
-
-    /// Keep measured trims (and save the list).
-    pub fn set_trims(&mut self, trims: &[(u32, f32)]) {
-        for &(id, t) in trims {
-            if let Some(i) = self.items.iter_mut().find(|i| i.id == id) {
-                i.trim = Some(t);
+    /// Keep what was measured (and save the list).
+    pub fn set_measured(&mut self, all: &[crate::namcheck::Heard]) {
+        for h in all {
+            if let Some(i) = self.items.iter_mut().find(|i| i.id == h.id) {
+                i.trim = Some(h.trim);
                 i.trim_v = TRIM_V;
+                i.lufs = h.lufs;
+                i.drive = h.drive;
             }
         }
         if let Err(e) = self.save() {
@@ -1121,6 +1112,8 @@ pub fn blank(kind: Kind) -> Item {
         bass: false,
         trim: None,
         trim_v: 0,
+        lufs: None,
+        drive: None,
     }
 }
 
@@ -1135,18 +1128,181 @@ pub fn songs_use_nam() -> bool {
 }
 
 pub fn set_songs_use_nam(on: bool) {
-    SONGS.store(on, std::sync::atomic::Ordering::Relaxed);
+    let was = SONGS.swap(on, std::sync::atomic::Ordering::Relaxed);
+    // (switched on with a song open: its tones are measured now, off this thread, before one is asked for)
+    let open = OPEN_SONG.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if on
+        && !was
+        && let Some((tones, song)) = open
+    {
+        std::thread::spawn(move || measure_song(&tones, &song));
+    }
 }
+
+/// The tones of the song opened last.
+type OpenSong = (Vec<qrs_formats::rig::RigTone>, auto::SongHint);
+static OPEN_SONG: Mutex<Option<OpenSong>> = Mutex::new(None);
 
 /// A song tone's board: of captures (`auto`) when songs use NAM, else of our models.
 /// (P41.1: for a song, whose own captures and the amp on its record come first.)
+/// (P56.2, D710) Finished either way: its level and gate are set from the board that plays, captures included
+/// (`levels`). Renders each new board on captures once: best off the UI thread (`warm_song`).
 pub fn song_board_in(tone: &qrs_formats::rig::RigTone, song: &auto::SongHint) -> qrs_audio::board::Board {
-    if songs_use_nam() {
-        ready();
-        with(|l| auto::nam_board_for(tone, song, l))
-    } else {
-        qrs_audio::board::rs_gear::board_for(tone)
+    song_board_report(tone, song).board
+}
+
+/// `song_board_in`, its last word on how loud it is on what the song plays by `last` (`levels::known_or_near`: not waited
+/// for).
+pub fn song_board_near(
+    tone: &qrs_formats::rig::RigTone,
+    song: &auto::SongHint,
+    last: &dyn Fn(
+        &qrs_audio::board::Board,
+        &qrs_audio::board::played::Di,
+    ) -> qrs_audio::board::finish::Measured,
+) -> qrs_audio::board::Board {
+    song_board_with(tone, song, last).board
+}
+
+/// A song tone's board and how it came to be.
+pub struct SongBoard {
+    pub board: qrs_audio::board::Board,
+    /// None: songs don't use captures, or there's none for this tone.
+    pub came: Option<quiet::Came>,
+}
+
+/// `song_board_in`, and how it came to be. On captures it's brought to its loudness as it plays and held against the same
+/// tone on our models: one that hisses far more, or can't be brought there, gets other captures or our models (`quiet`).
+pub fn song_board_report(tone: &qrs_formats::rig::RigTone, song: &auto::SongHint) -> SongBoard {
+    song_board_with(tone, song, &levels::measure)
+}
+
+/// `song_board_report`, its last word on how loud it is by `last`.
+fn song_board_with(
+    tone: &qrs_formats::rig::RigTone,
+    song: &auto::SongHint,
+    last: &dyn Fn(
+        &qrs_audio::board::Board,
+        &qrs_audio::board::played::Di,
+    ) -> qrs_audio::board::finish::Measured,
+) -> SongBoard {
+    use qrs_audio::board::{finish, rs_gear};
+    let models = || {
+        rs_gear::board_with(tone, &mut |b, d| match d {
+            qrs_audio::board::played::Di::Reference(_) | qrs_audio::board::played::Di::Old(_) => {
+                finish::measure_kept(b, d)
+            }
+            _ => last(b, d),
+        })
+    };
+    if !songs_use_nam() {
+        return SongBoard {
+            board: models(),
+            came: None,
+        };
     }
+    ready();
+    // (what's tried and what it's held against, on the reference: it's short. The board that stays is levelled on what the
+    // song plays, D920)
+    let quick = qrs_formats::rig::RigTone {
+        played: None,
+        ..tone.clone()
+    };
+    let ours = rs_gear::board_for(&quick);
+    let bass = rs_gear::is_bass_tone(tone);
+    let di = qrs_audio::board::played::Di::of(tone);
+    let short = qrs_audio::board::played::Di::Reference(bass);
+    let picks = |skip: &quiet::Skip| auto::nam_board_for(&quick, song, skip).picks;
+    let make = |skip: &quiet::Skip| {
+        let s = auto::nam_board_for(&quick, song, skip);
+        let mut board = s.board;
+        heal(&mut board);
+        let files = board.blocks.iter().any(|x| x.on && x.def().file);
+        if !files {
+            // (our own board, finished already)
+            board = ours.clone();
+        }
+        let made = board.clone();
+        let (report, hiss_db) = if files {
+            let r = levels::finish(&mut board, &short);
+            (r, levels::measure(&board, &short).hiss_db)
+        } else {
+            (Default::default(), 0.0)
+        };
+        quiet::Tried {
+            noise_db: hiss_db + board.level_db,
+            bass,
+            report,
+            files,
+            picks: s.picks,
+            made,
+        }
+    };
+    // (measured as it was made: kept in memory)
+    let ours_db = finish::measure_kept(&ours, &short).hiss_db + ours.level_db;
+    let (board, came) = match quiet::settle(&picks, &make, ours_db) {
+        Some((t, quiet::Came::First)) if !t.files => {
+            return SongBoard {
+                board: models(),
+                came: None,
+            };
+        }
+        Some((t, came)) => {
+            if !t.files {
+                return SongBoard {
+                    board: models(),
+                    came: Some(came),
+                };
+            }
+            let mut board = t.made;
+            levels::finish_with(&mut board, &di, last);
+            (board, came)
+        }
+        None => (models(), quiet::Came::Models),
+    };
+    SongBoard {
+        board,
+        came: Some(came),
+    }
+}
+
+/// A song's tones made and measured ahead as it opens, on half the cores (its audio is decoding on others): what `song_board_in` gives after is kept.
+/// `first`: the tones it starts on, levelled on what it plays; the others on the reference until the background has got to
+/// them (`pedalboard::SongRig::settle`), so opening waits no longer than it did.
+pub fn warm_song(tones: &[qrs_formats::rig::RigTone], song: &auto::SongHint, first: &[usize]) {
+    levels::song_gone();
+    levels::release_held();
+    *OPEN_SONG.lock().unwrap_or_else(|e| e.into_inner()) = Some((tones.to_vec(), song.clone()));
+    let mut now = tones.to_vec();
+    for (i, t) in now.iter_mut().enumerate() {
+        if !first.contains(&i) {
+            t.played = None;
+        }
+    }
+    measure_song(&now, song);
+}
+
+fn measure_song(tones: &[qrs_formats::rig::RigTone], song: &auto::SongHint) {
+    if songs_use_nam() {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        std::thread::scope(|s| {
+            for _ in 0..tones.len().min((cores / 2).clamp(2, 6)) {
+                s.spawn(|| {
+                    while let Some(t) = tones.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        let came = song_board_report(t, song).came;
+                        if came.is_some_and(|c| c != quiet::Came::First) {
+                            crate::applog::write(&format!(
+                                "captures: {}: the captures picked first were too noisy or out of reach: {came:?}",
+                                t.key
+                            ));
+                        }
+                    }
+                });
+            }
+        });
+    }
+    levels::save();
 }
 
 /// A board's captures whose files aren't loaded (deleted, moved, another computer's, or a build without NAM) fall
@@ -1165,21 +1321,10 @@ pub fn heal(board: &mut qrs_audio::board::Board) -> usize {
     }
     heal_with(
         board,
-        |b| !nam::is_registered(b.asset),
+        // (P56.2: one that's there but can't be built would play the guitar dry too)
+        |b| !nam::runnable(qrs_audio::board::effective_asset(b)),
         crate::player::board::captures::skin_of,
     )
-}
-
-/// The file blocks on a board whose files aren't loaded (on or off): the room's "capture missing" mark.
-pub fn missing_on(board: &qrs_audio::board::Board) -> usize {
-    if ON && !is_ready() {
-        return 0;
-    }
-    board
-        .blocks
-        .iter()
-        .filter(|b| b.def().file && !nam::is_registered(b.asset))
-        .count()
 }
 
 /// `heal`, with what counts as missing and where skins come from (tests).
@@ -1192,6 +1337,9 @@ pub fn heal_with(
     use qrs_audio::board::{Block, Kind as BKind, MAX_BLOCKS, catalog};
     let mut n = 0;
     let mut i = 0;
+    // (a cab IR that's here goes on being the speaker, whatever stands in for the amp: P63.11)
+    let ir = |x: &Block| x.def().kind == BKind::Cab && x.def().file && x.on && !missing(x);
+    let irs: Vec<u32> = board.blocks.iter().filter(|x| ir(x)).map(|x| x.uid).collect();
     while i < board.blocks.len() {
         let b = board.blocks[i];
         if !(b.def().file && b.on && missing(&b)) {
@@ -1245,6 +1393,11 @@ pub fn heal_with(
                     continue;
                 };
                 nb.on = true;
+                // (as dirty as the one it stands for, where that's known)
+                let gain = b.get("gain").filter(|g| *g >= 0.0).or(nam::ladder_gain(b.asset));
+                if let Some(g) = gain.filter(|_| kind == BKind::Amp && nb.get("gain").is_some()) {
+                    nb.set("gain", g);
+                }
                 let uid = nb.uid;
                 if board.blocks.len() < MAX_BLOCKS {
                     board.blocks.insert(i + 1, nb);
@@ -1253,6 +1406,7 @@ pub fn heal_with(
                 }
                 // (an amp that comes in with no cab of ours on the board gets one)
                 if kind == BKind::Amp
+                    && irs.is_empty()
                     && !board
                         .blocks
                         .iter()
@@ -1268,13 +1422,19 @@ pub fn heal_with(
         };
         if kind == BKind::Amp {
             engage_with(board, uid, has_cab, &skin);
+            if !irs.is_empty() {
+                for x in board.blocks.iter_mut().filter(|x| x.def().kind == BKind::Cab) {
+                    x.on = irs.contains(&x.uid);
+                }
+            }
         }
         i += 1;
     }
     n
 }
 
-/// One of our boards for a song's part (the gear index's tones) as songs play it: NAM when songs use NAM.
+/// One of our boards for a song's part (the gear index's tones) as songs play it: NAM when songs use NAM. Its level is
+/// an estimate from the captures' measured loudness: nothing is rendered (the room lists these on the UI thread).
 pub fn nam_of_board(board: qrs_audio::board::Board, part: &str) -> qrs_audio::board::Board {
     if songs_use_nam() {
         ready();
@@ -1309,9 +1469,9 @@ pub fn init(data_root: &Path, config: &qrs_library::Config) {
             crate::applog::write(&format!("captures: found in the folder: {}", rep.words()));
         }
         // (captures new to the library get their level trim, measured here: a few tenths of a second each)
-        let n = crate::namcheck::calibrate(false);
+        let n = crate::namcheck::calibrate(false, 2);
         if n > 0 {
-            crate::applog::write(&format!("captures: {n} level trims measured"));
+            crate::applog::write(&format!("captures: {n} captures measured"));
         }
     });
 }
@@ -1348,7 +1508,7 @@ pub fn add_files(paths: &[PathBuf], as_: Option<Kind>) -> AddReport {
     ready();
     let rep = add_many_with(paths, as_, &mut |f| with(|l| f(l)));
     if !rep.added.is_empty() {
-        std::thread::spawn(|| crate::namcheck::calibrate(false));
+        std::thread::spawn(|| crate::namcheck::calibrate(false, 2));
     }
     rep
 }
@@ -1374,11 +1534,6 @@ pub fn ready() {
     let l = Library::open(root);
     with(|x| *x = l);
     LOADED.store(true, Ordering::Release);
-}
-
-/// Read the library again if its file changed on disk.
-pub fn sync() {
-    with(Library::sync);
 }
 
 /// A capture's or IR's name, for a block (None: not in the library).
@@ -1415,6 +1570,42 @@ mod tests {
         let mut b2 = Board::new(vec![nam, ours, cab]);
         assert_eq!(heal_with(&mut b2, |_| false, |_| None), 0);
         assert!(b2.blocks[0].on);
+    }
+
+    #[test]
+    fn an_ir_thats_here_stays_the_speaker_when_the_amp_goes() {
+        let mut nam = Block::of("amp_nam").unwrap();
+        (nam.asset, nam.v[nam.def().knob_index("gain").unwrap()]) = (900_012, 9.0);
+        let mut ir = Block::of("cab_ir").unwrap();
+        ir.asset = 900_013;
+        // (with nothing of ours in the rig, and with an amp and a cab of ours that are off)
+        let mut beside = vec![
+            nam,
+            Block::of("amp_clean").unwrap(),
+            Block::of("cab_1x12").unwrap(),
+            ir,
+        ];
+        beside[1].on = false;
+        beside[2].on = false;
+        for blocks in [vec![nam, ir], beside] {
+            let mut b = Board::new(blocks);
+            let amp = |a| (a == 900_012).then(|| "amp_crunch".to_string());
+            assert_eq!(heal_with(&mut b, |x| x.asset == 900_012, amp), 1);
+            let on: Vec<_> = b.blocks.iter().filter(|x| x.on).collect();
+            assert_eq!(on.len(), 2, "{:?}", ids(&b));
+            assert!(on[0].def().kind == BKind::Amp && !on[0].def().file);
+            assert_eq!((on[1].def().id, on[1].asset), ("cab_ir", 900_013));
+        }
+        let mut b = Board::new(vec![nam, ir]);
+        heal_with(&mut b, |x| x.asset == 900_012, |_| Some("amp_crunch".to_string()));
+        assert_eq!(
+            b.blocks
+                .iter()
+                .find(|x| x.def().id == "amp_crunch")
+                .unwrap()
+                .get("gain"),
+            Some(9.0)
+        );
     }
 
     #[test]
@@ -1787,6 +1978,28 @@ mod tests {
             std::fs::read_to_string(dir.join("4002 Tiny C.nam")).unwrap(),
             "not mine"
         );
+        for it in &l.items {
+            nam::unregister(it.id);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Round 2 H2: a capture put in the folder by hand that asks for 8 TB is skipped with a reason, not run at
+    /// every start.
+    #[test]
+    fn a_hostile_capture_in_the_folder_is_skipped() {
+        let root = test_root("hostile", 5200);
+        let l = Library::open(&root);
+        std::fs::create_dir_all(&l.dir).unwrap();
+        let bad = tiny().replace("\"dilations\"", "\"dilations\":[1000000000000],\"was\"");
+        assert_ne!(bad, tiny());
+        std::fs::write(l.dir.join("Bad.nam"), bad).unwrap();
+        std::fs::write(l.dir.join("Good.nam"), tiny()).unwrap();
+        let mut l = Library::open(&root);
+        let rep = l.adopt_loose();
+        assert_eq!(rep.added.len(), 1, "{:?}", rep.failed);
+        assert_eq!(rep.failed.len(), 1);
+        assert_eq!(rep.failed[0].0, "Bad.nam");
         for it in &l.items {
             nam::unregister(it.id);
         }

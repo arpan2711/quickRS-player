@@ -62,7 +62,7 @@ def main():
             # resize every frame
             for _ in range(120 if "resize" in on else 0):
                 app.cmd(f"size {r.randint(640, 2560)} {r.randint(400, 1440)}", timeout=60)
-            for theme in ("graphite", "daylight", "midnight") if "theme" in on else ():
+            for theme in ("graphite", "black", "daylight", "midnight") if "theme" in on else ():
                 app.cmd(f"theme {theme}")
                 app.cmd("wait 150")
             for ts in (50, 75, 125, 150, 200, 300, 100) if "text" in on else ():

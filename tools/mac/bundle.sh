@@ -16,6 +16,7 @@ cd "$(dirname "$0")/../.."
 root="$(pwd)"
 
 export PATH="$HOME/.cargo/bin:$PATH"
+. tools/remap.sh
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
 
 # signalsmith-stretch's bindgen needs libclang (the private repo's .cargo/config.toml names the Windows one; an
@@ -44,6 +45,9 @@ version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 # NAM and TONE3000 are in the shared build (D179); FEATURES= (empty) builds without them
 features="${FEATURES-qrs-app/nam}"
 echo "quickRS $version for macOS (features: ${features:-none}, macOS $MACOSX_DEPLOYMENT_TARGET+)"
+if [ -z "${QUICKRS_UPDATE_PUBKEY:-}" ]; then
+    echo "WARNING: QUICKRS_UPDATE_PUBKEY is not set: this build will install updates WITHOUT checking a signature." >&2
+fi
 
 # both architectures, then one universal binary per program
 targets=(aarch64-apple-darwin x86_64-apple-darwin)
@@ -94,7 +98,10 @@ cp LICENSE "$lic/quickRS.txt"
 cp assets/fonts/OFL.txt "$lic/Manrope-OFL.txt"
 cp assets/fonts/Bravura-OFL.txt "$lic/Bravura-OFL.txt"
 cp assets/fonts/pedal-fonts-OFL.txt "$lic/pedal-fonts-OFL.txt"
+cp assets/fonts/room-fonts-OFL.txt "$lic/room-fonts-OFL.txt"
 cp assets/wem/LICENSE-ww2ogg.txt "$lic/ww2ogg.txt"
+python3 tools/third_party.py --target aarch64-apple-darwin --target x86_64-apple-darwin --features "$features" \
+    --out "$lic/THIRD-PARTY-NOTICES.txt"
 
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

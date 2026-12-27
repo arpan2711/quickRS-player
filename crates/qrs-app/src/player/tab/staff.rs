@@ -427,34 +427,42 @@ impl Stave<'_> {
     }
 }
 
+/// The staff's sizes beside a tab of strings `line_gap` apart: its line spacing, the room over its top line, its
+/// whole height and the clef's width (pixels). None without a staff.
+pub(super) fn staff_sizes(c: &TabCtx, line_gap: f64) -> Option<(f64, f64, f64, f64)> {
+    let chart = c.chart;
+    if !c.score.staff() {
+        return None;
+    }
+    let s = super::sc();
+    // (P49.4: alone, the staff is drawn bigger; over the tab it stays out of the tab's way)
+    let k = if c.score.tab() { 0.42 } else { 0.55 };
+    let sp = (line_gap * k).max(7.0 * s);
+    let speller = speller(chart);
+    let b = bottom_line(chart.arr.is_bass);
+    let (lo, hi) = range(chart, &speller).unwrap_or((b, b + 8));
+    // ledger lines and stems need room, and over the staff the marks (P.M., 8va, let ring, bends, the tuning note)
+    // (P49.5: the first row's header, then the 8va line, then P.M. / let ring, each on a level of its own)
+    let above = ((hi - (b + 8)).max(0) as f64 / 2.0 + 1.5) * sp + 6.0 * sp;
+    let below = ((b - lo).max(0) as f64 / 2.0 + 1.5) * sp;
+    let stave_above = above.max(4.5 * sp);
+    let gap = if c.score.tab() { ipx(14.0) } else { 0.0 };
+    let stave_h = stave_above + 4.0 * sp + below.max(2.5 * sp) + gap;
+    let n_acc = speller.fifths.unsigned_abs() as f64;
+    // clef, key signature, time signature
+    Some((sp, stave_above, stave_h, (3.4 + n_acc * 1.0 + 3.4) * sp))
+}
+
 impl TabView {
     /// The staff's room in the layout: staff space, room above the top line and below the bottom line, and the clef
     /// and key signature's width (pixels).
     pub(super) fn staff_layout(&mut self, c: &TabCtx) {
-        let chart = c.chart;
-        if !c.score.staff() {
+        let Some(m) = staff_sizes(c, self.line_gap) else {
             self.stave_h = 0.0;
             self.clef_w = 0.0;
             return;
-        }
-        let s = super::sc();
-        // (P49.4: alone, the staff is drawn bigger; over the tab it stays out of the tab's way)
-        let k = if c.score.tab() { 0.42 } else { 0.55 };
-        let sp = (self.line_gap * k).max(7.0 * s);
-        self.sp = sp;
-        let speller = speller(chart);
-        let b = bottom_line(chart.arr.is_bass);
-        let (lo, hi) = range(chart, &speller).unwrap_or((b, b + 8));
-        // ledger lines and stems need room, and over the staff the marks (P.M., 8va, let ring, bends, the tuning note)
-        // (P49.5: the first row's header, then the 8va line, then P.M. / let ring, each on a level of its own)
-        let above = ((hi - (b + 8)).max(0) as f64 / 2.0 + 1.5) * sp + 6.0 * sp;
-        let below = ((b - lo).max(0) as f64 / 2.0 + 1.5) * sp;
-        self.stave_above = above.max(4.5 * sp);
-        let gap = if c.score.tab() { ipx(14.0) } else { 0.0 };
-        self.stave_h = self.stave_above + 4.0 * sp + below.max(2.5 * sp) + gap;
-        let n_acc = speller.fifths.unsigned_abs() as f64;
-        // clef, key signature, time signature
-        self.clef_w = (3.4 + n_acc * 1.0 + 3.4) * sp;
+        };
+        (self.sp, self.stave_above, self.stave_h, self.clef_w) = m;
     }
 
     /// The staff of one row: lines, clef and key signature, bar lines, notes, rests, beams, ties and the marks over
@@ -1003,7 +1011,7 @@ fn staff_notes(
     for (k, e) in events.iter().enumerate() {
         let pc = e.pc;
         if pc.rest {
-            let col = if pc.t < c.now { th.caption } else { th.text_2 };
+            let col = th.rest_ink(pc.t < c.now);
             if pc.bar_rest {
                 // a whole bar's rest: the whole rest hanging from the fourth line, in the bar's middle
                 sym(p, RESTS[0], e.x - 0.8 * sp, y_of(b + 6), &font, col);
@@ -1581,7 +1589,8 @@ impl TabView {
                 .any(|&k| pm(k) && events[k].x >= xa && events[k].x <= xb);
             let y = if busy { lvl1 } else { lvl0 };
             // (two words with a set gap: at a small size the font's space all but vanished, "letring", P53.3)
-            let size = pt(1.2 * sp).max(6.0);
+            // (never under 7.5 pixels: the closer rows' staff made it 6)
+            let size = pt((1.2 * sp).max(7.5));
             let r = p.text(
                 pos2(pt(xa), pt(y)),
                 Align2::LEFT_CENTER,

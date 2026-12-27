@@ -19,7 +19,13 @@ if (-not (Test-Path (Join-Path $root 'Cargo.toml'))) {
     if (-not (Test-Path (Join-Path $root 'Cargo.toml'))) { throw "no quickRS source found (looked in $root)" }
 }
 Push-Location $root
+$flagsWas = $env:CARGO_ENCODED_RUSTFLAGS
 try {
+    # no user folder in the shared programs (quickRS-rust D1007: every Windows zip up to 0.6.1 named the builder's)
+    . (Join-Path $root 'tools\remap.ps1')
+    if (-not $env:QUICKRS_UPDATE_PUBKEY) {
+        Write-Warning "QUICKRS_UPDATE_PUBKEY is not set: this build will install updates WITHOUT checking a signature."
+    }
     # (no default features: no brand names, D58, and no screenshot / test harness, the `shots` feature, D445)
     cargo build --profile dist --target-dir target\share -p qrs-app --no-default-features --features qrs-app/nam -p qrs-cli
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
@@ -47,6 +53,9 @@ try {
     Copy-Item assets\fonts\Bravura-OFL.txt (Join-Path $out 'licences\Bravura-OFL.txt')
     Copy-Item assets\fonts\pedal-fonts-OFL.txt (Join-Path $out 'licences\pedal-fonts-OFL.txt')
     Copy-Item assets\wem\LICENSE-ww2ogg.txt (Join-Path $out 'licences\ww2ogg.txt')
+    # the Rust crates' licences (both programs, this build's features; quickRS-rust D906)
+    python tools\third_party.py --target x86_64-pc-windows-msvc --features qrs-app/nam --out (Join-Path $out 'licences\THIRD-PARTY-NOTICES.txt')
+    if ($LASTEXITCODE -ne 0) { throw "third_party.py failed" }
     # nothing private: no keys, no songs
     foreach ($bad in 'keys.json', 'assets', 'config.json', 'userdata.json') {
         if (Test-Path (Join-Path $out $bad)) { throw "$bad must not be in the shared zip" }
@@ -73,5 +82,6 @@ try {
     [IO.File]::WriteAllLines($sums, [string[]]($keep + $line))
     Write-Host "Wrote $sums"
 } finally {
+    $env:CARGO_ENCODED_RUSTFLAGS = $flagsWas
     Pop-Location
 }

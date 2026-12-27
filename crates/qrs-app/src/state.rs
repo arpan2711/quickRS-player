@@ -8,11 +8,13 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use eframe::egui;
+use qrs_audio::devices::rank::InputKind;
 use qrs_audio::{Audio, AudioPrefs};
 use qrs_formats::Keys;
-use qrs_library::{Config, DataDir, Group, Lesson, Library, Prefer, SongEntry, UserData, config, group};
+use qrs_library::{Config, DataDir, Group, Library, Prefer, SongEntry, UserData, config, group};
 use qrs_ui::theme::{self, ThemeName};
 
+use crate::calibrate::Kind;
 use crate::covers::Covers;
 use crate::preview::Previewer;
 
@@ -29,6 +31,61 @@ pub enum AudioMode {
     /// No engine at all.
     Off,
 }
+
+/// Whose "hear your guitar" setting an input uses. Monitoring is on by default only for an input known to be a
+/// guitar's: a guess must never switch it on (a laptop's own mic would feed back, D940).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Monitor {
+    /// A guitar input: config.json `monitor`, on at first.
+    Guitar,
+    /// A microphone: `monitor_mic`, off at first.
+    Mic,
+    /// Not known (by its device id): `monitor_by_input`, off at first.
+    Unsure(String),
+}
+
+impl Monitor {
+    /// For a device of this kind; `said`: what you told quickRS it is (Auto: nothing).
+    fn of(kind: InputKind, said: Kind, id: String) -> Monitor {
+        match (said, kind) {
+            (Kind::Mic, _) | (Kind::Auto, InputKind::Microphone) => Monitor::Mic,
+            (Kind::Auto, InputKind::Other | InputKind::SystemDefault | InputKind::Virtual) => {
+                Monitor::Unsure(id)
+            }
+            _ => Monitor::Guitar,
+        }
+    }
+
+    fn on(&self, cfg: &Config) -> bool {
+        match self {
+            Monitor::Guitar => cfg.bool("monitor", true),
+            Monitor::Mic => cfg.bool("monitor_mic", false),
+            Monitor::Unsure(id) => cfg
+                .get(MONITOR_BY_INPUT)
+                .and_then(|m| m.get(id))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        }
+    }
+
+    fn set(&self, cfg: &mut Config, on: bool) {
+        match self {
+            Monitor::Guitar => cfg.set("monitor", on),
+            Monitor::Mic => cfg.set("monitor_mic", on),
+            Monitor::Unsure(id) => {
+                let mut m = cfg
+                    .get(MONITOR_BY_INPUT)
+                    .and_then(|v| v.as_object())
+                    .cloned()
+                    .unwrap_or_default();
+                m.insert(id.clone(), on.into());
+                cfg.set(MONITOR_BY_INPUT, serde_json::Value::Object(m));
+            }
+        }
+    }
+}
+
+pub const MONITOR_BY_INPUT: &str = "monitor_by_input";
 
 pub struct AppState {
     pub ctx: egui::Context,
@@ -61,8 +118,14 @@ pub struct AppState {
     moves: std::collections::VecDeque<Vec<Option<usize>>>,
     /// Songs from files dropped on the window that aren't in the library folders (listed for this session).
     loose: Vec<SongEntry>,
-    /// Whether the input profile last applied was a microphone's (see `input_profile`).
-    mic_applied: Option<bool>,
+    /// The input the input profile last applied, and whose monitoring it was (see `input_profile`).
+    monitor_applied: Option<(Option<String>, Monitor)>,
+    /// Screenshots: the stand-in input is one quickRS can't tell (`stage_unsure`).
+    #[cfg(feature = "shots")]
+    shot_unsure: bool,
+    /// Screenshots: the preferences from before `stage_no_input` took the input away.
+    #[cfg(feature = "shots")]
+    shot_no_input: Option<AudioPrefs>,
     lib_version: u64,
     /// The library was scanning last frame (to see a scan end).
     was_scanning: bool,
@@ -75,8 +138,8 @@ pub struct AppState {
     pub toast: Option<(String, Instant)>,
     /// Recording what you hear (P23.9): one recorder for the song player and the amp room.
     pub rec: crate::recording::Recording,
-    /// The lessons (P13.3): the built-in ones and those in `<data>/lessons`, by number.
-    pub lessons: Vec<Arc<Lesson>>,
+    /// The loop takes being written, and where the last one kept went.
+    pub takes: crate::takesave::Takes,
     /// Checks for a newer release, and installs it (P20.1, D36).
     pub updater: crate::update::Updater,
     /// The open song's part: its tuning (offsets per string), capo and whether it's a bass part (P54.39d: the
@@ -109,7 +172,9 @@ impl AppState {
         // made one already, before swapping: not twice)
         backup_on_new_version(&data, &config);
         // config.json's schema version (P54.39c, D604): later default changes are steps in `CONFIG_STEPS`
-        if config.unreadable.is_none() && !first_run && config.migrate(CONFIG_STEPS) {
+        if first_run {
+            config.stamp(CONFIG_STEPS); // (kept with the config whenever it's first saved)
+        } else if config.unreadable.is_none() && config.migrate(CONFIG_STEPS) {
             let _ = config.save();
         }
         // the note widget (P54.6, D222) and its HEAT strip (P54.25, D408) became off by default: a config.json from
@@ -117,6 +182,8 @@ impl AppState {
         if crate::notewidget::keep_note_widget(&mut config, first_run) {
             let _ = config.save();
         }
+        // (round 3: a new install starts with the song a little under the guitar; knobs anybody has stay)
+        crate::volume::new_install(&mut config, first_run);
         // the Python app's sound devices, as quickRS's choice (once)
         if config.get("audio").is_none()
             && let Some(prefs) = python_audio_prefs(&config)
@@ -147,7 +214,6 @@ impl AppState {
             crate::keyfile::watch(key_files.clone(), move || ctx.request_repaint())
         };
         theme::set_theme(ThemeName::parse(&config.str("theme", "midnight")));
-        qrs_ui::knobs::set_style(qrs_ui::knobs::KnobStyle::parse(&config.str("knobs", "amp")));
         theme::set_string_colors(config.bool("string_colors", false));
         crate::player::set_from_capo(config.bool("frets_from_capo", true));
         crate::player::hints::set_fingers(config.bool(crate::player::hints::FINGERS_KEY, true));
@@ -155,6 +221,10 @@ impl AppState {
         let dirs = config.scan_dirs();
         let library = Library::new();
         library.start_scan(keys.clone(), dirs.clone(), data.index());
+        // screenshots and drive mode without its own audio: no real device is even listed (D900)
+        if audio == AudioMode::Shots {
+            qrs_audio::backend::only_null();
+        }
         let audio = (audio != AudioMode::Off).then(|| {
             let prefs: AudioPrefs = if audio == AudioMode::Silent {
                 AudioPrefs {
@@ -190,7 +260,13 @@ impl AppState {
             let a = Audio::start(prefs, setup_dirs);
             a.engine.set_song_gain(config.f64("volume", 0.8) as f32);
             a.engine.set_guitar_gain(config.f64("guitar_volume", 0.8) as f32);
-            a.engine.set_monitor(config.bool("monitor", true));
+            a.engine
+                .set_master_gain(config.f64(crate::volume::MASTER_KEY, 1.0) as f32);
+            // a pitch shift keeps the song's formants unless config.json says `"pitch_formants": false` (P58.4,
+            // D803: there to compare by ear)
+            qrs_audio::stretch::set_keep_formants(config.bool(PITCH_FORMANTS_KEY, true));
+            // (off until the input is known, `input_profile`: it may be a microphone)
+            a.engine.set_monitor(false);
             a.engine.set_tone(crate::tones::current(&config));
             a
         });
@@ -199,12 +275,12 @@ impl AppState {
             previewer.held = Some((9.0, 30.0));
         }
         let covers = Covers::new(ctx.clone(), data.art(), keys.clone());
-        let lessons = load_lessons(&data);
         // a newer release? (in the background, at most once a day; not in the test and screenshot modes)
         let mut updater = crate::update::Updater::new(Some(ctx.clone()));
         if audio_mode == AudioMode::Devices {
             updater.auto_check(&mut config);
         }
+        let takes = crate::takesave::Takes::new(ctx, &data);
         AppState {
             ctx: ctx.clone(),
             data,
@@ -226,7 +302,11 @@ impl AppState {
             regroups: 0,
             moves: Default::default(),
             loose: Vec::new(),
-            mic_applied: None,
+            monitor_applied: None,
+            #[cfg(feature = "shots")]
+            shot_unsure: false,
+            #[cfg(feature = "shots")]
+            shot_no_input: None,
             lib_version: u64::MAX,
             was_scanning: false,
             version: 0,
@@ -235,6 +315,7 @@ impl AppState {
             audio_mode,
             previewer,
             rec: Default::default(),
+            takes,
             toast: if unreadable.is_empty() {
                 migrated.map(|r| {
                     (
@@ -255,7 +336,6 @@ impl AppState {
                     Instant::now(),
                 ))
             },
-            lessons,
             updater,
             song_tuning: None,
         }
@@ -270,6 +350,7 @@ impl AppState {
         let userdata = UserData::load(data.userdata());
         let keys = Keys::default();
         let canonical = format!("{}|{}", entry.artist, entry.title).to_lowercase();
+        let takes = crate::takesave::Takes::new(ctx, &data);
         AppState {
             ctx: ctx.clone(),
             config,
@@ -294,7 +375,11 @@ impl AppState {
             regroups: 0,
             moves: Default::default(),
             loose: Vec::new(),
-            mic_applied: None,
+            monitor_applied: None,
+            #[cfg(feature = "shots")]
+            shot_unsure: false,
+            #[cfg(feature = "shots")]
+            shot_no_input: None,
             lib_version: u64::MAX,
             was_scanning: false,
             version: 0,
@@ -304,7 +389,7 @@ impl AppState {
             previewer: Previewer::new(None, keys),
             toast: None,
             rec: Default::default(),
-            lessons: Vec::new(),
+            takes,
             updater: crate::update::Updater::new(None),
             song_tuning: None,
             data,
@@ -362,6 +447,15 @@ impl AppState {
                 self.songs = Arc::new(all);
             }
             self.set_groups(old);
+        }
+        for f in self.library.take_skipped() {
+            let name = std::path::Path::new(&f)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or(f.clone());
+            self.say_error(format!(
+                "Skipped {name}: quickRS stopped twice while reading it (F5 tries it again)"
+            ));
         }
         if scan_ended {
             self.prune_covers();
@@ -441,38 +535,123 @@ impl AppState {
         }
     }
 
-    /// The setting for hearing your guitar: a microphone has its own, off at first (a mic heard through the
-    /// speakers feeds back).
-    pub fn monitor_key(&self) -> (&'static str, bool) {
-        if self.mic_input() {
-            ("monitor_mic", false)
-        } else {
-            ("monitor", true)
+    /// quickRS can't tell what the input is, and you haven't said (D940).
+    pub fn input_unsure(&self) -> bool {
+        matches!(self.monitor_slot(), Monitor::Unsure(_))
+    }
+
+    /// Screenshots: take the stand-in for an input quickRS can't tell (no device is opened: it stays the stand-in),
+    /// or stop. With `toast`, the next look says why you can't hear it, as when such an input is plugged in.
+    #[cfg(feature = "shots")]
+    pub fn stage_unsure(&mut self, on: bool, toast: bool) {
+        if self.shot_unsure == on && !toast {
+            return;
+        }
+        self.shot_unsure = on;
+        self.monitor_applied = None;
+        if !toast {
+            // (looked at now, so no toast lies over the page)
+            self.input_profile();
+            self.toast = None;
         }
     }
 
-    /// When the input changes between a guitar input and a microphone: its monitoring, and how loud a pluck must
-    /// be (a mic hears the room too).
+    /// Screenshots: the stand-in input unplugged (the output stays), or back.
+    #[cfg(feature = "shots")]
+    pub fn stage_no_input(&mut self, on: bool) {
+        let Some(a) = &self.audio else { return };
+        match (on, self.shot_no_input.take()) {
+            (true, None) => {
+                let was = a.prefs();
+                a.set_prefs(AudioPrefs {
+                    input: qrs_audio::Choice::Off,
+                    ..was.clone()
+                });
+                self.shot_no_input = Some(was);
+            }
+            (true, was) => self.shot_no_input = was,
+            (false, Some(was)) => a.set_prefs(was),
+            (false, None) => {}
+        }
+    }
+
+    fn monitor_slot(&self) -> Monitor {
+        #[cfg(feature = "shots")]
+        if self.shot_unsure {
+            return Monitor::Unsure("shot".into());
+        }
+        // (all from the plan's device: the engine's status lags it by a moment when the input changes)
+        match self.audio.as_ref().and_then(|a| a.plan().input) {
+            Some(i) => {
+                let id = format!("{:?}:{}", i.device.id.backend, i.device.id.id);
+                let said = crate::calibrate::load(&self.config, &id).kind;
+                Monitor::of(i.kind, said, id)
+            }
+            None => Monitor::Guitar,
+        }
+    }
+
+    /// Whether you hear the input, as saved (or its default).
+    pub fn monitor_on(&self) -> bool {
+        self.monitor_slot().on(&self.config)
+    }
+
+    /// Save that you want to hear this input, or not.
+    pub fn set_monitor_choice(&mut self, on: bool) {
+        self.monitor_slot().set(&mut self.config, on);
+    }
+
+    /// M, Settings' key and the room's message: Hear guitar on or off, by your own choice (D957: nothing else turns
+    /// it on). Returns what to say.
+    pub fn toggle_monitor(&mut self, engine: &qrs_audio::Engine) -> String {
+        let on = !engine.monitor();
+        engine.set_monitor(on);
+        self.set_monitor_choice(on);
+        let inst = self.instrument();
+        if on {
+            format!("Hearing your {}", inst.noun())
+        } else {
+            format!("{} sound off", inst.noun_cap())
+        }
+    }
+
+    /// When the input changes: its monitoring, and how loud a pluck must be (a mic hears the room too).
     fn input_profile(&mut self) {
         // (not before the devices are listed, on the device manager's thread since P54.8: the first look must see
         // the real input, or a microphone is "new" at every start and its toast shows, P54.13)
         if self.audio.as_ref().is_some_and(|a| !a.ready()) {
             return;
         }
-        let mic = self.mic_input();
-        if self.mic_applied == Some(mic) {
+        // (another device applies again even in the same slot: the engine mutes one it wasn't told about, P61.9b)
+        let device = self.audio.as_ref().and_then(|a| a.plan().input);
+        let device = device.map(|i| format!("{:?}:{}", i.device.id.backend, i.device.id.id));
+        let slot = self.monitor_slot();
+        let now = (device, slot.clone());
+        if self.monitor_applied.as_ref() == Some(&now) {
             return;
         }
-        let first = self.mic_applied.is_none();
-        self.mic_applied = Some(mic);
+        let was = self.monitor_applied.replace(now).map(|w| w.1);
         if let Some(a) = &self.audio {
-            let (key, dflt) = self.monitor_key();
-            a.engine.set_monitor(self.config.bool(key, dflt));
+            a.engine.set_monitor(slot.on(&self.config));
         }
         crate::calibrate::apply(self); // (the pluck threshold: this input's, else a mic's or a guitar's)
-        if mic && !first {
-            self.say("A microphone is the input: hearing it through the speakers is off (M turns it on)");
+        match slot {
+            Monitor::Mic if was.as_ref().is_some_and(|w| *w != Monitor::Mic) => {
+                self.say("A microphone is the input: hearing it through the speakers is off (M turns it on)");
+            }
+            // (no sound without a reason on screen)
+            Monitor::Unsure(_) if !slot.on(&self.config) => {
+                self.say("What's plugged in? Say in Settings \u{203a} Sound, and you'll hear it");
+            }
+            _ => {}
         }
+    }
+
+    /// Tests: a new song list, taken in as `refresh` takes a finished scan's.
+    #[cfg(test)]
+    pub fn set_songs_for_test(&mut self, songs: Vec<SongEntry>) {
+        let old = std::mem::replace(&mut self.songs, Arc::new(songs));
+        self.set_groups(old);
     }
 
     /// Group the songs again (after the psarc / feedpak preference changed).
@@ -558,13 +737,38 @@ impl AppState {
         if self.dirs.iter().any(|d| config::same_dir(d, dir)) {
             return Ok(format!("{} is already in the library", dir.display()));
         }
+        // (folders are searched all the way down; a dlc folder is still added, for the songs.psarc beside it)
+        let dlc = dir
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("dlc"));
+        if let Some(outer) = self.dirs.iter().find(|d| !dlc && config::dir_inside(dir, d)) {
+            return Ok(format!(
+                "{} is inside {}, which is already in the library: its songs are listed from there",
+                dir.display(),
+                outer.display()
+            ));
+        }
+        let inner: Vec<String> = self
+            .dirs
+            .iter()
+            .filter(|d| config::dir_inside(d, dir))
+            .map(|d| d.display().to_string())
+            .collect();
         self.config.add_dir(dir);
         self.config
-            .save()
+            .save_now()
             .map_err(|e| format!("couldn't save config.json: {e}"))?;
         self.apply_dirs();
+        let holds = if inner.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " (it contains {}, already there: each song is listed once)",
+                inner.join(", ")
+            )
+        };
         Ok(format!(
-            "Added {} to the library: reading its songs",
+            "Added {} to the library{holds}: reading its songs",
             dir.display()
         ))
     }
@@ -573,7 +777,7 @@ impl AppState {
     pub fn remove_folder(&mut self, dir: &std::path::Path) -> Result<String, String> {
         self.config.remove_dir(dir);
         self.config
-            .save()
+            .save_now()
             .map_err(|e| format!("couldn't save config.json: {e}"))?;
         self.apply_dirs();
         Ok(format!("Removed {} from the library", dir.display()))
@@ -782,10 +986,15 @@ impl AppState {
     /// The row a song file is on now (rows are rebuilt each time the library is read, so a row number kept while a
     /// song loads or plays can name another song by then).
     pub fn row_of(&self, e: &SongEntry) -> Option<usize> {
+        self.row_of_ref(&SongRef::of(e))
+    }
+
+    /// `row_of` for a song kept as a `SongRef`.
+    pub fn row_of_ref(&self, r: &SongRef) -> Option<usize> {
         let i = self
             .songs
             .iter()
-            .position(|x| x.path == e.path && x.song_key == e.song_key)?;
+            .position(|x| x.path == r.path && x.song_key == r.song_key)?;
         self.groups.iter().position(|g| g.members.contains(&i))
     }
 
@@ -805,31 +1014,6 @@ impl AppState {
         self.toast = Some((msg.into(), Instant::now()));
     }
 
-    /// Read the lessons again (the Lessons page's F5: a lesson file added or changed).
-    pub fn reload_lessons(&mut self) {
-        self.lessons = load_lessons(&self.data);
-        self.version += 1;
-    }
-
-    #[cfg(feature = "lessons")]
-    pub fn lesson(&self, id: &str) -> Option<Arc<Lesson>> {
-        self.lessons.iter().find(|l| l.id == id).cloned()
-    }
-
-    /// The row a riff's song is on: the row with its canonical id, else the same artist with one title inside the
-    /// other (a song named a little differently).
-    #[cfg(feature = "lessons")]
-    pub fn riff_row(&self, r: &qrs_library::Riff) -> Option<usize> {
-        let canon = r.canonical();
-        let rows = || (0..self.groups.len()).filter(|&g| self.listed(g));
-        rows().find(|&g| self.groups[g].canonical == canon).or_else(|| {
-            rows().find(|&g| {
-                let e = self.song(g);
-                r.is_song(&e.artist, &e.display_title())
-            })
-        })
-    }
-
     /// A message that's also an error worth keeping (quickrs.log).
     pub fn say_error(&mut self, msg: impl Into<String>) {
         let m = msg.into();
@@ -841,7 +1025,7 @@ impl AppState {
         let _ = self.config.save();
     }
 
-    /// The pick in the sidebar: the three themes in turn, Midnight, Graphite, Daylight (remembered in config.json).
+    /// The pick in the sidebar: the themes in turn, Midnight, Graphite, Black, Daylight (remembered in config.json).
     pub fn toggle_theme(&mut self) {
         self.apply_theme(next_theme());
     }
@@ -853,14 +1037,39 @@ impl AppState {
     }
 }
 
+/// A song held across frames: its file and its song in it. Never a row number (rows are rebuilt each time the
+/// library is read).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SongRef {
+    path: String,
+    song_key: String,
+}
+
+impl SongRef {
+    pub fn of(e: &SongEntry) -> SongRef {
+        SongRef {
+            path: e.path.clone(),
+            song_key: e.song_key.clone(),
+        }
+    }
+}
+
+/// config.json: whether a pitch shift keeps the song's formants (default true; P58.4, D803).
+pub const PITCH_FORMANTS_KEY: &str = "pitch_formants";
+
 /// While a library folder is missing, a cover cached this long ago goes anyway (it's made again if the drive
 /// comes back).
 const PRUNE_MISSING_AGE: std::time::Duration = std::time::Duration::from_secs(90 * 86_400);
 
 /// config.json's migration steps, in order (P54.39c, D604: `Config::migrate`). 1 stamps the version only; the
 /// earlier one-off rules (`notewidget::keep_note_widget`, `whatsnew::BEFORE_KEY`, the tiles' `OPEN_WHEN_NEW`) stay
-/// where they are; the next default change goes here as step 2.
-pub const CONFIG_STEPS: &[(i64, fn(&mut Config))] = &[(1, |_| {})];
+/// where they are; 2 keeps a latency set before Auto calibrate (D897); 3 keeps the player as it opened before D1116.
+/// The next default change goes here as step 4.
+pub const CONFIG_STEPS: &[(i64, fn(&mut Config))] = &[
+    (1, |_| {}),
+    (2, crate::timing_cal::keep_set_latency),
+    (3, crate::setup::keep_player_look),
+];
 
 /// The first start of each day: the user's files copied into `<data>/backups/<day>` (the last 7 kept), on a thread.
 fn daily_backup(data: &DataDir) {
@@ -909,6 +1118,8 @@ fn backup_on_new_version(data: &DataDir, config: &Config) {
 /// from saving over them, and quickRS started again on them. Returns how many files came back.
 pub fn restore_backup(st: &mut AppState, b: &qrs_library::backup::Backup) -> Result<usize, String> {
     crate::player::history::flush_all();
+    // (nothing queued may land on top of what's put back)
+    qrs_library::saver::flush(std::time::Duration::from_secs(5));
     let done = qrs_library::backup::restore(&st.data.backups(), &st.data.root, b, env!("CARGO_PKG_VERSION"))
         .map_err(|e| e.to_string())?;
     crate::applog::write(&format!(
@@ -928,7 +1139,7 @@ pub fn restore_backup(st: &mut AppState, b: &qrs_library::backup::Backup) -> Res
 /// What went wrong with the user's files since last frame, said (P54.39c, D593, D596): a damaged file (kept as
 /// `.bad`; the newest backup that holds it named, for Settings › About's restore) and a save that failed (once,
 /// until it saves again).
-fn file_notes(data: &DataDir) -> Vec<String> {
+pub(crate) fn file_notes(data: &DataDir) -> Vec<String> {
     use qrs_library::paths::FileNote;
     let name = |p: &std::path::Path| {
         p.file_name()
@@ -968,6 +1179,10 @@ fn file_notes(data: &DataDir) -> Vec<String> {
                 out.push(format!(
                     "Couldn't save {f}: {why}. quickRS tries again on the next change and when it closes"
                 ));
+            }
+            FileNote::Lost { what, why } => {
+                crate::applog::write(&format!("{what}: not saved: {why}"));
+                out.push(format!("Couldn't save {what}: {why}"));
             }
             FileNote::Saved { path } => {
                 crate::applog::write(&format!("{} saved again", name(&path)));
@@ -1060,31 +1275,10 @@ pub fn exe_dirs() -> Vec<PathBuf> {
         .collect()
 }
 
-/// The built-in lessons and those in the data folder's `lessons` (a file that won't read is logged and skipped).
-/// None without the `lessons` feature (the shared build, D50): nothing then leads to a lesson.
-fn load_lessons(data: &DataDir) -> Vec<Arc<Lesson>> {
-    #[cfg(not(feature = "lessons"))]
-    {
-        let _ = data;
-        Vec::new()
-    }
-    #[cfg(feature = "lessons")]
-    {
-        let (lessons, errors) = qrs_library::lessons::load(&data.lessons());
-        for (file, why) in errors {
-            crate::applog::write(&format!("lessons/{file}: not read: {why}"));
-        }
-        lessons.into_iter().map(Arc::new).collect()
-    }
-}
-
-/// The theme the sidebar's pick switches to (Midnight, Graphite, Daylight, round again).
+/// The theme the sidebar's pick switches to (`ThemeName::ALL` in order: Midnight, Graphite, Black, Daylight, round
+/// again).
 pub fn next_theme() -> ThemeName {
-    match theme::theme() {
-        ThemeName::Midnight => ThemeName::Graphite,
-        ThemeName::Graphite => ThemeName::Daylight,
-        ThemeName::Daylight => ThemeName::Midnight,
-    }
+    theme::theme().next()
 }
 
 /// The text size from config.json's `text_size` (a percent, 100 when missing: the look as it was; P54.7, D241).
@@ -1095,6 +1289,111 @@ pub fn apply_text_size(config: &Config) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D940: a guess never switches monitoring on (a laptop's own mic would feed back).
+    #[test]
+    fn monitoring_is_never_switched_on_by_a_guess() {
+        let dir = std::env::temp_dir().join(format!("qrs-monitor-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut cfg = Config::load(dir.join("config.json"));
+        // (on for the guitar interface you had before: not for another input)
+        cfg.set("monitor", true);
+        for kind in [InputKind::Other, InputKind::SystemDefault, InputKind::Virtual] {
+            let m = Monitor::of(kind, Kind::Auto, "Wasapi:codec".into());
+            assert_eq!(m, Monitor::Unsure("Wasapi:codec".into()));
+            assert!(!m.on(&cfg), "{kind:?}");
+            // once you've said what it is, it's a guitar input's
+            assert_eq!(Monitor::of(kind, Kind::Dry, String::new()), Monitor::Guitar);
+            assert_eq!(Monitor::of(kind, Kind::Mic, String::new()), Monitor::Mic);
+        }
+        for kind in [InputKind::Interface, InputKind::RealToneCable] {
+            assert_eq!(Monitor::of(kind, Kind::Auto, String::new()), Monitor::Guitar);
+        }
+        let mic = Monitor::of(InputKind::Microphone, Kind::Auto, String::new());
+        assert!(mic == Monitor::Mic && !mic.on(&cfg));
+        // M on one such input is for that input only
+        Monitor::Unsure("a".into()).set(&mut cfg, true);
+        assert!(Monitor::Unsure("a".into()).on(&cfg));
+        assert!(!Monitor::Unsure("b".into()).on(&cfg));
+    }
+
+    /// P61.9b: one guitar input taking another's place is heard again once the app has looked, though both use the
+    /// same setting (the engine mutes a device it wasn't told about).
+    #[test]
+    fn another_input_in_the_same_slot_is_allowed_again() {
+        use qrs_audio::{Choice, DevicePref};
+        qrs_audio::backend::only_null();
+        let dir = std::env::temp_dir().join(format!("qrs-slot-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let ctx = egui::Context::default();
+        let mut st = AppState::for_test(&ctx, dir.clone(), Default::default());
+        let prefs = |id: &str| {
+            let pref = |id: &str| {
+                Choice::Device(DevicePref {
+                    backend: qrs_audio::backend::Backend::Null,
+                    id: id.into(),
+                    name: id.into(),
+                })
+            };
+            AudioPrefs {
+                input: pref(id),
+                output: pref("null"),
+                use_rs_setup: false,
+                ..Default::default()
+            }
+        };
+        let a = Audio::start(prefs("null"), Vec::new());
+        assert!(a.wait_ready(std::time::Duration::from_secs(20)));
+        let engine = a.engine.clone();
+        st.audio = Some(a);
+        st.input_profile();
+        assert!(engine.settle(std::time::Duration::from_secs(10)));
+        assert!(engine.monitor_heard());
+
+        st.audio.as_ref().unwrap().set_prefs(prefs("null:sine"));
+        let t = std::time::Instant::now();
+        while engine
+            .status()
+            .route
+            .input
+            .is_none_or(|i| i.device.id != "null:sine")
+        {
+            assert!(t.elapsed().as_secs() < 20, "the input never changed");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!engine.monitor_heard(), "not told about this one yet");
+        st.input_profile();
+        assert!(engine.monitor_heard());
+
+        // with no input the setting reads "on" (a guitar's): it's not for whatever is plugged in next
+        let to = |id: Option<&str>| {
+            let mut p = prefs(id.unwrap_or("null"));
+            if id.is_none() {
+                p.input = Choice::Off;
+            }
+            st.audio.as_ref().unwrap().set_prefs(p);
+            let t = std::time::Instant::now();
+            while engine.status().route.input.map(|i| i.device.id).as_deref() != id {
+                assert!(t.elapsed().as_secs() < 20, "the input never changed");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        to(None);
+        st.input_profile();
+        assert!(st.monitor_on() && engine.monitor());
+        st.audio.as_ref().unwrap().set_prefs(prefs("null"));
+        let t = std::time::Instant::now();
+        while engine.status().route.input.is_none_or(|i| i.device.id != "null") {
+            assert!(t.elapsed().as_secs() < 20, "the input never came");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            !engine.monitor_heard(),
+            "plugged in after none: quiet until looked at"
+        );
+        drop(st);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn the_python_device_settings_carry_over() {
@@ -1123,5 +1422,24 @@ mod tests {
         std::fs::write(&path, r#"{"theme": "midnight"}"#).unwrap();
         assert!(python_audio_prefs(&Config::load(&path)).is_none());
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod folder_tests {
+    use super::*;
+
+    /// P61: a folder inside one already in the library isn't added, and is said so.
+    #[test]
+    fn a_folder_inside_one_in_the_library_is_explained() {
+        let root = std::env::temp_dir().join(format!("qrs-inside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ctx = egui::Context::default();
+        let mut st = AppState::for_test(&ctx, root.clone(), Default::default());
+        st.dirs = vec![root.join("Songs")];
+        let msg = st.add_folder(&root.join("Songs").join("more")).unwrap();
+        assert!(msg.contains("is inside"), "{msg}");
+        assert_eq!(st.dirs, vec![root.join("Songs")]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

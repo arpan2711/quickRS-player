@@ -75,6 +75,7 @@ impl Slimmable {
 impl Model {
     /// Build the runtime matching `model.architecture`. All allocation happens here.
     pub fn from_nam(model: &NamModel) -> Result<Self, Error> {
+        crate::limits::check(model)?;
         match &model.config {
             ModelConfig::WaveNet(_) => Ok(Model::WaveNet(Box::new(WaveNet::new(model)?))),
             ModelConfig::Lstm(_) => Ok(Model::Lstm(Lstm::new(model)?)),

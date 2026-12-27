@@ -6,13 +6,13 @@
 //! the highway's (low E at the bottom, chord names, background) live in Controls › View and on their keys.
 
 use eframe::egui;
-use egui::{Align2, CursorIcon, Painter, Rect, Response, Sense, Ui, Vec2, pos2, vec2};
+use egui::{Align2, CursorIcon, Painter, Rect, Response, Sense, Ui, pos2, vec2};
 use qrs_ui::icons::{self, Icon};
 use qrs_ui::paint::{self, Fill};
 use qrs_ui::text::{self, Style};
 use qrs_ui::theme::t;
 use qrs_ui::units::{px, snap};
-use qrs_ui::widgets::interact;
+use qrs_ui::widgets::{self, PillSize, StepPart, interact};
 
 use super::PlayerView;
 use super::highway::{CAMERAS, size_label};
@@ -28,14 +28,13 @@ pub(super) struct Row {
     pub reset_tip: &'static str,
 }
 
-/// The card's layout (points): its width, padding, the heading's band, a row's height, the stepper's width and
-/// height, the foot's band.
+/// The card's layout (points): its width, padding, the heading's band, a row's height, the stepper's width (its
+/// height a Compact pill's), the foot's band.
 const CARD_W: f32 = 300.0;
 const PAD: f32 = 14.0;
 const HEAD: f32 = 36.0;
 const ROW: f32 = 38.0;
 const PILL_W: f32 = 132.0;
-const PILL_H: f32 = 26.0;
 const FOOT: f32 = 24.0;
 
 /// The key's label on the tab's toolbar and on the highway's.
@@ -103,6 +102,15 @@ pub(super) fn card_rect(key: Rect, n: usize, bounds: Rect) -> Rect {
     Rect::from_min_size(pos2(snap(x), snap(y)), size)
 }
 
+/// Whether a row's amount is its default: the amount its reset puts back ("click: 100% (RS's)" puts back 100%).
+fn at_default(row: &Row) -> bool {
+    row.reset_tip
+        .trim_start_matches("click: ")
+        .split(' ')
+        .next()
+        .is_some_and(|d| d == row.value)
+}
+
 impl PlayerView {
     /// The card's heading and rows: the highway's while it shows, else the tab's.
     pub(super) fn size_rows(&self) -> (&'static str, Vec<Row>) {
@@ -123,8 +131,8 @@ impl PlayerView {
                     Row {
                         label: "Note size",
                         value: size_label(h.size),
-                        less: ("Smaller notes (camera further)", "", "hw_smaller"),
-                        more: ("Bigger notes (camera closer)", "", "hw_bigger"),
+                        less: ("Smaller notes (camera further)", "↓", "hw_smaller"),
+                        more: ("Bigger notes (camera closer)", "↑", "hw_bigger"),
                         reset: "hw_size_reset",
                         reset_tip: "click: 100% (RS's)",
                     },
@@ -173,10 +181,12 @@ impl PlayerView {
     /// The card, while it's open and its key was drawn this frame, over everything (drawn late, as the review key's
     /// menu). A press outside it and its key closes it.
     pub(super) fn draw_size_pop(&mut self, ui: &Ui, bounds: Rect) {
+        let _steady = qrs_ui::text::steady();
         let key = self.size_key;
         if key == Rect::NOTHING {
             self.size_pop = false;
         }
+        self.size_pop_rect = Rect::NOTHING;
         if !self.size_pop {
             return;
         }
@@ -184,6 +194,8 @@ impl PlayerView {
         let th = t();
         let (title, rows) = self.size_rows();
         let card = card_rect(key, rows.len(), bounds);
+        // (the full screens' floating cards under it step aside while it's open: `paint_dock`, P57.28)
+        self.size_pop_rect = card;
         let pressed_out = ctx.input(|i| {
             i.pointer.any_pressed()
                 && i.pointer
@@ -194,10 +206,8 @@ impl PlayerView {
             self.size_pop = false;
             return;
         }
-        let p = ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Foreground,
-            egui::Id::new("size-pop"),
-        ));
+        let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("size-pop"));
+        let p = ctx.layer_painter(layer);
         // (a catch over the card, so what's under it doesn't take the hover or the clicks)
         let _ = interact(ui, card, "size-pop-card", Sense::click());
         paint::floating_opaque(&p, card, Some(14.0));
@@ -223,52 +233,47 @@ impl PlayerView {
                 Style::new(13.0, 700, th.text_2),
                 Some(rx - lx - px(PILL_W) - px(8.0)),
             );
+            // (P57.13b: qrs_ui's stepper, the Controls' and the header's twin; lit off its default)
+            let h = px(PillSize::Compact.h());
+            let value_w = px(PILL_W) - widgets::stepper_width(PillSize::Compact, 0.0);
             let pill = Rect::from_min_size(
-                pos2(snap(rx - px(PILL_W)), snap(cy - px(PILL_H) / 2.0)),
-                vec2(px(PILL_W), px(PILL_H)),
+                pos2(snap(rx - px(PILL_W)), snap(cy - h / 2.0)),
+                vec2(px(PILL_W), h),
             );
-            paint::inset(&p, pill, None, 3.0, Fill::Base);
-            let k = px(PILL_H);
-            let minus = Rect::from_min_size(pill.min, Vec2::splat(k));
-            let plus = Rect::from_min_size(pos2(pill.max.x - k, pill.min.y), Vec2::splat(k));
-            for (b, ic, (what, keys, act)) in [(minus, Icon::Minus, row.less), (plus, Icon::Plus, row.more)] {
-                let resp = interact(ui, b, ("size-pop", act), Sense::click());
-                let ink = if resp.is_pointer_button_down_on() {
-                    th.accent
-                } else if resp.hovered() {
-                    ctx.set_cursor_icon(CursorIcon::PointingHand);
-                    p.circle_filled(b.center(), k / 2.0 - px(3.0), th.line);
-                    th.text
-                } else {
-                    th.caption
-                };
-                icons::icon(&p, ic, b.center(), 12.0, ink);
-                if resp.hovered() {
+            let o = widgets::Stepper {
+                value: &row.value,
+                value_w,
+                down: "\u{2212}",
+                up: "+",
+                lit: !at_default(row),
+                can_down: true,
+                can_up: true,
+                size: PillSize::Compact,
+            };
+            let resp = widgets::stepper_on(ui, &p, pill, ("size-pop", row.label), &o);
+            match resp.hovered {
+                Some(StepPart::Down | StepPart::Up) => {
+                    let (what, keys, _) = if resp.hovered == Some(StepPart::Down) {
+                        row.less
+                    } else {
+                        row.more
+                    };
                     tip = Some(if keys.is_empty() {
                         what.to_string()
                     } else {
                         format!("{what}  ({keys})")
                     });
                 }
-                if resp.clicked() {
-                    self.acts.push(act.into());
-                }
+                Some(StepPart::Value) => tip = Some(format!("{}: {}", row.label, row.reset_tip)),
+                None => {}
             }
-            let amount = Rect::from_min_max(pos2(minus.max.x, pill.min.y), pos2(plus.min.x, pill.max.y));
-            let resp = interact(ui, amount, ("size-pop-read", row.label), Sense::click());
-            text::draw(
-                &p,
-                &row.value,
-                amount.center(),
-                Align2::CENTER_CENTER,
-                Style::new(12.0, 800, if resp.hovered() { th.text } else { th.accent_ink }),
-                None,
-            );
-            if resp.hovered() {
-                ctx.set_cursor_icon(CursorIcon::PointingHand);
-                tip = Some(format!("{}: {}", row.label, row.reset_tip));
+            if resp.down {
+                self.acts.push(row.less.2.into());
             }
-            if resp.clicked() {
+            if resp.up {
+                self.acts.push(row.more.2.into());
+            }
+            if resp.reset {
                 self.acts.push(row.reset.into());
             }
         }
@@ -303,6 +308,24 @@ mod tests {
         // near the bottom: lifted to fit
         let low = Rect::from_min_size(pos2(700.0, 700.0), vec2(110.0, 26.0));
         assert!(card_rect(low, 3, bounds).max.y <= bounds.max.y + 0.5);
+    }
+
+    #[test]
+    fn a_rows_stepper_is_lit_only_off_its_default() {
+        let row = |value: &str, reset_tip: &'static str| Row {
+            label: "x",
+            value: value.into(),
+            less: ("", "", ""),
+            more: ("", "", ""),
+            reset: "",
+            reset_tip,
+        };
+        assert!(at_default(&row("100%", "click: 100%")));
+        assert!(at_default(&row("100%", "click: 100% (RS's)")));
+        assert!(at_default(&row("RS", "click: RS")));
+        assert!(!at_default(&row("10%", "click: 100%")));
+        assert!(!at_default(&row("Steady", "click: RS")));
+        assert!(!at_default(&row("125%", "click: 100% (RS's)")));
     }
 
     #[test]

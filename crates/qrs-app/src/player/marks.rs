@@ -33,7 +33,7 @@ pub const SLIDE_DOWN: Mark = m(
 pub const BEND: Mark = m(
     "b",
     "bend",
-    "push the string across the fret: 1 = a whole step (sounds 2 frets higher), ½ = a half step (1 fret); check it against the fretted note",
+    "push the string sideways until it sounds higher: 1 = like 2 frets up, ½ = like 1 fret up",
 );
 pub const VIBRATO: Mark = m("~", "vibrato", "rock the string up and down a little as it rings");
 pub const MUTED: Mark = m(
@@ -169,7 +169,7 @@ impl super::PlayerView {
         let pad = px(14.0);
         let w = px(360.0).min(well.width() * 0.45);
         let wst = Style::new(12.0, 500, th.text_2);
-        let lh = px(17.0);
+        let lh = text::line_step(ctx, wst, px(17.0));
         let mut lines: Vec<(String, String)> = Vec::new();
         for m in marks.iter().take(6) {
             let name = format!("{}  {}", m.sign, m.name);
@@ -181,7 +181,8 @@ impl super::PlayerView {
             .map(|(_, how)| 1 + text::wrap(ctx, how, wst, w - 2.0 * pad - px(12.0)).len())
             .sum();
         let h = pad * 2.0 + px(20.0) + rows as f32 * lh + px(4.0) * lines.len() as f32;
-        let r = Rect::from_min_size(well.min + vec2(px(16.0), px(16.0)), vec2(w, h));
+        // (the top row is the toolbar's and the message's: the card starts under it, as the full screen's dock does)
+        let r = Rect::from_min_size(well.min + vec2(px(16.0), px(12.0 + 36.0 + 10.0)), vec2(w, h));
         if r.max.y > well.max.y - px(60.0) {
             return None;
         }
@@ -205,7 +206,7 @@ impl super::PlayerView {
         let w = r.width();
         let hst = Style::new(12.0, 700, th.text);
         let wst = Style::new(12.0, 500, th.text_2);
-        let lh = px(17.0);
+        let lh = text::line_step(&ctx, wst, px(17.0));
         qrs_ui::paint::floating(&p, r, Some(14.0));
         crate::library::caps(
             &p,
@@ -283,7 +284,7 @@ mod tests {
         assert!(of_note("7", Techs::NONE).is_empty());
         assert_eq!(tip(&[]), None);
         // the bend says what its number means (P54.13)
-        assert!(BEND.how.contains("1 = a whole step") && BEND.how.contains("½ = a half step"));
+        assert!(BEND.how.contains("1 = like 2 frets up") && BEND.how.contains("½ = like 1 fret up"));
         let part = in_part([("7b", Techs::BEND), ("5", Techs::ACCENT), ("7b", Techs::BEND)].into_iter());
         assert_eq!(part, vec![BEND, ACCENT]);
     }

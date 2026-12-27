@@ -49,15 +49,19 @@ pub fn press_outcome(ctrl: bool, moved: f32) -> Press {
 pub const HINT_KEY: &str = "tab_select_hint";
 /// The hint shows in this many songs (then never again; at once never again once a selection is made).
 pub const HINT_SONGS: i64 = 3;
+/// How long a resting pointer keeps the hint up (s).
+const HINT_REST: f64 = 5.0;
 
 /// The "drag across bars" hint: shown in the first few songs the pointer rests on the tab, gone for good once the
 /// selection has been used (a drag, Ctrl+click or the right-click menu).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Hint {
     songs: i64,
     learned: bool,
     /// Shown in this song already (it stays for the rest of the song).
     this_song: bool,
+    /// Where the pointer came to rest (points) and when (s).
+    rest: Option<(Pos2, f64)>,
 }
 
 impl Hint {
@@ -67,6 +71,7 @@ impl Hint {
             songs: v.max(0),
             learned: v < 0,
             this_song: false,
+            rest: None,
         }
     }
 
@@ -82,6 +87,17 @@ impl Hint {
 
     pub fn learned(&self) -> bool {
         self.learned
+    }
+
+    /// Whether the pointer at `at` hasn't been resting there too long for the hint to stay over the notes.
+    pub fn fresh(&mut self, at: Pos2, now: f64) -> bool {
+        match self.rest {
+            Some((p, since)) if p.distance(at) < 3.0 => now - since < HINT_REST,
+            _ => {
+                self.rest = Some((at, now));
+                true
+            }
+        }
     }
 
     /// The hint was drawn: the first time in a song counts that song.
@@ -534,5 +550,20 @@ mod tests {
         assert_eq!(key(Item::Hear), "P");
         assert_eq!(key(Item::SaveLick), "Ctrl S");
         assert_eq!(key(Item::Clear), "Esc");
+    }
+}
+
+#[cfg(test)]
+mod rest_tests {
+    use super::*;
+
+    /// P61.R3: the hint leaves a pointer that just rests there, and comes back when it moves.
+    #[test]
+    fn a_resting_pointer_loses_the_hint() {
+        let mut h = Hint::from_config(0);
+        let at = pos2(10.0, 10.0);
+        assert!(h.fresh(at, 0.0) && h.fresh(at, 4.0));
+        assert!(!h.fresh(at, 6.0));
+        assert!(h.fresh(pos2(40.0, 10.0), 6.5));
     }
 }

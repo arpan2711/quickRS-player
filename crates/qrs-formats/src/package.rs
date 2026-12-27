@@ -327,9 +327,17 @@ impl Package {
         let custom = !archive.find("*toolkit.version").is_empty();
         let mut years: Vec<(String, i32)> = Vec::new();
         for entry in archive.find("manifests/*.json") {
-            let Ok(bytes) = archive.read_entry(&entry) else {
+            if entry.length > crate::limits::MAX_JSON as u64 {
                 continue;
+            }
+            let bytes = match archive.read_entry(&entry) {
+                Ok(b) => b,
+                Err(Error::Io(e)) => return Err(Error::Io(e)),
+                Err(_) => continue,
             };
+            if crate::limits::check_json(&bytes).is_err() {
+                continue;
+            }
             let Ok(text) = String::from_utf8(bytes) else {
                 continue;
             };
@@ -471,6 +479,7 @@ fn select(d: &Discovered, want_key: &str) -> Vec<ArrangementInfo> {
         (arrangement_order(&a.name), a.bonus, sa).cmp(&(arrangement_order(&b.name), b.bonus, sb))
     });
     assign_keys(&mut found);
+    found.iter_mut().for_each(crate::sane::info);
     // the song's year: from this song's manifests (any arrangement, vocals included)
     let year = years
         .iter()

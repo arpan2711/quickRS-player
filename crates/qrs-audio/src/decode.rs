@@ -149,7 +149,8 @@ pub fn decode_symphonia(data: &[u8], ext: &str) -> Result<Pcm, DecodeError> {
     })
 }
 
-/// The song as the engine plays it: interleaved stereo i16 at the engine rate. Shared between threads.
+/// The song as the engine plays it: interleaved stereo i16 at the engine rate, `SONG_HEADROOM` under its decoded
+/// level (the output gives it back). Shared between threads.
 #[derive(Clone, Debug)]
 pub struct SongBuffer {
     pub rate: u32,
@@ -214,7 +215,22 @@ pub fn f32_to_i16(s: f32) -> i16 {
     (s * 32767.0) as i16
 }
 
-/// Decoded audio in the engine's format.
+/// Songs are stored this far under their decoded level (-3 dB, P58.1, D800): lossy masters and the 44.1 kHz
+/// resampler's ringing decode up to about +2 dBFS, and an i16 buffer at the decoded level hard-clipped those overs
+/// before anything else could touch them. The output gives it back (`SONG_MAKEUP`), so what's heard is as loud as
+/// before; it costs half a bit of the 16-bit buffer.
+pub const SONG_HEADROOM: f32 = 0.707_945_8;
+/// What the output multiplies a song buffer's samples by to undo `SONG_HEADROOM`.
+pub const SONG_MAKEUP: f32 = 1.0 / SONG_HEADROOM;
+
+/// A decoded song sample into the song buffer: `SONG_HEADROOM` under its level, rounded (`f32_to_i16` stays as
+/// vgmstream does it, for the parity tools).
+#[inline]
+pub fn song_i16(s: f32) -> i16 {
+    (s * (SONG_HEADROOM * 32767.0)).round() as i16
+}
+
+/// Decoded audio in the engine's format (`SONG_HEADROOM` under its decoded level).
 pub fn to_song_buffer(pcm: Pcm, rate: u32) -> Result<SongBuffer, DecodeError> {
     let from = pcm.rate;
     // (stereo already: its samples taken as they are, not copied)
@@ -224,7 +240,7 @@ pub fn to_song_buffer(pcm: Pcm, rate: u32) -> Result<SongBuffer, DecodeError> {
         to_stereo(&pcm)
     };
     let stereo = resample(stereo, 2, from, rate)?;
-    let samples: Vec<i16> = stereo.iter().map(|&s| f32_to_i16(s)).collect();
+    let samples: Vec<i16> = stereo.iter().map(|&s| song_i16(s)).collect();
     Ok(SongBuffer {
         rate,
         samples: Arc::new(samples),
@@ -235,16 +251,34 @@ pub fn to_song_buffer(pcm: Pcm, rate: u32) -> Result<SongBuffer, DecodeError> {
 /// song: 48 kHz, as the engine) is turned into i16 packet by packet, never held whole as f32: half the memory and
 /// about half the time of `decode` then `to_song_buffer`, with the same samples (P54.39f, D636).
 pub fn decode_song(audio: &EncodedAudio, rate: u32) -> Result<SongBuffer, DecodeError> {
+    decode_song_while(audio, rate, &|| true)
+}
+
+/// The same for as long as `wanted` says so: a song nobody is waiting for any more stops part way (an error; the
+/// Ogg Vorbis at the engine's rate that nearly every song is, any other between its steps).
+pub fn decode_song_while(
+    audio: &EncodedAudio,
+    rate: u32,
+    wanted: &dyn Fn() -> bool,
+) -> Result<SongBuffer, DecodeError> {
     if audio.codec == Codec::Ogg
-        && let Some(b) = vorbis_i16(&audio.data, rate)?
+        && let Some(b) = vorbis_i16(&audio.data, rate, wanted)?
     {
         return Ok(b);
     }
-    to_song_buffer(decode(audio)?, rate)
+    let pcm = decode(audio)?;
+    if !wanted() {
+        return Err(not_wanted());
+    }
+    to_song_buffer(pcm, rate)
+}
+
+fn not_wanted() -> DecodeError {
+    derr("not wanted any more".to_string())
 }
 
 /// `decode_vorbis` + `to_song_buffer` for a mono or stereo stream at `rate`; None for anything else.
-fn vorbis_i16(data: &[u8], rate: u32) -> Result<Option<SongBuffer>, DecodeError> {
+fn vorbis_i16(data: &[u8], rate: u32, wanted: &dyn Fn() -> bool) -> Result<Option<SongBuffer>, DecodeError> {
     use lewton::inside_ogg::OggStreamReader;
     use lewton::samples::InterleavedSamples;
     let mut r = OggStreamReader::new(Cursor::new(data)).map_err(|e| derr(format!("Ogg Vorbis: {e}")))?;
@@ -252,11 +286,14 @@ fn vorbis_i16(data: &[u8], rate: u32) -> Result<Option<SongBuffer>, DecodeError>
     if r.ident_hdr.audio_sample_rate != rate || !(1..=2).contains(&channels) {
         return Ok(None);
     }
-    let mut out: Vec<i16> = Vec::with_capacity(last_granule(data).map_or(0, |g| 2 * g as usize + 8192));
+    let mut out: Vec<i16> = Vec::with_capacity(samples_to_reserve(data));
     loop {
+        if !wanted() {
+            return Err(not_wanted());
+        }
         match r.read_dec_packet_generic::<InterleavedSamples<f32>>() {
-            Ok(Some(p)) if channels == 2 => out.extend(p.samples.iter().map(|&s| f32_to_i16(s))),
-            Ok(Some(p)) => out.extend(p.samples.iter().flat_map(|&s| [f32_to_i16(s); 2])),
+            Ok(Some(p)) if channels == 2 => out.extend(p.samples.iter().map(|&s| song_i16(s))),
+            Ok(Some(p)) => out.extend(p.samples.iter().flat_map(|&s| [song_i16(s); 2])),
             Ok(None) => break,
             Err(e) => {
                 if out.is_empty() {
@@ -271,6 +308,12 @@ fn vorbis_i16(data: &[u8], rate: u32) -> Result<Option<SongBuffer>, DecodeError>
         rate,
         samples: Arc::new(out),
     }))
+}
+
+/// How many stereo samples to reserve for a stream: its last page's length, but never far past what a file of its
+/// size can hold (a damaged 4 KB file asked for 32 GB, P61). A longer one still decodes; the buffer just grows.
+fn samples_to_reserve(data: &[u8]) -> usize {
+    last_granule(data).map_or(0, |g| (2 * g as usize + 8192).min(data.len().saturating_mul(64)))
 }
 
 /// The stream's length in frames, from its last Ogg page's granule position (a size to reserve; None when the tail
@@ -343,6 +386,16 @@ pub fn read_wav_i16(data: &[u8]) -> Result<(u32, u16, Vec<i16>), DecodeError> {
 mod tests {
     use super::*;
 
+    /// P61: a damaged file's length doesn't decide how much memory is asked for.
+    #[test]
+    fn a_damaged_length_does_not_reserve_gigabytes() {
+        let mut data = vec![0u8; 4096];
+        data[4000..4004].copy_from_slice(b"OggS");
+        data[4006..4014].copy_from_slice(&(1u64 << 32).to_le_bytes());
+        assert_eq!(last_granule(&data), Some(1 << 32));
+        assert_eq!(samples_to_reserve(&data), 64 * 4096);
+    }
+
     #[test]
     fn stereo_folding() {
         let mono = Pcm {
@@ -385,12 +438,19 @@ mod tests {
         };
         let pcm = decode(&enc).unwrap();
         let slow = to_song_buffer(pcm.clone(), pcm.rate).unwrap();
-        let fast = vorbis_i16(&enc.data, pcm.rate).unwrap().expect("the fast path");
+        let fast = vorbis_i16(&enc.data, pcm.rate, &|| true)
+            .unwrap()
+            .expect("the fast path");
         assert!(!slow.samples.is_empty());
         assert_eq!(slow.samples, fast.samples);
         assert_eq!(decode_song(&enc, pcm.rate).unwrap().samples, slow.samples);
         // another rate: the resampling path
-        assert!(vorbis_i16(&enc.data, pcm.rate + 1).unwrap().is_none());
+        assert!(vorbis_i16(&enc.data, pcm.rate + 1, &|| true).unwrap().is_none());
+        // (R3 L9) nobody waiting any more: it stops within a packet or two of being told
+        let asked = std::cell::Cell::new(0);
+        let few = || asked.replace(asked.get() + 1) < 3;
+        assert!(decode_song_while(&enc, pcm.rate, &few).is_err());
+        assert_eq!(asked.get(), 4);
         assert!(last_granule(&enc.data).is_some_and(|g| g as usize >= pcm.frames()));
     }
 
@@ -403,6 +463,45 @@ mod tests {
         let (r, c, s) = read_wav_i16(&std::fs::read(&p).unwrap()).unwrap();
         assert_eq!((r, c, s), (48000, 2, vec![1, -2, 3, -4]));
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// P58.1 (D800): a song that decodes over full scale (a lossy master's overs, up to +2 dBFS measured) keeps its
+    /// peaks in the song buffer instead of being hard-clipped, and the output plays it as loud as before.
+    #[test]
+    fn a_song_over_full_scale_is_not_clipped_by_the_decoder() {
+        // 1 s of 440 Hz peaking at +2.5 dBFS (1.33), stereo at 48 kHz
+        let rate = 48000;
+        let peak = 10f32.powf(2.5 / 20.0);
+        let samples: Vec<f32> = (0..rate as usize)
+            .flat_map(|i| {
+                let v = peak * (i as f32 * 2.0 * std::f32::consts::PI * 440.0 / rate as f32).sin();
+                [v, v]
+            })
+            .collect();
+        let pcm = Pcm {
+            rate,
+            channels: 2,
+            samples: samples.clone(),
+        };
+        // runs of samples stuck at full scale
+        let runs = |b: &[i16]| {
+            b.windows(2)
+                .filter(|w| (w[0] as i32).abs() >= 32767 && (w[1] as i32).abs() < 32767)
+                .count()
+        };
+        let before: Vec<i16> = samples.iter().map(|&s| f32_to_i16(s)).collect();
+        let after = to_song_buffer(pcm, rate).unwrap();
+        let (rb, ra) = (runs(&before), runs(&after.samples));
+        println!("clipped runs: before {rb}, after {ra}");
+        assert!(rb > 800, "the old conversion clipped every crest ({rb})");
+        assert_eq!(ra, 0, "clipped runs in the song buffer");
+        // given back at the output: the peak heard (at unity) is the decoded peak
+        let got = after
+            .samples
+            .iter()
+            .map(|&s| (s as f32 / 32768.0 * SONG_MAKEUP).abs())
+            .fold(0f32, f32::max);
+        assert!((got - peak).abs() < 0.002, "peak {got} vs {peak}");
     }
 
     #[test]

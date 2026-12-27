@@ -48,6 +48,8 @@ pub const PEDAL_TARGET: f32 = -18.0;
 /// The interface level our input is taken as by default (dBu at 0 dBFS) for a capture's input calibration: NAM's
 /// own default, right for most pro interfaces (P37.15: Settings › Neural Amp Modeler can change it, `set_input_dbu`).
 pub const INPUT_DBU: f32 = 12.0;
+/// How far from `INPUT_DBU` a capture's stated input level is believed (dB).
+pub const INPUT_STATED_DB: f32 = 12.0;
 /// The range the setting is held to (dBu at 0 dBFS).
 pub const INPUT_DBU_RANGE: (f32, f32) = (-20.0, 30.0);
 
@@ -91,8 +93,14 @@ pub fn clamp_dbu(dbu: f32) -> f32 {
 /// A capture's input gain (linear): an interface where 0 dBFS = `reference` dBu, into a capture trained at
 /// `capture_dbu` dBu at its 0 dBFS (the file's `input_level_dbu`; none said: as is). A higher reference drives the
 /// capture harder (the same digital level stands for a hotter signal).
+///
+/// (P56.1: what a file states is held to `INPUT_STATED_DB` round the default, so a wrong number in one can't drive it
+/// tens of dB too hard or too soft; the reference, which the player set, counts in full.)
 pub fn input_gain(reference: f32, capture_dbu: Option<f32>) -> f32 {
-    capture_dbu.map(|l| db(reference - l)).unwrap_or(1.0)
+    let Some(l) = capture_dbu.filter(|l| l.is_finite()) else {
+        return 1.0;
+    };
+    db(reference - INPUT_DBU + (INPUT_DBU - l).clamp(-INPUT_STATED_DB, INPUT_STATED_DB))
 }
 /// An IR is cut to this long (s).
 pub const IR_MAX_S: f32 = 0.5;
@@ -148,6 +156,7 @@ fn forget_model(id: u32) {
 
 /// A capture's model and metadata: kept, or read from its file now (and kept, the least recently used going).
 fn model_of(id: u32) -> Option<(Arc<NamModel>, CaptureInfo)> {
+    let stamp = file_stamp(id);
     let (path, info) = match registry().read().unwrap_or_else(|e| e.into_inner()).get(&id) {
         Some(Loaded::Nam { model, info }) => return Some((model.clone(), info.clone())),
         Some(Loaded::NamFile { path, info }) => (path.clone(), info.clone()),
@@ -165,6 +174,10 @@ fn model_of(id: u32) -> Option<(Arc<NamModel>, CaptureInfo)> {
     let json = std::fs::read_to_string(&path).ok()?;
     let model = Arc::new(NamModel::from_json_str(&json).ok()?);
     let mut m = models().lock().unwrap_or_else(|e| e.into_inner());
+    // (another file under this id since: this one isn't kept, P63)
+    if file_stamp(id) != stamp {
+        return Some((model, info));
+    }
     m.retain(|(k, _)| *k != id);
     m.push_back((id, model.clone()));
     while m.len() > MODELS_KEPT {
@@ -173,9 +186,55 @@ fn model_of(id: u32) -> Option<(Arc<NamModel>, CaptureInfo)> {
     Some((model, info))
 }
 
-/// How many file captures' models are in memory now (tests, measurements).
-pub fn models_in_memory() -> usize {
-    models().lock().unwrap_or_else(|e| e.into_inner()).len()
+/// Captures waiting for `warm`'s thread at most: a pointer run down a list reads only the last few it passed.
+const WARM_WAITING: usize = 4;
+
+/// Read capture `asset` ahead of use (P63: the pointer rests on its row, or it is next in the list), so a rig with it
+/// is built without waiting for the disk. Returns at once: a thread reads it, the newest asked for first. Nothing
+/// happens when it's kept already, or `asset` is an IR (kept whole) or unknown. A block's file is `effective_asset`.
+pub fn warm(asset: u32) {
+    static ASKED: std::sync::Mutex<(VecDeque<u32>, bool)> = std::sync::Mutex::new((VecDeque::new(), false));
+    let file = matches!(
+        registry().read().unwrap_or_else(|e| e.into_inner()).get(&asset),
+        Some(Loaded::NamFile { .. })
+    );
+    if !file || is_warm(asset) {
+        return;
+    }
+    let mut a = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    a.0.retain(|&k| k != asset);
+    a.0.push_back(asset);
+    if a.0.len() > WARM_WAITING {
+        a.0.pop_front();
+    }
+    if a.1 {
+        return;
+    }
+    let reader = std::thread::Builder::new().name("qrs-warm".into()).spawn(|| {
+        loop {
+            let next = {
+                let mut a = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+                let next = a.0.pop_back();
+                a.1 = next.is_some();
+                next
+            };
+            match next {
+                Some(id) if !is_warm(id) => drop(model_of(id)),
+                Some(_) => {}
+                None => return,
+            }
+        }
+    });
+    a.1 = reader.is_ok();
+}
+
+/// A file capture's model is in memory.
+fn is_warm(id: u32) -> bool {
+    models()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|(k, _)| *k == id)
 }
 
 /// A file's level trim (dB), measured against the model of ours it stands in for (P33: the app's library keeps it):
@@ -188,6 +247,7 @@ fn trims() -> &'static RwLock<HashMap<u32, f32>> {
 pub fn set_trim(id: u32, db: f32) {
     let old = trims().write().unwrap_or_else(|e| e.into_inner()).insert(id, db);
     if old != Some(db) {
+        touch(id);
         bump();
     }
 }
@@ -312,8 +372,9 @@ fn info_of(m: &NamModel) -> CaptureInfo {
         modeled_by: md.modeled_by.clone(),
         gear,
         includes_cab: m.includes_cab(),
-        loudness: m.loudness(),
-        input_dbu: m.input_level_dbu(),
+        // (a level no capture has would make the gain infinite)
+        loudness: m.loudness().filter(|l| (-200.0..=100.0).contains(l)),
+        input_dbu: m.input_level_dbu().filter(|l| (-100.0..=100.0).contains(l)),
         architecture: m.architecture.clone(),
     }
 }
@@ -323,7 +384,6 @@ pub fn register_nam(id: u32, json: &str) -> Result<CaptureInfo, String> {
     let m = NamModel::from_json_str(json).map_err(|e| format!("not a NAM capture: {e}"))?;
     Model::from_nam(&m).map_err(|e| format!("this capture can't be run: {e}"))?;
     let info = info_of(&m);
-    forget_model(id);
     let mut r = registry().write().unwrap_or_else(|e| e.into_inner());
     r.insert(
         id,
@@ -333,6 +393,7 @@ pub fn register_nam(id: u32, json: &str) -> Result<CaptureInfo, String> {
         },
     );
     drop(r);
+    replaced(id);
     bump();
     Ok(info)
 }
@@ -349,7 +410,6 @@ pub fn register_nam_file(
         Some(i) => i,
         None => inspect(&std::fs::read_to_string(path).map_err(|e| e.to_string())?)?,
     };
-    forget_model(id);
     let mut r = registry().write().unwrap_or_else(|e| e.into_inner());
     r.insert(
         id,
@@ -359,6 +419,7 @@ pub fn register_nam_file(
         },
     );
     drop(r);
+    replaced(id);
     bump();
     Ok(info)
 }
@@ -391,13 +452,14 @@ pub fn register_ir(id: u32, wav: &[u8]) -> Result<f32, String> {
         },
     );
     drop(r);
+    replaced(id);
     bump();
     Ok(secs)
 }
 
 pub fn unregister(id: u32) {
     registry().write().unwrap_or_else(|e| e.into_inner()).remove(&id);
-    forget_model(id);
+    replaced(id);
     bump();
 }
 
@@ -406,6 +468,109 @@ pub fn is_registered(id: u32) -> bool {
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .contains_key(&id)
+}
+
+/// Whether capture or IR `id` is registered and plays: its model builds (the first time, its file is read; the answer is
+/// kept until the file changes). Off the audio thread.
+pub fn runnable(id: u32) -> bool {
+    static SEEN: OnceLock<RwLock<HashMap<u32, (u64, bool)>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(Default::default);
+    if !is_registered(id) {
+        return false;
+    }
+    let at = file_stamp(id);
+    if let Some(&(s, ok)) = seen.read().unwrap_or_else(|e| e.into_inner()).get(&id)
+        && s == at
+    {
+        return ok;
+    }
+    let ok = plays(id);
+    if !ok {
+        log::warn!("capture {id} is in the library but can't be played");
+    }
+    seen.write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id, (at, ok));
+    ok
+}
+
+/// Build a registered file's model at 48 kHz and run a few blocks of a quiet note: it must come out finite.
+fn plays(id: u32) -> bool {
+    const RATE: u32 = 48000;
+    if let Some(Loaded::Ir { .. }) = registry().read().unwrap_or_else(|e| e.into_inner()).get(&id) {
+        // (decoded, and not empty, when it was registered)
+        return true;
+    }
+    let Some((m, info)) = model_of(id) else {
+        return false;
+    };
+    let Ok(model) = Model::from_nam(&m) else {
+        return false;
+    };
+    let Some(mut run) = runner(model, info.rate, RATE) else {
+        return false;
+    };
+    let mut x: Vec<f32> = (0..1024).map(|i| 0.1 * (i as f32 * 0.03).sin()).collect();
+    for c in x.chunks_mut(128) {
+        match &mut run {
+            Runner::Direct(m) => m.process_buffer(c),
+            Runner::Resampled(r) => r.process(c),
+            Runner::Through => {}
+        }
+    }
+    x.iter().all(|v| v.is_finite())
+}
+
+/// A capture's model at the device's rate: as it is, or with a resampler round it.
+fn runner(model: Model, capture_rate: f64, device: u32) -> Option<Runner> {
+    let cap = capture_rate.round() as u32;
+    if cap == device || cap == 0 {
+        return Some(Runner::Direct(model));
+    }
+    ResampledModel::new(model, device, cap).map(|r| Runner::Resampled(Box::new(r)))
+}
+
+/// When each file was last registered, removed or trimmed (a `generation` each): what was worked out from a file holds
+/// while its stamps do.
+#[derive(Clone, Copy, Default)]
+struct Stamp {
+    file: u64,
+    any: u64,
+}
+
+fn stamps() -> &'static RwLock<HashMap<u32, Stamp>> {
+    static S: OnceLock<RwLock<HashMap<u32, Stamp>>> = OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
+static NEXT_STAMP: AtomicU64 = AtomicU64::new(1);
+
+/// File `id` sounds different now (its trim moved).
+fn touch(id: u32) {
+    let n = NEXT_STAMP.fetch_add(1, Ordering::Relaxed);
+    let mut s = stamps().write().unwrap_or_else(|e| e.into_inner());
+    s.entry(id).or_default().any = n;
+}
+
+/// File `id` is another one now, or gone.
+fn replaced(id: u32) {
+    let n = NEXT_STAMP.fetch_add(1, Ordering::Relaxed);
+    let mut s = stamps().write().unwrap_or_else(|e| e.into_inner());
+    s.insert(id, Stamp { file: n, any: n });
+    drop(s);
+    // (after the stamp: a model being read from the old file on another thread sees it, or is dropped here)
+    forget_model(id);
+}
+
+fn file_stamp(id: u32) -> u64 {
+    let s = stamps().read().unwrap_or_else(|e| e.into_inner());
+    s.get(&id).map_or(0, |s| s.file)
+}
+
+/// Changes whenever file `id`'s sound may have (registered again, removed, trimmed). Good for this run only.
+pub fn stamp(id: u32) -> u64 {
+    let s = stamps().read().unwrap_or_else(|e| e.into_inner());
+    s.get(&id).map_or(0, |s| s.any)
 }
 
 /// A registered capture's metadata.
@@ -502,6 +667,8 @@ pub fn picture(asset: u32) -> Option<super::picture::Picture> {
 /// A capture at another rate than the device's: resampled to it, run, and back.
 struct ResampledModel {
     model: Model,
+    /// Samples of delay this adds at the device rate (`latency`).
+    lat: usize,
     up: Fft<f32>,
     down: Fft<f32>,
     fifo_in: VecDeque<f32>,
@@ -522,8 +689,14 @@ impl ResampledModel {
         let n_up_out = up.output_frames_next();
         let n_down_in = down.input_frames_next();
         let n_down_out = down.output_frames_next();
+        // the delay: the primed FIFO, plus each resampler's own filter delay (P58.2, D801: without it the dry line
+        // of a pedal's Blend sat 23 samples early at 44.1 kHz, a comb with a notch near 1 kHz at 50 %)
+        let primed = n_up_in + n_down_out;
+        let up_delay = up.output_delay() as f64 * device as f64 / capture as f64;
+        let lat = primed + up_delay.round() as usize + down.output_delay();
         let mut r = ResampledModel {
             model,
+            lat,
             fifo_in: VecDeque::with_capacity(FIFO_CAP),
             mid: VecDeque::with_capacity(FIFO_CAP),
             fifo_out: VecDeque::with_capacity(FIFO_CAP),
@@ -534,13 +707,17 @@ impl ResampledModel {
             down,
         };
         // primed so the output never runs dry: a whole input chunk and a whole output chunk
-        r.fifo_out.extend(std::iter::repeat_n(0.0, n_up_in + n_down_out));
+        r.fifo_out.extend(std::iter::repeat_n(0.0, primed));
+        log::info!(
+            "a capture at {capture} Hz on a {device} Hz device: resampled, {:.1} ms later",
+            lat as f64 * 1000.0 / device as f64
+        );
         Some(r)
     }
 
-    /// Samples of delay this adds at the device rate.
+    /// Samples of delay this adds at the device rate: the primed FIFO and both resamplers' filter delay.
     fn latency(&self) -> usize {
-        self.fifo_out.len()
+        self.lat
     }
 
     fn process(&mut self, x: &mut [f32]) {
@@ -603,11 +780,11 @@ impl ResampledModel {
         self.model.reset();
         self.up.reset();
         self.down.reset();
-        let lat = self.fifo_out.len();
+        let primed = self.up.input_frames_next() + self.down.output_frames_next();
         self.fifo_in.clear();
         self.mid.clear();
         self.fifo_out.clear();
-        self.fifo_out.extend(std::iter::repeat_n(0.0, lat));
+        self.fifo_out.extend(std::iter::repeat_n(0.0, primed));
     }
 }
 
@@ -828,16 +1005,7 @@ fn make_capture(asset: u32, rate: f32, normalise: bool) -> Box<dyn Pedal> {
     if let Some((m, info)) = loaded
         && let Ok(model) = Model::from_nam(&m)
     {
-        let cap = info.rate.round() as u32;
-        let dev = rate.round() as u32;
-        amp.run = if cap == dev || cap == 0 {
-            Runner::Direct(model)
-        } else {
-            match ResampledModel::new(model, dev, cap) {
-                Some(r) => Runner::Resampled(Box::new(r)),
-                None => Runner::Through,
-            }
-        };
+        amp.run = runner(model, info.rate, rate.round() as u32).unwrap_or(Runner::Through);
         amp.cal_in = input_gain(input_dbu(), info.input_dbu);
         let target = if normalise { LOUDNESS_TARGET } else { PEDAL_TARGET };
         amp.cal_out = info.loudness.map(|l| db(target - l)).unwrap_or(1.0) * trim(asset);
@@ -1010,17 +1178,35 @@ struct IrCab {
     lo: Biquad,
     hi: Biquad,
     cuts: (f32, f32),
-    /// The DI blended with the IR (a bass's usual DI + mic), through a gentle 9 kHz low-pass.
+    /// The DI blended with the IR (a bass's usual DI + mic), through a gentle 9 kHz low-pass, delayed `di_d`
+    /// samples to meet the IR where they overlap (P58.11: undelayed, half and half notched 30 dB at 5.5 kHz).
     di: f32,
     di_lp: Biquad,
+    di_line: dsp::Line,
+    di_d: usize,
     rate: f32,
+    /// Beside another IR (`pair_up`): the output held back `hold` samples, from `was` over `xf`, times `beside`.
+    out: dsp::Line,
+    hold: usize,
+    was: usize,
+    xf: f32,
+    beside: dsp::Smooth,
+    /// Nothing played yet: a pairing set now is there from the first sample.
+    fresh: bool,
 }
+
+/// How far apart two IRs' peaks are looked for (a room mic is about 10 ms behind a close one).
+const PAIR_S: f32 = 0.010;
+/// A change of `hold` crossfades over this.
+const HOLD_FADE_S: f32 = 0.025;
 
 impl Pedal for IrCab {
     fn process(&mut self, x: &mut [f32]) {
         let Some(c) = &mut self.conv else {
             return;
         };
+        self.fresh = false;
+        let step = 1.0 / (HOLD_FADE_S * self.rate);
         for v in x.iter_mut() {
             let x0 = *v;
             let y = c.tick(x0);
@@ -1028,9 +1214,35 @@ impl Pedal for IrCab {
             let mut y = y * self.trim;
             if self.di > 0.0 {
                 let k = 1.0 + 0.33 * 4.0 * self.di * (1.0 - self.di);
-                y = (y * (1.0 - self.di) + self.di_lp.tick(x0) * self.di) * k;
+                self.di_line.push(self.di_lp.tick(x0));
+                y = (y * (1.0 - self.di) + self.di_line.at(self.di_d) * self.di) * k;
             }
-            *v = dsp::flush(y * self.gain.tick());
+            self.out.push(y * self.gain.tick() * self.beside.tick());
+            let mut y = self.out.at(self.hold);
+            if self.xf < 1.0 {
+                let o = self.out.at(self.was);
+                self.xf = (self.xf + step).min(1.0);
+                y = o + (y - o) * self.xf;
+            }
+            *v = y;
+        }
+    }
+
+    fn empty(&self) -> bool {
+        self.conv.is_none()
+    }
+
+    fn pair(&mut self, hold: usize, gain: f32) {
+        self.beside.target = gain;
+        let hold = hold.min((PAIR_S * self.rate) as usize);
+        if hold != self.hold {
+            self.was = self.hold;
+            self.hold = hold;
+            self.xf = 0.0;
+        }
+        if self.fresh {
+            self.beside.snap();
+            self.xf = 1.0;
         }
     }
 
@@ -1064,7 +1276,63 @@ impl Pedal for IrCab {
         self.lo.reset();
         self.hi.reset();
         self.di_lp.reset();
+        self.out.clear();
     }
+}
+
+/// Two IRs played together (P62.22, D1118): how long each is held back (samples at `rate`) so they line up, and its
+/// gain. Mics at different distances, or files trimmed differently, cancel at some notes when they're only added; the
+/// two are moved to where they agree best (their treble leads: that's where the cancelling is heard), one turned over
+/// if they pull against each other. The gain makes the even mix of the two as strong as one alone. None when either
+/// isn't loaded. Allocates.
+pub fn pair_up(a: u32, b: u32, rate: u32) -> Option<[(usize, f32); 2]> {
+    let ir = |id: u32| match registry().read().unwrap_or_else(|e| e.into_inner()).get(&id) {
+        Some(Loaded::Ir { samples, rate: from }) => Some((samples.clone(), *from)),
+        _ => None,
+    };
+    let (a, b) = (ir(a)?, ir(b)?);
+    Some(line_up(
+        &prepare_ir(&a.0, a.1, rate),
+        &prepare_ir(&b.0, b.1, rate),
+        rate,
+    ))
+}
+
+fn line_up(a: &[f32], b: &[f32], rate: u32) -> [(usize, f32); 2] {
+    let max = (PAIR_S * rate as f32) as usize;
+    let head = |h: &[f32]| -> Vec<f32> {
+        let h = &h[..h.len().min(4 * max)];
+        (0..h.len())
+            .map(|i| h[i] - 0.95 * if i > 0 { h[i - 1] } else { 0.0 })
+            .collect()
+    };
+    // `x` held back `d`, against `y`
+    let dot = |x: &[f32], y: &[f32], d: usize| -> f32 {
+        x.iter().zip(y.get(d..).unwrap_or(&[])).map(|(p, q)| p * q).sum()
+    };
+    let (ha, hb) = (head(a), head(b));
+    // (a's hold, b's hold): one of them is nought
+    let (mut best, mut at) = (0.0f32, (0, 0));
+    for d in 0..=max {
+        for (c, holds) in [(dot(&ha, &hb, d), (d, 0)), (dot(&hb, &ha, d), (0, d))] {
+            // (turned over only when that's clearly the better match)
+            let score = if c < 0.0 { -c / 1.25 } else { c };
+            if score > best.abs() {
+                best = if c < 0.0 { -score } else { score };
+                at = holds;
+            }
+        }
+    }
+    let flip = if best < 0.0 { -1.0 } else { 1.0 };
+    // (each has unit energy: the even mix's is half of one plus how alike they are)
+    let alike = flip
+        * if at.0 > 0 {
+            dot(a, b, at.0)
+        } else {
+            dot(b, a, at.1)
+        };
+    let up = (0.5 * (1.0 + alike)).max(0.5).sqrt().recip().max(1.0);
+    [(at.0, up), (at.1, up * flip)]
 }
 
 /// An IR's samples at the device rate: resampled, cut to `IR_MAX_S`, a short fade at the cut, unit energy (so IRs
@@ -1099,8 +1367,23 @@ pub fn make_cab(asset: u32, rate: f32) -> Box<dyn Pedal> {
         Some(Loaded::Ir { samples, rate }) => Some((samples.clone(), *rate)),
         _ => None,
     };
-    let conv = loaded.map(|(s, from)| Convolver::new(&prepare_ir(&s, from, rate.round() as u32)));
+    let ir = loaded.map(|(s, from)| prepare_ir(&s, from, rate.round() as u32));
+    let max = (rate * 0.01) as usize;
+    let lp = Filter::LowPass {
+        f: (9000.0f32).min(rate * 0.45),
+        q: 0.7,
+    };
+    let di_d = ir.as_ref().map_or(0, |h| {
+        let mut b = Biquad::new(rate, lp);
+        let d: Vec<f32> = (0..h.len().min(4096))
+            .map(|i| b.tick(if i == 0 { 1.0 } else { 0.0 }))
+            .collect();
+        dsp::di_delay(&h[..h.len().min(4096)], &d, rate, max)
+    });
+    let conv = ir.map(|h| Convolver::new(&h));
     Box::new(IrCab {
+        di_line: dsp::Line::new(max + 2),
+        di_d,
         conv,
         trim: trim(asset),
         gain: dsp::Smooth::new(rate, 30.0, 1.0),
@@ -1116,6 +1399,12 @@ pub fn make_cab(asset: u32, rate: f32) -> Box<dyn Pedal> {
             },
         ),
         rate,
+        out: dsp::Line::new((PAIR_S * rate) as usize + 2),
+        hold: 0,
+        was: 0,
+        xf: 1.0,
+        beside: dsp::Smooth::new(rate, 30.0, 1.0),
+        fresh: true,
     })
 }
 
@@ -1199,6 +1488,48 @@ pub(crate) mod tests {
         unregister(9001);
     }
 
+    /// P58.2 (D801): a 48 kHz capture on a 44.1 or 96 kHz device is resampled; the delay it reports (which the
+    /// Blend's dry line uses) is the delay it has, so a pedal's 50 % Blend doesn't comb-filter.
+    #[test]
+    fn a_resampled_capture_reports_its_real_delay() {
+        let json = tiny_capture(r#", "sample_rate": 48000"#);
+        let nam = NamModel::from_json_str(&json).unwrap();
+        for device in [44100u32, 96000] {
+            let mut r = ResampledModel::new(Model::from_nam(&nam).unwrap(), device, 48000).unwrap();
+            // a band-limited click (a Hann-windowed 2 kHz burst) well after the start, in 97-sample blocks
+            let n = device as usize / 2;
+            let at = device as usize / 10;
+            let w = (device / 1000) as usize;
+            let mut x = vec![0.0f32; n];
+            for k in 0..w {
+                let h = 0.5 - 0.5 * (2.0 * std::f32::consts::PI * k as f32 / w as f32).cos();
+                x[at + k] = 0.3 * h * (2.0 * std::f32::consts::PI * 2000.0 * k as f32 / device as f32).sin();
+            }
+            let mut y = Vec::with_capacity(n);
+            for c in x.chunks(97) {
+                let mut b = c.to_vec();
+                r.process(&mut b);
+                y.extend(b);
+            }
+            // the delay that lines the output up with the input best
+            let corr = |d: usize| -> f32 {
+                (at..at + w)
+                    .map(|i| x[i] * y.get(i + d).copied().unwrap_or(0.0))
+                    .sum()
+            };
+            let best = (0..2000).max_by(|&a, &b| corr(a).total_cmp(&corr(b))).unwrap();
+            let lat = r.latency();
+            let fifo = r.up.input_frames_next() + r.down.output_frames_next();
+            println!(
+                "{device} Hz: measured {best} samples, reported {lat} (the FIFO alone, as before: {fifo})"
+            );
+            assert!(
+                best.abs_diff(lat) <= 1,
+                "{device} Hz: delay {best}, reported {lat}"
+            );
+        }
+    }
+
     #[test]
     fn a_file_capture_is_read_when_a_board_first_uses_it() {
         let dir = std::env::temp_dir().join(format!("qrs-nam-lazy-{}", std::process::id()));
@@ -1234,6 +1565,38 @@ pub(crate) mod tests {
         unregister(9012);
         unregister(9013);
         assert!(!models().lock().unwrap().iter().any(|(k, _)| *k == 9011));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P63 (E4): warmed, a capture is in memory before a board asks for it; the call itself reads nothing, and a file
+    /// that has been replaced since isn't kept.
+    #[test]
+    fn a_warmed_capture_is_read_before_it_is_used() {
+        let dir = std::env::temp_dir().join(format!("qrs-nam-warm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.nam");
+        let json = tiny_capture(r#", "sample_rate": 48000"#);
+        std::fs::write(&path, &json).unwrap();
+        let info = inspect(&json).unwrap();
+        for id in 9021..9031 {
+            register_nam_file(id, &path, Some(info.clone())).unwrap();
+        }
+        let t = std::time::Instant::now();
+        for id in 9021..9031 {
+            warm(id);
+        }
+        warm(424242);
+        println!("ten asked for in {:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        while !is_warm(9030) && t.elapsed().as_secs() < 20 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(is_warm(9030), "the last one asked for is read");
+        assert!(!is_warm(424242));
+        for id in 9021..9031 {
+            unregister(id);
+            assert!(!is_warm(id));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

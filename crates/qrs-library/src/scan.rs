@@ -77,6 +77,20 @@ pub struct SongEntry {
     /// The `difficulty::LEVEL_VERSION` the parts' levels were worked out with (0: none yet).
     #[serde(default)]
     pub level_v: u32,
+    /// The system refused a read (a lock: antivirus, OneDrive, a copy under way): read again at the next scan (P61).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retry: bool,
+}
+
+/// Whether an error is the system's (the file may be fine) and not the file's.
+fn refused(e: &qrs_formats::Error) -> bool {
+    matches!(e, qrs_formats::Error::Io(io) if io.raw_os_error().is_some())
+}
+
+/// One spelling for a file however its folder was written (Windows: either slash, any case).
+fn path_key(p: &Path) -> String {
+    let s = p.components().collect::<PathBuf>().to_string_lossy().into_owned();
+    if cfg!(windows) { s.to_lowercase() } else { s }
 }
 
 impl SongEntry {
@@ -130,7 +144,12 @@ fn ext_of(p: &Path) -> String {
 /// Every song file in the folders (sorted, folders walked recursively). The base game's songs.psarc next to a dlc
 /// folder is included, as the Python app did.
 pub fn find_song_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
-    fn walk(d: &Path, out: &mut Vec<PathBuf>) {
+    /// (`seen`: the real folders walked, so a link or junction back up the tree can't go round for ever, P61)
+    fn walk(d: &Path, seen: &mut std::collections::HashSet<PathBuf>, out: &mut Vec<PathBuf>) {
+        let real = std::fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf());
+        if seen.len() > 100_000 || !seen.insert(real) {
+            return;
+        }
         let Ok(rd) = std::fs::read_dir(d) else { return };
         let mut items: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
         items.sort();
@@ -139,7 +158,7 @@ pub fn find_song_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
             if ext == "feedpak" || ext == "sloppak" {
                 out.push(p); // a file or a folder pack
             } else if p.is_dir() {
-                walk(&p, out);
+                walk(&p, seen, out);
             } else if ext == "psarc" {
                 let stem = p
                     .file_stem()
@@ -153,21 +172,25 @@ pub fn find_song_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
         }
     }
     let mut out = Vec::new();
+    let mut walked = std::collections::HashSet::new();
     for d in dirs {
         if !d.is_dir() {
             continue;
         }
-        walk(d, &mut out);
+        walk(d, &mut walked, &mut out);
         if d.file_name()
             .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("dlc"))
             && let Some(parent) = d.parent()
         {
             let songs = parent.join("songs.psarc");
-            if songs.is_file() && !out.contains(&songs) {
+            if songs.is_file() {
                 out.push(songs);
             }
         }
     }
+    // (folders inside one another, or one written twice: each file once, P61)
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|p| seen.insert(path_key(p)));
     out
 }
 
@@ -212,7 +235,7 @@ fn entry_of(pkg: &mut Package, path: &Path, size: u64, mtime: f64, song_key: &st
     let infos = pkg.arrangements.clone();
     for a in &infos {
         // the part's level from its full chart (D137: read once here, kept in the index)
-        let chart = pkg.load_info(a, 1.0).ok();
+        let chart = pkg.load_info(a, 1.0).map_err(|err| e.retry |= refused(&err)).ok();
         let level = chart.as_ref().map(crate::difficulty::part_level);
         let tags = crate::parttags::part_tags(&a.props, chart.as_ref(), a.bonus, a.custom);
         e.arrangements.push(PartEntry {
@@ -232,6 +255,25 @@ fn entry_of(pkg: &mut Package, path: &Path, size: u64, mtime: f64, song_key: &st
     e
 }
 
+/// The row of a file that couldn't be read.
+fn failed_entry(path: &Path, size: u64, mtime: f64, err: &qrs_formats::Error) -> SongEntry {
+    SongEntry {
+        path: path.to_string_lossy().into_owned(),
+        size,
+        mtime,
+        needs_keys: err.is_key_missing(),
+        retry: refused(err),
+        error: err.to_string(),
+        format: if ext_of(path) == "psarc" {
+            "psarc"
+        } else {
+            "feedpak"
+        }
+        .into(),
+        ..Default::default()
+    }
+}
+
 /// One entry per song in the package (packs like songs.psarc hold dozens). A file that can't be read gives one
 /// entry with its error (or `needs_keys`), so it isn't read again until it changes (or, for `needs_keys`, until
 /// there are keys).
@@ -239,25 +281,9 @@ pub fn read_entries(path: &Path, keys: &Keys) -> Vec<SongEntry> {
     let Some((size, mtime)) = stamp(path) else {
         return Vec::new();
     };
-    let failed = |err: qrs_formats::Error| -> Vec<SongEntry> {
-        let fmt = if ext_of(path) == "psarc" {
-            "psarc"
-        } else {
-            "feedpak"
-        };
-        vec![SongEntry {
-            path: path.to_string_lossy().into_owned(),
-            size,
-            mtime,
-            needs_keys: err.is_key_missing(),
-            error: err.to_string(),
-            format: fmt.into(),
-            ..Default::default()
-        }]
-    };
     let mut pkg = match Package::open(path, keys, None) {
         Ok(p) => p,
-        Err(e) => return failed(e),
+        Err(e) => return vec![failed_entry(path, size, mtime, &e)],
     };
     let song_keys = pkg.song_keys();
     if song_keys.len() <= 1 {
@@ -313,20 +339,32 @@ struct IndexFile {
 
 /// The cached index: path -> its entries.
 pub fn load_index(path: &Path) -> std::collections::HashMap<String, Vec<SongEntry>> {
+    read_index(path).0
+}
+
+/// `load_index`, and whether the file listed a song twice (overlapping folders doubled it before P61; only one of
+/// each is kept).
+fn read_index(path: &Path) -> (std::collections::HashMap<String, Vec<SongEntry>>, bool) {
+    let mut doubled = false;
     let mut out: std::collections::HashMap<String, Vec<SongEntry>> = std::collections::HashMap::new();
     let Some(doc) = std::fs::read_to_string(path)
         .ok()
         .and_then(|t| serde_json::from_str::<IndexFile>(&t).ok())
     else {
-        return out;
+        return (out, doubled);
     };
     if doc.version != INDEX_VERSION {
-        return out;
+        return (out, doubled);
     }
+    let mut seen = std::collections::HashSet::new();
     for e in doc.songs {
-        out.entry(e.path.clone()).or_default().push(e);
+        if seen.insert((path_key(Path::new(&e.path)), e.song_key.clone())) {
+            out.entry(e.path.clone()).or_default().push(e);
+        } else {
+            doubled = true;
+        }
     }
-    out
+    (out, doubled)
 }
 
 pub fn save_index(path: &Path, songs: &[SongEntry]) {
@@ -337,6 +375,72 @@ pub fn save_index(path: &Path, songs: &[SongEntry]) {
     if let Ok(text) = serde_json::to_string(&doc) {
         let _ = write_atomic(path, &text);
     }
+}
+
+/// Why a file that ended the app is left out.
+pub const SKIPPED: &str =
+    "quickRS stopped twice while reading this file, so it's left out (F5 reads it again)";
+
+/// The files being read right now, kept on disk beside the index (`library.reading`): one that ends the process (a
+/// stack overflow or running out of memory get past `catch_unwind`) is still named there at the next start (P61).
+/// It takes two such ends to leave a file out, as a power cut looks the same: after the first, the files named are
+/// suspects, read again one at a time; one the process ends on again, alone, is skipped from then on.
+#[derive(Default, Serialize, Deserialize)]
+struct Marker {
+    #[serde(default)]
+    reading: Vec<String>,
+    /// Named by an end of the process once and not read to the finish since.
+    #[serde(default)]
+    suspect: Vec<String>,
+    #[serde(default)]
+    skip: Vec<String>,
+    #[serde(skip)]
+    file: PathBuf,
+    /// The app is closing: nothing more is noted.
+    #[serde(skip)]
+    closed: bool,
+}
+
+impl Marker {
+    /// Take in what an ended process was reading; the file to leave out from now on, if this end makes it two.
+    fn blame(&mut self) -> Option<String> {
+        let died = std::mem::take(&mut self.reading);
+        // suspects are read alone, so one named by itself for the second time is the one
+        if let [bad] = died.as_slice()
+            && self.suspect.contains(bad)
+        {
+            self.suspect.retain(|p| p != bad);
+            self.skip.push(bad.clone());
+            return Some(bad.clone());
+        }
+        for p in died {
+            if !self.suspect.contains(&p) {
+                self.suspect.push(p);
+            }
+        }
+        None
+    }
+
+    fn save(&self) {
+        if self.file.as_os_str().is_empty() {
+            return;
+        }
+        if self.reading.is_empty() && self.suspect.is_empty() && self.skip.is_empty() {
+            let _ = std::fs::remove_file(&self.file);
+        } else if let Ok(text) = serde_json::to_string(self) {
+            // (through a second file, renamed into place: ending the process mid-write mustn't lose the count. No
+            // flush: it only has to outlive the process, not a power cut)
+            let tmp = self.file.with_extension("reading.tmp");
+            if std::fs::write(&tmp, text).is_ok() && crate::paths::rename_retrying(&tmp, &self.file).is_err()
+            {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    }
+}
+
+fn marker_file(index: &Path) -> PathBuf {
+    index.with_extension("reading")
 }
 
 /// The song list; `start_scan` fills it in the background and reports progress.
@@ -354,6 +458,9 @@ pub struct Library {
     pub version: AtomicU64,
     /// A rescan asked for while a scan ran: run when it ends (the lock also guards `scanning` going down).
     rescan_next: Mutex<Option<ScanJob>>,
+    marker: Mutex<Marker>,
+    /// Files this run left out for having ended the app (the app says so, once).
+    skipped: Mutex<Vec<String>>,
 }
 
 impl Library {
@@ -364,6 +471,45 @@ impl Library {
     /// The current list (cheap: shared).
     pub fn snapshot(&self) -> Arc<Vec<SongEntry>> {
         self.songs.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    fn marker(&self) -> std::sync::MutexGuard<'_, Marker> {
+        self.marker.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The app is closing on purpose: the files being read now did nothing wrong.
+    pub fn closing(&self) {
+        let mut m = self.marker();
+        m.reading.clear();
+        m.save();
+        m.closed = true;
+    }
+
+    /// The files left out since the last call because reading them ended the app.
+    pub fn take_skipped(&self) -> Vec<String> {
+        std::mem::take(&mut self.skipped.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// `read_entries` with the file noted on disk while it's read.
+    fn read_noted(&self, f: &Path, keys: &Keys) -> Vec<SongEntry> {
+        let name = f.to_string_lossy().into_owned();
+        let note = |reading: bool| {
+            let mut m = self.marker();
+            if m.closed {
+                return;
+            }
+            if reading {
+                m.reading.push(name.clone());
+            } else {
+                m.reading.retain(|p| *p != name);
+                m.suspect.retain(|p| *p != name); // (read to the finish: its count is cleared)
+            }
+            m.save();
+        };
+        note(true);
+        let rows = read_guarded(f, || read_entries(f, keys));
+        note(false);
+        rows
     }
 
     fn publish(&self, songs: Vec<SongEntry>) {
@@ -404,6 +550,7 @@ impl Library {
                 while let Some((keys, dirs, index, fresh)) = job.take() {
                     if fresh {
                         let _ = std::fs::remove_file(&index);
+                        let _ = std::fs::remove_file(marker_file(&index));
                     }
                     // a panic outside the readers (they're guarded per file) still lets the scan end
                     let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -427,7 +574,25 @@ impl Library {
 
     /// The scan itself (blocking).
     pub fn scan(&self, keys: &Keys, dirs: &[PathBuf], index: &Path) {
-        let cached = load_index(index);
+        let (cached, doubled) = read_index(index);
+        // what the last run was reading when it ended without closing
+        let file = marker_file(index);
+        let mut left: Marker = std::fs::read_to_string(&file)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        if let Some(bad) = left.blame() {
+            self.skipped.lock().unwrap_or_else(|e| e.into_inner()).push(bad);
+        }
+        let suspects = left.suspect.clone();
+        let skip = left.skip.clone();
+        left.file = file;
+        // (on a first start there's no data folder yet, and the marker matters from the first file on)
+        if let Some(d) = left.file.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        left.save();
+        *self.marker() = left;
         let files = find_song_files(dirs);
         self.total.store(files.len(), Ordering::Release);
         let mut fresh: Vec<SongEntry> = Vec::new();
@@ -438,11 +603,19 @@ impl Library {
         let retry_keys = keys.can_read_psarc();
         for f in &files {
             let key = f.to_string_lossy().into_owned();
+            if skip.contains(&key) {
+                if let Some((size, mtime)) = stamp(f) {
+                    let why = qrs_formats::Error::Other(SKIPPED.into());
+                    fresh.push(failed_entry(f, size, mtime, &why));
+                }
+                continue;
+            }
             match (cached.get(&key), stamp(f)) {
                 (Some(c), Some((size, mtime)))
                     if c[0].size == size
                         && (c[0].mtime - mtime).abs() < 1.0
-                        && !(retry_keys && c.iter().any(|e| e.needs_keys)) =>
+                        && !(retry_keys && c.iter().any(|e| e.needs_keys))
+                        && !c.iter().any(|e| e.retry) =>
                 {
                     fresh.extend(c.iter().cloned());
                     if c.iter()
@@ -459,14 +632,27 @@ impl Library {
         self.done.store(files.len() - stale.len(), Ordering::Release);
         self.publish(fresh.clone());
         if stale.is_empty() {
-            if cached.len() != files.len() {
+            if cached.len() != files.len() || doubled || !skip.is_empty() {
                 save_index(index, &fresh); // files went away
             }
+            self.scanned();
             return;
         }
         // the biggest files first (a pack of a hundred songs is a long read): they overlap the small ones instead of
         // finishing alone at the end (D635)
         stale.sort_by_cached_key(|f| std::cmp::Reverse(stamp(f).map_or(0, |(size, _)| size)));
+        // files that may have ended the last run: first, and one at a time, so the marker names only the one
+        let (alone, stale): (Vec<PathBuf>, Vec<PathBuf>) = stale
+            .into_iter()
+            .partition(|f| suspects.iter().any(|s| *s == f.to_string_lossy()));
+        for f in &alone {
+            let entries = self.read_noted(f, keys);
+            self.done.fetch_add(1, Ordering::AcqRel);
+            let key = f.to_string_lossy();
+            fresh.retain(|e| e.path != key);
+            fresh.extend(entries);
+            self.publish(fresh.clone());
+        }
         let next = AtomicUsize::new(0);
         let results: Mutex<Vec<SongEntry>> = Mutex::new(fresh);
         let workers = std::thread::available_parallelism()
@@ -480,7 +666,7 @@ impl Library {
                     loop {
                         let i = next.fetch_add(1, Ordering::AcqRel);
                         let Some(f) = stale.get(i) else { break };
-                        let entries = read_guarded(f, || read_entries(f, keys));
+                        let entries = self.read_noted(f, keys);
                         self.done.fetch_add(1, Ordering::AcqRel);
                         let mut r = results.lock().unwrap_or_else(|e| e.into_inner());
                         let key = f.to_string_lossy();
@@ -501,6 +687,16 @@ impl Library {
         all.sort_by(|a, b| a.path.cmp(&b.path).then(a.song_key.cmp(&b.song_key)));
         save_index(index, &all);
         self.publish(all);
+        self.scanned();
+    }
+
+    /// The scan ran to its end and its rows are saved: nothing left to note.
+    fn scanned(&self) {
+        let mut m = self.marker();
+        m.reading.clear();
+        m.suspect.clear();
+        m.skip.clear();
+        m.save();
     }
 }
 
@@ -599,6 +795,197 @@ mod tests {
         let again = lib.snapshot();
         assert_eq!(again.len(), first.len(), "listed once, not twice");
         assert_eq!(*again, *first);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn scratch(tag: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("qrs-scan-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let songs = dir.join("game").join("dlc");
+        std::fs::create_dir_all(&songs).unwrap();
+        (dir, songs)
+    }
+
+    fn demo(songs: &Path) -> PathBuf {
+        let f = songs.join("demo_p.psarc");
+        std::fs::write(&f, demo_psarc(Some(&TEST_PSARC_KEY))).unwrap();
+        f
+    }
+
+    /// P61: a folder and one inside it (or the same one spelled differently) list each song once, start after start.
+    #[test]
+    fn overlapping_folders_list_a_song_once() {
+        let (dir, songs) = scratch("overlap");
+        demo(&songs);
+        let index = dir.join("library.json");
+        let lib = Library::new();
+        let mut dirs = vec![dir.join("game"), songs.clone()];
+        lib.scan(&test_keys(), std::slice::from_ref(&songs), &index);
+        let once = lib.snapshot().len();
+        if cfg!(windows) {
+            dirs.push(PathBuf::from(songs.to_string_lossy().to_uppercase()));
+        }
+        for _ in 0..3 {
+            lib.scan(&test_keys(), &dirs, &index);
+            assert_eq!(lib.snapshot().len(), once);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P61: an index already doubled (by the overlap) is healed, on disk too.
+    #[test]
+    fn a_doubled_index_is_healed() {
+        let (dir, songs) = scratch("heal");
+        demo(&songs);
+        let index = dir.join("library.json");
+        let lib = Library::new();
+        lib.scan(&test_keys(), std::slice::from_ref(&songs), &index);
+        let once = lib.snapshot();
+        let mut many = Vec::new();
+        for _ in 0..4 {
+            many.extend(once.iter().cloned());
+        }
+        save_index(&index, &many);
+        lib.scan(&test_keys(), std::slice::from_ref(&songs), &index);
+        assert_eq!(lib.snapshot().len(), once.len());
+        let saved: usize = load_index(&index).values().map(Vec::len).sum();
+        assert_eq!(saved, once.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P61: a file locked while it was scanned (antivirus, OneDrive) is read again next time, not kept as damaged.
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_file_is_read_again() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (dir, songs) = scratch("locked");
+        let f = demo(&songs);
+        let index = dir.join("library.json");
+        let lib = Library::new();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&f)
+            .unwrap();
+        lib.scan(&test_keys(), std::slice::from_ref(&songs), &index);
+        assert!(lib.snapshot().iter().all(|s| !s.playable()));
+        drop(lock);
+        lib.scan(&test_keys(), std::slice::from_ref(&songs), &index);
+        let after = lib.snapshot();
+        assert!(
+            !after.is_empty() && after.iter().all(|s| s.playable()),
+            "{after:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P61: two ends of the process leave a file out (with why), one doesn't; a finished read clears the count and a
+    /// clean close blames nobody.
+    #[test]
+    fn a_file_that_ended_the_app_twice_is_skipped() {
+        let (dir, songs) = scratch("marker");
+        let f = demo(&songs);
+        let index = dir.join("library.json");
+        let name = f.to_string_lossy().into_owned();
+        // the process ends while `names` are being read (what was noted before stays noted)
+        let died_reading = |names: &[&String]| {
+            let mut m: Marker = std::fs::read_to_string(marker_file(&index))
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_default();
+            m.reading = names.iter().map(|n| n.to_string()).collect();
+            m.file = marker_file(&index);
+            m.save();
+        };
+        let lib = Library::new();
+        let scan = || lib.scan(&test_keys(), std::slice::from_ref(&songs), &index);
+        let listed = || {
+            let rows = lib.snapshot();
+            !rows.is_empty() && rows.iter().all(|s| s.playable())
+        };
+
+        died_reading(&[&name]);
+        scan();
+        assert!(listed(), "one end: read again and listed");
+        assert!(!marker_file(&index).exists(), "a finished read clears it");
+
+        // so the next one is the first again, also with another file in flight
+        std::fs::remove_file(&index).unwrap();
+        let other = "elsewhere_p.psarc".to_string();
+        died_reading(&[&name, &other]);
+        scan();
+        assert!(listed());
+        assert!(lib.take_skipped().is_empty());
+
+        // twice, the second time while it is read alone (the first end is taken in as the next start does, and the
+        // process ends again before the reread finishes)
+        std::fs::remove_file(&index).unwrap();
+        died_reading(&[&name, &other]);
+        let mut m: Marker =
+            serde_json::from_str(&std::fs::read_to_string(marker_file(&index)).unwrap()).unwrap();
+        m.file = marker_file(&index);
+        assert_eq!(m.blame(), None);
+        m.save();
+        died_reading(&[&name]);
+        for _ in 0..2 {
+            scan();
+            let rows = lib.snapshot();
+            assert!(rows.len() == 1 && rows[0].error == SKIPPED, "{rows:?}");
+        }
+        assert_eq!(lib.take_skipped(), vec![name.clone()]);
+        assert!(!marker_file(&index).exists(), "kept in the index from here");
+
+        lib.marker().reading.push(name);
+        lib.marker().file = marker_file(&index);
+        lib.closing();
+        assert!(!marker_file(&index).exists());
+    }
+
+    /// P61 L3: the marker is replaced, never written over, so an end in the middle of a write leaves the last one.
+    #[test]
+    fn the_scan_marker_is_replaced_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = Marker {
+            file: dir.path().join("library.reading"),
+            suspect: vec!["a_p.psarc".into()],
+            ..Default::default()
+        };
+        m.save();
+        let before = std::fs::read_to_string(&m.file).unwrap();
+        // (a second name for the same file: writing over it would change both)
+        let kept = dir.path().join("kept");
+        std::fs::hard_link(&m.file, &kept).unwrap();
+        m.reading.push("b_p.psarc".into());
+        m.save();
+        assert_ne!(std::fs::read_to_string(&m.file).unwrap(), before);
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), before);
+    }
+
+    /// A link back up the tree is walked once.
+    #[test]
+    fn a_folder_that_links_to_itself_is_walked_once() {
+        let (dir, songs) = scratch("loop");
+        demo(&songs);
+        for name in ["again", "and-again"] {
+            let link = songs.join(name);
+            #[cfg(windows)]
+            let made = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&songs)
+                .output()
+                .is_ok_and(|o| o.status.success());
+            #[cfg(unix)]
+            let made = std::os::unix::fs::symlink(&songs, &link).is_ok();
+            assert!(made, "couldn't link {link:?}");
+        }
+        let files = find_song_files(std::slice::from_ref(&songs));
+        assert_eq!(files.len(), 1, "{files:?}");
+        // the links first, so removing the folder doesn't follow them
+        for name in ["again", "and-again"] {
+            let _ = std::fs::remove_dir(songs.join(name));
+            let _ = std::fs::remove_file(songs.join(name));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

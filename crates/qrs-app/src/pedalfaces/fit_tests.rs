@@ -31,6 +31,16 @@ fn collect(shape: &Shape, out: &mut Vec<(String, Rect)>) {
     }
 }
 
+/// Every pedal, rack unit and graphic EQ of ours has a face drawn for it: one without is the plain silver unit
+/// (P62.12: the generic faces under it went).
+#[test]
+fn every_model_has_its_own_face() {
+    use super::{Family, family};
+    for m in MODELS.iter().filter(|m| !m.file) {
+        assert!(family(m) != Family::Silver, "{} has no face of its own", m.id);
+    }
+}
+
 /// Draw `b` in `r` (Full detail) on a headless context and return what went where.
 pub(crate) fn drawn(ctx: &Context, b: &Block, r: Rect) -> Drawn {
     let l = layout(b, r, Detail::Full);
@@ -117,23 +127,140 @@ pub(crate) fn ctx() -> Context {
     ctx
 }
 
-/// Every model as the room's open unit at the room's sizes (crate::room::rig::unit_face_rect), and drawn on its own
-/// at the sizes a face is asked for: nothing overlaps, nothing outside.
+/// Every model as the room's open piece, at the sizes it's drawn at there (`stand::alone`: one and a half times its own
+/// size, down to 1.29 for a wide amp in the smallest window): nothing overlaps, nothing outside.
 #[test]
 fn every_open_unit_is_clean_at_every_size() {
     let ctx = ctx();
     let mut bad = Vec::new();
     for (m, def) in MODELS.iter().enumerate() {
         let b = Block::new(m);
-        for (w, h) in [(1100.0, 700.0), (1440.0, 900.0), (2560.0, 1440.0)] {
-            let r = crate::room::rig::unit_face_rect(&b, w, h);
+        for k in [1.25, 1.35, 1.5] {
+            let r = Rect::from_min_size(Pos2::new(40.0, 30.0), super::unit_size(&b) * k);
             let d = drawn(&ctx, &b, r);
-            bad.extend(
-                problems(def.id, &d, r)
-                    .into_iter()
-                    .map(|s| format!("{w}x{h} {s}")),
-            );
+            bad.extend(problems(def.id, &d, r).into_iter().map(|s| format!("{k}: {s}")));
         }
     }
+    assert!(bad.is_empty(), "{} problems:\n{}", bad.len(), bad.join("\n"));
+}
+
+/// P61 R3: a unit's small picture in the catalogue has no print too small to be letters (Grin Fuzz's names came out
+/// 2.8 px high at 980x574), whichever way it's printed: straight, turned, or a name fitted to its room.
+#[test]
+fn a_small_picture_has_no_smudges_for_print() {
+    fn sizes(shape: &Shape, out: &mut Vec<(String, f32)>) {
+        match shape {
+            Shape::Vec(v) => v.iter().for_each(|s| sizes(s, out)),
+            Shape::Text(t) => {
+                let j = &t.galley.job;
+                out.extend(j.sections.iter().map(|s| (j.text.clone(), s.format.font_id.size)));
+            }
+            _ => {}
+        }
+    }
+    let ctx = ctx();
+    let mut small = Vec::new();
+    for (i, m) in MODELS.iter().enumerate() {
+        let b = Block::new(i);
+        let r = Rect::from_min_size(Pos2::new(20.0, 20.0), vec2(110.0, 80.0));
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let l = layout(&b, r, Detail::Full);
+                let p = ui.ctx().layer_painter(LayerId::background());
+                draw(&p, r, &b, &l, Detail::Full, Hot::default());
+            });
+            out.textures_delta.clear();
+            small.clear();
+            out.shapes.iter().for_each(|s| sizes(&s.shape, &mut small));
+        }
+        small.retain(|s| (s.1 < super::SMUDGE_PX || s.0.contains('\u{2026}')) && !s.0.trim().is_empty());
+        assert!(small.is_empty(), "{}: {small:?}", m.id);
+    }
+}
+
+/// P61 R4: an added knob is never larger than the unit's own, and the bracket's arm starts at the unit (Top Shelf's
+/// hung in the air at the sizes where rounding put the body's edge a hair outside the face).
+#[test]
+fn an_added_knob_is_the_quieter_one_and_its_bracket_holds_on() {
+    let mut seen = 0;
+    for (i, m) in MODELS.iter().enumerate() {
+        let b = Block::new(i);
+        for n in 0..60 {
+            let r = Rect::from_min_size(
+                Pos2::new(33.3, 21.7),
+                super::unit_size(&b) * (0.7 + 0.031 * n as f32),
+            );
+            let l = layout(&b, r, Detail::Full);
+            if l.extra.is_empty() {
+                continue;
+            }
+            let own = l.knobs.iter().map(|k| k.2).fold(0.0, f32::max);
+            assert!(
+                own == 0.0 || l.extra.iter().all(|k| k.2 <= own + 0.01),
+                "{}",
+                m.id
+            );
+            if super::family(m) == super::Family::Pedal && l.panel.is_positive() {
+                assert_eq!(super::standing_in(&b, r), l.panel, "{} at {n}", m.id);
+                seen += 1;
+            }
+        }
+    }
+    assert!(seen > 0);
+}
+
+/// P63.6: a small face names every knob or none. Some named and some not looked broken (the Gemini on the stage: VOL TREB
+/// _ BASS _ _ INT).
+#[test]
+fn a_small_face_names_every_knob_or_none() {
+    let ctx = ctx();
+    let mut bad = Vec::new();
+    let (mut named, mut bare) = (0, 0);
+    for (i, m) in MODELS.iter().enumerate() {
+        if m.file || matches!(super::family(m), super::Family::Cab) {
+            continue;
+        }
+        let b = Block::new(i);
+        let size = super::board_size(&b);
+        for n in 0..28 {
+            let h = 24.0 + 7.0 * n as f32;
+            let r = Rect::from_min_size(Pos2::new(20.0, 20.0), size * (h / size.y));
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                let mut out = ctx.run_ui(Default::default(), |ui| {
+                    let l = layout(&b, r, Detail::Board);
+                    let p = ui.ctx().layer_painter(LayerId::background());
+                    draw(&p, r, &b, &l, Detail::Board, Hot::default());
+                });
+                out.textures_delta.clear();
+                texts.clear();
+                out.shapes.iter().for_each(|s| collect(&s.shape, &mut texts));
+            }
+            // (each knob that has a name on this face, and whether it's printed beside it)
+            let l = layout(&b, r, Detail::Board);
+            let has: Vec<(String, bool)> = l
+                .knobs
+                .iter()
+                .filter_map(|&(k, c, d)| {
+                    let w = match super::pedals::printed(&b, k).or_else(|| super::racks::printed(&b, k)) {
+                        Some(w) => w?,
+                        None => m.knobs[k].label.to_string(),
+                    };
+                    let any = [&w, super::abbrev(&w), super::abbrev2(&w)].map(str::to_uppercase);
+                    let by = |r: &Rect| r.distance_to_pos(c) < d * 1.5 + 6.0;
+                    let there = texts
+                        .iter()
+                        .any(|t| any.contains(&t.0.to_uppercase()) && by(&t.1));
+                    Some((w, there))
+                })
+                .collect();
+            let some = has.iter().filter(|h| h.1).count();
+            if some > 0 && some < has.len() {
+                bad.push(format!("{} at {h}: {has:?}", m.id));
+            }
+            *(if some > 0 { &mut named } else { &mut bare }) += 1;
+        }
+    }
+    assert!(named > 0 && bare > 0);
     assert!(bad.is_empty(), "{} problems:\n{}", bad.len(), bad.join("\n"));
 }

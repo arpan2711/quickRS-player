@@ -48,7 +48,8 @@ pub struct RawSyllable {
 }
 
 pub fn build_lines(vocals: &[RawSyllable]) -> Vec<Line> {
-    let mut sorted: Vec<&RawSyllable> = vocals.iter().collect();
+    // (a time no song has is left out, a length pulled into range: `sane`)
+    let mut sorted: Vec<&RawSyllable> = vocals.iter().filter(|v| crate::sane::time_ok(v.time)).collect();
     sorted.sort_by(|a, b| a.time.total_cmp(&b.time));
     let mut lines = Vec::new();
     let mut cur = Line::default();
@@ -70,7 +71,7 @@ pub fn build_lines(vocals: &[RawSyllable]) -> Vec<Line> {
         };
         cur.syllables.push(Syllable {
             time: v.time,
-            end: v.time + v.length.max(0.05),
+            end: v.time + crate::sane::length(v.length).max(0.05),
             text,
             pitch: v.pitch,
         });

@@ -33,7 +33,7 @@ impl SettingsView {
         y: f32,
         body: Rect,
     ) -> f32 {
-        let w = snap(body.width().min(760.0));
+        let w = snap(body.width());
         if std::mem::take(&mut st.convert.announce) {
             self.folds.open("convert");
         }
@@ -64,7 +64,7 @@ impl SettingsView {
         let ctx = ui.ctx().clone();
         let pad = px(22.0);
         let hh = Self::h_heading(&ctx);
-        let wd_all = snap(body.width().min(760.0));
+        let wd_all = snap(body.width());
         let wd = wd_all - 2.0 * pad;
         let l13 = line_h(&ctx, 13.0);
         let l12 = line_h(&ctx, 12.0);

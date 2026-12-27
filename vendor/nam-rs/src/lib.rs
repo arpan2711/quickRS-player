@@ -109,6 +109,7 @@
 //! [NeuralAudio]: https://github.com/mikeoliphant/NeuralAudio
 
 mod error;
+mod limits;
 mod lstm;
 mod model;
 mod model_runtime;

@@ -272,7 +272,10 @@ impl Pedal for Plate {
     }
     fn set(&mut self, v: &[f32; MAX_KNOBS]) {
         let (time, tone, pre, mix) = (v[0].max(0.2), unit10(v[1]), v[2], (v[3] / 100.0).clamp(0.0, 1.0));
-        // one decay per trip round half the tank (about 0.36 s of delay at Dattorro's rate)
+        // one decay per trip round half the tank (about 0.36 s of delay at Dattorro's rate). The damping and the
+        // diffusers take their share too: set as it stands, Time read about twice the decay heard (2.2 gave 1.1 s,
+        // 6 gave 2.6). The tank's time from the measured fit (RT60 = 0.545 x^0.881), so Time is the decay (P58.11)
+        let time = (time / 0.545).powf(1.0 / 0.881);
         let half = (672.0 + 4453.0 + 1800.0 + 3720.0) / 29761.0;
         self.decay = 10f32.powf(-3.0 * half / time).min(0.95);
         self.damping = 0.0005 + 0.65 * (1.0 - tone);
@@ -305,6 +308,26 @@ impl Pedal for Plate {
 
 // -- Room and Hall (FDN) --------------------------------------------------------------------------------------------
 
+/// A delay length gliding to a new one: at most a tenth of a sample a sample (a gentle pitch bend in the tail).
+#[inline]
+fn glide(d: f32, want: f32) -> f32 {
+    if (want - d).abs() <= 0.1 {
+        want
+    } else {
+        d + 0.1 * (want - d).signum()
+    }
+}
+
+/// A tap at `d` samples: a whole-sample read where it has settled (as it always was), interpolated while it moves.
+#[inline]
+fn read(l: &Line, d: f32) -> f32 {
+    if d.fract() == 0.0 {
+        l.at(d as usize)
+    } else {
+        l.linear(d)
+    }
+}
+
 const N: usize = 8;
 const ROOM_MS: [f32; N] = [5.9, 7.1, 8.3, 9.7, 11.3, 12.9, 14.6, 16.7];
 const HALL_MS: [f32; N] = [31.3, 36.7, 41.1, 45.9, 52.3, 57.1, 63.7, 71.9];
@@ -322,6 +345,12 @@ struct Fdn {
     hall: bool,
     lines: Vec<Line>,
     len: [f32; N],
+    /// Where the lines' lengths and the early taps glide to (a Size dragged moves them smoothly, P58.8: a length
+    /// that jumped was a click in every line). Settled, they're whole samples, as before.
+    len_want: [f32; N],
+    early_want: [f32; 6],
+    /// The first `set` puts them there at once.
+    primed: bool,
     base: [f32; N],
     g: [f32; N],
     damp: [OnePole; N],
@@ -329,7 +358,7 @@ struct Fdn {
     pre: Line,
     pre_d: usize,
     early: Line,
-    early_taps: [(usize, f32); 6],
+    early_taps: [(f32, f32); 6],
     diff: [Diffuser; 2],
     wet: Smooth,
     out_gain: f32,
@@ -346,6 +375,9 @@ fn fdn(rate: f32, hall: bool) -> Box<dyn Pedal> {
             .map(|_| Line::new((max * 1e-3 * rate) as usize + 64))
             .collect(),
         len: base.map(ms),
+        len_want: base.map(ms),
+        early_want: EARLY.map(|(m, _)| ms(m)),
+        primed: false,
         base,
         g: [0.8; N],
         damp: [OnePole::new(rate, 6000.0); N],
@@ -353,7 +385,7 @@ fn fdn(rate: f32, hall: bool) -> Box<dyn Pedal> {
         pre: Line::new((rate * 0.11) as usize),
         pre_d: 1,
         early: Line::new((rate * 0.04) as usize),
-        early_taps: EARLY.map(|(m, g)| (ms(m) as usize, g)),
+        early_taps: EARLY.map(|(m, g)| (ms(m), g)),
         diff: [
             Diffuser::new(ms(5.0) as usize + 8, ms(4.8), 0.7),
             Diffuser::new(ms(4.0) as usize + 8, ms(3.6), 0.7),
@@ -384,8 +416,16 @@ impl Pedal for Fdn {
                 };
             } else {
                 self.early.push(s);
-                for (d, g) in self.early_taps {
-                    early += self.early.at(d) * g;
+                for (j, (d, g)) in self.early_taps.iter_mut().enumerate() {
+                    if *d != self.early_want[j] {
+                        *d = glide(*d, self.early_want[j]);
+                    }
+                    early += read(&self.early, *d) * *g;
+                }
+            }
+            for (l, w) in self.len.iter_mut().zip(&self.len_want) {
+                if *l != *w {
+                    *l = glide(*l, *w);
                 }
             }
             let p0 = self.lfo[0].step();
@@ -396,7 +436,7 @@ impl Pedal for Fdn {
                 *y = match i {
                     1 => self.lines[i].linear(self.len[i] + 6.0 * Lfo::sine(p0)),
                     5 => self.lines[i].linear(self.len[i] + 6.0 * Lfo::sine(p1)),
-                    _ => self.lines[i].at(self.len[i] as usize),
+                    _ => read(&self.lines[i], self.len[i]),
                 };
                 sum += *y;
             }
@@ -416,7 +456,7 @@ impl Pedal for Fdn {
         let r = self.rate;
         let (rt60, tone, pre, mix) = if self.hall {
             for i in 0..N {
-                self.len[i] = (self.base[i] * 1e-3 * r).round();
+                self.len_want[i] = (self.base[i] * 1e-3 * r).round();
             }
             self.out_gain = 0.22;
             (v[0].max(0.3), unit10(v[1]), v[2], (v[3] / 100.0).clamp(0.0, 1.0))
@@ -424,10 +464,11 @@ impl Pedal for Fdn {
             let size = unit10(v[0]);
             let k = 0.6 + 1.3 * size;
             for i in 0..N {
-                self.len[i] = (self.base[i] * k * 1e-3 * r).round();
+                self.len_want[i] = (self.base[i] * k * 1e-3 * r).round();
             }
             for (j, (m, g)) in EARLY.iter().enumerate() {
-                self.early_taps[j] = ((((m * k) * 1e-3 * r) as usize).max(1), *g);
+                self.early_want[j] = ((m * k) * 1e-3 * r).floor().max(1.0);
+                self.early_taps[j].1 = *g;
             }
             self.out_gain = 0.3;
             (
@@ -437,8 +478,15 @@ impl Pedal for Fdn {
                 (v[2] / 100.0).clamp(0.0, 1.0),
             )
         };
+        if !self.primed {
+            self.primed = true;
+            self.len = self.len_want;
+            for (t, w) in self.early_taps.iter_mut().zip(&self.early_want) {
+                t.0 = *w;
+            }
+        }
         for i in 0..N {
-            self.g[i] = 10f32.powf(-3.0 * self.len[i] / (r * rt60));
+            self.g[i] = 10f32.powf(-3.0 * self.len_want[i] / (r * rt60));
             self.damp[i].set(r, sweep(1800.0, 14000.0, tone));
         }
         self.lfo[0].set(r, 0.31);

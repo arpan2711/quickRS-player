@@ -14,12 +14,15 @@
 //! shape, the newest note, your hand), dragged or wheeled along the neck by hand, following again 4 s later; the
 //! necks share one fret window (config "note_widget_together"). A strip folds to one line from its caption; a screen
 //! too short folds them bottom-up before anything gets smaller. The whole widget has one size: the grip's (config
-//! "note_widget_size", 0.6 to 2) times the app's text size. The TURBO / NORMAL pill by the title switches low-latency
-//! output (WASAPI exclusive) on and off (D66). Right-click: the views, Size, Opacity, Lock (clicks go through;
-//! Ctrl+Shift+W or Settings › Display unlocks), necks together, Forget, Close. Settings › Display's quickRS Widget
+//! "note_widget_size", 0.6 to 2) times the app's text size. A new widget (and Reset) opens on the NOTE view (P57.26, D734:
+//! one job on its face); a config from before keeps its view. Right-click: the views, Size, Opacity, necks together,
+//! Low latency (FAST, D66: WASAPI exclusive; a pill by the title until P57.26), Lock (clicks go through;
+//! Ctrl+Shift+W or Settings › Widget unlocks), Forget, Close. It listens on its own clock (a thread, P57.25). Settings › Widget:
 //! card switches it on or off (config "note_widget").
 
+use qrs_ui::tip::TipExt;
 use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -27,6 +30,7 @@ use egui::{
     Align, Align2, Color32, CursorIcon, Pos2, Rect, Sense, Stroke, Vec2, ViewportBuilder, ViewportCommand,
     ViewportId, pos2, vec2,
 };
+use qrs_analysis::chordname::{self, Listener};
 use qrs_analysis::instrument::Instrument;
 use qrs_analysis::keyguess::{self, Key, KeyGuess, Mode};
 use qrs_analysis::spectrum::Spectra;
@@ -48,8 +52,8 @@ pub use hold::Mode as HoldMode;
 use hold::{HoldStrip, Row};
 pub use layout::View;
 use layout::{
-    BOX_H, GAP, H, Layout, PAD, PILL_H, Part, StripBox, W, Want, box_rect, cents_bar, disc_box, fast_rect,
-    header_rect, neck_board, seg_w, view_rect,
+    BOX_H, GAP, H, Layout, PAD, PILL_H, Part, StripBox, W, Want, box_rect, cents_bar, disc_box, header_rect,
+    neck_board, seg_w, view_rect,
 };
 use neck::{Neck, Span, TEXT_MIN, Window};
 
@@ -67,9 +71,12 @@ const EVERY: Duration = Duration::from_millis(50);
 /// `pal_id`, so one theme's drawing isn't taken for another's).
 type BgKey = ((bool, bool), u64, u32, u8);
 /// How many backgrounds are kept (P27.3): both disc states at the size it's at, and a size or two before.
-const BG_KEEP: usize = 4;
+const BG_KEEP: usize = 8;
 /// Idle (no sound for `QUIET_AFTER`, nothing moving), how often it looks for sound (P27.1).
 const IDLE_POLL: Duration = Duration::from_millis(250);
+/// While a colour glides, a neck is dragged or the grip is pulled, the window is drawn this often (P57.4: about 30 a
+/// second); otherwise only when its picture changes (`NoteWidget::picture`).
+const GLIDE: Duration = Duration::from_millis(33);
 const QUIET_AFTER: Duration = Duration::from_secs(3);
 /// Keep showing a note this long after the guitar goes quiet.
 const HOLD: f32 = 1.0;
@@ -108,7 +115,7 @@ fn scale_degree((tonic, mode): Key, midi: i32) -> Option<&'static str> {
     inside.then_some(degs[rel])
 }
 
-/// The All view's strips that are shown (Settings › Display's quickRS Widget card, P52.3): CHORD, HOLD's two rows,
+/// The All view's strips that are shown (Settings › Widget, P52.3): CHORD, HOLD's two rows,
 /// HEAT (off for a new user, P54.25, D408). A strip that isn't shown does no work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Strips {
@@ -208,6 +215,10 @@ pub fn keep_note_widget(cfg: &mut qrs_library::Config, first_run: bool) -> bool 
         if cfg.get("note_widget").is_none() {
             cfg.set("note_widget", false);
         }
+        // a new widget opens on NOTE (P57.26, D734); a config without the keys keeps the NECK it always opened on
+        if cfg.get("note_widget_scale").is_none() && cfg.get("note_widget_more").is_none() {
+            View::Note.write(cfg);
+        }
         return false; // (kept with the config whenever it's first saved)
     }
     for key in ["note_widget", "note_widget_heat"] {
@@ -247,7 +258,7 @@ fn key_from_config(s: &str) -> Option<Key> {
 }
 
 /// What the scale's neck marks: the key's notes by degree, the roots only (the rest grey), or none (D69).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 enum Marks {
     All,
     Roots,
@@ -319,7 +330,7 @@ fn write_span(cfg: &mut qrs_library::Config, part: Part, s: Span) {
 }
 
 /// Something on the widget the pointer can work: a pill's segment, a strip's caption, a neck to drag along.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Zone {
     Fast,
     View(View),
@@ -405,19 +416,33 @@ fn span_segs(part: Part, now: Span) -> Vec<(Zone, String, bool, String)> {
 /// Settings › Audio's FAST green.
 const FAST: Color32 = Color32::from_rgb(52, 199, 123);
 
+/// How far a box's disc is taken towards the panel's colour.
+const DISC_CALM: f32 = 0.18;
+
 /// The 12 notes round the colour wheel (C red, E yellow-green, G# blue...).
 pub fn note_color(pc: usize) -> Color32 {
     let (r, g, b) = hls_to_rgb(pc as f32 / 12.0, 0.56, 0.62);
     Color32::from_rgb((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8)
 }
 
-/// Text that reads on a background colour.
+/// Text that reads on a background colour: the dark ink or the light, whichever contrasts more (by brightness alone
+/// white on the lime disc was 2.3:1, R2 M10).
 fn ink(c: Color32) -> Color32 {
-    let light = 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32 > 150.0;
-    if light {
-        Color32::from_rgb(0x15, 0x15, 0x1a)
+    let lin = |v: u8| {
+        let v = v as f32 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let y = |c: Color32| 0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b());
+    let ratio = |a: Color32, b: Color32| (y(a).max(y(b)) + 0.05) / (y(a).min(y(b)) + 0.05);
+    let (dark, pale) = (Color32::BLACK, Color32::WHITE);
+    if ratio(dark, c) >= ratio(pale, c) {
+        dark
     } else {
-        Color32::from_rgb(0xe8, 0xea, 0xed)
+        pale
     }
 }
 
@@ -552,8 +577,6 @@ pub struct NoteWidget {
     seen: Option<Instant>,
     next: Instant,
     last_step: Instant,
-    sp: Spectra,
-    buf: Vec<f32>,
     /// What the input plays (P32.5).
     instrument: Instrument,
     note: Shown,
@@ -612,7 +635,8 @@ pub struct NoteWidget {
     loud_at: Option<Instant>,
     grip_hot: bool,
     heat: HeatStrip,
-    last_listen: Option<Instant>,
+    /// When the open song was last stepped (HEAT's and HOLD's chart notes, on the main window's frames).
+    last_song: Option<Instant>,
     /// The song's key (the player's, else the open part's own); the KEY switch shows it instead of the guess (SONG,
     /// config "note_widget_song_key"). The part's own key (from its chart's notes) and the part it was found for.
     song_key: Option<Key>,
@@ -642,6 +666,114 @@ pub struct NoteWidget {
     opacity: u8,
     /// Screenshot mode: the room the shot gives the widget (its points at size 1).
     stage_room: Option<f32>,
+    /// The backing's corner radius: the body's, where the app draws it inside its own window (a window of its own
+    /// is rounded by the system, R2 M10).
+    round: f32,
+    /// What the window's own pass leaves for the main window's next one: clicks, a new place, a new size to save.
+    acts: Vec<Act>,
+    save_pos: Option<Pos2>,
+    save_zoom: bool,
+    /// The fingerprint of the picture last asked for (P57.4): the window is drawn again only when it changes.
+    drawn: Option<u64>,
+    /// The layout and the window's size, worked out when the widget listens, acts or its own pass asks (P57.8: not
+    /// on every main frame); `relayout` is that ask.
+    shape: Option<(Layout, [f32; 2])>,
+    relayout: bool,
+    /// P57.25 (D890): the widget listens on its own clock (`clock`, a thread started once), not in the main window's
+    /// frame: the engine it listens to (handed over by the main window's frames), whether it's on and open, and
+    /// whether a song plays (it listens 20 times a second then). The main window's side reads the config at most
+    /// this often (`look`), on frames it draws anyway.
+    ear: Option<Arc<qrs_audio::Engine>>,
+    live: bool,
+    clock: bool,
+    song_playing: bool,
+    look: Instant,
+}
+
+/// The analysis' own buffers: the clock thread's, so the widget isn't locked while it works (P61.28, D973).
+#[derive(Default)]
+struct Ears {
+    sp: Spectra,
+    buf: Vec<f32>,
+    chord_sp: Spectra,
+    chord_buf: Vec<f32>,
+}
+
+/// What a look takes from the widget before it listens.
+struct Ask {
+    ear: Option<Arc<qrs_audio::Engine>>,
+    instrument: Instrument,
+    /// The chord strip is listening; the neck's lowest open string.
+    chords: bool,
+    lowest: i32,
+}
+
+/// What the input was found to be.
+struct Heard {
+    status: &'static str,
+    level: f32,
+    /// The note's frequency, when it's clear.
+    hz: Option<f64>,
+    chord: Option<chordname::Frame>,
+}
+
+impl Ask {
+    fn analyse(&self, ears: &mut Ears) -> Heard {
+        let mut h = Heard {
+            status: "listening",
+            level: 0.0,
+            hz: None,
+            chord: None,
+        };
+        let Some(e) = self.ear.as_deref() else {
+            h.status = "audio engine off";
+            return h;
+        };
+        if e.status().input.is_none() {
+            h.status = "no input (F2)";
+            return h;
+        }
+        let rate = e.capture().rate();
+        h.level = e.meters().level;
+        if self.chords {
+            ears.chord_buf.resize(Listener::frame_len(rate), 0.0);
+            if e.capture().latest(&mut ears.chord_buf).is_some() {
+                h.chord = Some(chordname::hear(
+                    &mut ears.chord_sp,
+                    &ears.chord_buf,
+                    rate,
+                    self.lowest,
+                ));
+            }
+        }
+        ears.buf.resize(self.instrument.pitch_window(48000), 0.0);
+        if e.meters().level >= 0.002 && e.capture().latest(&mut ears.buf).is_some() {
+            let (hz, clarity) =
+                qrs_analysis::instrument::pitch_for(self.instrument, &mut ears.sp, &ears.buf, rate);
+            h.hz = (hz > 0.0 && clarity >= 0.85).then_some(hz);
+        }
+        h
+    }
+}
+
+/// One look of the clock, the widget locked only before and after the analysis.
+fn look(shared: &Mutex<NoteWidget>, now: Instant, analyse: impl FnOnce(&Ask) -> Heard) -> Tick {
+    let ask = lock(shared).begin(now);
+    match ask {
+        Err(t) => t,
+        Ok(ask) => {
+            let heard = analyse(&ask);
+            lock(shared).finish(now, heard)
+        }
+    }
+}
+
+/// What the widget's clock did (`NoteWidget::tick`): when to look again, and which windows to draw.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Tick {
+    wait: Duration,
+    widget: bool,
+    main: bool,
 }
 
 impl Default for NoteWidget {
@@ -653,8 +785,6 @@ impl Default for NoteWidget {
             seen: None,
             next: Instant::now(),
             last_step: Instant::now(),
-            sp: Spectra::new(),
-            buf: vec![0.0; 4096],
             instrument: Instrument::Guitar,
             note: Shown::new(),
             deg: Shown::new(),
@@ -690,7 +820,12 @@ impl Default for NoteWidget {
             loud_at: None,
             grip_hot: false,
             heat: HeatStrip::default(),
-            last_listen: None,
+            last_song: None,
+            ear: None,
+            live: false,
+            clock: false,
+            song_playing: false,
+            look: Instant::now(),
             song_key: None,
             part_key: None,
             song_of: None,
@@ -710,8 +845,33 @@ impl Default for NoteWidget {
             told_lock: None,
             opacity: 100,
             stage_room: None,
+            round: 0.0,
+            acts: Vec::new(),
+            save_pos: None,
+            save_zoom: false,
+            drawn: None,
+            shape: None,
+            relayout: false,
         }
     }
+}
+
+/// The widget, shared by the main window and its own window's pass.
+pub fn lock(shared: &Mutex<NoteWidget>) -> MutexGuard<'_, NoteWidget> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Takes the main window's screenshots out of one of the widget's passes. eframe gives a finished one to whichever
+/// window's pass comes next, and the main window waits for its own (the frosted backdrop behind Settings stayed
+/// unopened when the widget's pass swallowed it).
+pub fn hold_screenshots(held: &mut Vec<egui::Event>, events: &mut Vec<egui::Event>) {
+    events.retain(|e| match e {
+        egui::Event::Screenshot { viewport_id, .. } if *viewport_id == ViewportId::ROOT => {
+            held.push(e.clone());
+            false
+        }
+        _ => true,
+    });
 }
 
 fn pos_file(st: &AppState) -> std::path::PathBuf {
@@ -719,16 +879,172 @@ fn pos_file(st: &AppState) -> std::path::PathBuf {
 }
 
 impl NoteWidget {
-    /// Every frame: listen (20 times a second) and show the window while it's on. `song` is the part open in the
-    /// player (whose tuning the necks take), the chart time at its now-line and whether it's playing; `key` the
-    /// song's key as the player has it.
+    /// Every main frame: take what the window was clicked for, hand the widget what only the main window knows (the
+    /// config, the engine, the open song) and show the window while it's on. It listens on its own clock (P57.25,
+    /// `tick`): a ringing guitar draws the widget, not the whole main window, and a minimised main window doesn't
+    /// stop it. `song` is the part open in the player (whose tuning the necks take), the chart time at its now-line
+    /// and whether it's playing; `key` the song's key as the player has it.
+    ///
+    /// The window is drawn in its own pass, when the system asks for it (a deferred viewport), not inside the main
+    /// window's frame: drawn inside it, a hidden widget on Wayland held the whole app, up to a second a frame or for
+    /// good (no buffer comes back for a window that isn't shown).
+    ///
+    /// Only the frame that opens it draws it inside (an immediate viewport): a new window has buffers to spare, it's
+    /// mapped before the main window as ever (not taking the focus), and it has its own size. A deferred one's first
+    /// pass could be handed egui's 10,000-point stand-in (after a change of scale): too big a background for the GPU.
     pub fn ui(
-        &mut self,
+        shared: &Arc<Mutex<NoteWidget>>,
         ctx: &egui::Context,
         st: &mut AppState,
         song: Option<(&Arrangement, f64, bool)>,
         key: Option<Key>,
     ) {
+        let id = ViewportId::from_hash_of("quickrs-note-widget");
+        // (the lock is let go before the window is shown: egui may run its pass right there)
+        let Some((builder, wake)) = lock(shared).update(ctx, st, song, key) else {
+            return;
+        };
+        Self::start_clock(shared, ctx, id);
+        let open = ctx.input(|i| {
+            let info = i.raw.viewports.get(&id);
+            info.is_some_and(|v| v.native_pixels_per_point.is_some())
+        });
+        if open {
+            let widget = Arc::clone(shared);
+            ctx.show_viewport_deferred(id, builder, move |ui, _class| lock(&widget).window(ui));
+            // Drawn only when its picture changed (P57.4, D734): it used to be drawn on every main frame, 144 a second
+            // with a song open, for a picture that changes at most 20 times a second. Its own pass keeps a glide or a
+            // drag going (`GLIDE`), and egui draws it on its own input (hover, clicks).
+            // (1 ns, not "now": egui draws a request for "now" twice)
+            if wake {
+                ctx.request_repaint_after_for(Duration::from_nanos(1), id);
+            }
+        } else {
+            ctx.show_viewport_immediate(id, builder, |ui, _class| lock(shared).window(ui));
+            ctx.request_repaint();
+        }
+    }
+
+    /// The widget's clock (P57.25, D890): a thread that listens 20 times a second while there's something to hear
+    /// (4 while it's quiet), and asks for the widget's window only when its picture changed (P57.4), the main
+    /// window only when the widget's size changed (its builder sizes the window). Started once; it ends with the
+    /// widget. Nothing here touches the audio thread: the engine's capture ring and meters are read as the tuner
+    /// reads them.
+    fn start_clock(shared: &Arc<Mutex<NoteWidget>>, ctx: &egui::Context, id: ViewportId) {
+        if std::mem::replace(&mut lock(shared).clock, true) {
+            return;
+        }
+        let weak = Arc::downgrade(shared);
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("note-widget".into())
+            .spawn(move || {
+                let mut ears = Ears::default();
+                loop {
+                    let Some(widget) = weak.upgrade() else {
+                        return;
+                    };
+                    let t = look(&widget, Instant::now(), |a| a.analyse(&mut ears));
+                    drop(widget);
+                    // (the lock let go first: egui may run a pass right there)
+                    if t.widget {
+                        // (1 ns, not "now": egui draws a request for "now" twice)
+                        ctx.request_repaint_after_for(Duration::from_nanos(1), id);
+                    }
+                    if t.main {
+                        ctx.request_repaint_of(ViewportId::ROOT);
+                    }
+                    std::thread::sleep(t.wait);
+                }
+            });
+        if spawned.is_err() {
+            lock(shared).clock = false; // (tried again next frame)
+        }
+    }
+
+    /// One look of the clock in one go (the thread's own is `look`).
+    #[cfg(test)]
+    fn tick(&mut self, now: Instant) -> Tick {
+        match self.begin(now) {
+            Err(t) => t,
+            Ok(ask) => {
+                let heard = ask.analyse(&mut Ears::default());
+                self.finish(now, heard)
+            }
+        }
+    }
+
+    /// What to listen to, or (not due, off) when to look again.
+    fn begin(&mut self, now: Instant) -> Result<Ask, Tick> {
+        let mut t = Tick {
+            wait: IDLE_POLL,
+            widget: false,
+            main: false,
+        };
+        if !self.live {
+            return Err(t); // (off or closed: nothing to hear, a look 4 times a second for being opened)
+        }
+        if now < self.next {
+            t.wait = self.next - now;
+            return Err(t);
+        }
+        Ok(Ask {
+            ear: self.ear.clone(),
+            instrument: self.instrument,
+            chords: self.work().chords,
+            lowest: self.strings.iter().copied().min().unwrap_or(40),
+        })
+    }
+
+    fn work(&self) -> Work {
+        Work::of(self.view == View::All && self.strips.any(), self.strips)
+    }
+
+    /// What was heard taken in, and what to draw.
+    fn finish(&mut self, now: Instant, heard: Heard) -> Tick {
+        let mut t = Tick {
+            wait: IDLE_POLL,
+            widget: false,
+            main: false,
+        };
+        if !self.live {
+            return t; // (closed while it listened)
+        }
+        self.listen(now, heard);
+        let lay = self.layout();
+        self.follow(&lay, now);
+        let size = self.size(&lay);
+        if self.shape.as_ref().is_some_and(|(_, s)| *s != size) {
+            // (a new size: the main window's builder gives the window it)
+            self.relayout = true;
+            t.main = true;
+        }
+        let print = self.picture(&lay, size);
+        t.widget = self.drawn.is_some() && self.drawn != Some(print);
+        if self.drawn.is_some() {
+            self.drawn = Some(print);
+        }
+        self.shape = Some((lay, size));
+        // 20 times a second only while something can change (sound in the last 3 s, a song playing, a neck moved
+        // by hand coming back); else a look 4 times a second for sound (P27.1)
+        let busy = self.loud_at.is_some_and(|l| now.duration_since(l) < QUIET_AFTER)
+            || self.song_playing
+            || self.win.panned(now)
+            || self.wins.iter().any(|w| w.panned(now));
+        t.wait = if busy { EVERY } else { IDLE_POLL };
+        self.next = now + t.wait;
+        t
+    }
+
+    /// The main window's side of `ui`: the window to show, or None while it's off or closed.
+    fn update(
+        &mut self,
+        ctx: &egui::Context,
+        st: &mut AppState,
+        song: Option<(&Arrangement, f64, bool)>,
+        key: Option<Key>,
+    ) -> Option<(ViewportBuilder, bool)> {
+        let acted = self.apply(st);
         let arr = song.map(|s| s.0);
         let on = enabled(&st.config);
         if on && !self.was_on {
@@ -736,9 +1052,36 @@ impl NoteWidget {
         }
         self.was_on = on;
         if !on || self.closed {
-            return;
+            self.drawn = None; // (drawn whole when it opens again)
+            self.live = false;
+            self.ear = None;
+            return None;
         }
-        self.read_config(&st.config);
+        self.live = true;
+        let engine = st.audio.as_ref().map(|a| &a.engine);
+        if engine.map(Arc::as_ptr) != self.ear.as_ref().map(Arc::as_ptr) {
+            self.ear = engine.cloned();
+        }
+        let now = Instant::now();
+        // (the config 4 times a second at most, on frames the main window draws anyway: P57.25)
+        let due = now >= self.look;
+        if due {
+            self.look = now + IDLE_POLL;
+        }
+        self.song_playing = song.is_some_and(|s| s.2);
+        let stepped = self.step_song(song, now);
+        // (the config, the layout and the picture's fingerprint when something may have changed, not on every main
+        // frame: P57.8)
+        let fresh = due
+            || stepped
+            || acted
+            || !self.read
+            || self.drawn.is_none()
+            || std::mem::take(&mut self.relayout)
+            || self.zoom_drag.is_some();
+        if fresh {
+            self.read_config(&st.config);
+        }
         if !self.read {
             self.read = true;
             // the one-time hint: shown the first time the widget opens, until it's first clicked
@@ -750,25 +1093,17 @@ impl NoteWidget {
         }
         self.set_tuning(arr, st.instrument());
         self.set_song_key(arr, key);
-        let now = Instant::now();
-        if now >= self.next {
-            self.next = now + EVERY;
-            self.listen(st, now, song);
-        }
-        let lay = self.layout();
-        self.follow(&lay, now);
-        let [w, h] = self.size(&lay);
-        // 20 times a second only while something can change (sound in the last 3 s, a song playing, a glide, a
-        // drag, a neck moved by hand coming back); else a look 4 times a second for sound (P27.1)
-        let busy = self.loud_at.is_some_and(|t| now.duration_since(t) < QUIET_AFTER)
-            || song.is_some_and(|s| s.2)
-            || !self.note.settled()
-            || !self.deg.settled()
-            || self.zoom_drag.is_some()
-            || self.dragging
-            || self.win.panned(now)
-            || self.wins.iter().any(|w| w.panned(now));
-        crate::repaint::request_after(ctx, if busy { EVERY } else { IDLE_POLL }); // (as asked, D632)
+        let shape = match self.shape.take() {
+            Some(s) if !fresh => s,
+            _ => {
+                let lay = self.layout();
+                self.follow(&lay, now);
+                let size = self.size(&lay);
+                (lay, size)
+            }
+        };
+        let [w, h] = shape.1;
+        // (no frames asked of the main window for the widget: it listens on its own clock, P57.25)
         if self.pos.is_none() {
             self.pos = std::fs::read_to_string(pos_file(st))
                 .ok()
@@ -792,241 +1127,345 @@ impl NoteWidget {
         if let Some(p) = self.pos {
             builder = builder.with_position(pos2(p.x / z, p.y / z));
         }
-        let mut save_pos = None;
-        let mut acts: Vec<Act> = Vec::new();
-        let mut save_zoom = false;
+        // (screenshots and drive mode: off every screen like the main window, D900)
+        if crate::offscreen() {
+            builder = builder
+                .with_position(pos2(-30000.0, -30000.0))
+                .with_window_level(egui::WindowLevel::Normal);
+        }
         self.fast = match &st.audio {
             Some(a) if cfg!(windows) && st.audio_mode != AudioMode::Silent => Some(a.prefs().exclusive),
             _ => None,
         };
-        let id = ViewportId::from_hash_of("quickrs-note-widget");
         if self.styled != Some(self.opacity) && style_window(self.opacity) {
             self.styled = Some(self.opacity); // (once the window exists; again when the opacity changes)
         }
+        let wake = fresh && {
+            let print = self.picture(&shape.0, shape.1);
+            self.drawn.replace(print) != Some(print)
+        };
+        self.shape = Some(shape);
+        Some((builder, wake))
+    }
+
+    /// A fingerprint of everything the window draws that the main window's side changes (P57.4): what it heard, the
+    /// controls, the strips, the size and the theme. What its own pass changes (the glides, hover) it draws itself.
+    fn picture(&self, lay: &Layout, size: [f32; 2]) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let key = |k: Option<Key>| k.map(|(t, m)| (t, m == Mode::Major));
+        (lay.sig(), size.map(f32::to_bits), pal_id(), self.k().to_bits()).hash(&mut h);
+        for c in self.ctls(lay) {
+            let r = [c.rect.min.x, c.rect.min.y, c.rect.max.x, c.rect.max.y].map(f32::to_bits);
+            (c.zone, r, &c.label, c.on, c.live, c.group).hash(&mut h);
+        }
+        for s in [&self.note, &self.deg] {
+            (&s.big, &s.small, s.target).hash(&mut h);
+        }
+        // (the cents bar to half a cent: what a pixel of it is at the largest size)
+        let cents = self.cents.map(|c| (c * 2.0).round() as i64);
+        (&self.status, cents, self.tune, self.playing, self.hand).hash(&mut h);
+        (&self.strings, &self.tuning, self.marks, self.spans, self.together).hash(&mut h);
+        (
+            key(self.scale),
+            key(self.song_key),
+            key(self.key_pick),
+            key(self.key.key),
+        )
+            .hash(&mut h);
+        (self.view, self.hint, self.fast, self.song_mode).hash(&mut h);
+        for p in Part::ALL {
+            self.win(p).from.to_bits().hash(&mut h);
+        }
+        for s in &lay.strips {
+            match s.part {
+                Part::Scale => {}
+                Part::Chord => self.chords.picture(&mut h),
+                Part::Hold => self.hold.picture(&mut h),
+                Part::Heat => self.heat.picture(&mut h),
+            }
+        }
+        h.finish()
+    }
+
+    /// The window's own pass.
+    fn window(&mut self, ui: &mut egui::Ui) {
+        // (black behind its rounded corners: a pass of its own is cleared with the main window's colour)
+        ui.painter()
+            .rect_filled(ui.ctx().content_rect(), 0.0, Color32::BLACK);
+        let lay = self.layout();
+        let [w, h] = self.size(&lay);
         let ctls = self.ctls(&lay);
-        ctx.show_viewport_immediate(id, builder, |ui, _class| {
-            let wctx = ui.ctx().clone();
-            if self.told_lock != Some(self.lock) {
-                self.told_lock = Some(self.lock);
-                wctx.send_viewport_cmd(ViewportCommand::MousePassthrough(self.lock));
-            }
-            // where the window is, in the system's points (egui's points times the zoom)
-            let z = wctx.zoom_factor();
-            let place = || {
-                wctx.input(|i| i.viewport().outer_rect)
-                    .map(|r| pos2(r.min.x * z, r.min.y * z))
-            };
-            // opened, or grown: the screen's room noted (strips fold to it next frame), and slid left or up if it
-            // would now run off its screen (the builder moves it next frame)
-            if self.fitted != Some([w, h])
-                && let Some(at) = place()
-            {
-                self.fitted = Some([w, h]);
-                if let Some(work) = work_area(at, wctx.pixels_per_point() / z) {
-                    let room = (work.height() - 2.0 * EDGE, work.width() - 2.0 * EDGE);
-                    if self.zoom_drag.is_none() {
-                        self.room = Some(room);
-                    }
-                    let p = fit_on(at, vec2(w, h), work);
-                    if p != at {
-                        save_pos = Some(p);
-                    }
+        let mut save_pos = None;
+        let mut acts: Vec<Act> = Vec::new();
+        let mut save_zoom = false;
+        let wctx = ui.ctx().clone();
+        if self.told_lock != Some(self.lock) {
+            self.told_lock = Some(self.lock);
+            wctx.send_viewport_cmd(ViewportCommand::MousePassthrough(self.lock));
+        }
+        // where the window is, in the system's points (egui's points times the zoom)
+        let z = wctx.zoom_factor();
+        let place = || {
+            wctx.input(|i| i.viewport().outer_rect)
+                .map(|r| pos2(r.min.x * z, r.min.y * z))
+        };
+        // opened, or grown: the screen's room noted (strips fold to it next frame), and slid left or up if it
+        // would now run off its screen (the builder moves it next frame)
+        if self.fitted != Some([w, h])
+            && let Some(at) = place()
+        {
+            self.fitted = Some([w, h]);
+            if let Some(work) = work_area(at, wctx.pixels_per_point() / z) {
+                let room = (work.height() - 2.0 * EDGE, work.width() - 2.0 * EDGE);
+                if self.zoom_drag.is_none() {
+                    self.room = Some(room);
+                }
+                let p = fit_on(at, vec2(w, h), work);
+                if p != at {
+                    save_pos = Some(p);
                 }
             }
-            let area = wctx.content_rect();
-            let v = Rect::from_min_size(Pos2::ZERO, vec2(lay.w, lay.h));
-            let u = area.width() / v.width();
-            let screen =
-                |r: Rect| Rect::from_min_max(area.min + r.min.to_vec2() * u, area.min + r.max.to_vec2() * u);
-            let hover = wctx.input(|i| i.pointer.hover_pos());
-            let over = |r: Rect| hover.is_some_and(|h| screen(r).contains(h));
-            self.grip_hot = self.zoom_drag.is_some() || over(grip(&lay));
-            self.hot = ctls
-                .iter()
-                .find(|c| c.live && !matches!(c.zone, Zone::Board(..)) && over(c.rect))
-                .map(|c| c.zone);
-            self.draw(ui, area, &lay, &ctls);
-            let resp = ui.interact(area, egui::Id::new("note-widget-drag"), Sense::click_and_drag());
-            // (made after the window's own, so they're on top of it)
-            // the grip: drag it to make the whole widget bigger or smaller (its top left stays put)
-            let g = ui.interact(
-                screen(grip(&lay)),
-                egui::Id::new("note-widget-grip"),
-                Sense::drag(),
-            );
-            if g.hovered() || g.dragged() {
-                wctx.set_cursor_icon(CursorIcon::ResizeNwSe);
-            }
-            if g.dragged() {
-                let d = g.drag_delta();
-                let zz = self.zoom_drag.unwrap_or(self.zoom);
-                let zz =
-                    (zz * (1.0 + (d.x / area.width() + d.y / area.height()) / 2.0)).clamp(ZOOM.0, ZOOM.1);
-                self.zoom_drag = Some(zz);
-                self.zoom = (zz * 50.0).round() / 50.0; // (in 2% steps: the background is drawn again at each)
-            }
-            if g.drag_stopped() {
-                self.zoom_drag = None;
-                self.fitted = None; // (fitted on the screen at the new size)
-                save_zoom = true;
-            }
-            let wheel = wctx.input(|i| i.smooth_scroll_delta);
-            let now = Instant::now();
-            for c in &ctls {
-                let id = egui::Id::new(("note-widget-ctl", format!("{:?}", c.zone)));
-                match c.zone {
-                    Zone::Board(part, _) => {
-                        let r = ui.interact(screen(c.rect), id, Sense::click_and_drag());
-                        // a fret's width on this neck (12 in view)
-                        let fw = (c.rect.width() - NUT_W - 3.0) / neck::SPAN * u;
-                        if r.dragged() {
-                            self.dragging = true;
-                            self.win_mut(part).pan(-r.drag_delta().x / fw, now);
-                        }
-                        if r.drag_stopped() {
-                            self.dragging = false;
-                            self.win_mut(part).settle();
-                        }
-                        if r.hovered() {
-                            wctx.set_cursor_icon(if r.dragged() {
-                                CursorIcon::Grabbing
-                            } else {
-                                CursorIcon::Grab
-                            });
-                            let d = wheel.y + wheel.x;
-                            if d.abs() > 0.1 {
-                                self.win_mut(part).pan(-d / fw, now);
-                            }
-                        }
+        }
+        let area = wctx.content_rect();
+        let v = Rect::from_min_size(Pos2::ZERO, vec2(lay.w, lay.h));
+        let u = area.width() / v.width();
+        let screen =
+            |r: Rect| Rect::from_min_max(area.min + r.min.to_vec2() * u, area.min + r.max.to_vec2() * u);
+        let hover = wctx.input(|i| i.pointer.hover_pos());
+        let over = |r: Rect| hover.is_some_and(|h| screen(r).contains(h));
+        self.grip_hot = self.zoom_drag.is_some() || over(grip(&lay));
+        self.hot = ctls
+            .iter()
+            .find(|c| c.live && !matches!(c.zone, Zone::Board(..)) && over(c.rect))
+            .map(|c| c.zone);
+        self.draw(ui, area, &lay, &ctls);
+        let resp = ui.interact(area, egui::Id::new("note-widget-drag"), Sense::click_and_drag());
+        // (made after the window's own, so they're on top of it)
+        // the grip: drag it to make the whole widget bigger or smaller (its top left stays put)
+        let g = ui.interact(
+            screen(grip(&lay)),
+            egui::Id::new("note-widget-grip"),
+            Sense::drag(),
+        );
+        if g.hovered() || g.dragged() {
+            wctx.set_cursor_icon(CursorIcon::ResizeNwSe);
+        }
+        if g.dragged() {
+            let d = g.drag_delta();
+            let zz = self.zoom_drag.unwrap_or(self.zoom);
+            let zz = (zz * (1.0 + (d.x / area.width() + d.y / area.height()) / 2.0)).clamp(ZOOM.0, ZOOM.1);
+            self.zoom_drag = Some(zz);
+            self.zoom = (zz * 50.0).round() / 50.0; // (in 2% steps: the background is drawn again at each)
+        }
+        if g.drag_stopped() {
+            self.zoom_drag = None;
+            self.fitted = None; // (fitted on the screen at the new size)
+            save_zoom = true;
+        }
+        let wheel = wctx.input(|i| i.smooth_scroll_delta);
+        let now = Instant::now();
+        for c in &ctls {
+            let id = egui::Id::new(("note-widget-ctl", c.zone));
+            match c.zone {
+                Zone::Board(part, _) => {
+                    let r = ui.interact(screen(c.rect), id, Sense::click_and_drag());
+                    // a fret's width on this neck (12 in view)
+                    let fw = (c.rect.width() - NUT_W - 3.0) / neck::SPAN * u;
+                    if r.dragged() {
+                        self.dragging = true;
+                        self.win_mut(part).pan(-r.drag_delta().x / fw, now);
                     }
-                    _ if !c.live => {}
-                    Zone::KeyMenu => {
-                        let r = ui.interact(screen(c.rect), id, Sense::click());
-                        if r.hovered() {
-                            wctx.set_cursor_icon(CursorIcon::PointingHand);
-                        }
-                        let pick = self.key_pick;
-                        let guess = self.key.key;
-                        egui::Popup::menu(&r).show(|ui| {
-                            let label = match guess {
-                                Some(key) => format!("Auto: follow my playing ({})", chords::key_name(key)),
-                                None => "Auto: follow my playing".into(),
-                            };
-                            if ui.selectable_label(pick.is_none(), label).clicked() {
-                                acts.push(Act::Key(None));
-                                ui.close();
-                            }
-                            ui.separator();
-                            egui::Grid::new("note-widget-keys").show(ui, |ui| {
-                                for t in [0u8, 7, 2, 9, 4, 11, 6, 1, 8, 3, 10, 5] {
-                                    for key in [(t, Mode::Major), ((t + 9) % 12, Mode::Minor)] {
-                                        if ui
-                                            .selectable_label(pick == Some(key), chords::key_name(key))
-                                            .clicked()
-                                        {
-                                            acts.push(Act::Key(Some(key)));
-                                            ui.close();
-                                        }
-                                    }
-                                    ui.end_row();
-                                }
-                            });
+                    if r.drag_stopped() {
+                        self.dragging = false;
+                        self.win_mut(part).settle();
+                    }
+                    if r.hovered() {
+                        wctx.set_cursor_icon(if r.dragged() {
+                            CursorIcon::Grabbing
+                        } else {
+                            CursorIcon::Grab
                         });
-                        r.on_hover_text(&c.tip);
-                    }
-                    _ => {
-                        let r = ui.interact(screen(c.rect), id, Sense::click());
-                        if r.clicked() {
-                            acts.push(Act::Zone(c.zone));
-                        }
-                        if r.hovered() {
-                            wctx.set_cursor_icon(CursorIcon::PointingHand);
-                        }
-                        if !c.tip.is_empty() {
-                            r.on_hover_text(&c.tip);
+                        let d = wheel.y + wheel.x;
+                        if d.abs() > 0.1 {
+                            self.win_mut(part).pan(-d / fw, now);
                         }
                     }
                 }
+                _ if !c.live => {}
+                Zone::KeyMenu => {
+                    let r = ui.interact(screen(c.rect), id, Sense::click());
+                    if r.hovered() {
+                        wctx.set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    let pick = self.key_pick;
+                    let guess = self.key.key;
+                    egui::Popup::menu(&r).show(|ui| {
+                        let label = match guess {
+                            Some(key) => format!("Auto: follow my playing ({})", chords::key_name(key)),
+                            None => "Auto: follow my playing".into(),
+                        };
+                        if ui.selectable_label(pick.is_none(), label).clicked() {
+                            acts.push(Act::Key(None));
+                            ui.close();
+                        }
+                        ui.separator();
+                        egui::Grid::new("note-widget-keys").show(ui, |ui| {
+                            for t in [0u8, 7, 2, 9, 4, 11, 6, 1, 8, 3, 10, 5] {
+                                for key in [(t, Mode::Major), ((t + 9) % 12, Mode::Minor)] {
+                                    if ui
+                                        .selectable_label(pick == Some(key), chords::key_name(key))
+                                        .clicked()
+                                    {
+                                        acts.push(Act::Key(Some(key)));
+                                        ui.close();
+                                    }
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    });
+                    r.tip(qrs_ui::tip::Tip::parse(&c.tip));
+                }
+                _ => {
+                    let r = ui.interact(screen(c.rect), id, Sense::click());
+                    if r.clicked() {
+                        acts.push(Act::Zone(c.zone));
+                    }
+                    if r.hovered() {
+                        wctx.set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if !c.tip.is_empty() {
+                        r.tip(qrs_ui::tip::Tip::parse(&c.tip));
+                    }
+                }
             }
-            if resp.drag_started() {
-                wctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+        if resp.drag_started() {
+            wctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+        let in_header = |p: Option<Pos2>| {
+            p.is_some_and(|p| {
+                header_rect(lay.w).contains(pos2((p.x - area.min.x) / u, (p.y - area.min.y) / u))
+            })
+        };
+        if resp.double_clicked() && in_header(resp.interact_pointer_pos()) {
+            acts.push(Act::View(self.view.next()));
+        }
+        if resp.hovered() {
+            wctx.set_cursor_icon(CursorIcon::Grab);
+        }
+        if self.hint && wctx.input(|i| i.pointer.any_pressed()) && hover.is_some() {
+            self.hint = false; // (the hint goes at the first click on the widget)
+        }
+        if resp.drag_stopped() || wctx.input(|i| i.pointer.primary_released()) {
+            save_pos = place();
+        }
+        let (view, zoom, opacity, together, fast) =
+            (self.view, self.zoom, self.opacity, self.together, self.fast);
+        resp.context_menu(|ui| {
+            for v in View::ALL {
+                if ui.radio(view == v, v.name()).clicked() {
+                    acts.push(Act::View(v));
+                    ui.close();
+                }
             }
-            let in_header = |p: Option<Pos2>| {
-                p.is_some_and(|p| {
-                    header_rect(lay.w).contains(pos2((p.x - area.min.x) / u, (p.y - area.min.y) / u))
-                })
-            };
-            if resp.double_clicked() && in_header(resp.interact_pointer_pos()) {
-                acts.push(Act::View(self.view.next()));
-            }
-            if resp.hovered() {
-                wctx.set_cursor_icon(CursorIcon::Grab);
-            }
-            if self.hint && wctx.input(|i| i.pointer.any_pressed()) && hover.is_some() {
-                self.hint = false; // (the hint goes at the first click on the widget)
-            }
-            if resp.drag_stopped() || wctx.input(|i| i.pointer.primary_released()) {
-                save_pos = place();
-            }
-            let (view, zoom, opacity, together) = (self.view, self.zoom, self.opacity, self.together);
-            resp.context_menu(|ui| {
-                for v in View::ALL {
-                    if ui.radio(view == v, v.name()).clicked() {
-                        acts.push(Act::View(v));
+            ui.separator();
+            ui.menu_button("Size", |ui| {
+                for (name, s) in SIZES {
+                    if ui.radio((zoom - s).abs() < 0.01, name).clicked() {
+                        acts.push(Act::Size(s));
                         ui.close();
                     }
                 }
-                ui.separator();
-                ui.menu_button("Size", |ui| {
-                    for (name, s) in SIZES {
-                        if ui.radio((zoom - s).abs() < 0.01, name).clicked() {
-                            acts.push(Act::Size(s));
-                            ui.close();
-                        }
+                ui.label("(or drag the corner)");
+            });
+            ui.menu_button("Opacity", |ui| {
+                for pct in OPACITY {
+                    if ui.radio(opacity == pct, format!("{pct}%")).clicked() {
+                        acts.push(Act::Opacity(pct));
+                        ui.close();
                     }
-                    ui.label("(or drag the corner)");
-                });
-                ui.menu_button("Opacity", |ui| {
-                    for pct in OPACITY {
-                        if ui.radio(opacity == pct, format!("{pct}%")).clicked() {
-                            acts.push(Act::Opacity(pct));
-                            ui.close();
-                        }
-                    }
-                });
-                if ui.radio(together, "Necks move together").clicked() {
-                    acts.push(Act::Together);
-                    ui.close();
-                }
-                if ui
-                    .button("Lock: clicks go through (Ctrl+Shift+W or Settings › Display unlocks)")
-                    .clicked()
-                {
-                    acts.push(Act::Lock);
-                    ui.close();
-                }
-                ui.separator();
-                if ui.button("Forget the key and the trails (start again)").clicked() {
-                    acts.push(Act::Forget);
-                    ui.close();
-                }
-                if ui.button("Close").clicked() {
-                    acts.push(Act::Close);
-                    ui.close();
                 }
             });
-            if wctx.input(|i| i.viewport().close_requested()) {
+            if ui.radio(together, "Necks move together").clicked() {
+                acts.push(Act::Together);
+                ui.close();
+            }
+            // (low latency: a pill on its face until P57.26, D734; one job on the face, the switch in the menu)
+            if let Some(on) = fast {
+                let r = ui.radio(on, "Turbo (shorter delay)");
+                if r.clicked() {
+                    acts.push(Act::Zone(Zone::Fast));
+                    ui.close();
+                }
+                r.tip(
+                    qrs_ui::tip::Tip::new(if on {
+                        "Turbo is on: a shorter delay, and other apps are silent"
+                    } else {
+                        "Turbo is off: other apps keep their sound"
+                    })
+                    .note("Settings \u{203a} Timing has it too")
+                    .how(&[(
+                        qrs_ui::tip::Gesture::Click,
+                        if on { "turn it off" } else { "turn it on" },
+                    )]),
+                );
+            }
+            if ui
+                .button("Lock: clicks go through (Ctrl Shift W or Settings › Widget unlocks)")
+                .clicked()
+            {
+                acts.push(Act::Lock);
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Forget the key and the trails (start again)").clicked() {
+                acts.push(Act::Forget);
+                ui.close();
+            }
+            if ui.button("Close").clicked() {
                 acts.push(Act::Close);
+                ui.close();
             }
         });
-        if save_zoom {
+        if wctx.input(|i| i.viewport().close_requested()) {
+            acts.push(Act::Close);
+        }
+        // the main window's turn: something to save or do, or the window's size to change
+        let moved = save_pos.is_some_and(|p| Some(p) != self.pos);
+        let next = self.layout();
+        let resized = self.size(&next) != [w, h];
+        if !acts.is_empty() || save_zoom || moved || resized || self.zoom_drag.is_some() {
+            self.relayout = true;
+            ui.ctx().request_repaint_of(ViewportId::ROOT);
+        }
+        // a glide, a drag along a neck or of the grip: drawn on (P57.4: else only when the picture changes)
+        if !self.note.settled() || !self.deg.settled() || self.dragging || self.zoom_drag.is_some() {
+            wctx.request_repaint_after(GLIDE);
+        }
+        self.acts.append(&mut acts);
+        self.save_pos = save_pos.or(self.save_pos);
+        self.save_zoom |= save_zoom;
+    }
+
+    /// What the window's passes left to do.
+    fn apply(&mut self, st: &mut AppState) -> bool {
+        let mut did = false;
+        if std::mem::take(&mut self.save_zoom) {
+            did = true;
             st.config.set("note_widget_size", self.zoom as f64);
             st.save_config();
         }
-        for a in acts {
-            self.act(a, st, &lay);
+        let acts = std::mem::take(&mut self.acts);
+        if !acts.is_empty() {
+            did = true;
+            let lay = self.layout();
+            for a in acts {
+                self.act(a, st, &lay);
+            }
         }
-        if let Some(p) = save_pos
+        if let Some(p) = self.save_pos.take()
             && Some(p) != self.pos
         {
             self.pos = Some(p);
@@ -1036,6 +1475,7 @@ impl NoteWidget {
             }
             let _ = std::fs::write(f, format!("[{}, {}]", p.x, p.y));
         }
+        did
     }
 
     /// The config, every frame (Settings and the menu change it): the view, the strips, the modes, the size.
@@ -1287,27 +1727,11 @@ impl NoteWidget {
         )
     }
 
-    /// The controls on the widget now, laid out (D405): the views and FAST in the header, YOU / SONG in the KEY box,
+    /// The controls on the widget now, laid out (D405): the views in the header (FAST is in the menu since P57.26), YOU / SONG in the KEY box,
     /// `[12|24]` then each strip's own at its top right, the strips' captions (a click folds), the necks to drag.
     fn ctls(&self, lay: &Layout) -> Vec<Ctl> {
         let mut out = Vec::new();
         let mut gid = 0u16;
-        if self.fast.is_some() {
-            out.push(Ctl {
-                zone: Zone::Fast,
-                rect: fast_rect(),
-                label: String::new(),
-                on: self.fast == Some(true),
-                live: true,
-                group: None,
-                tip: if self.fast == Some(true) {
-                    "Turbo: low-latency output (Settings › Timing): other apps go quiet while quickRS plays. Click for normal."
-                } else {
-                    "Turbo is off (Settings › Timing): other apps play too. Click for low-latency output."
-                }
-                .into(),
-            });
-        }
         gid += 1;
         for (i, v) in View::ALL.into_iter().enumerate() {
             out.push(Ctl {
@@ -1317,7 +1741,7 @@ impl NoteWidget {
                 on: self.view == v,
                 live: true,
                 group: Some(gid),
-                tip: format!("{} (double-click the top to switch)", v.name()),
+                tip: format!("{}  \u{b7}  click: switch to it", v.name()),
             });
         }
         if self.song_key.is_some() {
@@ -1377,7 +1801,7 @@ impl NoteWidget {
                 live: true,
                 group: None,
                 tip: format!(
-                    "{} · click to {}",
+                    "{}  \u{b7}  click: {}",
                     strip_tip(s.part),
                     if s.folded { "open" } else { "fold" }
                 ),
@@ -1423,7 +1847,7 @@ impl NoteWidget {
                         Zone::KeyMenu,
                         format!("{name}   "),
                         false,
-                        format!("The key the chord is numbered in ({how}): click to pick one"),
+                        format!("The key the chord is numbered in ({how})  \u{b7}  click: pick one"),
                     )]);
                 }
                 Part::Hold => groups.push(
@@ -1516,7 +1940,6 @@ impl NoteWidget {
             text::text_size() as f32 / 100.0
         };
         self.zoom = 1.0;
-        self.fast = all.then_some(true); // (shown in the All view's shots only)
         self.marks = if all { Marks::Roots } else { Marks::All };
         if all {
             self.chords.set_all(true);
@@ -1570,14 +1993,18 @@ impl NoteWidget {
         let size = vec2(lay.w, lay.h) * k;
         let r = Rect::from_min_size(pos2(rect.max.x - size.x, top), size);
         let p = ui.painter();
-        p.rect_filled(
-            r.translate(vec2(0.0, 10.0)).expand(6.0),
-            18.0 * k,
-            // (a softer shadow on the light widget: 60 read as a grey frame in Daylight)
-            Color32::from_black_alpha(if std::ptr::eq(pal(), &LIGHT) { 22 } else { 60 }),
-        );
+        // (a soft shadow round the window's corner, R1 M16: a flat band with square inner corners read as a frame)
+        let shadow = egui::epaint::Shadow {
+            offset: [0, 8],
+            blur: 24,
+            spread: 0,
+            color: Color32::from_black_alpha(if std::ptr::eq(pal(), &LIGHT) { 46 } else { 115 }),
+        };
+        p.add(shadow.as_shape(r, 20.0 * k));
         let ctls = self.ctls(&lay);
+        self.round = 20.0 * k;
         self.draw(ui, r, &lay, &ctls);
+        self.round = 0.0;
     }
 
     /// The neck's strings: the open part's tuning (a bass part's four strings), else a guitar in E standard. On a
@@ -1603,7 +2030,6 @@ impl NoteWidget {
         }
         if inst != self.instrument {
             self.instrument = inst;
-            self.buf = vec![0.0; inst.pitch_window(48000)];
             self.hist.clear();
         }
     }
@@ -1642,13 +2068,17 @@ impl NoteWidget {
         }
     }
 
-    /// The note you're playing (from the guitar input) and the key it's in (a chord's notes count too); the heat
-    /// maps' notes.
-    fn listen(&mut self, st: &AppState, now: Instant, song: Option<(&Arrangement, f64, bool)>) {
+    /// The open song's chart where it's at, for HEAT and HOLD (20 times a second at most, on the main window's
+    /// frames: they come 144 a second while a song plays, and a paused song's chart doesn't move). True when it
+    /// stepped.
+    fn step_song(&mut self, song: Option<(&Arrangement, f64, bool)>, now: Instant) -> bool {
+        if self.last_song.is_some_and(|l| now.duration_since(l) < EVERY) {
+            return false;
+        }
         let dt = self
-            .last_listen
+            .last_song
             .map_or(0.0, |l| now.duration_since(l).as_secs_f64().min(0.5));
-        self.last_listen = Some(now);
+        self.last_song = Some(now);
         let work = Work::of(self.view == View::All && self.strips.any(), self.strips);
         if work.heat {
             self.heat.song(song, dt, self.strings.len());
@@ -1656,44 +2086,36 @@ impl NoteWidget {
         if work.hold {
             self.hold.song(song);
         }
-        let mut level = 0.0;
-        self.status = match &st.audio {
-            None => "audio engine off".into(),
-            Some(a) if a.engine.status().input.is_none() => "no input (F2)".into(),
-            Some(a) => {
-                let e = &a.engine;
-                let rate = e.capture().rate();
-                level = e.meters().level;
-                if level >= 0.002 {
-                    self.loud_at = Some(now);
-                }
-                if work.chords {
-                    let t = now.duration_since(self.start).as_secs_f64();
-                    let cap = e.capture();
-                    self.chords
-                        .listen(|b| cap.latest(b).is_some(), rate, &self.strings, t);
-                }
-                if e.meters().level >= 0.002 && e.capture().latest(&mut self.buf).is_some() {
-                    let (hz, clarity) =
-                        qrs_analysis::instrument::pitch_for(self.instrument, &mut self.sp, &self.buf, rate);
-                    if hz > 0.0 && clarity >= 0.85 {
-                        let m = 69.0 + 12.0 * (hz / 440.0).log2();
-                        if self.midi.is_some_and(|x| (m - x).abs() > 0.6) {
-                            self.hist.clear(); // a new note: don't let the median drag behind it
-                        }
-                        self.hist.push_back(m);
-                        while self.hist.len() > 5 {
-                            self.hist.pop_front();
-                        }
-                        let mut v: Vec<f64> = self.hist.iter().copied().collect();
-                        v.sort_by(|a, b| a.total_cmp(b));
-                        self.midi = Some(v[v.len() / 2]);
-                        self.seen = Some(now);
-                    }
-                }
-                "listening".into()
+        true
+    }
+
+    /// The note you're playing (from the guitar input) and the key it's in (a chord's notes count too); the heat
+    /// maps' notes. On the widget's clock (P57.25), from the engine the main window handed it.
+    fn listen(&mut self, now: Instant, heard: Heard) {
+        let work = self.work();
+        let level = heard.level;
+        self.status = heard.status.into();
+        if level >= 0.002 {
+            self.loud_at = Some(now);
+        }
+        if work.chords && heard.status == "listening" {
+            let t = now.duration_since(self.start).as_secs_f64();
+            self.chords.heard(heard.chord, &self.strings, t);
+        }
+        if let Some(hz) = heard.hz {
+            let m = 69.0 + 12.0 * (hz / 440.0).log2();
+            if self.midi.is_some_and(|x| (m - x).abs() > 0.6) {
+                self.hist.clear(); // a new note: don't let the median drag behind it
             }
-        };
+            self.hist.push_back(m);
+            while self.hist.len() > 5 {
+                self.hist.pop_front();
+            }
+            let mut v: Vec<f64> = self.hist.iter().copied().collect();
+            v.sort_by(|a, b| a.total_cmp(b));
+            self.midi = Some(v[v.len() / 2]);
+            self.seen = Some(now);
+        }
         let since = self
             .seen
             .map(|s| now.duration_since(s).as_secs_f32())
@@ -1816,7 +2238,11 @@ impl NoteWidget {
         let p = ui.painter().clone();
         let ctx = ui.ctx().clone();
         let now = Instant::now();
-        let dt = now.duration_since(self.last_step).as_secs_f32().min(0.2);
+        // (a glide's first step after the window rested is one frame's, not the rest's: it starts as smoothly as ever)
+        let dt = now
+            .duration_since(self.last_step)
+            .as_secs_f32()
+            .min(GLIDE.as_secs_f32());
         self.last_step = now;
         self.note.step(dt);
         self.deg.step(dt);
@@ -1875,12 +2301,13 @@ impl NoteWidget {
         let i = i.unwrap_or(0);
         let o = area.min;
         if let Some((_, tex)) = self.bg.get(i) {
-            p.image(
-                tex.id(),
+            let back = egui::epaint::RectShape::filled(
                 Rect::from_min_size(o, vec2(w, h) * u),
-                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                self.round,
                 Color32::WHITE,
-            );
+            )
+            .with_texture(tex.id(), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)));
+            p.add(back);
         }
         let at = |x: f32, y: f32| pos2(o.x + x * u, o.y + y * u);
         let st = |size: f32, weight: u16, color: Color32| Style::new(size * u, weight, color);
@@ -1920,6 +2347,9 @@ impl NoteWidget {
             let (c, _) = disc_box(bx);
             let main = match b.fill {
                 Some(fill) if b.target.is_some() => {
+                    // (the note's or degree's colour, taken down a step towards the panel: full strength it
+                    // outshone the app, R1 M16)
+                    let fill = qrs_ui::raster::mix(fill, pal().base, DISC_CALM);
                     p.circle_filled(at(c.x, c.y), layout::DISC / 2.0 * u, fill);
                     ink(fill)
                 }
@@ -2021,12 +2451,12 @@ impl NoteWidget {
         if let Some(hr) = lay.hint {
             let lines: &[&str] = if lay.view == View::Note {
                 &[
-                    "Double-click the top to switch views",
-                    "Right-click for size, opacity and more",
+                    "Double-click the top: switch views",
+                    "Right-click: size, opacity and more",
                 ]
             } else {
                 &[
-                    "Double-click the top to switch views  \u{b7}  drag a neck to move along it  \u{b7}  right-click for size",
+                    "Double-click the top: switch views  \u{b7}  Drag a neck: move along it  \u{b7}  Right-click: size",
                 ]
             };
             for (i, l) in lines.iter().enumerate() {
@@ -2074,6 +2504,12 @@ impl NoteWidget {
                 Style::new(TEXT_MIN * u, 700, if lit { pal().fg } else { pal().dim }),
             );
         };
+        // (drawn small, the readable floor's taller letters ran into the note and its cents under them: left out
+        // there, the mark's side and colour still say which way, R3 M6)
+        let st = Style::new(TEXT_MIN * u, 700, pal().dim);
+        if text::line_height(p.ctx(), st) / u > 14.5 {
+            return;
+        }
         word("flat", bar.min.x - 2.0, Align2::LEFT_TOP, self.tune < 0);
         word("sharp", bar.max.x + 2.0, Align2::RIGHT_TOP, self.tune > 0);
     }
@@ -2260,41 +2696,13 @@ fn caption(
 }
 
 /// Every control (D405): one pill style, 20 points tall, 9 pt capitals; a pill's segments on one rounded strip, the
-/// picked one lit in the root's gold, the one under the pointer highlighted. FAST keeps its green.
+/// picked one lit in the root's gold, the one under the pointer highlighted.
 fn draw_ctls(p: &egui::Painter, u: f32, at: &impl Fn(f32, f32) -> Pos2, ctls: &[Ctl], hot: Option<Zone>) {
     let sr = |r: Rect| Rect::from_min_max(at(r.min.x, r.min.y), at(r.max.x, r.max.y));
     let mut i = 0;
     while i < ctls.len() {
         let c = &ctls[i];
         let Some(g) = c.group else {
-            if c.zone == Zone::Fast {
-                let pr = sr(c.rect);
-                let hot = hot == Some(Zone::Fast);
-                let (fill, text, edge) = match (c.on, hot) {
-                    (true, hot) => (
-                        if hot { mix(FAST, pal().fg, 0.25) } else { FAST },
-                        Color32::from_rgb(6, 34, 20),
-                        FAST,
-                    ),
-                    (false, true) => (pal().hilite, pal().fg, pal().dim),
-                    (false, false) => (pal().base, pal().dim, pal().fret),
-                };
-                p.rect_filled(pr, PILL_H / 2.0 * u, fill);
-                p.rect_stroke(
-                    pr,
-                    PILL_H / 2.0 * u,
-                    Stroke::new(u, edge),
-                    egui::StrokeKind::Inside,
-                );
-                let label = if c.on { "TURBO" } else { "NORMAL" };
-                pil_text(
-                    p,
-                    label,
-                    pr.center(),
-                    Align2::CENTER_CENTER,
-                    Style::new(TEXT_MIN * u, 800, text),
-                );
-            }
             i += 1;
             continue;
         };
@@ -2307,8 +2715,16 @@ fn draw_ctls(p: &egui::Painter, u: f32, at: &impl Fn(f32, f32) -> Pos2, ctls: &[
             let col = if !s.live {
                 pal().fret
             } else if s.on {
-                p.rect_filled(r, r.height() / 2.0, degree_color("1"));
-                ink(degree_color("1"))
+                // the chosen one as the app's segmented controls draw it: a raised glassy pad, the word in accent
+                // (a solid yellow pill was brighter than anything in the app, R1 M16)
+                p.rect(
+                    r,
+                    r.height() / 2.0,
+                    pal().hilite,
+                    Stroke::new(u, Color32::from_white_alpha(40)),
+                    egui::StrokeKind::Inside,
+                );
+                qrs_ui::theme::t().accent_ink
             } else if hot == Some(s.zone) {
                 p.rect_filled(r, r.height() / 2.0, pal().hilite);
                 pal().fg
@@ -2467,14 +2883,28 @@ fn style_window(opacity: u8) -> bool {
                     );
                 }
                 let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
-                let alpha = (0.94f32 * opacity as f32 / 100.0 * 255.0).round() as u8;
-                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                match layered_alpha(opacity) {
+                    Some(alpha) => {
+                        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+                        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                    }
+                    // (100 %: an ordinary window, so the system needn't blend it over what's under it, P57.8)
+                    None => {
+                        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED.0 as isize));
+                    }
+                }
                 return true;
             }
             after = Some(hwnd);
         }
     }
+}
+
+/// The window's see-through (0-255) at an opacity (percent): none at 100 % (an opaque window, not a layered one: P57.8,
+/// D734), and the Python widget's 0.94 times the opacity below it (85, 70, 55 % from the menu).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn layered_alpha(opacity: u8) -> Option<u8> {
+    (opacity < 100).then(|| (0.94f32 * opacity as f32 / 100.0 * 255.0).round() as u8)
 }
 
 #[cfg(not(windows))]
@@ -2596,12 +3026,12 @@ const DARK: Pal = Pal {
 
 /// Daylight's material and inks (theme.rs DAYLIGHT), the neck drawn dark on light.
 const LIGHT: Pal = Pal {
-    base: Color32::from_rgb(233, 229, 225),
-    hilite: Color32::from_rgb(246, 243, 240),
-    shade: Color32::from_rgb(200, 192, 184),
-    fg: Color32::from_rgb(46, 42, 39),
-    sub: Color32::from_rgb(94, 88, 82),
-    dim: Color32::from_rgb(107, 100, 94),
+    base: Color32::from_rgb(226, 220, 212),
+    hilite: Color32::from_rgb(243, 239, 233),
+    shade: Color32::from_rgb(196, 187, 177),
+    fg: Color32::from_rgb(44, 38, 33),
+    sub: Color32::from_rgb(70, 63, 56),
+    dim: Color32::from_rgb(94, 86, 78),
     fret: Color32::from_rgb(178, 169, 161),
     string: Color32::from_rgb(120, 112, 105),
     nut: Color32::from_rgb(90, 84, 78),
@@ -2629,13 +3059,32 @@ const MIDNIGHT: Pal = Pal {
     glint: Color32::from_rgb(200, 220, 245),
 };
 
+/// Black's (theme.rs BLACK, P59): the panel Black's near-black, its edge a faint lift, the inks and the neck's lines
+/// Black's cool greys, the inlays white.
+const BLACK: Pal = Pal {
+    base: Color32::from_rgb(18, 18, 20),
+    hilite: Color32::from_rgb(36, 36, 40),
+    shade: Color32::from_rgb(0, 0, 0),
+    fg: Color32::from_rgb(237, 238, 240),
+    sub: Color32::from_rgb(190, 193, 198),
+    dim: Color32::from_rgb(146, 149, 156),
+    fret: Color32::from_rgb(58, 60, 65),
+    string: Color32::from_rgb(106, 110, 118),
+    nut: Color32::from_rgb(200, 202, 208),
+    inlay: Color32::from_rgb(240, 241, 244),
+    out_of_key: Color32::from_rgb(56, 58, 64),
+    grey_note: Color32::from_rgb(82, 85, 92),
+    glint: Color32::from_rgb(230, 232, 236),
+};
+
 /// The palette for a theme: each theme's widget in its own material (P54.20, D340: Graphite grey, Midnight navy,
-/// Daylight light).
+/// Black black, Daylight light).
 fn pal_for(name: qrs_ui::theme::ThemeName) -> &'static Pal {
     use qrs_ui::theme::ThemeName;
     match name {
         ThemeName::Graphite => &DARK,
         ThemeName::Midnight => &MIDNIGHT,
+        ThemeName::Black => &BLACK,
         ThemeName::Daylight => &LIGHT,
     }
 }
@@ -2652,6 +3101,8 @@ fn pal_id() -> u8 {
         2
     } else if std::ptr::eq(p, &MIDNIGHT) {
         1
+    } else if std::ptr::eq(p, &BLACK) {
+        3
     } else {
         0
     }
@@ -2759,6 +3210,21 @@ fn background(live: (bool, bool), lay: &Layout, four: bool, k: f32) -> egui::Col
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_main_windows_screenshots_are_held_for_it() {
+        let shot = |viewport_id| egui::Event::Screenshot {
+            viewport_id,
+            user_data: Default::default(),
+            image: Default::default(),
+        };
+        let other = ViewportId::from_hash_of("another window");
+        let mut events = vec![shot(ViewportId::ROOT), egui::Event::Copy, shot(other)];
+        let mut held = Vec::new();
+        hold_screenshots(&mut held, &mut events);
+        assert_eq!(held, vec![shot(ViewportId::ROOT)]);
+        assert_eq!(events, vec![egui::Event::Copy, shot(other)]);
+    }
+
     /// P53.1: the song's key is the player's (from all its parts) when it has one, else the part's own.
     #[test]
     fn the_song_key_is_the_players() {
@@ -2811,6 +3277,200 @@ mod tests {
         assert_eq!(key_from_config("auto"), None);
     }
 
+    /// P61.28 (D973): the widget isn't locked while the input is analysed (the main window takes the lock every
+    /// frame).
+    #[test]
+    fn the_widget_is_not_locked_while_it_analyses() {
+        let shared = Mutex::new(NoteWidget::default());
+        lock(&shared).live = true;
+        let mut asked = false;
+        let t = look(&shared, Instant::now(), |a| {
+            asked = true;
+            assert!(shared.try_lock().is_ok(), "locked during the analysis");
+            a.analyse(&mut Ears::default())
+        });
+        assert!(asked);
+        assert_eq!(t.wait, IDLE_POLL);
+        assert_eq!(lock(&shared).status, "audio engine off");
+    }
+
+    /// P57.4 (D734): the window is asked for a frame only when what it shows changed: not on every main frame, not
+    /// on a listen that heard nothing new, not for a half-cent wobble; yes for a note, a click's act or a new size.
+    #[test]
+    fn the_widget_asks_for_a_frame_only_when_its_picture_changes() {
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("qrs-widget-frames-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut st = crate::state::AppState::for_test(&ctx, dir.clone(), Default::default());
+        st.config.set("note_widget", true);
+        st.config.set("note_widget_hint", true);
+        let mut nw = NoteWidget::default();
+        // (a main frame; the config read only when asked: `look`)
+        let mut frame = |nw: &mut NoteWidget, look: bool| {
+            nw.look = if look {
+                Instant::now()
+            } else {
+                Instant::now() + Duration::from_secs(60)
+            };
+            nw.update(&ctx, &mut st, None, None).map(|(_, wake)| wake)
+        };
+        // the widget's clock (P57.25): a listen, and whether it asked for the widget's window
+        let listen = |nw: &mut NoteWidget| {
+            nw.next = Instant::now();
+            nw.tick(Instant::now()).widget
+        };
+        assert_eq!(frame(&mut nw, true), Some(true), "opened: drawn");
+        assert!(listen(&mut nw), "its first listen: the status (no audio engine)");
+        // the main window's frames in between (144 a second with a song open): none
+        for _ in 0..20 {
+            assert_eq!(frame(&mut nw, false), Some(false));
+        }
+        assert_eq!(
+            frame(&mut nw, true),
+            Some(false),
+            "the config read again: the same"
+        );
+        // a listen that heard nothing new: none
+        assert!(!listen(&mut nw));
+        // a note: drawn
+        nw.midi = Some(45.0);
+        nw.seen = Some(Instant::now());
+        assert!(listen(&mut nw));
+        assert!(!listen(&mut nw));
+        // the cents bar: a half-cent wobble is the same picture, a cent isn't
+        let lay = nw.layout();
+        let size = nw.size(&lay);
+        let at = |nw: &mut NoteWidget, c: f64| {
+            nw.cents = Some(c);
+            nw.picture(&lay, size)
+        };
+        assert_eq!(at(&mut nw, 3.1), at(&mut nw, 3.2));
+        assert_ne!(at(&mut nw, 3.1), at(&mut nw, 4.1));
+        // a click's act (another view): drawn
+        frame(&mut nw, false);
+        nw.acts.push(Act::View(View::Note));
+        assert_eq!(frame(&mut nw, false), Some(true));
+        assert_eq!(frame(&mut nw, false), Some(false));
+        // off: nothing asked; on again: drawn whole
+        nw.closed = true;
+        assert_eq!(frame(&mut nw, false), None);
+        nw.closed = false;
+        assert_eq!(frame(&mut nw, false), Some(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a page at rest looks like with the widget open and a guitar ringing (P57.25): the main window is drawn
+    /// only when something asks it for a frame (as eframe's loop does); the widget's own window is open (a deferred
+    /// viewport). `main_for` seconds of main frames, then `alone_for` seconds with none (the main window
+    /// minimised). Gives the main frames a second (after the first second) and whether the widget heard a note at
+    /// the end.
+    fn page_at_rest(main_for: f32, alone_for: f32) -> (f32, bool) {
+        use qrs_audio::backend::Backend;
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false); // (its own window, as on a desktop: not drawn inside the main one)
+        qrs_ui::text::install(&ctx);
+        let dir = std::env::temp_dir().join(format!(
+            "qrs-widget-rest-{}-{}",
+            std::process::id(),
+            (alone_for * 10.0) as u32
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut st = crate::state::AppState::for_test(&ctx, dir.clone(), Default::default());
+        st.config.set("note_widget", true);
+        st.config.set("note_widget_hint", true);
+        let device = || {
+            qrs_audio::Choice::Device(qrs_audio::DevicePref {
+                backend: Backend::Null,
+                id: "null:sine".into(),
+                name: "Test signal".into(),
+            })
+        };
+        st.audio_mode = AudioMode::Devices;
+        st.audio = Some(qrs_audio::Audio::start(
+            qrs_audio::AudioPrefs {
+                input: device(),
+                channel: Some(0),
+                output: device(),
+                use_rs_setup: false,
+                ..Default::default()
+            },
+            Vec::new(),
+        ));
+        let asked = Arc::new(Mutex::new(Vec::<Duration>::new()));
+        let seen = Arc::clone(&asked);
+        ctx.set_request_repaint_callback(move |info| {
+            if info.viewport_id == ViewportId::ROOT {
+                seen.lock().unwrap().push(info.delay);
+            }
+        });
+        let shared = Arc::new(Mutex::new(NoteWidget::default()));
+        let id = ViewportId::from_hash_of("quickrs-note-widget");
+        let start = Instant::now();
+        let mut frames = 0u32;
+        while start.elapsed().as_secs_f32() < main_for {
+            asked.lock().unwrap().clear();
+            let mut input = egui::RawInput::default();
+            input.viewports.insert(
+                id,
+                egui::ViewportInfo {
+                    native_pixels_per_point: Some(1.0),
+                    ..Default::default()
+                },
+            );
+            let mut out = ctx.run_ui(input, |ui| {
+                NoteWidget::ui(&shared, ui.ctx(), &mut st, None, None);
+            });
+            out.textures_delta.clear();
+            if start.elapsed() > Duration::from_secs(1) {
+                frames += 1;
+            }
+            // the next main frame: when it was asked for (the page itself asks for none at rest), at most a second
+            let wait = asked
+                .lock()
+                .unwrap()
+                .iter()
+                .min()
+                .copied()
+                .unwrap_or(Duration::from_secs(1))
+                .min(Duration::from_secs(1));
+            std::thread::sleep(wait.max(Duration::from_millis(1)));
+        }
+        let fps = frames as f32 / (start.elapsed().as_secs_f32() - 1.0).max(0.1);
+        std::thread::sleep(Duration::from_secs_f32(alone_for));
+        let heard = lock(&shared)
+            .seen
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+        (fps, heard)
+    }
+
+    /// P57.25 (D734): the widget listens on its own clock, so a ringing guitar no longer draws the main window 20
+    /// times a second: a page at rest stays at its 4 (`repaint::REST`) with the widget open.
+    #[test]
+    fn a_ringing_guitar_leaves_a_page_at_rest() {
+        let (fps, heard) = page_at_rest(4.0, 0.0);
+        eprintln!("main frames a second with the widget open and a guitar ringing: {fps:.1}");
+        assert!(heard, "the widget heard the guitar");
+        assert!(fps <= 4.5, "{fps:.1} main frames a second");
+    }
+
+    /// P57.25: with the main window minimised (no main frames at all) the widget keeps listening.
+    #[test]
+    fn the_widget_listens_with_the_main_window_minimised() {
+        let (_, heard) = page_at_rest(0.3, 2.5);
+        assert!(heard, "heard with no main frames for 2.5 s");
+    }
+
+    /// P57.8: 100 % is an opaque window (not a layered one the system blends); the menu's others see through.
+    #[test]
+    fn the_widget_is_opaque_at_100() {
+        assert_eq!(layered_alpha(100), None);
+        assert_eq!(layered_alpha(85), Some(204));
+        assert_eq!(layered_alpha(55), Some(132));
+        assert!(OPACITY.iter().filter(|&&o| layered_alpha(o).is_none()).count() == 1);
+    }
+
     /// P27.1: the widget only keeps repainting while a disc's colour is still gliding.
     #[test]
     fn a_glide_settles() {
@@ -2833,7 +3493,17 @@ mod tests {
         assert!(c.r() > c.g() && c.r() > c.b(), "C is red: {c:?}");
         assert_ne!(note_color(4), note_color(8));
         assert_eq!(degree_color("♭3"), pal().out_of_key);
-        assert_eq!(ink(Color32::WHITE), Color32::from_rgb(0x15, 0x15, 0x1a));
+        assert_eq!(ink(Color32::WHITE), Color32::BLACK);
+        // (every note's disc reads, the lime one too: 4.5:1 or better, R2 M10)
+        for pc in 0..12 {
+            let c = qrs_ui::raster::mix(note_color(pc), pal().base, DISC_CALM);
+            let y = |c: Color32| {
+                let l = |v: u8| ((v as f32 / 255.0 + 0.055) / 1.055).powf(2.4);
+                0.2126 * l(c.r()) + 0.7152 * l(c.g()) + 0.0722 * l(c.b())
+            };
+            let (a, b) = (y(c), y(ink(c)));
+            assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5, "{pc}");
+        }
     }
 
     #[test]
@@ -3076,6 +3746,54 @@ mod tests {
         off.set("note_widget", false);
         keep_note_widget(&mut off, false);
         assert!(!enabled(&off));
+    }
+
+    /// P57.26 (D734): a new widget, and a reset one, open on NOTE (note, cents, key); a config from before keeps
+    /// the view it had (one without the keys opened on NECK, and still does); FAST is in the menu, not on its face.
+    #[test]
+    fn an_old_config_keeps_its_view() {
+        let view = |cfg: &qrs_library::Config| {
+            let mut nw = NoteWidget::default();
+            nw.read_config(cfg);
+            nw.view
+        };
+        // a new user: NOTE, at the first start and the next
+        let mut fresh = qrs_library::Config::default();
+        keep_note_widget(&mut fresh, true);
+        assert_eq!(view(&fresh), View::Note);
+        keep_note_widget(&mut fresh, false);
+        assert_eq!(view(&fresh), View::Note);
+        // configs from before: as they were, with or without the marker
+        let mut old = qrs_library::Config::default();
+        keep_note_widget(&mut old, false);
+        assert_eq!(view(&old), View::Neck, "no keys: the NECK it always opened on");
+        let mut kept = qrs_library::Config::default();
+        kept.set("note_widget_kept", true);
+        assert_eq!(view(&kept), View::Neck);
+        for v in View::ALL {
+            let mut c = qrs_library::Config::default();
+            c.set("note_widget_kept", true);
+            v.write(&mut c);
+            keep_note_widget(&mut c, true); // (even taken for a first run)
+            assert_eq!(view(&c), v);
+        }
+        // a reset: NOTE, and nothing left to reset
+        let mut all = qrs_library::Config::default();
+        View::All.write(&mut all);
+        assert!(crate::settings::reset::differs(&all, "widget"));
+        crate::settings::reset::reset(&mut all, "widget");
+        assert_eq!(view(&all), View::Note);
+        assert!(!crate::settings::reset::differs(&all, "widget"));
+        // FAST: in the menu, not a control on its face
+        let mut nw = NoteWidget {
+            fast: Some(true),
+            ..Default::default()
+        };
+        for v in View::ALL {
+            nw.view = v;
+            let lay = nw.layout();
+            assert!(nw.ctls(&lay).iter().all(|c| c.zone != Zone::Fast), "{v:?}");
+        }
     }
 
     /// D403, D405: drawn in every view and stage, no widget text is under 9 points at size 1, and every control is

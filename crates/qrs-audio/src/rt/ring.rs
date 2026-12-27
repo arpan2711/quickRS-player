@@ -1,4 +1,4 @@
-//! The capture ring: the last few seconds of the guitar input, written by the input audio thread and read by any
+//! The capture ring: the last seconds of the guitar input (`Engine::new` says how many), written by the input audio thread and read by any
 //! number of other threads (tuner, scoring, note widget). Samples are addressed by their absolute index since the
 //! engine started, so a reader can ask for "the 4096 samples from index N" and know whether they are still there.
 //!
@@ -7,12 +7,15 @@
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+const RATE_BITS: u32 = 20;
+
 pub struct CaptureRing {
     buf: Box<[AtomicU32]>,
     mask: u64,
     written: AtomicU64,
-    /// Sample rate of what's recorded (the input device's).
-    rate: AtomicU32,
+    /// Sample rate of what's recorded (the input device's), and the first index at it: `since << RATE_BITS | rate`,
+    /// one word so a reader never pairs one input's rate with another's samples (P63).
+    era: AtomicU64,
 }
 
 impl CaptureRing {
@@ -23,7 +26,7 @@ impl CaptureRing {
             buf: (0..n).map(|_| AtomicU32::new(0)).collect(),
             mask: n as u64 - 1,
             written: AtomicU64::new(0),
-            rate: AtomicU32::new(48000),
+            era: AtomicU64::new(48000),
         }
     }
 
@@ -37,11 +40,21 @@ impl CaptureRing {
     }
 
     pub fn rate(&self) -> u32 {
-        self.rate.load(Ordering::Relaxed)
+        self.era().1
     }
 
+    /// The first index recorded at the present rate, and the rate: what's before it is another input's.
+    pub fn era(&self) -> (u64, u32) {
+        let e = self.era.load(Ordering::Acquire);
+        (e >> RATE_BITS, (e & ((1 << RATE_BITS) - 1)) as u32)
+    }
+
+    /// An input at `r` starts recording (nothing else is).
     pub fn set_rate(&self, r: u32) {
-        self.rate.store(r, Ordering::Relaxed)
+        if r != self.rate() {
+            let r = u64::from(r) & ((1 << RATE_BITS) - 1);
+            self.era.store(self.written() << RATE_BITS | r, Ordering::Release)
+        }
     }
 
     /// Samples a writer may be overwriting before it publishes them: readers treat the oldest `guard` samples of
@@ -133,6 +146,17 @@ mod tests {
         assert!(r.read(8, &mut out));
         assert_eq!(out, [8.0, 9.0, 0.0, 1.0]);
         assert!(!r.read(18, &mut out), "not written yet");
+    }
+
+    #[test]
+    fn a_new_rate_says_where_it_starts() {
+        let r = CaptureRing::new(4);
+        assert_eq!(r.era(), (0, 48000));
+        r.write(&[0.0; 10]);
+        r.set_rate(48000);
+        assert_eq!(r.era(), (0, 48000), "the same input again");
+        r.set_rate(192_000);
+        assert_eq!((r.era(), r.rate()), ((10, 192_000), 192_000));
     }
 
     #[test]

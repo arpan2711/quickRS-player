@@ -1,64 +1,97 @@
 //! Settings (F2, or the Settings strip on the home page): every setting of the app in one panel floating over the
-//! page you were on, in six pages (port of rsplay/settingsview.py, rebuilt in P35.3 on the settings review, D92;
+//! page you were on, in eight pages (port of rsplay/settingsview.py, rebuilt in P35.3 on the settings review, D92;
 //! the Sound page's devices are new, on `qrs_audio::devices`). Common things first, rare ones in "›" folds:
 //!
 //!     Sound     the guided setup's status, [the instrument on this input], the guitar input and the output (the
 //!               chosen device, Change… for the list), the channel with a meter each, a line on hearing yourself
 //!               (the song's Controls hold it), the input level (Check level, what kind of input it is); folds:
 //!               trim by hand, the RS2014 setup, all devices
-//!     Timing    [Calibrate timing…], Reduce delay (low-latency output, the buffer, the latency chip); folds:
-//!               fine-tune by hand (the delay `input_offset`, the screen), chart sync (`av_offset`)
-//!     Tone      the tone choice, Edit in the amp room (the one editor, D142), other tones; folds: what As is
+//!     Timing    Guitar timing (Auto calibrate, the latency by hand), Screen, Reduce delay (low-latency output,
+//!               the buffer, the latency chip); fold: chart sync (per song: userdata.json `song_audio` `sync_ms`)
+//!     Tone      the tone choice, Open the amp room (the one editor, D142), other tones; folds: what As is
 //!               means, NAM captures (NAM builds: everything NAM)
 //!     Display   theme, string colours, notation's fine-tuning, the highway's background, the tiles'
-//!               order, the quickRS Widget card; fold: more looks (knobs, note colours and boxes, the lyrics' line)
+//!               order, the tuner's face; fold: more looks (note colours and boxes)
+//!     Widget    the quickRS Widget: on or off, its views and strips
 //!     Library   song folders (add, remove, RS's dlc folder or not), rescan, the song list, RS's keys
 //!               (folded once found); fold: the recordings folders
 //!     About     this version and its updates, report a bug, the first-time setup again, Reset all settings…
+//!     Experimental   what's off until asked for (`crate::experimental`): difficulty levels, the Teacher card
 //!
-//! P54.5 (D208): eight pages became six (quickRS Widget is Display's card, Neural Amp Modeler Tone's fold), and a
+//! P62.11 (D1107): Experimental, a card on Display before, is a page, the last.
+//! P62.7 (D1103): the Widget is a page again, the tuner's face is chosen on Display, and each page has a symbol.
+//! P54.5 (D208): eight pages became six (quickRS Widget was Display's card, Neural Amp Modeler Tone's fold), and a
 //! setting has one home: count-in, Hear guitar and the volumes are the song's Controls', notation on or off too;
-//! the note tile's view and the tuner's face their tiles'.
+//! the note tile's view its tile's.
 //!
 //! Old ids still open their page (audio, practice, updates, widget, nam: `nav::resolve`). Each page ends in "Reset
 //! <page> to defaults" (`reset.rs`).
 //!
+//! Every page works without a mouse (P61.19, P61.20, D949; `cursor.rs`), and Ctrl F finds any setting by the words a
+//! player would use (D950; `search.rs`).
+//!
 //! Everything is stored in config.json straight away; an open song picks the changes up
-//! (`PlayerView::reload_settings`). The keys shown in the panel work here too (T, N, Y, 7 8 9 0, M, the sync keys,
-//! F5). Esc, Done or a click outside the panel closes it; Up / Down scroll, Tab and Ctrl+Up / Down switch pages.
+//! (`PlayerView::reload_settings`). A page's keys work on that page only (`page_key`: 7 8 9 0 M on Sound, T on Tone,
+//! N Y on Display, F5 on Library, Ctrl , . on Timing). Esc, Done or a click outside the panel closes it; Up / Down choose a row, Left / Right change it, Tab and Ctrl+Up / Down switch pages.
 //!
 //! The layout is the Python app's in its whole pixels (`qrs_ui::units`): `px(n)` where it has `int(n * s)`, `snap`
 //! where it truncates a position or halves a length (`a // 2`), pygame's `Rect` arithmetic spelled out where it
 //! matters (`centre_x`, `centre_y`, `centred`, `inflate`).
 
 mod audio;
+mod balance;
 mod convert;
+mod cursor;
 pub mod fastout;
 mod guide;
+#[cfg(test)]
+mod keyboard_tests;
 mod library;
 mod nam;
 mod namintro;
 pub mod nav;
 mod pages;
-mod play_along;
 pub mod reset;
+mod screen_sync;
+mod search;
 mod setup;
 mod timing;
-mod timing_tool;
 mod tone;
+mod turbobox;
 mod updates;
 mod widget;
 
 pub use setup::FirstSetup;
 pub use timing::{NUDGE_MS, delay_label};
 
+/// How the output playing now is attached (Unknown when no device list says).
+pub(crate) fn output_bus(st: &crate::state::AppState) -> qrs_audio::backend::Bus {
+    let playing = st.audio.as_ref().and_then(|a| {
+        let id = a.engine.status().output?.device;
+        a.devices().into_iter().find(|d| d.id == id)
+    });
+    playing.map_or(qrs_audio::backend::Bus::Unknown, |d| d.hardware.bus)
+}
+
+/// The route timing is learned on ("NUX Audio -> Speakers (Realtek) (WASAPI shared)"), "" with no devices.
+pub(crate) fn timing_route(st: &crate::state::AppState) -> String {
+    let Some(a) = &st.audio else {
+        return String::new();
+    };
+    let s = a.engine.status();
+    match (&s.input, &s.output) {
+        (Some(i), Some(o)) => crate::timing_cal::route_of(&i.device_name, &o.device_name, &o.mode),
+        _ => String::new(),
+    }
+}
+
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 use egui::{Align2, Color32, CursorIcon, Event, Key, Painter, Rect, Sense, Ui, UiBuilder, Vec2, pos2, vec2};
 use qrs_audio::Choice;
+use qrs_ui::icons;
 use qrs_ui::keys::{CapOn, keycap};
-use qrs_ui::knobs::{self, KnobStyle};
 use qrs_ui::paint::{self, FaceKind, Fill};
 use qrs_ui::text::{self, Style};
 use qrs_ui::theme::{self, ThemeName, t};
@@ -146,18 +179,26 @@ struct TileDrag {
 
 pub struct SettingsView {
     pub section: &'static str,
+    /// Timing's Screen tool: its click playing (`screen_sync::Sync`; stopped on another page or when Settings
+    /// closes), and the picture's shift on its slider (ms, - earlier; None: from the saved `display_offset`).
+    screen_sync: Option<screen_sync::Sync>,
+    screen_pick: Option<f64>,
     /// Tone's other tones open under the main row (its "▾" key, P54.39a, D568).
     tone_others: bool,
     /// The next `switch_row`'s hint in this colour (a highlighted row: Low-latency output), then cleared.
     hint_color: Option<egui::Color32>,
-    /// A song is open (Display's quickRS Widget card says what the HOLD strip is doing).
+    /// A song is open (the Widget page says what the HOLD strip is doing).
     song_open: bool,
-    /// A part of a page to scroll to once it's drawn ("widget": Display's widget card, "nam": Tone's amp captures;
+    /// A part of a page to scroll to once it's drawn ("tuner": Display's tuner faces, "nam": Tone's amp captures;
     /// their old pages' ids open them, P54.5).
     scroll_to: Option<&'static str>,
     /// Set when the panel should close (the app drops it).
     pub closed: bool,
+    /// Where on the song screen the setting searched for is: said there, where one is open.
+    pub song_hint: Option<String>,
     message: Option<(String, Instant)>,
+    /// What to say if the row the search just opened isn't on its page (P61 H6).
+    why: String,
     /// The volume slider being dragged ("vol" / "gvol").
     slider: Option<&'static str>,
     tile_drag: Option<TileDrag>,
@@ -167,6 +208,9 @@ pub struct SettingsView {
     tile_list_y: f32,
     content: Rect,
     panel: Rect,
+    /// Where the TONE3000 downloads sit while Settings is open: the nav column's foot (its bottom-left, its width),
+    /// clear of the pages (0.6.1 QA: the card covered the nav and half a page at 980 x 574).
+    pub dock: Option<(egui::Pos2, f32)>,
     acts: Vec<String>,
     /// The device rows of the Audio page as drawn (the `input:i` / `output:i` acts index them).
     inputs: Vec<Choice>,
@@ -174,6 +218,8 @@ pub struct SettingsView {
     /// Calibrating the guitar input (D33, P23.10), and what the last run found and said.
     cal_run: Option<crate::calibrate::Run>,
     cal_out: Option<crate::calibrate::Outcome>,
+    /// The last calibration heard nothing: the summaries say so, not "skipped" (P61 M8).
+    cal_unheard: bool,
     /// The guided guitar setup, in the Audio page's place while it runs (P23.8).
     setup: Option<guide::Guide>,
     /// How a guided setup run inside the first-time setup was left (P23.14).
@@ -191,10 +237,26 @@ pub struct SettingsView {
     /// Set with `closed`: open the first-time setup (P23.14), on this page if set (Tone's Suggested captures: "nam").
     pub first_setup: bool,
     pub first_setup_at: Option<String>,
-    /// Closed to open the amp room (Settings › Tone's "Edit in the amp room", D138).
+    /// Closed to open the amp room (Settings › Tone's "Open the amp room", D138).
     pub open_room: bool,
     /// The folds open (P35.5).
     folds: nav::Folds,
+    /// The page's controls as last drawn: what the keyboard cursor walks (`cursor.rs`, P61.19).
+    rows: Vec<cursor::Row>,
+    /// Display's heading and name for the next control (P61.18).
+    named: Option<(&'static str, &'static str)>,
+    /// The panel is drawing: controls register in `rows` (the first-time setup draws these pieces too, without it).
+    collecting: bool,
+    /// The last frame lit a page in the list, and named Esc on Done.
+    #[cfg(test)]
+    nav_lit: bool,
+    #[cfg(test)]
+    done_esc: bool,
+    cursor: cursor::Cursor,
+    /// A text box to type into next frame; one had the keys last frame (Esc then leaves it, not Settings).
+    focus_next: Option<egui::Id>,
+    was_typing: bool,
+    search: search::Search,
     /// A reset waiting for its Reset (P35.7).
     confirm: Option<Confirm>,
     /// Sound's All devices fold: every input and output (the `input:a<i>` / `output:a<i>` acts index them).
@@ -206,6 +268,38 @@ pub struct SettingsView {
     backups: Option<(std::time::Instant, Vec<qrs_library::backup::Backup>)>,
 }
 
+/// The act a key makes on a page (P61.12, D938): each key only where its control is on show, so a stray press
+/// elsewhere changes nothing unseen. (The panel's own keys are `nav::nav_key`.)
+fn page_key(section: &str, key: Key, m: egui::Modifiers) -> Option<String> {
+    Some(match (section, key) {
+        // (Ctrl: the Guitar latency, 5 ms a press, 1 ms with Shift, as everywhere; P37.6a. Ctrl+. makes the delay
+        // longer: `input_offset` down, D132. Without Ctrl, , and . are a song's chart sync: the player's, per song)
+        ("timing", Key::Comma | Key::Period) if m.command => {
+            let step = if m.shift { 1 } else { timing::NUDGE_MS };
+            let step = if key == Key::Period { -step } else { step };
+            format!("ms:input_offset:{step}")
+        }
+        // (Shift 9 / 0 are the master's, as in a song)
+        ("sound", Key::Num9) if m.shift => "mvol:-0.1".into(),
+        ("sound", Key::Num0) if m.shift => "mvol:0.1".into(),
+        ("sound", Key::Num9) => "vol:-0.1".into(),
+        ("sound", Key::Num0) => "vol:0.1".into(),
+        ("sound", Key::Num7) => "gvol:-0.1".into(),
+        ("sound", Key::Num8) => "gvol:0.1".into(),
+        ("sound", Key::M) => "monitor".into(),
+        ("tone", Key::T) => "tonecycle".into(),
+        ("display", Key::N) => "nota:show".into(),
+        ("library", Key::F5) => "rescan".into(),
+        _ => return None,
+    })
+}
+
+/// The cursor's keys, under the page (P61.19).
+pub const FOOT: &str =
+    "\u{2191} \u{2193} choose  \u{b7}  \u{2190} \u{2192} change  \u{b7}  Tab next page  \u{b7}  Esc close";
+/// The foot line while the search's results are up (there ← → move the caret, Esc clears the words).
+pub const FOOT_FIND: &str = "\u{2191} \u{2193} choose  \u{b7}  Enter open  \u{b7}  Esc clear";
+
 /// The words a page opens with (title, what it's for) for the pages that don't draw their own (D570).
 pub fn page_intro(section: &str) -> (&'static str, &'static str) {
     match section {
@@ -215,11 +309,19 @@ pub fn page_intro(section: &str) -> (&'static str, &'static str) {
         ),
         "display" => (
             "Display",
-            "How quickRS looks: the theme, text size, the highway and the widget.",
+            "How quickRS looks: the theme, text size, the song screen and the tuner.",
+        ),
+        "widget" => (
+            "Widget",
+            "A small window that stays on top of everything and names what you play.",
         ),
         "about" => (
             "About",
-            "This version, updates, reporting a bug and running the setup again.",
+            "This version, updates, reporting a bug and running the first-time setup again.",
+        ),
+        "experimental" => (
+            "Experimental",
+            "Features still being worked on. Off until you turn them on, and they may change.",
         ),
         _ => (
             "Library",
@@ -247,13 +349,17 @@ fn page_header(ui: &Ui, section: &str, body: Rect) -> f32 {
 impl SettingsView {
     pub fn new(section: &str) -> SettingsView {
         let mut v = SettingsView {
+            screen_sync: None,
+            screen_pick: None,
             tone_others: false,
             hint_color: None,
             song_open: false,
             scroll_to: None,
             section: nav::resolve(section).unwrap_or(sound_id()),
             closed: false,
+            song_hint: None,
             message: None,
+            why: String::new(),
             slider: None,
             tile_drag: None,
             scroll: 0.0,
@@ -262,11 +368,13 @@ impl SettingsView {
             tile_list_y: 0.0,
             content: Rect::NOTHING,
             panel: Rect::NOTHING,
+            dock: None,
             acts: Vec::new(),
             inputs: Vec::new(),
             outputs: Vec::new(),
             cal_run: None,
             cal_out: None,
+            cal_unheard: false,
             setup: None,
             guide_exit: None,
             guide_flow: None,
@@ -279,6 +387,17 @@ impl SettingsView {
             first_setup_at: None,
             open_room: false,
             folds: nav::Folds::default(),
+            rows: Vec::new(),
+            named: None,
+            collecting: false,
+            #[cfg(test)]
+            nav_lit: false,
+            #[cfg(test)]
+            done_esc: false,
+            cursor: Default::default(),
+            focus_next: None,
+            was_typing: false,
+            search: Default::default(),
             confirm: None,
             inputs_all: Vec::new(),
             outputs_all: Vec::new(),
@@ -293,19 +412,19 @@ impl SettingsView {
         self.message = Some((msg.into(), Instant::now()));
     }
 
-    /// Whether the page showing is the guide's: Sound's, or Timing's for Calibrate timing.
+    /// Whether the page showing is the guide's (Sound's).
     fn guide_here(&self) -> bool {
-        match &self.setup {
-            Some(g) if g.only_timing => self.section == "timing",
-            Some(_) => self.section == sound_id(),
-            None => false,
-        }
+        self.setup.is_some() && self.section == sound_id()
     }
 
     /// Show another section.
     pub fn show(&mut self, section: &str) {
         self.setup = None;
+        self.screen_sync = None; // (the Screen tool's click stops)
+        self.screen_pick = None;
         self.scroll_to = None;
+        self.leave_page();
+        self.search.close();
         // the guided guitar setup on the Audio page (the first-run prompt's Set up); "setup_<step>": a screenshot
         // of that step, made up as it would be
         // (and "setup_measure": calibrating, held mid-strum; "calibrate" / "calibrate_<step>": the Audio page's own
@@ -314,14 +433,7 @@ impl SettingsView {
             self.section = sound_id();
             match rest.strip_prefix('_') {
                 Some("measure") => self.open_staged_measure(false),
-                Some("timingmeasure") => self.open_staged_timing("measure"),
-                Some("timingscreen") => self.open_staged_timing("screenmeasure"),
-                Some("timingresult") => self.open_staged_timing("result"),
-                // (the play-along, P38.4: listening, playing mid-tune, its result; "timingclicks": the click tool)
-                Some(k @ ("playlisten" | "playing" | "playresult" | "timingclicks")) => {
-                    self.open_staged_timing(k)
-                }
-                // (the last part with Calibrate and the play-along passed by: what's left, P54.39d)
+                // (the last part with Calibrate passed by: what's left, P54.39d)
                 Some("doneleft") => {
                     self.open_guide(crate::guitar_setup::Step::Done, true);
                     if let Some(g) = &mut self.setup {
@@ -340,16 +452,6 @@ impl SettingsView {
             }
             return;
         }
-        // Settings > Timing's Calibrate timing ("timingtool"; "timingtool_<state>": a screenshot of it, P36.2)
-        if let Some(rest) = section.strip_prefix("timingtool") {
-            self.section = "timing";
-            self.open_timing_guide(match rest.strip_prefix('_') {
-                Some(k) => Some(k),
-                None if rest.is_empty() => None,
-                None => Some(""),
-            });
-            return;
-        }
         if let Some(rest) = section.strip_prefix("calibrate") {
             self.section = sound_id();
             match rest.strip_prefix('_') {
@@ -361,6 +463,28 @@ impl SettingsView {
                 }
                 None => self.open_cal_guide(crate::guitar_setup::Step::Calibrate, false),
             }
+            return;
+        }
+        if let Some(page) = section.strip_prefix("cursor_") {
+            // (the screenshots: the keyboard's ring on a row, P61.19)
+            let row = match page {
+                "sound" => "monitor",
+                "timing" => "ms:input_offset",
+                "display" => "toggle:string_colors",
+                _ => "addfolder",
+            };
+            self.section = nav::resolve(page).unwrap_or(sound_id());
+            self.scroll = 0.0;
+            self.cursor.on = true;
+            self.cursor.want = vec![row.into()];
+            return;
+        }
+        if let Some(q) = section.strip_prefix("find_") {
+            // (the screenshots: the search's results, and its empty one, P61.20)
+            self.section = sound_id();
+            self.scroll = 0.0;
+            self.search.focus = true;
+            self.search.set(q.into());
             return;
         }
         if section == "audio_level" || section == "sound_level" {
@@ -388,7 +512,7 @@ impl SettingsView {
             // (the screenshots: Display's More looks open, at the page's end, P54.5)
             self.section = "display";
             self.folds.open("morelooks");
-            self.scroll = 4000.0;
+            self.scroll_to = Some("morelooks");
             return;
         }
         if section == "display_hw" {
@@ -424,6 +548,20 @@ impl SettingsView {
             self.scroll_to = Some("convert");
             return;
         }
+        if section == "audio_ask" {
+            // ("What's plugged into this input?", unanswered)
+            self.section = sound_id();
+            self.scroll = 0.0;
+            self.scroll_to = Some("ask");
+            return;
+        }
+        if section == "audio_level" {
+            // (the amp room's "Set level": what it's for, not the top of the page, P63.11)
+            self.section = sound_id();
+            self.scroll = 0.0;
+            self.scroll_to = Some("level");
+            return;
+        }
         if section == "library_keys" {
             // (the welcome's Add keys, and the screenshots: the Library page at its end, the keys open)
             self.section = "library";
@@ -445,11 +583,11 @@ impl SettingsView {
                 return;
             }
         }
-        // Display's quickRS Widget card (its own page until P54.5)
-        if matches!(section, "widget" | "notewidget" | "note_widget") {
+        if section == "display_tuner" {
+            // (the screenshots: Display's tuner faces, P62.7)
             self.section = "display";
             self.scroll = 0.0;
-            self.scroll_to = Some("widget");
+            self.scroll_to = Some("tuner");
             return;
         }
         if let Some(s) = nav::resolve(section) {
@@ -459,8 +597,23 @@ impl SettingsView {
     }
 
     // -- input --------------------------------------------------------------------------------------------------
+    fn leave_page(&mut self) {
+        self.cursor.leave_page();
+        self.rows.clear();
+    }
+
+    /// Tab, Ctrl+Up / Down: the page `by` on.
+    fn turn(&mut self, by: i32) {
+        self.section = nav::step(self.section, by);
+        self.scroll = 0.0;
+        self.screen_sync = None; // (the Screen tool's click stops)
+        self.leave_page();
+        self.cursor.repick = self.cursor.on;
+    }
+
     /// Keys and the wheel (clicks and drags go through the widgets as they're drawn).
     pub fn handle(&mut self, st: &mut AppState, ev: &Event) {
+        self.cursor.mouse(ev);
         // a reset asking first: Enter resets, Esc doesn't
         if let Some(c) = &self.confirm {
             if let Event::Key {
@@ -481,63 +634,72 @@ impl SettingsView {
             }
             return;
         }
-        // typing a key: the box has the keys (Esc leaves it)
-        let typing = st.ctx.memory(|m| {
-            m.focused().is_some_and(|id| {
-                ["psarc", "sng", "t3k"]
-                    .iter()
-                    .any(|k| id == library::key_box_id(k))
-            })
-        });
-        if typing {
+        // (egui moves a text box's focus on Tab and the arrows by itself: these keys are the panel's)
+        if matches!(ev, Event::Key { pressed: true, .. }) {
+            st.ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+        }
+        let guide = self.guide_here();
+        if !guide && self.search_event(&st.ctx, ev) {
             return;
         }
-        if self.setup.is_some() && self.guide_here() && self.guide_key(ev) {
+        // typing in a box: the box has the keys (Esc, which egui has already taken it out of, only leaves it)
+        if st.ctx.memory(|m| m.focused().is_some()) {
+            return;
+        }
+        if let Event::Key {
+            key, pressed: true, ..
+        } = ev
+            && std::mem::take(&mut self.was_typing)
+            && *key == Key::Escape
+        {
+            return;
+        }
+        if self.setup.is_some() && guide && self.guide_key(ev) {
             return;
         }
         match ev {
             Event::Key {
                 key,
                 pressed: true,
+                repeat,
                 modifiers,
                 ..
             } => {
-                // the panel's own keys (P35.7): Esc closes, Up / Down scroll, Tab and Ctrl+Up / Down switch pages
+                // the panel's own keys (P35.7, P61.19): Esc closes, the arrows and Enter are the cursor's, Page Up /
+                // Down scroll, Tab and Ctrl+Up / Down switch pages
                 if let Some(nav) = nav::nav_key(*key, *modifiers) {
+                    let held = self.slider.is_some() || self.tile_drag.is_some();
                     match nav {
                         nav::Nav::Close => self.closed = true,
-                        nav::Nav::Scroll(d) => self.scroll = (self.scroll + d).clamp(0.0, self.max_scroll),
-                        nav::Nav::Page(by) => {
-                            self.section = nav::step(self.section, by);
-                            self.scroll = 0.0;
+                        nav::Nav::Scroll(d) => {
+                            self.scroll = (self.scroll + d).clamp(0.0, self.max_scroll);
+                            self.cursor.repick = self.cursor.on;
                         }
+                        nav::Nav::Page(by) => self.turn(by),
+                        // (the guided setup has its own keys; ↑ ↓ scroll its steps)
+                        nav::Nav::Move(by) if guide => {
+                            self.scroll = (self.scroll + 60.0 * by as f32).clamp(0.0, self.max_scroll);
+                        }
+                        _ if guide || held => {}
+                        nav::Nav::Move(by) => self.cursor.step(&self.rows, by),
+                        nav::Nav::Change(by) => {
+                            if let Some(a) = self.cursor.change(&self.rows, by) {
+                                self.acts.push(shifted(&a, modifiers.shift));
+                            }
+                            self.cursor.reveal = true;
+                        }
+                        nav::Nav::Activate if !repeat => {
+                            let mut focus = None;
+                            if let Some(a) = self.cursor.activate(&self.rows, &mut focus) {
+                                self.acts.push(shifted(&a, modifiers.shift));
+                            }
+                            self.focus_next = focus;
+                        }
+                        nav::Nav::Activate => {}
                     }
                     return;
                 }
-                let act = match key {
-                    Key::Comma | Key::Period => {
-                        let k = if modifiers.command {
-                            "input_offset"
-                        } else {
-                            "av_offset"
-                        };
-                        // (5 ms a press, 1 ms with Shift, as everywhere; P37.6a. Ctrl+. makes the delay longer:
-                        // `input_offset` down, D132)
-                        let step = if modifiers.shift { 1 } else { timing::NUDGE_MS };
-                        let up = (*key == Key::Period) != (k == "input_offset");
-                        Some(format!("ms:{k}:{}", if up { step } else { -step }))
-                    }
-                    Key::Num9 => Some("vol:-0.1".into()),
-                    Key::Num0 => Some("vol:0.1".into()),
-                    Key::Num7 => Some("gvol:-0.1".into()),
-                    Key::Num8 => Some("gvol:0.1".into()),
-                    Key::M => Some("monitor".into()),
-                    Key::T => Some("tonecycle".into()),
-                    Key::N => Some("nota:show".into()),
-                    Key::Y => Some("tile:lyrics".into()),
-                    Key::F5 => Some("rescan".into()),
-                    _ => None,
-                };
+                let act = page_key(self.section, *key, *modifiers);
                 if let Some(a) = act {
                     self.acts.push(a);
                 }
@@ -577,16 +739,25 @@ impl SettingsView {
             "close" => self.closed = true,
             "saveconfig" => st.save_config(),
             "section" => self.show(arg),
+            "goto" => self.go_to(arg),
+            "toneothers" => self.tone_others = !self.tone_others,
+            "tilemove" => {
+                if let Some((k, by)) = arg.split_once(':') {
+                    let mut order = tiles::tile_order(st);
+                    if let Some(i) = order.iter().position(|o| o.0 == k) {
+                        let to = (i as i64 + by.parse::<i64>().unwrap_or(0)).clamp(0, order.len() as i64 - 1);
+                        let tile = order.remove(i);
+                        order.insert(to as usize, tile);
+                        tiles::set_tiles(st, &order);
+                        st.save_config();
+                    }
+                }
+            }
             "fold" => self.folds.toggle(arg),
             "reset" => self.ask_reset(arg),
             "doreset" => self.do_reset(st, player, arg),
             "noconfirm" => self.confirm = None,
             "theme" => st.apply_theme(ThemeName::parse(arg)),
-            "knobs" => {
-                st.config.set("knobs", arg);
-                knobs::set_style(KnobStyle::parse(arg));
-                st.save_config();
-            }
             "input" | "output" | "ch" | "buffer" | "exclusive" | "rs_setup" | "devrescan" => {
                 self.audio_act(st, verb, arg)
             }
@@ -597,18 +768,17 @@ impl SettingsView {
             "band" => {
                 self.band_act(st);
             }
-            "pa" => {
-                self.play_act(st, arg);
-                self.changed(st, player);
-            }
-            "tcal" => {
-                self.timing_act(st, arg);
-                self.changed(st, player);
-            }
             "update" => crate::update::act(st, arg),
             "whatsnew" => self.show_whats_new(&st.config),
             "backups" => self.backups_act(st, arg),
             "nam" => self.nam_act(st, arg),
+            // the even level's target (P57.15)
+            "songtarget" => {
+                if let Ok(v) = arg.parse::<f64>() {
+                    st.config.set(crate::songlevel::TARGET_KEY, v);
+                    self.changed(st, player);
+                }
+            }
             "textsize" => {
                 if let Ok(pct) = arg.parse::<u32>() {
                     st.config.set("text_size", pct);
@@ -637,6 +807,14 @@ impl SettingsView {
                 } else {
                     let v = !st.config.bool(k, dflt != "off");
                     st.config.set(k, v);
+                    // (the first time songs are evened out, P57.15: loud songs get quieter)
+                    if k == crate::songlevel::EVEN_KEY
+                        && v
+                        && !st.config.bool(crate::songlevel::TOLD_KEY, false)
+                    {
+                        st.config.set(crate::songlevel::TOLD_KEY, true);
+                        self.say("Loud songs play quieter now: the Song knob may want turning up");
+                    }
                 }
                 self.changed(st, player);
             }
@@ -650,6 +828,9 @@ impl SettingsView {
                 let v = !m.get(arg).and_then(|v| v.as_bool()).unwrap_or(true);
                 m.insert(arg.into(), v.into());
                 st.config.set("notation", serde_json::Value::Object(m));
+                if arg == "show" {
+                    self.say(format!("Rhythm notation: {}", if v { "on" } else { "off" }));
+                }
                 self.changed(st, player);
             }
             "tile" => {
@@ -661,8 +842,33 @@ impl SettingsView {
                     let now = (st.config.f64(k, 0.0) * 1000.0).round() as i64;
                     let to = stepped_ms(now, step.parse::<i64>().unwrap_or(0));
                     st.config.set(k, to as f64 / 1000.0);
+                    if k == "input_offset" {
+                        // (set by hand: Auto calibrate off, until "Let quickRS auto-calibrate")
+                        st.config.set(crate::timing_cal::AUTO_KEY, false);
+                        st.config.set(crate::timing_cal::BY_HAND_KEY, true);
+                    }
                     self.changed(st, player);
                 }
+            }
+            "screen" => self.screen_act(st, player, arg),
+            "setscreen" => {
+                self.screen_pick = Some(screen_sync::pick_of(arg.parse().unwrap_or(0.5)));
+            }
+            "tauto" => {
+                // (Guitar timing's Auto calibrate: the switch, or "Let quickRS auto-calibrate")
+                let on = arg == "on" || !crate::timing_cal::auto_on(&st.config);
+                st.config.set(crate::timing_cal::AUTO_KEY, on);
+                if on {
+                    // a fresh start: songs played with a delay set by hand may not be how you play now
+                    crate::timing_cal::clear_runs(&mut st.config);
+                    st.config.set(crate::timing_cal::WAIT_KEY, false);
+                }
+                self.say(if on {
+                    "Auto calibrate on: quickRS learns your timing afresh from the songs you play"
+                } else {
+                    "Auto calibrate off: your latency stays as you set it"
+                });
+                self.changed(st, player);
             }
             "notewidget" => {
                 let on = !crate::notewidget::enabled(&st.config);
@@ -734,15 +940,16 @@ impl SettingsView {
                 self.changed(st, player);
             }
             "monitor" => {
-                let (key, dflt) = st.monitor_key();
-                let on = !engine
-                    .as_ref()
-                    .map(|e| e.monitor())
-                    .unwrap_or(st.config.bool(key, dflt));
+                let on = !engine.as_ref().map(|e| e.monitor()).unwrap_or(st.monitor_on());
                 if let Some(e) = &engine {
                     e.set_monitor(on);
                 }
-                st.config.set(key, on);
+                st.set_monitor_choice(on);
+                self.say(if on {
+                    format!("Hearing your {}", st.instrument().noun())
+                } else {
+                    format!("{} sound off", st.instrument().noun_cap())
+                });
                 self.changed(st, player);
             }
             "vol" | "gvol" | "setvol" | "setgvol" => {
@@ -758,6 +965,10 @@ impl SettingsView {
                         e.set_guitar_gain(v);
                     }
                     st.config.set("guitar_volume", v as f64);
+                    if !set {
+                        let noun = st.instrument().noun_cap();
+                        self.say(format!("{noun} volume {}", crate::volume::pct(v)));
+                    }
                 } else {
                     let now = match (&engine, player.as_deref()) {
                         (Some(e), _) => e.song_gain(),
@@ -771,19 +982,35 @@ impl SettingsView {
                         _ => {}
                     }
                     st.config.set("volume", v as f64);
+                    if !set {
+                        self.say(format!("Song volume {}", crate::volume::pct(v)));
+                    }
                 }
                 if !set {
                     self.changed(st, player);
                 }
             }
-            "tone" | "tonecycle" => {
-                if verb == "tone"
-                    && matches!(arg, "song" | "mine")
-                    && let Some(p) = player.as_deref_mut()
-                {
-                    p.rack.set_follow(st, arg == "song"); // (a tone picked by hand on the Rig tile gives way)
+            "mvol" => {
+                let now = engine
+                    .as_ref()
+                    .map(|e| e.master_gain())
+                    .unwrap_or(st.config.f64(crate::volume::MASTER_KEY, 1.0) as f32);
+                let v = crate::volume::level(now + arg.parse::<f32>().unwrap_or(0.0), 1.0);
+                if let Some(e) = &engine {
+                    e.set_master_gain(v);
+                }
+                st.config.set(crate::volume::MASTER_KEY, v as f64);
+                self.say(format!("Master volume {}", crate::volume::pct(v)));
+                self.changed(st, player);
+            }
+            "tone" | "tonesongs" | "tonecycle" => {
+                if let Some(p) = player.as_deref_mut() {
+                    p.rack.board_commit(st);
                 }
                 self.tone_act(st, verb, arg);
+                if let Some(p) = player.as_deref_mut() {
+                    p.rack.tone_picked(st); // (a tone picked by hand on the Rig tile gives way)
+                }
                 self.changed(st, player);
             }
             _ => {}
@@ -801,43 +1028,48 @@ impl SettingsView {
             "all" => (
                 "Reset all settings?".to_string(),
                 "Every page but your tone goes back to its defaults: the devices (Automatic again), volumes, \
-                 timing, low-latency output and the buffer, the display, the note widget, the song list, updates \
-                 and NAM's reference level. Kept: your song folders, RS's keys, scores, saved licks, your tone and \
-                 saved tones, your NAM captures, each input's level check and the theme.",
+                 even song levels, timing, Turbo and the buffer, the display, the note widget, the song list, updates, \
+                 experimental features and NAM's reference level. Kept: your song folders, RS's keys, scores, saved licks, your tone and \
+                 saved tones, your NAM captures, each input's calibration and the theme.",
             ),
             "sound" | "audio" => (
                 format!("Reset {name} to defaults?"),
-                "Song and guitar volume, Hear guitar, the guitar input and the output (Automatic again), the \
-                 channel and the RS2014 setup. Each input's level check is kept.",
+                "Hear guitar, the guitar input and the output (Automatic again), the channel and the RS2014 \
+                 setup. The volumes (guitar, song, master) and even song levels go back too. Each input's calibration \
+                 is kept.",
             ),
             "timing" | "practice" => (
                 format!("Reset {name} to defaults?"),
-                "The delay, Screen and Song sync back to 0 ms, Count-in on, Low-latency output off and the buffer \
-                 on Auto.",
+                "Latency and Screen back to 0 ms with Auto calibrate on (it learns afresh), Count-in on, \
+                 Turbo off and the buffer on Auto. Each \
+                 song's chart sync is kept.",
             ),
             "tone" if crate::captures::ON => (
                 format!("Reset {name} to defaults?"),
                 "The tone back to As is, and NAM's interface reference level back to +12 dBu. Kept: your saved \
-                 tones, your rig, your captures, your TONE3000 key and NAM for songs on or off.",
+                 sounds, your rig, your captures, your TONE3000 key and NAM for songs on or off.",
             ),
             "tone" => (
                 format!("Reset {name} to defaults?"),
-                "The tone back to As is. Your saved tones and your rig are kept.",
+                "The tone back to As is. Your saved sounds and your rig are kept.",
             ),
             "display" => (
                 format!("Reset {name} to defaults?"),
-                "String colours, notation, the tiles and their order, the highway (background, note size, colours, \
-                 box size), the knobs, the lyrics' next line, the note tile and the tuner's face, and the quickRS \
-                 Widget (on, the scale box, the drawer and its strips). Kept: the theme, and where the widget sits.",
+                "String colours, notation, the cards and their order, the highway (background, note size, colours, \
+                 box size), the Note card and the tuner's face. Kept: the theme.",
+            ),
+            "experimental" => (
+                format!("Reset {name} to defaults?"),
+                "Every experimental feature off. What a song's difficulty levels had come to is kept.",
             ),
             "widget" => (
                 format!("Reset {name} to defaults?"),
-                "The note widget on, its scale box shown, the drawer shut and every strip in it shown. Where it \
-                 sits and its size are kept.",
+                "The widget off and unlocked, its All view shut, and its strips as they first were. Where it sits and \
+                 its size are kept.",
             ),
             "library" => (
                 format!("Reset {name} to defaults?"),
-                "Expand & preview, which copy of a song in both formats plays, and the recordings folders. Your \
+                "Preview the selected song, which copy of a song in both formats plays, and the recordings folders. Your \
                  song folders and keys are kept.",
             ),
             "nam" => (
@@ -859,7 +1091,7 @@ impl SettingsView {
     }
 
     /// Reset a page (or all of them, "all") and put it into effect: the engine's devices, volumes, monitoring and
-    /// tone, the knobs' look, an open song.
+    /// tone, an open song.
     fn do_reset(&mut self, st: &mut AppState, player: Option<&mut PlayerView>, page: &str) {
         if page == "all" {
             reset::reset_all(&mut st.config);
@@ -871,11 +1103,12 @@ impl SettingsView {
             if a.prefs() != prefs {
                 a.set_prefs(prefs);
             }
-            let (k, d) = st.monitor_key();
-            a.engine.set_monitor(st.config.bool(k, d));
+            a.engine.set_monitor(st.monitor_on());
             a.engine.set_song_gain(st.config.f64("volume", 0.8) as f32);
             a.engine
                 .set_guitar_gain(st.config.f64("guitar_volume", 0.8) as f32);
+            a.engine
+                .set_master_gain(st.config.f64(crate::volume::MASTER_KEY, 1.0) as f32);
             if page == "tone" {
                 a.engine.set_tone(crate::tones::current(&st.config));
             }
@@ -883,9 +1116,8 @@ impl SettingsView {
         if matches!(page, "nam" | "tone" | "all") {
             qrs_audio::board::nam::set_input_dbu(nam::input_dbu(&st.config));
         }
-        knobs::set_style(KnobStyle::parse(&st.config.str("knobs", "amp")));
         self.say(if page == "all" {
-            "Every setting is back to its default (your folders, keys, scores and tones kept)".to_string()
+            "Every setting is back to its default (your folders, keys, scores and sounds kept)".to_string()
         } else {
             let name = sections()
                 .iter()
@@ -919,6 +1151,10 @@ impl SettingsView {
         draw: bool,
     ) {
         self.song_open = player.is_some();
+        // the keys' actions first, so the page drawn (and the cursor's table) is up to date with them
+        for a in std::mem::take(&mut self.acts) {
+            self.act(st, player.as_deref_mut(), &a);
+        }
         if draw {
             self.draw(ui, st, area);
         }
@@ -940,6 +1176,7 @@ impl SettingsView {
     /// A raised panel over the (blurred) page: Settings and Done along the top, the sections in a sunken well on
     /// the left, the section's cards on the right (they scroll when they don't fit).
     fn draw(&mut self, ui: &mut Ui, st: &mut AppState, area: Rect) {
+        let _steady = qrs_ui::text::steady();
         let th = t();
         let ctx = ui.ctx().clone();
         let p = ui.painter().clone();
@@ -956,7 +1193,7 @@ impl SettingsView {
         {
             self.closed = true;
         }
-        paint::floating(&p, panel, Some(30.0));
+        paint::dialog(&p, panel, Some(30.0));
         let pad = px(28.0);
         let head = Rect::from_min_size(
             pos2(panel.min.x + pad, panel.min.y + pad),
@@ -966,7 +1203,7 @@ impl SettingsView {
         text::draw(
             &p,
             "Settings",
-            pos2(head.min.x + px(4.0), centre_y(head)),
+            pos2(head.min.x, centre_y(head)),
             Align2::LEFT_CENTER,
             Style::new(26.0, 800, th.text),
             None,
@@ -981,6 +1218,14 @@ impl SettingsView {
         let guiding = self.setup.is_some() && self.guide_here();
         let done_label = if guiding { "Close Settings" } else { "Done" };
         let dw = widgets::button_width(&ctx, done_label, done_key, 15.0, false) + px(8.0);
+        // (while Esc clears the search, Done doesn't claim it; the key keeps its place, R2 M13)
+        let finding = !guiding && (self.search.focus || self.search.active());
+        let done_key = if finding { "" } else { done_key };
+        #[cfg(test)]
+        {
+            self.done_esc = done_key == "Esc";
+            self.nav_lit = false;
+        }
         let done = Rect::from_min_size(pos2(head.max.x - dw, head.min.y), vec2(dw, head.height()));
         if !modal
             && widgets::button(
@@ -999,6 +1244,24 @@ impl SettingsView {
         {
             self.acts.push("close".into());
         }
+        // Find a setting (Ctrl F, D950), left of Done; none while the guided setup runs
+        let right = if guiding {
+            done.min.x
+        } else {
+            // typed words are shown whole where the head has the room (R2 low 1)
+            let wide = if self.search.query.is_empty() {
+                270.0
+            } else {
+                420.0
+            };
+            let w = snap((px(wide)).min(head.width() * 0.34));
+            let r = Rect::from_min_size(
+                pos2(done.min.x - px(12.0) - w, head.min.y + px(2.0)),
+                vec2(w, head.height() - px(4.0)),
+            );
+            self.draw_search_box(ui, r, modal);
+            r.min.x
+        };
         // (the first-time setup again is About's now, P35.3: one way into each setup)
         text::draw(
             &p,
@@ -1010,7 +1273,7 @@ impl SettingsView {
             pos2(head.min.x + nav_w + px(28.0), centre_y(head)),
             Align2::LEFT_CENTER,
             Style::new(13.0, 500, th.caption),
-            Some(done.min.x - head.min.x - nav_w - px(48.0)),
+            Some(right - head.min.x - nav_w - px(48.0)),
         );
         // the pages, each with its hint under its name
         let n = sections().len() as f32;
@@ -1020,10 +1283,17 @@ impl SettingsView {
             vec2(nav_w, 2.0 * px(10.0) + n * row_h + (n - 1.0) * px(6.0)),
         );
         paint::well(&p, nav, 22.0);
+        self.dock = Some((pos2(nav.min.x, panel.max.y - pad), nav_w));
         let mut y = nav.min.y + px(10.0);
         for &(key, label, hint) in sections() {
             let r = Rect::from_min_size(pos2(nav.min.x + px(10.0), y), vec2(nav.width() - px(20.0), row_h));
-            let on = key == self.section;
+            // (the results come from every page: none is lit while they're up, R2 M13)
+            let on = key == self.section
+                && !(self.search.active() && !(self.setup.is_some() && self.guide_here()));
+            #[cfg(test)]
+            {
+                self.nav_lit |= on;
+            }
             if on {
                 paint::raised(&p, r, Some(14.0), 4.0, Fill::Base, 0.0);
             }
@@ -1046,21 +1316,41 @@ impl SettingsView {
                     th.text_2
                 },
             );
+            let hint_style = Style::new(12.0, 500, if on { th.text_2 } else { th.caption });
+            // the page's symbol, in its name's colour (P62.7)
+            let tx = r.min.x + px(50.0);
+            icons::icon(
+                &p,
+                nav::icon(key),
+                pos2(r.min.x + px(26.0), centre_y(r)),
+                24.0,
+                if on {
+                    th.accent_ink
+                } else if hot {
+                    th.text
+                } else {
+                    th.text_2
+                },
+            );
+            // (a little air between the two with larger text too, where they touched, R3 M2)
+            let apart = ((text::line_height(&ctx, style) + text::line_height(&ctx, hint_style)) / 2.0
+                + px(2.0))
+            .max(px(20.0));
             text::draw(
                 &p,
                 label,
-                pos2(r.min.x + px(16.0), centre_y(r) - px(9.0)),
+                pos2(tx, centre_y(r) + px(1.0) - apart / 2.0),
                 Align2::LEFT_CENTER,
                 style,
-                Some(r.width() - px(24.0)),
+                Some(r.max.x - px(8.0) - tx),
             );
             text::draw(
                 &p,
                 hint,
-                pos2(r.min.x + px(16.0), centre_y(r) + px(11.0)),
+                pos2(tx, centre_y(r) + px(1.0) + apart / 2.0),
                 Align2::LEFT_CENTER,
-                Style::new(12.0, 500, if on { th.text_2 } else { th.caption }),
-                Some(r.width() - px(24.0)),
+                hint_style,
+                Some(r.max.x - px(6.0) - tx),
             );
             y += row_h + px(6.0);
         }
@@ -1069,11 +1359,17 @@ impl SettingsView {
             vec2(head.max.x - nav.max.x - px(28.0), panel.max.y - pad - nav.min.y),
         );
         self.content = content;
-        let mut clip = inflate(content, px(40.0), px(40.0)).intersect(inflate(panel, -px(10.0), -px(10.0)));
-        // (pygame's `clip.top = ...` moves the rect: its height stays)
-        let top = clip.min.y.max(head.max.y + px(6.0));
-        clip = clip.translate(vec2(0.0, top - clip.min.y));
+        // (the pages' clip, inside the dialog's lens and rim: moved down as pygame's `clip.top = ...` did, its foot
+        // ran past the dialog and the fade painted over the round corner, R1 H3)
+        let clip = Rect::from_min_max(
+            pos2(content.min.x - px(6.0), head.max.y + px(6.0)),
+            pos2(content.max.x + px(6.0), panel.max.y - px(22.0)),
+        );
         self.tile_rows.clear();
+        self.rows.clear();
+        self.named = None;
+        self.collecting = !(self.setup.is_some() && self.guide_here());
+        let searching = !guiding && self.search.active();
         let y0 = content.min.y - snap(self.scroll);
         let body = Rect::from_min_size(pos2(content.min.x, y0), content.size());
         let bottom = {
@@ -1083,28 +1379,32 @@ impl SettingsView {
                 child.disable();
             }
             let guide = self.setup.is_some();
-            let bottom = match self.section {
-                "timing" if self.setup.as_ref().is_some_and(|g| g.only_timing) => {
-                    self.draw_guide(&mut child, st, body)
-                }
-                "sound" if guide => self.draw_guide(&mut child, st, body),
-                "timing" => self.draw_timing(&mut child, st, body),
-                "tone" => self.draw_tone(&mut child, st, body),
-                // (every page opens with its title and a line saying what it's for, as Timing and Tone do: P54.39a,
-                // D570; four pages opened straight into cards, so the pages jumped as you moved through the list)
-                sec => {
-                    let below = page_header(&child, sec, body);
-                    let body = Rect::from_min_max(pos2(body.min.x, below), body.max);
-                    match sec {
-                        "sound" => self.draw_sound(&mut child, st, body),
-                        "display" => self.draw_display(&mut child, st, body),
-                        "about" => self.draw_about(&mut child, st, body),
-                        _ => self.draw_library(&mut child, st, body),
+            let bottom = if searching {
+                self.collecting = false;
+                self.draw_results(&mut child, st, body)
+            } else {
+                match self.section {
+                    "sound" if guide => self.draw_guide(&mut child, st, body),
+                    "timing" => self.draw_timing(&mut child, st, body),
+                    "tone" => self.draw_tone(&mut child, st, body),
+                    // (every page opens with its title and a line saying what it's for, as Timing and Tone do: P54.39a,
+                    // D570; four pages opened straight into cards, so the pages jumped as you moved through the list)
+                    sec => {
+                        let below = page_header(&child, sec, body);
+                        let body = Rect::from_min_max(pos2(body.min.x, below), body.max);
+                        match sec {
+                            "sound" => self.draw_sound(&mut child, st, body),
+                            "display" => self.draw_display(&mut child, st, body),
+                            "widget" => self.draw_widget_card(&mut child, st, body, body.min.y),
+                            "about" => self.draw_about(&mut child, st, body),
+                            "experimental" => self.draw_experimental(&child, st, body),
+                            _ => self.draw_library(&mut child, st, body),
+                        }
                     }
                 }
             };
             // each page ends in its reset
-            if guide && self.guide_here() {
+            if searching || guide && self.guide_here() {
                 bottom
             } else {
                 self.reset_link(&child, st, body, bottom + px(18.0))
@@ -1115,15 +1415,42 @@ impl SettingsView {
             &p,
             clip,
             self.scroll > 0.5,
-            self.scroll < self.max_scroll - 0.5,
+            // (whole pixels: the end is within one)
+            self.scroll < self.max_scroll - 1.0,
             24.0,
-            FaceKind::Base {
-                rect: panel,
-                sunk: false,
-            },
+            FaceKind::Glass,
         );
         self.max_scroll = (bottom - y0 - content.height()).max(0.0);
         self.scroll = self.scroll.clamp(0.0, self.max_scroll);
+        self.collecting = false;
+        if searching {
+            self.reveal_result(&ctx, clip);
+        } else if !modal {
+            self.draw_cursor(&ctx, &p, clip);
+        }
+        self.was_typing = ctx.memory(|m| m.focused().is_some());
+        if let Some(id) = self.focus_next.take() {
+            // (after the box is drawn, so the Enter that asked for it isn't typed into it)
+            ctx.memory_mut(|m| m.request_focus(id));
+            ctx.request_repaint();
+        }
+        // the cursor's keys, under the page
+        if !guiding {
+            text::draw(
+                &p,
+                if !searching {
+                    FOOT
+                } else if self.search.hits.is_empty() {
+                    "Esc clear"
+                } else {
+                    FOOT_FIND
+                },
+                pos2(centre_x(content), panel.max.y - px(12.0)),
+                Align2::CENTER_CENTER,
+                Style::new(11.0, 500, th.caption),
+                Some(content.width()),
+            );
+        }
         if let Some((msg, at)) = &self.message
             && at.elapsed() < Duration::from_secs(5)
         {
@@ -1131,6 +1458,86 @@ impl SettingsView {
         }
         if self.confirm.is_some() {
             self.draw_confirm(ui, area);
+        }
+    }
+
+    /// The cursor's ring on its row, scrolled clear of the header, the foot line and the fades.
+    fn draw_cursor(&mut self, ctx: &egui::Context, p: &Painter, clip: Rect) {
+        // (the fades are 24 high; the ring 4 outside its row)
+        let view = Rect::from_min_max(
+            pos2(clip.min.x, clip.min.y + px(30.0)),
+            pos2(clip.max.x, clip.max.y - px(30.0)),
+        );
+        self.cursor.settle(&self.rows, view);
+        if std::mem::take(&mut self.cursor.missed) {
+            let why = std::mem::take(&mut self.why);
+            self.say(why);
+            ctx.request_repaint();
+        }
+        let Some(row) = self
+            .cursor
+            .key
+            .as_deref()
+            .and_then(|k| self.rows.iter().find(|r| r.key == k))
+        else {
+            return;
+        };
+        let (rect, r) = (row.rect, row.r);
+        if std::mem::take(&mut self.cursor.reveal) {
+            let by = cursor::into_view(rect, view);
+            let mut to = (self.scroll + by).clamp(0.0, self.max_scroll);
+            // (the first row shows the page's title over it, the last what's under it)
+            if self.cursor.at == 0 && rect.max.y + self.scroll <= view.max.y {
+                to = 0.0;
+            } else if self.cursor.at + 1 == self.rows.len()
+                && rect.min.y - (self.max_scroll - self.scroll) >= view.min.y
+            {
+                to = self.max_scroll;
+            }
+            if (to - self.scroll).abs() > 0.5 {
+                self.scroll = to;
+                self.cursor.reveal = true; // (once more, on the page as it lands)
+                ctx.request_repaint();
+                return;
+            }
+        }
+        if !self.cursor.ringed() {
+            return;
+        }
+        let p = p.with_clip_rect(clip);
+        if let Some(at) = self.cursor.flash.filter(|_| self.cursor.flashing()) {
+            paint::wash(&p, rect, t().accent, 0.14);
+            ctx.request_repaint_after(cursor::FLASH.saturating_sub(at.elapsed()));
+        }
+        widgets::focus_ring(&p, rect, r);
+    }
+
+    /// A control of the page as drawn, for the cursor.
+    fn row(&mut self, key: impl Into<String>, rect: Rect, r: f32, ctl: cursor::Ctl) {
+        if !self.collecting {
+            return;
+        }
+        let (group, name) = self.named.take().unwrap_or_default();
+        self.rows.push(cursor::Row {
+            key: key.into(),
+            rect,
+            r,
+            ctl,
+            group,
+            name,
+        });
+    }
+
+    /// A segmented control for the cursor: `acts` in its options' order ("" one that can't be picked).
+    fn choice(&mut self, key: &str, rect: Rect, sel: Option<usize>, acts: Vec<String>) {
+        self.row(key, rect, px(16.0), cursor::Ctl::Choice { acts, sel });
+    }
+
+    /// A radio list's rows for the cursor, `rects` as drawn; row i does "<kind>:<prefix>i".
+    fn radios(&mut self, kind: &str, prefix: &str, rects: &[Rect]) {
+        for (i, r) in rects.iter().enumerate() {
+            let act = format!("{kind}:{prefix}{i}");
+            self.row(act.clone(), *r, px(12.0), cursor::Ctl::Press(act));
         }
     }
 
@@ -1155,7 +1562,8 @@ impl SettingsView {
                 &label,
                 pos2(r.max.x - px(14.0), centre_y(r)),
                 Align2::RIGHT_CENTER,
-                Style::new(13.0, 600, t().tick),
+                // (the caption ink in every theme: the tick ink was 3:1 in Daylight and 2.3:1 in Midnight, R3 L7)
+                Style::new(13.0, 600, t().caption),
                 None,
             );
             return r.max.y;
@@ -1198,7 +1606,7 @@ impl SettingsView {
                 pad + px(28.0) + px(14.0) + lines.len() as f32 * lh + px(20.0) + px(48.0) + pad,
             ),
         );
-        paint::floating(&p, panel, Some(26.0));
+        paint::dialog(&p, panel, Some(26.0));
         text::draw(
             &p,
             &title,
@@ -1255,6 +1663,12 @@ impl SettingsView {
     fn fold(&mut self, ui: &Ui, x: f32, y: f32, w: f32, id: &str, title: &str, hint: &str) -> (f32, bool) {
         let open = self.folds.is_open(id);
         let r = Rect::from_min_size(pos2(x, y), vec2(w, px(widgets::FOLD_ROW_H)));
+        self.row(
+            format!("fold:{id}"),
+            r,
+            px(14.0),
+            cursor::Ctl::Fold { id: id.into(), open },
+        );
         if widgets::fold_row(ui, r, ("set-fold", id), title, hint, open).clicked() {
             self.acts.push(format!("fold:{id}"));
         }
@@ -1288,7 +1702,20 @@ impl SettingsView {
     /// The height of a `switch_row`.
     fn h_switch(size: &str, hint: bool) -> f32 {
         let sh = switch_size(size).y;
-        px(sh + 8.0).max(if hint { px(40.0) } else { px(sh) })
+        let (a, b) = Self::switch_styles(size, 700);
+        // (as tall as its two lines, with larger text: the hint stood against its title, D1088)
+        let lines = text::apart_here(a, b, px(20.0)) + text::apart_here(a, b, 0.0);
+        px(sh + 8.0).max(if hint { px(40.0).max(lines) } else { px(sh) })
+    }
+
+    /// A switch row's label and hint.
+    fn switch_styles(size: &str, weight: u16) -> (Style, Style) {
+        let size_l = if size == "lg" || size == "md" { 15.0 } else { 14.0 };
+        let th = t();
+        (
+            Style::new(size_l, weight, th.text),
+            Style::new(12.0, 500, th.caption),
+        )
     }
 
     /// A small-caps heading (with its key, and a hint at the right); returns the y under it.
@@ -1332,6 +1759,24 @@ impl SettingsView {
     }
 
     fn button(&mut self, ui: &Ui, rect: Rect, label: &str, key: &str, action: &str, st: ButtonStyle) {
+        if st.enabled && !st.value {
+            let r = st.r.unwrap_or(rect.height() / 2.0);
+            self.row(action, rect, r, cursor::Ctl::Press(action.into()));
+        }
+        self.button_only(ui, rect, label, key, action, st);
+    }
+
+    /// `button` without a row of its own for the cursor (a stepper's two keys are one row).
+    fn button_only(&mut self, ui: &Ui, rect: Rect, label: &str, key: &str, action: &str, st: ButtonStyle) {
+        // (screenshot mode: a panel painted over it later is a `buried` problem; not under a modal, which covers on
+        // purpose)
+        if ui.is_enabled() {
+            // (a button mostly scrolled past the page's edge isn't one anything is drawn over)
+            let seen = rect.intersect(ui.clip_rect());
+            if seen.height() >= 0.5 * rect.height() {
+                crate::layoutcheck::control(ui.ctx(), ui.layer_id(), seen, label);
+            }
+        }
         if widgets::button(ui, rect, ("set-btn", action), label, key, st).clicked() {
             // (a click with Shift held steps 1 ms, as the keys do: "5 ms a step, Shift for 1 ms")
             let shift = ui.input(|i| i.modifiers.shift);
@@ -1355,7 +1800,6 @@ impl SettingsView {
         key: &str,
         weight: u16,
     ) -> f32 {
-        let th = t();
         let p = ui.painter().clone();
         let ss = switch_size(size);
         let h = Self::h_switch(size, !hint.is_empty());
@@ -1365,8 +1809,7 @@ impl SettingsView {
         let sw = vec2(px(ss.x), px(ss.y));
         let sr = Rect::from_min_size(pos2(row.max.x - sw.x, cy - snap(sw.y / 2.0)), sw);
         widgets::draw_switch(&p, sr, egui::Id::new(("set-sw", action)), on);
-        let size_l = if size == "lg" || size == "md" { 15.0 } else { 14.0 };
-        let lst = Style::new(size_l, weight, th.text);
+        let (lst, hst) = Self::switch_styles(size, weight);
         let tr = if hint.is_empty() {
             text::draw(
                 &p,
@@ -1377,10 +1820,11 @@ impl SettingsView {
                 Some(w - sr.width() - px(70.0)),
             )
         } else {
+            let step = text::apart(p.ctx(), lst, hst, px(20.0));
             let tr = text::draw(
                 &p,
                 label,
-                pos2(x, cy - px(9.0)),
+                pos2(x, cy - step * 0.45),
                 Align2::LEFT_CENTER,
                 lst,
                 Some(w - sr.width() - px(70.0)),
@@ -1388,9 +1832,12 @@ impl SettingsView {
             text::draw(
                 &p,
                 hint,
-                pos2(x, cy + px(11.0)),
+                pos2(x, cy + step * 0.55),
                 Align2::LEFT_CENTER,
-                Style::new(12.0, 500, self.hint_color.take().unwrap_or(th.caption)),
+                Style {
+                    color: self.hint_color.take().unwrap_or(hst.color),
+                    ..hst
+                },
                 Some(w - sr.width() - px(20.0)),
             );
             tr
@@ -1405,6 +1852,12 @@ impl SettingsView {
                 CapOn::Material,
             );
         }
+        let ring = row.expand2(vec2(px(8.0), px(1.0)));
+        let ctl = cursor::Ctl::Switch {
+            act: action.into(),
+            on,
+        };
+        self.row(action, ring, px(12.0), ctl);
         self.hit(ui, row, action);
         h
     }
@@ -1480,7 +1933,24 @@ impl SettingsView {
         }
         let hot = self.slider == Some(kind);
         widgets::slider(&p, groove, u, None, 28.0, hot, None);
-        groove.max.y + knob_r - y
+        let h = groove.max.y + knob_r - y;
+        // (← → a step: the picture's 5 ms, the boost's half dB, a tenth of a volume)
+        let (minus, plus) = match kind {
+            "screen" => {
+                let du = (screen_sync::STEP_MS / (2.0 * screen_sync::RANGE_MS)) as f32;
+                (format!("setscreen:{}", u - du), format!("setscreen:{}", u + du))
+            }
+            "trim" => ("trimstep:-0.5".into(), "trimstep:0.5".into()),
+            k => (format!("{k}:-0.1"), format!("{k}:0.1")),
+        };
+        let ring = Rect::from_min_size(pos2(x, y), vec2(w, h)).expand2(vec2(px(8.0), px(2.0)));
+        self.row(
+            format!("slider:{kind}"),
+            ring,
+            px(12.0),
+            cursor::Ctl::Step { minus, plus },
+        );
+        h
     }
 
     /// A "less" key, the value in a small screen, and a "more" key.
@@ -1507,7 +1977,17 @@ impl SettingsView {
             r: Some(14.0),
             ..Default::default()
         };
-        self.button(
+        let ctl = cursor::Ctl::Step {
+            minus: minus.2.into(),
+            plus: plus.2.into(),
+        };
+        self.row(
+            minus.2,
+            Rect::from_min_size(pos2(x, y), vec2(w, h)),
+            px(14.0),
+            ctl,
+        );
+        self.button_only(
             ui,
             Rect::from_min_size(pos2(x, y), vec2(bw, h)),
             minus.0,
@@ -1528,7 +2008,7 @@ impl SettingsView {
                 ..Default::default()
             },
         );
-        self.button(
+        self.button_only(
             ui,
             Rect::from_min_size(pos2(x + bw + vw + 2.0 * gap, y), vec2(bw, h)),
             plus.0,
@@ -1605,5 +2085,118 @@ mod step_tests {
         assert_eq!(shifted("ms:display_offset:-5", false), "ms:display_offset:-5");
         // (not a timing step: left alone)
         assert_eq!(shifted("vol:-0.1", true), "vol:-0.1");
+    }
+
+    /// Ctrl+, / Ctrl+. nudge the latency on the Timing page only, and plain , / . move nothing in Settings.
+    #[test]
+    fn the_timing_keys_act_on_the_timing_page_only() {
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("qrs-timing-keys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut st = crate::state::AppState::for_test(&ctx, dir, Default::default());
+        let mut press = |section: &str, key: Key, modifiers: egui::Modifiers| {
+            let mut v = SettingsView::new(section);
+            v.handle(
+                &mut st,
+                &Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            );
+            v.acts.clone()
+        };
+        for page in ["display", "sound", "library"] {
+            for key in [Key::Comma, Key::Period] {
+                assert!(press(page, key, egui::Modifiers::COMMAND).is_empty(), "{page}");
+                assert!(press(page, key, egui::Modifiers::NONE).is_empty(), "{page}");
+            }
+        }
+        assert!(press("timing", Key::Period, egui::Modifiers::NONE).is_empty());
+        assert_eq!(
+            press("timing", Key::Period, egui::Modifiers::COMMAND),
+            ["ms:input_offset:-5"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    fn press(v: &mut SettingsView, st: &mut AppState, key: Key) {
+        let ev = Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        v.handle(st, &ev);
+        for a in std::mem::take(&mut v.acts) {
+            v.act(st, None, &a);
+        }
+    }
+
+    #[test]
+    fn a_key_acts_only_on_its_page_and_says_so() {
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("qrs-setkeys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut st = AppState::for_test(&ctx, dir.clone(), Default::default());
+        let keys = [
+            ("sound", Key::Num7),
+            ("sound", Key::Num8),
+            ("sound", Key::Num9),
+            ("sound", Key::Num0),
+            ("sound", Key::M),
+            ("tone", Key::T),
+            ("display", Key::N),
+            ("library", Key::F5),
+        ];
+        for (page, key) in keys {
+            for (other, ..) in sections().iter().copied().filter(|p| p.0 != page) {
+                assert_eq!(
+                    page_key(other, key, egui::Modifiers::NONE),
+                    None,
+                    "{key:?} on {other}"
+                );
+            }
+        }
+        let notation = st.config.get("notation").cloned();
+        let mut about = SettingsView::new("about");
+        for (_, key) in keys {
+            press(&mut about, &mut st, key);
+        }
+        assert!(about.message.is_none());
+        assert_eq!(st.config.get("notation").cloned(), notation);
+        assert!(st.config.get("volume").is_none() && st.config.get("monitor").is_none());
+        // Shift 9 / 0 are the master's, as in a song
+        assert_eq!(
+            page_key("sound", Key::Num9, egui::Modifiers::SHIFT).as_deref(),
+            Some("mvol:-0.1")
+        );
+        assert_eq!(
+            page_key("sound", Key::Num0, egui::Modifiers::SHIFT).as_deref(),
+            Some("mvol:0.1")
+        );
+        let mut sound = SettingsView::new("sound");
+        sound.act(&mut st, None, "mvol:-0.1");
+        assert_eq!(st.config.f64(crate::volume::MASTER_KEY, 1.0), 0.9f32 as f64);
+        assert!(sound.message.is_some_and(|m| m.0 == "Master volume 90%"));
+        assert!(st.config.get("volume").is_none());
+        for (page, key, says) in [
+            ("sound", Key::Num9, "Song volume "),
+            ("sound", Key::Num7, "Guitar volume "),
+            ("display", Key::N, "Rhythm notation: off"),
+        ] {
+            let mut v = SettingsView::new(page);
+            press(&mut v, &mut st, key);
+            let said = v.message.map(|m| m.0).unwrap_or_default();
+            assert!(said.starts_with(says), "{key:?}: {said:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

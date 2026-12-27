@@ -30,7 +30,7 @@ pub fn valid_note(n: i32) -> bool {
 
 /// Cues sorted by time, unknown notes and non-finite times dropped (the order of cues at one time is kept).
 pub fn clean(mut v: Vec<ShowLight>) -> Vec<ShowLight> {
-    v.retain(|s| s.time.is_finite() && valid_note(s.note));
+    v.retain(|s| crate::sane::time_ok(s.time) && valid_note(s.note));
     v.sort_by(|a, b| a.time.total_cmp(&b.time));
     v
 }
@@ -39,6 +39,7 @@ pub fn clean(mut v: Vec<ShowLight>) -> Vec<ShowLight> {
 pub fn parse_showlights_xml(data: &[u8]) -> Result<Vec<ShowLight>> {
     let text = String::from_utf8_lossy(data);
     let text = text.trim_start_matches('\u{feff}');
+    crate::limits::check_xml(text)?;
     let doc = Document::parse(text).map_err(|e| Error::Arrangement(format!("showlights: {e}")))?;
     let out = doc
         .descendants()

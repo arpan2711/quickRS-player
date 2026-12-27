@@ -5,7 +5,7 @@
 //! Kept apart from the tab's drawing so other renderers (a printed page) can use it: `lyric_marks` and
 //! `place_words` are the layout (no painter), `draw_lyric_line` paints one row's line with egui.
 //!
-//! The karaoke line (the Lyrics tile and the highway's lyric band, P54.21, D356): `sung_at` says which line is being
+//! The karaoke line (the highway's lyric band, P54.21, D356): `sung_at` says which line is being
 //! sung and which comes next, `wrap_syllables` and `rows_in_view` lay a line out in rows; the painting is the
 //! player's (`tiles.rs`).
 
@@ -85,8 +85,8 @@ pub fn lyric_size(compact: bool) -> f32 {
 }
 
 /// One row's lyric line, its middle at `y` (pixels): the words sung in [t0, t1), each under `x_of(time)` (pixels),
-/// kept before `right`. The one being sung at `now` is in the accent, those sung already bright, those to come dim,
-/// as the Lyrics tile has them (`now` = None, e.g. a printed page: all bright).
+/// kept before `right`. The one being sung at `now` is in the accent, those sung already bright, those to come dim
+/// (`now` = None, e.g. a printed page: all bright).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_lyric_line(
     p: &Painter,
@@ -147,7 +147,7 @@ pub fn draw_lyric_line(
     }
 }
 
-/// Which lyric lines show at `now` (the Lyrics tile and the highway's band): `line` is being sung (it shows 0.4 s
+/// Which lyric lines show at `now` (the highway's band): `line` is being sung (it shows 0.4 s
 /// before its first syllable, and goes 2 s after its end when the next is more than 2 s away), `next` is the one
 /// after it, `main` the one to show big: the line being sung, else the next when it starts within 8 s.
 #[derive(Clone, Copy, Debug, PartialEq)]

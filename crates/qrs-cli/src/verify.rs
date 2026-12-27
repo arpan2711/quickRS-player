@@ -49,55 +49,8 @@ pub struct Args {
     audio: bool,
 }
 
-/// Multi-song game archives that live next to the dlc folder; they aren't single songs.
-const NOT_SONGS: [&str; 10] = [
-    "audio", "cache", "crowd", "etudes", "gears", "guitars", "session", "songs", "static", "video",
-];
-
 pub fn find_song_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
-    fn walk(d: &Path, out: &mut Vec<PathBuf>) {
-        let Ok(rd) = std::fs::read_dir(d) else { return };
-        let mut items: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
-        items.sort();
-        for p in items {
-            let ext = p
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_lowercase();
-            if ext == "feedpak" || ext == "sloppak" {
-                out.push(p); // file or folder pack
-            } else if p.is_dir() {
-                walk(&p, out);
-            } else if ext == "psarc" {
-                let stem = p
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_lowercase();
-                if !NOT_SONGS.contains(&stem.as_str()) {
-                    out.push(p);
-                }
-            }
-        }
-    }
-    let mut out = Vec::new();
-    for d in dirs {
-        if !d.is_dir() {
-            continue;
-        }
-        walk(d, &mut out);
-        // The base game's on-disc songs live next to the dlc folder.
-        if d.file_name()
-            .map(|n| n.to_string_lossy().eq_ignore_ascii_case("dlc"))
-            .unwrap_or(false)
-            && let Some(parent) = d.parent()
-            && parent.join("songs.psarc").is_file()
-        {
-            out.push(parent.join("songs.psarc"));
-        }
-    }
-    out
+    qrs_library::scan::find_song_files(dirs)
 }
 
 struct Py {
@@ -109,7 +62,12 @@ struct Py {
 
 impl Py {
     fn start(python: &Path, keys: &Path) -> anyhow::Result<Py> {
-        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/parity/ref_charts.py");
+        // (a shared build has no source folder to name, and mustn't hold the builder's: run it from the repo there)
+        #[cfg(feature = "dev")]
+        let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+        #[cfg(not(feature = "dev"))]
+        let root = Path::new(".");
+        let script = root.join("tools/parity/ref_charts.py");
         let mut child = Command::new(python)
             .arg("-X")
             .arg("utf8")

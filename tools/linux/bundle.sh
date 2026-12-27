@@ -20,6 +20,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 root="$(pwd)"
 export PATH="$HOME/.cargo/bin:$PATH"
+. tools/remap.sh
 
 # signalsmith-stretch's bindgen needs libclang (the private repo's .cargo/config.toml names the Windows one; an
 # environment variable wins over it)
@@ -35,6 +36,9 @@ version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 glibc=$(ldd --version 2>&1 | sed -n '1s/.* //p')
 features="${FEATURES-qrs-app/nam}"
 echo "quickRS $version for Linux x86_64 (features: ${features:-none}, glibc $glibc)"
+if [ -z "${QUICKRS_UPDATE_PUBKEY:-}" ]; then
+    echo "WARNING: QUICKRS_UPDATE_PUBKEY is not set: this build will install updates WITHOUT checking a signature." >&2
+fi
 
 bins=(quickrs quickrs-cli)
 cargo build --profile dist -p qrs-app -p qrs-cli --no-default-features ${features:+--features "$features"}
@@ -50,6 +54,17 @@ for b in "${bins[@]}"; do
     install -m 755 "target/dist/$b" "$app/usr/bin/$b"
     strip "$app/usr/bin/$b" 2>/dev/null || true
 done
+# the licences (quickRS's, the compiled-in fonts' and ww2ogg's, and the Rust crates')
+lic="$app/usr/share/doc/quickrs/licences"
+mkdir -p "$lic"
+cp LICENSE "$lic/quickRS.txt"
+cp assets/fonts/OFL.txt "$lic/Manrope-OFL.txt"
+cp assets/fonts/Bravura-OFL.txt "$lic/Bravura-OFL.txt"
+cp assets/fonts/pedal-fonts-OFL.txt "$lic/pedal-fonts-OFL.txt"
+cp assets/fonts/room-fonts-OFL.txt "$lic/room-fonts-OFL.txt"
+cp assets/wem/LICENSE-ww2ogg.txt "$lic/ww2ogg.txt"
+python3 tools/third_party.py --target x86_64-unknown-linux-gnu --features "$features" \
+    --out "$lic/THIRD-PARTY-NOTICES.txt"
 cat > "$app/quickrs.desktop" <<EOF
 [Desktop Entry]
 Type=Application
@@ -99,6 +114,7 @@ mkdir -p "$stage"
 cp "$app"/usr/bin/* "$stage/"
 cp "$app/quickrs.desktop" "$app/quickrs.png" "$stage/"
 cp tools/linux/README-linux.txt "$stage/README.txt"
+cp -r "$app/usr/share/doc/quickrs/licences" "$stage/licences"
 tar -C "$out" -czf "$out/$tarname" "quickRS-$name"
 rm -rf "$stage" "$app"
 

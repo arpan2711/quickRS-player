@@ -160,9 +160,9 @@ pub fn mix(m: f32) -> Color32 {
 pub enum Tex {
     /// The additive surfaces' (`probe`).
     Probe,
-    /// The Go stones' (`mix_tex`).
+    /// The Go stones' (sRGB).
     Mix,
-    /// The thumb's (`mix_blur_tex`).
+    /// The thumb's (sRGB, blurred: its dish is satin).
     MixBlur,
     /// The blurred room as it is, for additive satin metal (the knobs' brushed caps, P34.8).
     Blur,
@@ -289,19 +289,28 @@ impl Hall {
 
     /// A room mesh (its vertices' UVs on `t`, colours premultiplied: an additive grey with alpha 0, or a mix's
     /// (a, a, a, a)) as meshes on the pyramid's levels for `ppp` pixels a point: each triangle that magnifies the
-    /// room stays on the full-size level (vertices shared), each that minifies it goes on the two levels round its
-    /// level of detail, its colours split between them by where it falls (`lod`).
+    /// room stays on the full-size level, each that minifies it goes on the two levels round its level of detail, its
+    /// colours split between them by where it falls (`lod`). Triangles that show nothing are left out, and a level's
+    /// triangles share the vertices that are the same: they go to the GPU every frame, and three for each triangle
+    /// were 150,000 a frame under a playing song, half of what the frame cost (P61.R3).
     pub fn mipped(&self, t: Tex, vertices: Vec<Vertex>, indices: &[u32], ppp: f32) -> Vec<Arc<Mesh>> {
         let levels = self.levels(t);
         let n = levels[0].size()[0] as f32;
         let top = (levels.len() - 1) as f32;
-        let mut out: Vec<Mesh> = levels.iter().map(|l| Mesh::with_texture(l.id())).collect();
-        let mut base_idx = Vec::with_capacity(indices.len());
+        let mut out: Vec<Shared> = levels
+            .iter()
+            .map(|l| Shared::new(l.id(), vertices.len()))
+            .collect();
         for tri in indices.chunks_exact(3) {
-            let v = [tri[0], tri[1], tri[2]].map(|i| vertices[i as usize]);
+            let tri = [tri[0], tri[1], tri[2]];
+            let v = tri.map(|i| vertices[i as usize]);
+            let (a, b) = (v[1].pos - v[0].pos, v[2].pos - v[0].pos);
+            if a.x * b.y == a.y * b.x || v.iter().all(|x| x.color == Color32::TRANSPARENT) {
+                continue;
+            }
             let l = lod(v.map(|x| x.pos), v.map(|x| x.uv), n, ppp).min(top);
-            if l <= 0.01 || v.iter().all(|x| x.color == Color32::TRANSPARENT) {
-                base_idx.extend_from_slice(tri);
+            if l <= 0.01 {
+                out[0].push(tri, v);
                 continue;
             }
             let lo = l.floor();
@@ -310,30 +319,21 @@ impl Hall {
                 if w < 0.01 || level >= out.len() {
                     continue;
                 }
-                let m = &mut out[level];
-                let at = m.vertices.len() as u32;
-                for x in v {
-                    m.vertices.push(Vertex {
-                        color: x.color.gamma_multiply(w),
-                        ..x
-                    });
-                }
-                m.indices.extend_from_slice(&[at, at + 1, at + 2]);
+                let v = v.map(|x| Vertex {
+                    color: x.color.gamma_multiply(w),
+                    ..x
+                });
+                out[level].push(tri, v);
             }
         }
-        // the full-size level: the shared vertices and their triangles, then any minified ones put there
-        let extra = std::mem::take(&mut out[0]);
-        let mut first = Mesh::with_texture(levels[0].id());
-        first.vertices = vertices;
-        first.indices = base_idx;
-        first.append(extra);
-        out[0] = first;
         // (a mesh with no triangles must not reach the GPU: wgpu can't bind an empty index buffer)
         out.into_iter()
+            .map(|m| m.mesh)
             .filter(|m| !m.indices.is_empty())
             .map(Arc::new)
             .collect()
     }
+
     /// The room for this context (its textures uploaded the first time).
     pub fn get(ctx: &Context) -> Arc<Hall> {
         let id = Id::new("qrs-hall");
@@ -350,20 +350,44 @@ impl Hall {
         self.probe[0].id()
     }
 
-    /// The Go stones' room (sRGB).
-    pub fn mix_tex(&self) -> TextureId {
-        self.mix[0].id()
-    }
-
-    /// The thumb's room (sRGB, blurred: its dish is satin).
-    pub fn mix_blur_tex(&self) -> TextureId {
-        self.mix_blur[0].id()
-    }
-
     /// The room's local radiance at `uv` (linear, per channel): the blurred copy, bilinear at texel centres,
     /// clamped, `/ 255 / E_T`.
     pub fn radiance(&self, uv: [f32; 2]) -> [f32; 3] {
         radiance_in(&self.blur, self.blur_px, uv)
+    }
+}
+
+/// A mesh being put together: a vertex already in it in the same colour is used again.
+struct Shared {
+    mesh: Mesh,
+    /// By vertex of the surface: the last one of it in the mesh; and by vertex of the mesh, the one before of the same.
+    last: Vec<u32>,
+    before: Vec<u32>,
+}
+
+impl Shared {
+    fn new(t: TextureId, vertices: usize) -> Shared {
+        Shared {
+            mesh: Mesh::with_texture(t),
+            last: vec![u32::MAX; vertices],
+            before: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, tri: [u32; 3], v: [Vertex; 3]) {
+        for (i, v) in tri.into_iter().zip(v) {
+            let last = &mut self.last[i as usize];
+            let mut at = *last;
+            while at != u32::MAX && self.mesh.vertices[at as usize].color != v.color {
+                at = self.before[at as usize];
+            }
+            if at == u32::MAX {
+                at = self.mesh.vertices.len() as u32;
+                self.mesh.vertices.push(v);
+                self.before.push(std::mem::replace(last, at));
+            }
+            self.mesh.indices.push(at);
+        }
     }
 }
 
@@ -479,7 +503,7 @@ mod tests {
         );
         assert!(only.iter().all(|m| !m.indices.is_empty()) && only.len() == 2);
         assert_eq!(meshes[0].texture_id, hall.probe());
-        assert_eq!((meshes[0].vertices.len(), meshes[0].indices.len()), (6, 3));
+        assert_eq!((meshes[0].vertices.len(), meshes[0].indices.len()), (3, 3));
         for m in &meshes[1..] {
             assert_eq!(m.indices.len(), 3);
             // the two halves add up to the triangle's light
@@ -492,6 +516,33 @@ mod tests {
         }
         assert_eq!(meshes[1].texture_id, hall.probe[2].id());
         assert_eq!(meshes[2].texture_id, hall.probe[3].id());
+        // two minified triangles with a side in common: four vertices a level, not six; one of no area, or that
+        // shows nothing, is left out
+        let quad = vec![
+            v(100.0, 0.0, 0.1, 0.1),
+            v(101.0, 0.0, 0.1 + s, 0.1),
+            v(100.0, 1.0, 0.1, 0.1 + s),
+            v(101.0, 1.0, 0.1 + s, 0.1 + s),
+        ];
+        let idx = [0, 1, 2, 1, 3, 2];
+        let shared = hall.mipped(Tex::Probe, quad.clone(), &idx, 1.0);
+        assert_eq!(shared.len(), 2);
+        for m in &shared {
+            assert_eq!((m.vertices.len(), m.indices.len()), (4, 6));
+            // (each corner is where it was)
+            for (k, i) in m.indices.iter().enumerate() {
+                assert_eq!(m.vertices[*i as usize].pos, quad[idx[k] as usize].pos);
+            }
+        }
+        assert!(hall.mipped(Tex::Probe, quad.clone(), &[0, 1, 1], 1.0).is_empty());
+        let unseen = quad
+            .into_iter()
+            .map(|x| Vertex {
+                color: Color32::TRANSPARENT,
+                ..x
+            })
+            .collect();
+        assert!(hall.mipped(Tex::Probe, unseen, &idx, 1.0).is_empty());
     }
 
     #[test]

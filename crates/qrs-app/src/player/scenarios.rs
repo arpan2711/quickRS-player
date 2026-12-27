@@ -34,7 +34,7 @@ const SECTIONS: [(&str, f64, f64); 4] = [
     ("outro", 48.0, 64.0),
 ];
 
-fn part() -> qrs_formats::Arrangement {
+pub fn part() -> qrs_formats::Arrangement {
     let mut a = qrs_formats::Arrangement::new("Lead");
     a.song_length = BARS as f64 * 4.0 + 2.0;
     a.beats = (0..=BARS * 4)
@@ -153,7 +153,13 @@ impl H {
     /// `with` on the part with a difficulty ladder (`ladder`, P54.28): eight phrases of two bars, riff A and riff B
     /// in turn, each with five levels.
     pub fn with_ladder(cfg: impl FnOnce(&mut qrs_library::Config)) -> H {
-        H::with_all(cfg, part(), Some(ladder(&part())))
+        // (both off until asked for, D1097)
+        let on = |c: &mut qrs_library::Config| {
+            c.set(crate::experimental::LEVELS, true);
+            c.set(crate::experimental::TEACHER, true);
+            cfg(c);
+        };
+        H::with_all(on, part(), Some(ladder(&part())))
     }
 
     fn with_all(
@@ -228,7 +234,12 @@ impl H {
         }
         if p.countdown_until.is_some() {
             // (the song opens now: the count-in from here, not from before the engine came up)
-            p.countdown_until = Some(Instant::now() + Duration::from_secs_f32(super::COUNTDOWN));
+            let secs = if p.tune_ask && p.retune_offer().is_some() {
+                super::COUNTDOWN_ASK
+            } else {
+                super::COUNTDOWN
+            };
+            p.countdown_until = Some(Instant::now() + Duration::from_secs_f32(secs));
         }
         let mut h = H {
             st,
@@ -308,6 +319,8 @@ impl H {
                     .checked_sub(Duration::from_secs_f64(dt))
                     .unwrap_or(self.p.speed_at);
             }
+            let back = Duration::from_secs_f64(dt);
+            self.p.stopped_at = self.p.stopped_at.and_then(|t| t.checked_sub(back));
             self.p.transport.step_held(dt);
             self.p.update(&mut self.st);
             self.pin();
@@ -351,6 +364,7 @@ impl H {
 
     /// Every note before chart time `t` judged: hits, with misses in [miss_a, miss_b).
     pub fn played_to(&mut self, t: f64, miss: (f64, f64)) {
+        self.p.heard.plucks(1);
         for g in self.p.scorer.groups.iter_mut().filter(|g| g.t < t) {
             g.state = Some(if miss.0 <= g.t && g.t < miss.1 {
                 Judgement::Miss
@@ -371,6 +385,41 @@ impl H {
         assert!(self.p.review.is_some(), "the run's review is made");
         // back on the song: the results card closed
         self.act("summary_close");
+    }
+
+    /// The guitar heard at every note in [a, b), none of them hit.
+    pub fn strum(&mut self, a: f64, b: f64) {
+        let at: Vec<f64> = self.p.scorer.groups.iter().map(|g| g.t).collect();
+        for t in at.into_iter().filter(|&t| a <= t && t < b) {
+            self.p.heard.pluck_at(t);
+        }
+    }
+
+    /// Once round the loop, the guitar "down", "wrong" (heard, nothing right) or "clean" (every note hit).
+    pub fn pass(&mut self, how: &str) {
+        let (a, b) = self.range().expect("a loop");
+        let n = self.p.loop_passes;
+        let mut heard = false;
+        for _ in 0..1200 {
+            self.tick(0.1);
+            let now = self.now();
+            if how == "wrong" && !heard && now >= a - 0.1 && now < b {
+                self.strum(a, b);
+                heard = true;
+            }
+            if how == "clean" {
+                self.p.heard.plucks(1);
+                for g in &mut self.p.scorer.groups {
+                    if a <= g.t && g.t < b && g.t <= now {
+                        g.state = Some(Judgement::Hit);
+                    }
+                }
+            }
+            if self.p.loop_passes > n {
+                return;
+            }
+        }
+        panic!("no pass at {}", self.now());
     }
 
     /// Play from where it is (Space), through any count-in.
@@ -402,6 +451,102 @@ fn countdown_on_counts_in_everywhere() {
     assert!(!h.playing());
     h.key(Key::O);
     assert!(h.counting(), "continuous from stopped counts in");
+}
+
+#[test]
+fn a_pass_with_the_guitar_down_moves_no_speed_level_or_file() {
+    // Auto's ladder, after a run that was heard: 85%, then the guitar put down
+    let mut h = H::new();
+    h.st.config.set(super::dd::AUTO, true);
+    h.p.practice.ladder_on = true;
+    h.settle();
+    h.strum(0.0, 16.0);
+    h.tick(5.0);
+    h.select(16.0, 24.0);
+    h.p.set_speed_to(0.85);
+    h.settle();
+    // (climbed here from 70%, so rough passes would step back)
+    let ladder = h.p.practice.ladders.entry((16000, 24000)).or_default();
+    ladder.from = Some(0.7);
+    for _ in 0..3 {
+        h.pass("down");
+    }
+    assert_eq!(h.speed(), 0.85, "{}", h.toast());
+    assert!(super::progress::flush(Duration::from_secs(5)));
+    assert!(!h.p.practice.path.exists(), "nothing kept");
+    // and a quiet but real one, every note wrong: two rough passes step the speed down
+    h.pass("wrong");
+    h.pass("wrong");
+    h.settle();
+    assert_eq!(h.speed(), 0.8, "{}", h.toast());
+}
+
+#[test]
+fn a_run_with_nothing_right_is_sent_to_the_tuner() {
+    let mut h = H::new();
+    h.settle();
+    h.strum(0.0, 64.0);
+    let d = h.p.transport.duration();
+    h.tick(d - h.now() + 1.0);
+    assert!(h.p.summary_up() && !h.p.unheard());
+    h.key(Key::Enter);
+    assert!(!h.p.summary_up());
+    assert_eq!(h.p.setup_focus, Some("tuner"));
+}
+
+#[test]
+fn a_silent_pass_leaves_the_climb_where_it_is() {
+    let mut h = H::new();
+    h.p.practice.ladder_on = false;
+    h.settle();
+    h.played_to(100.0, (20.0, 44.0));
+    let d = h.p.transport.duration();
+    h.p.transport.seek(d);
+    h.p.transport.pause();
+    h.p.countdown_until = None;
+    h.tick(0.1);
+    h.act("sum_worst");
+    h.settle();
+    let from = h.speed();
+    h.pass("clean");
+    h.pass("clean");
+    h.settle();
+    let speed = h.speed();
+    assert!((speed - from - 0.05).abs() < 1e-9, "{speed} from {from}");
+    for _ in 0..3 {
+        h.pass("down");
+    }
+    assert_eq!(h.speed(), speed, "{}", h.toast());
+}
+
+#[test]
+fn a_phrase_with_the_guitar_down_keeps_its_level() {
+    let mut h = H::with_ladder(medium);
+    h.settle();
+    // riff A's first turn played (badly), then the guitar put down for the rest
+    h.strum(0.0, 8.0);
+    h.tick(9.0 - h.now());
+    let played = levels(&h);
+    h.tick(33.0 - h.now());
+    assert_eq!(levels(&h), played);
+}
+
+#[test]
+fn up_and_down_size_what_is_showing_and_the_tab_zoom_is_kept() {
+    let mut h = H::new();
+    h.key(Key::ArrowUp);
+    let zoom = h.p.tab.zoom;
+    assert!(zoom > 1.1, "{zoom}");
+    assert!((h.st.config.f64("tab_zoom", 1.0) - zoom as f64).abs() < 1e-6);
+    let next = H::with(|c| c.set("tab_zoom", 1.15));
+    assert!((next.p.tab.zoom - 1.15).abs() < 1e-6, "{}", next.p.tab.zoom);
+    h.key(Key::V);
+    let size = h.p.highway.size;
+    h.key(Key::ArrowUp);
+    assert!(h.p.highway.size > size && h.p.tab.zoom == zoom);
+    assert!(h.toast().starts_with("Note size"), "{}", h.toast());
+    h.key(Key::ArrowDown);
+    assert_eq!(h.p.highway.size, size);
 }
 
 #[test]
@@ -441,7 +586,7 @@ fn countdown_off_never_counts_in() {
 #[test]
 fn opened_paused_with_the_countdown_off_waits_for_play() {
     let mut h = H::with(|c| c.set("countdown", false));
-    h.p.open_paused();
+    h.p.open_paused(&mut h.st);
     assert!(!h.playing(), "a double-click opens it paused");
     h.key(Key::Space);
     assert!(h.playing() && !h.counting(), "the first Play plays at once");
@@ -504,6 +649,32 @@ fn a_clean_pass_at_seventy_percent_counts_and_keeps_the_speed() {
     assert_eq!(h.p.loop_acc, Some(1.0));
     assert!((h.speed() - speed).abs() < 1e-9, "the speed stays");
     assert_eq!(h.range(), Some((16.0, 32.0)));
+}
+
+/// P61 L5: a loop's kept speed is read off the frame: a write that hangs (a locked progress.json) never holds one.
+#[test]
+fn a_loop_picks_up_its_kept_speed_without_holding_a_frame() {
+    let mut h = H::new();
+    h.p.practice.ladder_on = true;
+    h.settle();
+    let key = h.p.history_key();
+    super::progress::store_loop_later(&h.p.practice.path, &key, (16000, 32000), (0.75, 0.6), 5.0);
+    let _busy = super::progress::hold_write();
+    h.p.transport.seek(20.0);
+    let t = std::time::Instant::now();
+    h.key(Key::L);
+    h.tick(0.1);
+    assert!(
+        t.elapsed() < std::time::Duration::from_millis(1500),
+        "{:?}",
+        t.elapsed()
+    );
+    // (the writer thread answers in its own time; the harness steps the song far faster than that)
+    while (h.speed() - 0.75).abs() > 1e-9 && t.elapsed() < std::time::Duration::from_secs(10) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        h.tick(0.1);
+    }
+    assert!((h.speed() - 0.75).abs() < 1e-9, "{}", h.speed());
 }
 
 #[test]
@@ -896,6 +1067,356 @@ fn a_takes_tab_in_continuous_mode_doesnt_score_the_game_again() {
     assert_eq!(h.p.arcade.total, total, "the same notes don't score every frame");
 }
 
+/// R1 M3: in a window under 700 points high continuous mode draws one strip at the tab's foot, not the three
+/// cards; a taller one has no strip.
+#[test]
+fn every_window_has_one_practice_strip() {
+    let mut h = H::new();
+    h.settle();
+    h.p.transport.pause();
+    h.select(8.0, 16.0);
+    h.p.continuous = true;
+    let ctx = egui::Context::default();
+    qrs_ui::text::install(&ctx);
+    for (w, height) in [(980.0f32, 574.0f32), (1920.0, 1080.0)] {
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, height));
+        let scale = (w / 1400.0).min(height / 820.0).clamp(0.7, 2.2) as f64;
+        let frame = |h: &mut H, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(area),
+                max_texture_side: Some(16384),
+                events,
+                ..Default::default()
+            };
+            let mut out =
+                qrs_ui::units::with_scale(scale, || ctx.run_ui(input, |ui| h.p.ui(ui, &mut h.st, area)));
+            out.textures_delta.clear();
+        };
+        h.p.cards_pinned = false;
+        frame(&mut h, Vec::new());
+        frame(&mut h, Vec::new());
+        let strip = h.p.practice_strip;
+        assert!(strip.is_positive(), "{w} x {height}");
+        assert!(
+            strip.height() <= 57.0 * scale.max(1.0) as f32,
+            "{}",
+            strip.height()
+        );
+        assert!(!h.p.cards_rect.is_positive(), "the cards wait for a click");
+        assert!(!h.p.tab.compact, "the closer rows aren't the setting");
+        // a click holds the cards up once the pointer has gone
+        let at = strip.left_center() + egui::vec2(20.0, 0.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        // P61.R3 M3: the pointer resting there opens nothing
+        frame(&mut h, vec![egui::Event::PointerMoved(at)]);
+        frame(&mut h, Vec::new());
+        assert!(!h.p.cards_rect.is_positive(), "{w}: hovering covers the notes");
+        frame(&mut h, vec![button(true)]);
+        frame(&mut h, vec![button(false)]);
+        frame(&mut h, vec![egui::Event::PointerGone]);
+        frame(&mut h, Vec::new());
+        assert!(h.p.cards_rect.is_positive(), "a click opens the cards");
+        // Esc closes them, and does nothing else
+        h.key(Key::Escape);
+        frame(&mut h, Vec::new());
+        assert!(!h.p.cards_rect.is_positive(), "Esc closes them");
+        assert!(h.p.loop_a.is_some() && h.p.continuous);
+        // and a second click does
+        for _ in 0..2 {
+            frame(&mut h, vec![egui::Event::PointerMoved(at)]);
+            frame(&mut h, vec![button(true)]);
+            frame(&mut h, vec![button(false)]);
+            frame(&mut h, Vec::new());
+        }
+        assert!(!h.p.cards_rect.is_positive(), "a second click closes them");
+    }
+}
+
+/// R1 M3, in every view: the small window's practice strip stays off the two rows being read.
+#[test]
+fn the_practice_strip_clears_the_rows_being_read() {
+    use qrs_formats::lyrics::{Line, Syllable};
+    for score in [
+        super::tab::Score::Tab,
+        super::tab::Score::Staff,
+        super::tab::Score::Both,
+    ] {
+        let mut h = H::new();
+        h.settle();
+        h.p.transport.pause();
+        h.select(8.0, 16.0);
+        h.p.continuous = true;
+        h.p.tab_score = score;
+        h.p.tab.jump = true;
+        h.p.lyrics = (0..60)
+            .map(|i| Line {
+                syllables: vec![Syllable {
+                    time: i as f64,
+                    end: i as f64 + 0.5,
+                    text: "la ".into(),
+                    pitch: None,
+                }],
+            })
+            .collect();
+        // (a 980x574 window: the app draws it at 0.7, so 1400x820 points)
+        qrs_ui::text::install(&h.st.ctx);
+        h.st.ctx.set_pixels_per_point(0.7);
+        for _ in 0..40 {
+            // (frames of 100 ms, so following comes to rest)
+            h.p.tab.last = Instant::now() - Duration::from_millis(100);
+            qrs_ui::units::with_scale(0.7, || draw_at(&mut h, 1400.0, 820.0, 1));
+        }
+        let strip = h.p.practice_strip;
+        let (cur, next) = h.p.tab.cur_rows;
+        assert!(strip.is_positive() && cur.is_positive(), "{score:?}");
+        for row in [cur, next] {
+            assert!(
+                !row.is_positive() || !strip.intersects(row),
+                "{score:?}: the strip {strip:?} over {row:?}"
+            );
+        }
+    }
+}
+
+/// R2 H3, H4: what lies along the foot is one slim strip at every window size, and covers neither the row being
+/// read nor the next, in every view and tab size and on the highway.
+#[test]
+fn nothing_at_the_foot_covers_what_is_about_to_be_played() {
+    use super::tab::Score;
+    let mut bad = Vec::new();
+    for (w, height) in [
+        (980.0f32, 574.0f32),
+        (1366.0, 768.0),
+        (1920.0, 1080.0),
+        (3840.0, 2160.0),
+    ] {
+        for (view, zoom) in [
+            (Some(Score::Tab), 1.0),
+            (Some(Score::Tab), 1.52),
+            (Some(Score::Tab), 2.0),
+            (Some(Score::Staff), 1.0),
+            (Some(Score::Staff), 1.52),
+            (Some(Score::Both), 1.0),
+            (Some(Score::Both), 1.52),
+            (None, 1.0),
+        ] {
+            let mut h = H::new();
+            h.settle();
+            h.p.transport.pause();
+            h.select(8.0, 16.0);
+            h.p.continuous = true;
+            match view {
+                Some(score) => h.p.tab_score = score,
+                None => h.p.hw_on = true,
+            }
+            h.p.tab.zoom = zoom;
+            h.p.tab.jump = true;
+            // (the app draws at this scale: `qrs_ui::units`)
+            let scale = (w / 1400.0).min(height / 820.0).clamp(0.7, 2.2);
+            let (lw, lh) = (w, height);
+            qrs_ui::text::install(&h.st.ctx);
+            h.st.ctx.set_pixels_per_point(1.0);
+            for _ in 0..30 {
+                // (frames of 100 ms, so following comes to rest)
+                h.p.tab.last = Instant::now() - Duration::from_millis(100);
+                qrs_ui::units::with_scale(scale as f64, || draw_at(&mut h, lw, lh, 1));
+            }
+            let foot = h.p.foot_drawn.clone();
+            assert!(
+                !foot.is_empty(),
+                "{w} x {height} {view:?} {zoom}: nothing at the foot"
+            );
+            let strip = h.p.practice_strip;
+            assert!(
+                strip.is_positive()
+                    && !h.p.cards_rect.is_positive()
+                    && strip.height() <= 57.0 * scale.max(1.0),
+                "{w} x {height} {view:?} {zoom}: {strip:?}"
+            );
+            let rows: Vec<egui::Rect> = match view {
+                Some(_) => [h.p.tab.cur_rows.0, h.p.tab.cur_rows.1].into(),
+                None => h.p.highway.lanes.clone(),
+            };
+            assert!(
+                rows.first().is_some_and(|r| r.is_positive()),
+                "{w} x {height} {view:?}"
+            );
+            for row in rows.iter().filter(|r| r.is_positive()) {
+                for f in &foot {
+                    if f.intersect(*row).is_positive() {
+                        bad.push(format!("{w} x {height} {view:?} {zoom}: {f:?} over {row:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// R2 H5: one message at a time, in its own spot: over no key, not over the row being read or the next, and not over
+/// what lies along the foot. While a new speed is made, what was said waits for it.
+#[test]
+fn messages_cover_no_key_and_no_row_and_queue() {
+    for (w, height) in [(980.0f32, 574.0f32), (1366.0, 768.0), (1920.0, 1080.0)] {
+        for hw in [false, true] {
+            let mut h = H::new();
+            h.settle();
+            h.p.transport.pause();
+            h.p.hw_on = hw;
+            h.p.tab.jump = true;
+            let scale = (w / 1400.0).min(height / 820.0).clamp(0.7, 2.2) as f64;
+            qrs_ui::text::install(&h.st.ctx);
+            let draw = |h: &mut H| {
+                for _ in 0..4 {
+                    h.p.tab.last = Instant::now() - Duration::from_millis(100);
+                    qrs_ui::units::with_scale(scale, || draw_at(h, w, height, 1));
+                }
+            };
+            draw(&mut h);
+            h.p.say_for(
+                "70% now, 5% faster after two passes at 90% or better, up to 100%.",
+                "",
+                60.0,
+            );
+            draw(&mut h);
+            let check = |h: &H, what: &str| {
+                let m = h.p.message_rect;
+                let at = format!("{what}, {w} x {height}, highway {hw}: {m:?}");
+                assert!(m.is_positive(), "{at}");
+                let tools = if hw {
+                    h.p.highway.tools_plate
+                } else {
+                    h.p.tools_rect
+                };
+                assert!(
+                    tools.is_positive() && !m.intersects(tools),
+                    "{at} over the toolbar {tools:?}"
+                );
+                let rows = if hw {
+                    Vec::new()
+                } else {
+                    vec![h.p.tab.cur_rows.0, h.p.tab.cur_rows.1]
+                };
+                for row in rows.into_iter().filter(|r| r.is_positive()) {
+                    assert!(!m.intersect(row).is_positive(), "{at} over a row {row:?}");
+                }
+            };
+            check(&h, "said");
+            // (slower: the speed being made takes the spot, and what was said is still to come)
+            h.key_with(Key::Equals, Modifiers::COMMAND);
+            draw(&mut h);
+            assert!(h.p.pending_speed.is_some());
+            check(&h, "preparing");
+            let until = h.p.toast.as_ref().expect("what was said waits").2;
+            assert!(until > Instant::now() + Duration::from_secs(1));
+        }
+    }
+}
+
+/// R2 art A1: with Continuous on, a new speed on its way is said in the strip or the plate at the foot, not in a
+/// notice of its own.
+#[test]
+fn continuous_says_a_new_speed_in_its_own_strip() {
+    for (w, height) in [(980.0f32, 574.0f32), (1366.0, 768.0), (1920.0, 1080.0)] {
+        let mut h = H::new();
+        h.settle();
+        h.p.transport.pause();
+        h.select(8.0, 16.0);
+        h.p.continuous = true;
+        let scale = (w / 1400.0).min(height / 820.0).clamp(0.7, 2.2) as f64;
+        qrs_ui::text::install(&h.st.ctx);
+        let draw = |h: &mut H| {
+            for _ in 0..4 {
+                h.p.tab.last = Instant::now() - Duration::from_millis(100);
+                qrs_ui::units::with_scale(scale, || draw_at(h, w, height, 1));
+            }
+        };
+        h.p.shot_stretch = Some(0.8);
+        draw(&mut h);
+        let at = format!("{w} x {height}: {:?} of {:?}", h.p.foot_progress, h.p.foot_drawn);
+        assert!(h.p.foot_drawn.contains(&h.p.foot_progress), "{at}");
+        assert!(
+            !h.p.message_rect.is_positive(),
+            "{at}, and a notice {:?}",
+            h.p.message_rect
+        );
+    }
+}
+
+/// R2 H5: what's told while playing (the input lost, a loop set while a new speed is made) takes turns in the one
+/// spot, over no card of the highway or the tab, full screen or not; and the full screen's "no input" sign stays off
+/// the strip at the foot.
+#[test]
+fn what_is_told_covers_no_card() {
+    for (w, height) in [(980.0f32, 574.0f32), (1366.0, 768.0), (1920.0, 1080.0)] {
+        for (hw, full) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut h = H::new();
+            h.settle();
+            h.p.transport.pause();
+            h.select(8.0, 16.0);
+            h.p.continuous = true;
+            h.p.hw_on = hw;
+            h.p.tab_full = full;
+            h.p.ears.staged = Some(super::sign::Sign::NoInput);
+            let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, height));
+            let scale = (w / 1400.0).min(height / 820.0).clamp(0.7, 2.2) as f64;
+            let ctx = h.st.ctx.clone();
+            qrs_ui::text::install(&ctx);
+            h.p.say_for(
+                "Input lost",
+                "  \u{b7}  Guitar Interface (ASIO): device unplugged (test)  \u{b7}  reconnecting\u{2026}",
+                60.0,
+            );
+            for k in 0..20 {
+                let input = egui::RawInput {
+                    screen_rect: Some(area),
+                    max_texture_side: Some(16384),
+                    time: Some(k as f64 * 0.1),
+                    ..Default::default()
+                };
+                h.p.tab.last = Instant::now() - Duration::from_millis(100);
+                let mut out =
+                    qrs_ui::units::with_scale(scale, || ctx.run_ui(input, |ui| h.p.ui(ui, &mut h.st, area)));
+                out.textures_delta.clear();
+            }
+            let m = h.p.message_rect;
+            let at = format!("{w} x {height}, highway {hw}, full {full}: {m:?}");
+            assert!(m.is_positive(), "{at}");
+            let page = if hw {
+                super::dock::Page::Highway
+            } else {
+                super::dock::Page::Tab
+            };
+            if full {
+                for card in h.p.dock(page).rects() {
+                    assert!(!m.intersect(card).is_positive(), "{at} over a card {card:?}");
+                }
+                let (sign, strip) = (h.p.sign_rect, h.p.practice_strip);
+                assert!(
+                    sign.is_positive() && strip.is_positive(),
+                    "{at}: {sign:?} {strip:?}"
+                );
+                assert!(
+                    !sign.intersects(strip),
+                    "{at}: the sign {sign:?} on the strip {strip:?}"
+                );
+            }
+            if hw {
+                let well = h.p.well;
+                let marks = qrs_ui::units::with_scale(scale, || h.p.hw_marks_layout(&ctx, well));
+                if let Some((card, _)) = marks {
+                    assert!(!m.intersect(card).is_positive(), "{at} over the marks {card:?}");
+                }
+            }
+        }
+    }
+}
+
 // -- modes -----------------------------------------------------------------------------------------------------
 
 #[test]
@@ -1097,7 +1618,7 @@ fn the_tab_dock_floats_clear_of_the_rows_being_read() {
     h.p.hw_on = false;
     let ids = ["score", "shapes", super::teacher::DOCK_ID];
     let (mut moved, mut faded, mut forced) = (0, 0, 0);
-    for open in [true, false] {
+    for (open, slow) in [(true, 0), (false, 0), (true, 100), (false, 100)] {
         for id in ids {
             dock::set_open(&mut h.st.config, Page::Tab, id, open);
         }
@@ -1117,6 +1638,9 @@ fn the_tab_dock_floats_clear_of_the_rows_being_read() {
                     let tag = format!("open {open} {w}x{ht} at {at} nudge {nudge}");
                     // (frames until the cards rest, every one checked: a move takes about a third of a second)
                     for f in 0..60 {
+                        // (the frame's length said, not left to the machine: none, or a slow frame's, where the
+                        // page follows again and moves its rows under the cards)
+                        h.p.tab.last = Instant::now() - Duration::from_millis(slow);
                         draw_at(&mut h, w, ht, 1);
                         if f >= 6 && h.p.dock(Page::Tab).settled() {
                             break;
@@ -1350,6 +1874,45 @@ fn medium(c: &mut qrs_library::Config) {
     super::dd::set_auto(c, true);
 }
 
+/// D1097: the levels and the Teacher are out of sight until switched on in Settings › Experimental: every note shows
+/// whatever a song's kept levels say, and switching with the song open takes effect at once, the levels kept.
+#[test]
+fn levels_and_the_teacher_are_off_until_asked_for() {
+    use super::teacher::DOCK_ID;
+    let teacher = |h: &H| {
+        let card = super::tiles::tile_order(&h.st).iter().any(|o| o.0 == "teacher");
+        let panel =
+            h.p.dock_panels(super::dock::Page::Tab)
+                .iter()
+                .any(|p| p.id == DOCK_ID);
+        assert_eq!(card, panel);
+        card
+    };
+    let mut h = H::with_all(medium, part(), Some(ladder(&part())));
+    assert!(h.p.dd.is_none() && h.p.at_max_settings());
+    assert_eq!(
+        h.p.chart.glyphs.len(),
+        64,
+        "every note, whatever NEW SONGS START AT says"
+    );
+    assert!(!teacher(&h));
+    h.ctrl(Key::ArrowDown);
+    assert!(h.toast().contains("Difficulty levels are off"), "{}", h.toast());
+    // the card switched on alone
+    h.st.config.set(crate::experimental::TEACHER, true);
+    h.p.reload_settings(&h.st);
+    assert!(teacher(&h) && h.p.dd.is_none());
+
+    // on, then switched off mid-song: whole at once, the levels the song had kept for the next time
+    let mut h = H::with_ladder(medium);
+    assert!(teacher(&h) && h.p.chart.glyphs.len() < 64);
+    h.st.config.set(crate::experimental::LEVELS, false);
+    h.st.config.set(crate::experimental::TEACHER, false);
+    // (the synthetic part isn't on disk: only the switch itself is checked here)
+    h.p.reload_settings(&h.st);
+    assert!(!teacher(&h) && h.p.dd.is_none() && !h.p.levels_on);
+}
+
 #[test]
 fn a_new_song_starts_with_every_note_unless_the_setting_says_lower() {
     // (D692: nothing set = Full, as in 0.5.6, and By hand: nothing moves the levels until Auto is turned on)
@@ -1372,7 +1935,7 @@ fn a_new_song_starts_with_every_note_unless_the_setting_says_lower() {
     let easy = H::with_ladder(|c| c.set(super::dd::START, "easy"));
     assert_eq!(levels(&easy).0, [1; 8]);
     // a chart with one level has no ladder: every note, and the keys say so
-    let mut one = H::new();
+    let mut one = H::with(|c| c.set(crate::experimental::LEVELS, true));
     assert!(one.p.dd.is_none() && !one.p.teacher_levels());
     one.ctrl(Key::ArrowDown);
     assert!(one.toast().contains("one level"), "{}", one.toast());
@@ -1433,7 +1996,9 @@ fn clean_passes_raise_the_phrases_ahead_and_what_was_judged_stays() {
 fn it_takes_two_rough_passes_to_ease_a_phrase() {
     let mut h = H::with_ladder(medium);
     h.settle();
-    // nothing played: riff A's first turn is rough, riff B's too; nothing moves yet
+    // every note missed with the guitar heard (D941: a silent pass doesn't count): riff A's first turn is rough,
+    // riff B's too; nothing moves yet
+    h.strum(0.0, 25.0);
     h.tick(17.0 - h.now());
     assert_eq!(levels(&h).1, [2; 8]);
     // riff A's second turn rough as well: it eases a step, from its next turn
@@ -1619,13 +2184,16 @@ fn the_teacher_tile_and_its_full_screen_panel() {
     let order: Vec<&str> = super::tiles::tile_order(&h.st).into_iter().map(|o| o.0).collect();
     assert_eq!(
         order,
-        ["board", "note", "teacher", "shapes", "lyrics", "score", "tuner"]
+        [
+            "note", "teacher", "shapes", "score", "tuner", "input", "board", "output"
+        ]
     );
     assert!(super::tiles::tile_open(&h.st, "teacher"));
     assert_eq!(super::tiles::tile_label("teacher"), "Teacher");
     qrs_ui::text::install(&h.st.ctx);
     h.settle();
-    let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0));
+    // (tall enough for Note, Teacher and Score under the test's no-audio card: the column never scrolls, P57.18)
+    let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 1000.0));
     let frame = |h: &mut H| {
         let ctx = h.st.ctx.clone();
         for k in 0..2 {
@@ -1750,6 +2318,55 @@ fn next_t() -> f64 {
 }
 
 /// Draws `frames` frames of the player in a `w` x `ht` window (P54.37 tests).
+/// The results card has the song's own sleeve wherever it leaves the lines beside it whole (P61, D1048): at every
+/// window size, for a new best, a low run, a run of a part, and a song with a long name.
+#[test]
+fn the_results_card_has_the_songs_sleeve() {
+    for (w, height) in [
+        (980.0f32, 574.0f32),
+        (1366.0, 768.0),
+        (1920.0, 1080.0),
+        (3840.0, 2160.0),
+    ] {
+        for kind in ["best", "low", "part"] {
+            let mut h = H::new();
+            h.settle();
+            h.strum(0.0, 64.0);
+            let d = h.p.transport.duration();
+            h.tick(d - h.now() + 1.0);
+            assert!(h.p.summary_up() && !h.p.unheard());
+            h.p.entry.title =
+                "A Long Night Out on the Edge of the Town (Remastered, Live at the Hall)".into();
+            h.p.new_best = kind == "best";
+            h.p.result_scored = kind != "part";
+            let scale = (w / 1400.0).min(height / 820.0).clamp(0.7, 2.2) as f64;
+            qrs_ui::text::install(&h.st.ctx);
+            h.st.ctx.set_zoom_factor(scale as f32);
+            let (w, height) = (w / scale as f32, height / scale as f32);
+            let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, height));
+            let ctx = h.st.ctx.clone();
+            qrs_ui::units::with_scale(scale, || {
+                let input = egui::RawInput {
+                    screen_rect: Some(area),
+                    time: Some(next_t()),
+                    ..Default::default()
+                };
+                // (the card itself: the page under it waits for its blurred picture, which a test has none of)
+                let mut out = ctx.run_ui(input, |ui| h.p.draw_summary(ui, &h.st, area));
+                out.textures_delta.clear();
+            });
+            let at = format!(
+                "{w} x {height}, {kind}, up {}: {:?}",
+                h.p.summary_up(),
+                h.p.sleeve_drawn
+            );
+            let s = h.p.sleeve_drawn;
+            assert!(s.is_positive() && (s.width() - s.height()).abs() < 0.01, "{at}");
+            assert!(s.width() >= 98.0 && s.min.x > w / 2.0 && s.max.x < w, "{at}");
+        }
+    }
+}
+
 fn draw_at(h: &mut H, w: f32, ht: f32, frames: usize) -> egui::Rect {
     let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, ht));
     let ctx = h.st.ctx.clone();
@@ -1913,6 +2530,101 @@ fn the_tab_plate_never_covers_the_cursor_row_while_following() {
             }
         }
     }
+}
+
+/// D1100 (owner: the selection's bar lay under the Tab / Highway toolbar, its x covered): at every size, in full screen
+/// too, whichever bars are selected and wherever the page is, the bar is whole inside the tab, off the toolbar and the
+/// panels, and off the selected bars unless they fill the tab.
+#[test]
+fn the_selections_bar_keeps_off_the_toolbar_the_panels_and_the_selected_bars() {
+    let mut h = H::new();
+    qrs_ui::text::install(&h.st.ctx);
+    h.settle();
+    h.p.transport.pause();
+    let mut seen = std::collections::HashMap::new();
+    for full in [false, true] {
+        for (score, compact) in [
+            (super::tab::Score::Tab, false),
+            (super::tab::Score::Tab, true),
+            (super::tab::Score::Both, false),
+        ] {
+            for (w, ht) in [
+                (1458.0, 820.0),
+                (980.0, 574.0),
+                (1400.0, 1643.0),
+                (2560.0, 1440.0),
+            ] {
+                h.p.tab_full = full;
+                h.p.tab_score = score;
+                h.p.tab.compact = compact;
+                h.p.tab.sel = None;
+                for at in [2.0, 20.0, 37.0] {
+                    h.p.seek(at);
+                    h.p.tab.follow = true;
+                    h.p.tab.jump = true;
+                    draw_at(&mut h, w, ht, 3);
+                    let Some((a, b)) = h.p.tab.measure_at(at).map(|m| (m.start, m.end)) else {
+                        continue;
+                    };
+                    let len = b - a;
+                    for (from, n) in [
+                        (-1.0, 1.0),
+                        (0.0, 1.0),
+                        (1.0, 1.0),
+                        (2.0, 1.0),
+                        (3.0, 1.0),
+                        (0.0, 6.0),
+                        (6.0, 2.0),
+                    ] {
+                        let sel = (a + from * len, a + (from + n) * len);
+                        if sel.0 < 0.0 || h.p.tab.measure_at(sel.1 - 0.1).is_none() {
+                            continue;
+                        }
+                        h.p.tab.sel = Some(sel);
+                        // (the panels are placed after the tab: the bar is off them from the second frame)
+                        draw_at(&mut h, w, ht, 3);
+                        let tag = format!(
+                            "full {full} {score:?} compact {compact} {w}x{ht} at {at} bars {from}+{n}"
+                        );
+                        let bar = h.p.tab.sel_tools;
+                        assert!(bar.is_positive(), "{tag}: drawn");
+                        assert!(
+                            h.p.well.expand(0.5).contains_rect(bar),
+                            "{tag}: {bar:?} in {:?}",
+                            h.p.well
+                        );
+                        assert!(!bar.intersects(h.p.tools_rect), "{tag}: on the toolbar");
+                        if full {
+                            for r in h.p.dock_tab.places() {
+                                assert!(!bar.intersects(r), "{tag}: {bar:?} on a panel {r:?}");
+                            }
+                        }
+                        for i in 0..200 {
+                            let Some(m) = h.p.tab.measure_at(sel.0 + (i as f64 + 0.5) * len) else {
+                                break;
+                            };
+                            if n > 2.0 || m.start >= sel.1 - 1e-3 {
+                                break;
+                            }
+                            // (a bar as tall as the tab leaves nowhere else: the staff over the tab, a small window)
+                            let room = |b: egui::Rect| {
+                                b.min.y - bar.height() - 4.0 >= h.p.tools_rect.max.y + 6.0
+                                    || b.max.y + 8.0 + bar.height() <= h.p.well.max.y - 12.0
+                            };
+                            if let Some(band) = h.p.tab.bar_band_at(m.start + 1e-3).filter(|b| room(*b)) {
+                                assert!(
+                                    !bar.shrink(1.0).intersects(band),
+                                    "{tag}: {bar:?} on the selected bar {band:?}"
+                                );
+                            }
+                        }
+                        *seen.entry(h.p.tab.sel_side_now()).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(seen.len() >= 2, "both sides tried: {seen:?}");
 }
 
 fn row_h_foot(h: &H) -> f64 {
@@ -2106,4 +2818,1132 @@ fn laptop_screens_first_start_draws_setup_and_player_text() {
             "{screen:?}: the tab's frets drawn"
         );
     }
+}
+
+/// D732: pausing never changes the column's page, on any page.
+#[test]
+fn a_pause_never_changes_the_page() {
+    use super::Aside;
+    let mut h = H::with(|c| c.set("countdown", false));
+    for a in Aside::ALL {
+        h.p.aside = a;
+        h.key(Key::Space);
+        h.tick(0.2);
+        let playing = h.playing();
+        h.key(Key::Space);
+        h.tick(0.2);
+        assert_ne!(playing, h.playing(), "Space played or paused");
+        assert_eq!(h.p.aside, a, "the page stays");
+    }
+}
+
+/// D732: Play leaves a page you chose; it gives back one quickRS chose (P57.28: from Controls, the play page's Tuner).
+#[test]
+fn play_leaves_a_page_you_chose() {
+    use super::{Aside, LAST_TUNING};
+    let mut h = H::new();
+    h.p.open_paused(&mut h.st);
+    assert_eq!(h.p.aside, Aside::Tiles, "nothing needs setting up");
+    h.act("aside:controls");
+    h.key(Key::U);
+    assert_eq!(h.p.aside, Aside::Tiles, "U: the play page's Tuner");
+    h.key(Key::Space);
+    h.tick(3.0);
+    assert!(h.playing() || h.counting());
+    assert_eq!(h.p.aside, Aside::Tiles, "chosen: it stays while playing");
+    // chosen for you: Controls showing, a song in another tuning brings the Tuner up; Play gives Controls back
+    let mut h = H::with(|c| c.set(LAST_TUNING, serde_json::json!([-2, 0, 0, 0, 0, 0])));
+    h.act("aside:controls");
+    h.p.open_paused(&mut h.st);
+    assert_eq!(h.p.aside, Aside::Tiles);
+    h.key(Key::Space);
+    h.tick(0.1);
+    assert_eq!(h.p.aside, Aside::Controls, "Play gives the page back");
+}
+
+/// D732 (P57.28): a song opened paused in another tuning than the last song played brings the play page's Tuner up,
+/// open, its strip's badge lit while folded; Play keeps the new tuning as the one played in, so the next song in it
+/// opens where it was.
+#[test]
+fn a_song_in_another_tuning_brings_the_tuner_up() {
+    use super::{Aside, LAST_TUNING, Needs};
+    let mut h = H::with(|c| {
+        c.set(LAST_TUNING, serde_json::json!([-2, 0, 0, 0, 0, 0]));
+        c.set(super::setup_page::SETUP_FOLDED, serde_json::json!(["tuner"]));
+    });
+    assert_eq!(h.p.setup_needs(&h.st), Some(Needs::Tuning));
+    h.p.open_paused(&mut h.st);
+    assert_eq!(h.p.aside, Aside::Tiles);
+    assert_eq!(h.p.setup_focus, Some("tuner"));
+    assert!(!super::setup_page::folded(&h.st.config, "tuner"), "unfolded");
+    h.key(Key::Space);
+    h.tick(0.1);
+    assert_eq!(h.p.aside, Aside::Tiles);
+    h.tick(4.0);
+    assert!(h.playing());
+    assert_eq!(h.p.setup_needs(&h.st), None, "played in it: nothing to set up");
+    assert_eq!(
+        h.st.config.get(LAST_TUNING).cloned(),
+        Some(serde_json::json!([0, 0, 0, 0, 0, 0]))
+    );
+    // the same tuning: it opens where it was
+    let mut h = H::with(|c| c.set(LAST_TUNING, serde_json::json!([0, 0, 0, 0, 0, 0])));
+    h.p.open_paused(&mut h.st);
+    assert_eq!(h.p.aside, Aside::Tiles);
+    // the tunings compare over the strings both have (a bass part's four)
+    assert!(!super::tunings_differ(&[0, 0, 0, 0], &[0, 0, 0, 0, 0, 0]));
+    assert!(super::tunings_differ(&[-1, -1, -1, -1], &[0, 0, 0, 0, 0, 0]));
+}
+
+/// P57.28 (D810): U brings the Tuner up, open, on the play page (from Controls too); Shift T the Rig, unfolded; T is
+/// the next tone from every page; the play page is kept for the next song (Controls isn't).
+#[test]
+fn u_brings_the_tuner_up() {
+    use super::{ASIDE_PAGE, Aside};
+    let mut h = H::new();
+    assert_eq!(h.p.aside, Aside::Tiles);
+    super::setup_page::set_folded(&mut h.st.config, "tuner", true);
+    h.key(Key::U);
+    assert_eq!(h.p.aside, Aside::Tiles);
+    assert_eq!(h.p.setup_focus, Some("tuner"));
+    assert!(!super::setup_page::folded(&h.st.config, "tuner"));
+    h.act("aside:controls");
+    assert_ne!(h.st.config.str(ASIDE_PAGE, ""), "controls", "Controls isn't kept");
+    h.key(Key::U);
+    assert_eq!(h.p.aside, Aside::Tiles);
+    assert_eq!(h.st.config.str(ASIDE_PAGE, ""), "tiles");
+    for a in Aside::ALL {
+        h.p.aside = a;
+        assert_eq!(h.p.key_action(Key::T, Modifiers::NONE).as_deref(), Some("tone"));
+    }
+    h.act("aside:controls");
+    super::setup_page::set_folded(&mut h.st.config, "board", true);
+    h.key_with(Key::T, Modifiers::SHIFT);
+    assert_eq!(h.p.aside, Aside::Tiles);
+    assert!(!super::setup_page::folded(&h.st.config, "board"));
+    assert_eq!(h.p.setup_focus, Some("board"));
+}
+
+/// P61: the library read again while a song is open moves its row: the star favourites the open song and links no
+/// other song's id to it.
+#[test]
+fn the_star_favourites_the_open_song_after_the_rows_move() {
+    let mut h = H::new();
+    let open = h.p.entry.clone();
+    let other = SongEntry {
+        path: h.dir.join("other_p.psarc").to_string_lossy().into_owned(),
+        title: "Other".into(),
+        artist: "Else".into(),
+        ..open.clone()
+    };
+    h.st.set_songs_for_test(vec![other.clone(), open.clone()]);
+    qrs_ui::text::install(&h.st.ctx);
+    let area = draw_at(&mut h, 1400.0, 820.0, 3);
+    let star =
+        h.st.ctx
+            .read_response(egui::Id::new("player-fav"))
+            .unwrap()
+            .rect
+            .center();
+    let button = |pressed| Event::PointerButton {
+        pos: star,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let mut k = 100_000;
+    live_frame(&mut h, area, &mut k, vec![Event::PointerMoved(star)]);
+    live_frame(&mut h, area, &mut k, vec![button(true)]);
+    live_frame(&mut h, area, &mut k, vec![button(false)]);
+    assert!(h.st.userdata.is_favorite(&[open.id()]), "clicked the star");
+    // (a linked id would show the other song as a favourite too: its history is read under every alias)
+    let row = h.st.row_of(&other).unwrap();
+    let canon = h.st.groups[row].canonical.clone();
+    let theirs = h.st.userdata.ids_for(&canon, &[other.id()]);
+    assert!(!h.st.userdata.is_favorite(&theirs), "another song linked");
+}
+
+/// A frame of the player at `area`, the pointer events given (P60.1's tests).
+fn live_frame(h: &mut H, area: egui::Rect, k: &mut usize, events: Vec<egui::Event>) {
+    *k += 1;
+    let input = egui::RawInput {
+        screen_rect: Some(area),
+        time: Some(*k as f64 * 0.05),
+        events,
+        ..Default::default()
+    };
+    let mut out = h.st.ctx.clone().run_ui(input, |ui| h.p.ui(ui, &mut h.st, area));
+    out.textures_delta.clear();
+}
+
+/// Drags from `a` to `b` in steps, the button held, then lets go and lets the column settle.
+fn live_drag(h: &mut H, area: egui::Rect, k: &mut usize, a: egui::Pos2, b: egui::Pos2) {
+    use egui::PointerButton;
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    live_frame(h, area, k, vec![Event::PointerMoved(a)]);
+    live_frame(h, area, k, vec![button(a, true)]);
+    for i in 1..=12 {
+        let p = a + (b - a) * (i as f32 / 12.0);
+        live_frame(h, area, k, vec![Event::PointerMoved(p)]);
+    }
+    live_frame(h, area, k, vec![button(b, false)]);
+    for _ in 0..40 {
+        live_frame(h, area, k, vec![]);
+    }
+}
+
+/// P60.1 (D860): every card on the Live page moves by its top edge, the setting-up ones too and among the play ones:
+/// the Tuner dragged above Note & chord, then Note & chord under the Output; the order is saved and a restart (a new
+/// player on the saved config) has it; a dropped card settles where it was let go, no card overlapping another.
+#[test]
+fn every_card_drags_into_any_place_and_is_kept() {
+    let mut h = H::with_ladder(|c| {
+        c.set(
+            "tiles_collapsed",
+            serde_json::json!(["teacher", "shapes", "score"]),
+        );
+        c.set(
+            super::setup_page::SETUP_FOLDED,
+            serde_json::json!(["input", "board", "output"]),
+        );
+    });
+    qrs_ui::text::install(&h.st.ctx);
+    h.settle();
+    let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 1500.0));
+    let mut k = 0;
+    for _ in 0..3 {
+        live_frame(&mut h, area, &mut k, vec![]);
+    }
+    assert_eq!(h.p.panel_max, 0.0, "the column fits: no scrolling in this test");
+    let grab = |r: egui::Rect| r.min + egui::vec2(30.0, 8.0);
+    let (tuner, note) = (h.p.tile_rects["tuner"], h.p.tile_rects["note"]);
+    live_drag(
+        &mut h,
+        area,
+        &mut k,
+        grab(tuner),
+        grab(tuner) + egui::vec2(0.0, note.min.y - tuner.min.y - tuner.height() / 2.0),
+    );
+    let order =
+        |h: &H| -> Vec<&'static str> { super::tiles::tile_order(&h.st).into_iter().map(|o| o.0).collect() };
+    assert_eq!(order(&h)[..2], ["tuner", "note"], "{:?}", order(&h));
+    assert!(h.p.tile_drag.is_none(), "let go");
+    let (note, output) = (h.p.tile_rects["note"], h.p.tile_rects["output"]);
+    live_drag(
+        &mut h,
+        area,
+        &mut k,
+        grab(note),
+        grab(note) + egui::vec2(0.0, output.max.y - note.min.y + 10.0),
+    );
+    let want = [
+        "tuner", "teacher", "shapes", "score", "input", "board", "output", "note",
+    ];
+    assert_eq!(order(&h), want);
+    // settled: in the column's order, one under another
+    let rects: Vec<egui::Rect> = want.iter().map(|k| h.p.tile_rects[k]).collect();
+    for p in rects.windows(2) {
+        assert!(
+            p[0].max.y <= p[1].min.y + 0.5 && p[1].min.y - p[0].max.y < 13.0,
+            "{p:?}"
+        );
+    }
+    // a restart: the saved config read again
+    let saved = h.st.config.get("tiles").cloned().unwrap();
+    let h2 = H::with(|c| {
+        c.set(crate::experimental::TEACHER, true);
+        c.set("tiles", saved.clone());
+    });
+    assert_eq!(order(&h2), want);
+    // the folds didn't move with the order
+    assert!(
+        super::setup_page::folded(&h.st.config, "output")
+            && !super::setup_page::folded(&h.st.config, "tuner")
+    );
+}
+
+/// P60.1 (D862, superseding D812's hover): the Score card is open or folded as left; the pointer on it, or leaving
+/// it, changes neither its state nor its height (it was one line that grew while hovered and shrank after).
+#[test]
+fn the_score_card_keeps_its_state_under_the_pointer() {
+    let mut h = H::with_ladder(|c| {
+        c.set("tiles_collapsed", serde_json::json!(["teacher", "shapes"]));
+        c.set(
+            super::setup_page::SETUP_FOLDED,
+            serde_json::json!(["tuner", "input", "board", "output"]),
+        );
+    });
+    qrs_ui::text::install(&h.st.ctx);
+    h.settle();
+    let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 1000.0));
+    let mut k = 0;
+    let away = egui::pos2(5.0, 5.0);
+    for folded in [false, true] {
+        super::tiles::set_tile_collapsed(&mut h.st, "score", folded);
+        for _ in 0..30 {
+            live_frame(&mut h, area, &mut k, vec![egui::Event::PointerMoved(away)]);
+        }
+        let before = h.p.tile_rects["score"];
+        if folded {
+            assert!(before.height() < 40.0, "a strip: {before:?}");
+        } else {
+            assert!(before.height() > 100.0, "open, the whole score: {before:?}");
+        }
+        for at in [before.center(), before.min + egui::vec2(20.0, 20.0), away] {
+            for _ in 0..30 {
+                live_frame(&mut h, area, &mut k, vec![egui::Event::PointerMoved(at)]);
+            }
+            assert_eq!(super::tiles::tile_open(&h.st, "score"), !folded, "at {at:?}");
+            assert_eq!(h.p.tile_rects["score"], before, "at {at:?}");
+        }
+    }
+}
+
+/// P60.4 (D864): the footer's volumes read guitar, song, then the master at the end, in the side form (a 16:9
+/// window) and the stacked one (a narrow window), side by side in the one well, none over another.
+#[test]
+fn the_master_volume_comes_last() {
+    let mut h = H::new();
+    qrs_ui::text::install(&h.st.ctx);
+    h.settle();
+    let mut k = 0;
+    for (w, ht) in [(1458.0, 820.0), (1000.0, 586.0)] {
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, ht));
+        for _ in 0..3 {
+            live_frame(&mut h, area, &mut k, vec![]);
+        }
+        let at = |kind: &str| h.p.dials.iter().find(|d| d.1 == kind).map(|d| d.0);
+        let (g, s, m) = (
+            at("gvol"),
+            at("vol").expect("the song's"),
+            at("mvol").expect("the master"),
+        );
+        assert!(s.max.x <= m.min.x, "{w}: the song {s:?} left of the master {m:?}");
+        assert!(m.max.x <= w, "{w}: the master in the window {m:?}");
+        if let Some(g) = g {
+            assert!(g.max.x <= s.min.x, "{w}: the guitar {g:?} left of the song {s:?}");
+        }
+    }
+}
+
+/// P57.28 (D811, superseding D763's budget): every tile shows in the play page's column, open or as its strip, the
+/// setting-up tiles under the play ones; at the sizes the layout check runs (in points: every 16:9 window 1458 x 820,
+/// the smallest 1400 x 820, 4:3 1400 x 1050, an ultrawide 1959 x 820) the column scrolls when they don't fit, each
+/// tile whole and in order, none folded by the room; the wheel scrolls it and U brings the Tuner to its top.
+#[test]
+fn every_tile_shows_and_the_column_scrolls() {
+    let all = serde_json::json!([
+        ["note", true],
+        ["teacher", true],
+        ["shapes", true],
+        ["score", true]
+    ]);
+    let mut h = H::with_ladder(|c| {
+        c.set("tiles", all.clone());
+        c.set("tiles_collapsed", serde_json::json!([]));
+        c.set(super::setup_page::SETUP_FOLDED, serde_json::json!([]));
+    });
+    qrs_ui::text::install(&h.st.ctx);
+    h.settle();
+    let frame = |h: &mut H, area: egui::Rect, k: usize| {
+        let input = egui::RawInput {
+            screen_rect: Some(area),
+            time: Some(k as f64 * 0.05),
+            ..Default::default()
+        };
+        let mut out = h.st.ctx.clone().run_ui(input, |ui| h.p.ui(ui, &mut h.st, area));
+        out.textures_delta.clear();
+    };
+    for (w, ht) in [
+        (1458.0, 820.0),
+        (1400.0, 820.0),
+        (1400.0, 1050.0),
+        (1959.0, 820.0),
+    ] {
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, ht));
+        for k in 0..3 {
+            frame(&mut h, area, k);
+        }
+        assert_eq!(
+            h.p.tile_rects.len(),
+            super::tiles::all_cards().count(),
+            "{w}x{ht}: every card"
+        );
+        assert!(
+            h.p.panel_max > 0.0,
+            "{w}x{ht}: nine tiles open don't fit: it scrolls"
+        );
+        // in the column's order, one under another, none overlapping
+        let mut rects: Vec<egui::Rect> = super::tiles::tile_order(&h.st)
+            .iter()
+            .map(|(k, _)| h.p.tile_rects[k])
+            .collect();
+        rects.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+        for p in rects.windows(2) {
+            assert!(p[0].max.y <= p[1].min.y + 0.5, "{w}x{ht}: {p:?} overlap");
+        }
+        for k in ["tuner", "input", "board", "output"] {
+            assert!(h.p.col_tops.contains_key(k), "{k} in the column");
+        }
+        assert!(
+            super::tiles::tile_order(&h.st)
+                .iter()
+                .all(|(k, _)| super::tiles::tile_open(&h.st, k)),
+            "none folded by the room"
+        );
+        // U: the Tuner at the column's top
+        h.key(Key::U);
+        for k in 3..6 {
+            frame(&mut h, area, k);
+        }
+        let want = h.p.col_tops["tuner"].min(h.p.panel_max);
+        assert!(
+            (h.p.panel_scroll - want).abs() < 1.0,
+            "{w}x{ht}: {} vs {want}",
+            h.p.panel_scroll
+        );
+        h.p.panel_scroll = 0.0;
+    }
+    // opening a folded tile folds no other
+    super::tiles::set_tile_collapsed(&mut h.st, "shapes", true);
+    h.p.open_tile(&mut h.st, "shapes");
+    assert!(
+        super::tiles::tile_order(&h.st)
+            .iter()
+            .all(|(k, _)| super::tiles::tile_open(&h.st, k))
+    );
+}
+
+fn strip_texts(shape: &egui::Shape, card: egui::Rect, out: &mut Vec<String>) {
+    match shape {
+        egui::Shape::Vec(v) => v.iter().for_each(|s| strip_texts(s, card, out)),
+        egui::Shape::Text(t) if !t.galley.job.text.trim().is_empty() && card.contains(t.pos) => {
+            out.push(t.galley.job.text.clone())
+        }
+        _ => {}
+    }
+}
+
+/// The Input card's status strip shows the settings away from normal (PR #30; the strip was the song card's there):
+/// with a song sync and a screen offset, both chips are drawn in the card, which grows for their row, its words in it.
+#[test]
+fn the_input_card_shows_the_song_sync_and_screen_chips() {
+    let mut h = H::with(|c| {
+        c.set("display_offset", 0.06);
+        c.set(
+            super::setup_page::SETUP_FOLDED,
+            serde_json::json!(["tuner", "board", "output"]),
+        );
+        c.set(
+            "tiles_collapsed",
+            serde_json::json!(["note", "teacher", "shapes", "score"]),
+        );
+    });
+    qrs_ui::text::install(&h.st.ctx);
+    h.settle();
+    h.p.offset = 0.06;
+    for (w, ht) in [(1458.0, 1200.0), (1920.0, 1080.0)] {
+        draw_at(&mut h, w, ht, 4);
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, ht));
+        let ctx = h.st.ctx.clone();
+        let input = egui::RawInput {
+            screen_rect: Some(area),
+            time: Some(next_t()),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| h.p.ui(ui, &mut h.st, area));
+        out.textures_delta.clear();
+        let card = h.p.tile_rects["input"];
+        let mut ts = Vec::new();
+        for cs in &out.shapes {
+            strip_texts(&cs.shape, card, &mut ts);
+        }
+        for want in [
+            "song sync +60 ms",
+            "screen +60 ms",
+            "Calibrate, input boost: Settings",
+        ] {
+            assert!(
+                ts.iter().any(|t| t == want),
+                "{want} at {w}x{ht} in {card:?}: {ts:?}"
+            );
+        }
+    }
+}
+
+// -- Auto calibrate and Chart sync (PR #30, D897) -----------------------------------------------------------------
+
+impl H {
+    /// A null-device engine as the app's own, so timing has a route to learn on (without it `keep_timing` returns
+    /// early). Returns the route.
+    fn give_route(&mut self) -> String {
+        let device = || {
+            qrs_audio::Choice::Device(qrs_audio::DevicePref {
+                backend: Backend::Null,
+                id: "null:sine".into(),
+                name: "Test signal".into(),
+            })
+        };
+        self.st.audio = Some(qrs_audio::Audio::start(
+            qrs_audio::AudioPrefs {
+                input: device(),
+                channel: Some(0),
+                output: device(),
+                use_rs_setup: false,
+                ..Default::default()
+            },
+            Vec::new(),
+        ));
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            let route = crate::settings::timing_route(&self.st);
+            if !route.is_empty() {
+                return route;
+            }
+            assert!(Instant::now() < until, "no route");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// 60 single notes timed `dt` late, as a song played would leave them.
+    fn timed(&mut self, dt: f64) {
+        (0..60).for_each(|_| self.p.timing_sample.push(dt, false));
+    }
+
+    fn runs(&self, route: &str) -> Vec<crate::timing_cal::RunTiming> {
+        crate::timing_cal::load_runs(&self.st.config, route)
+    }
+
+    fn io(&self) -> f64 {
+        self.st.config.f64("input_offset", 0.0)
+    }
+}
+
+#[test]
+fn keep_timing_keeps_a_run_and_auto_calibrate_sets_it_with_undo_and_redo() {
+    use crate::timing_cal::TimingNote;
+    let mut h = H::new();
+    let route = h.give_route();
+    h.timed(0.040);
+    h.p.keep_timing(&mut h.st, false);
+    assert_eq!(h.runs(&route).len(), 1);
+    assert!(
+        h.p.timing_note.is_none() && h.io() == 0.0,
+        "nothing is set mid-song"
+    );
+    h.timed(0.040);
+    h.p.keep_timing(&mut h.st, true);
+    assert!(matches!(
+        h.p.timing_note,
+        Some(TimingNote::Set { undone: false, .. })
+    ));
+    assert_eq!(h.io(), -0.040);
+    h.act("gtime_undo");
+    assert_eq!(h.io(), 0.0);
+    assert!(h.runs(&route).is_empty() && crate::timing_cal::waiting(&h.st.config));
+    h.act("gtime_redo");
+    assert_eq!(h.io(), -0.040);
+    assert!(!crate::timing_cal::waiting(&h.st.config));
+}
+
+#[test]
+fn fix_this_song_moves_only_its_sync_and_can_be_undone() {
+    let mut h = H::new();
+    let route = h.give_route();
+    let other = |song: &str| crate::timing_cal::RunTiming {
+        song: song.into(),
+        notes: 60,
+        ..Default::default()
+    };
+    for song in ["b", "c"] {
+        crate::timing_cal::add_run(&mut h.st.config, &route, other(song));
+    }
+    // you come out 40 ms early on this song alone: its chart is late
+    for _ in 0..2 {
+        h.timed(-0.040);
+        h.p.keep_timing(&mut h.st, true);
+    }
+    assert!(matches!(
+        h.p.timing_note,
+        Some(crate::timing_cal::TimingNote::ChartOff { .. })
+    ));
+    // (notes timed before the sync moved, a take still going say, aren't kept)
+    h.timed(-0.040);
+    h.act("song_sync_fix");
+    assert_eq!(h.p.offset, -0.040);
+    assert!(h.p.sync_fixed && h.p.timing_sample.is_empty());
+    assert_eq!(
+        h.st.userdata.song_audio.values().next().map(|a| a.sync_ms),
+        Some(-40)
+    );
+    assert_eq!(
+        h.runs(&route).len(),
+        2,
+        "this song's runs are dropped, the others kept"
+    );
+    assert_eq!(h.io(), 0.0, "the latency is left alone");
+    h.act("song_sync_undo");
+    assert!(h.p.offset == 0.0 && !h.p.sync_fixed);
+}
+
+#[test]
+fn moving_chart_sync_mid_song_forgets_the_notes_timed_so_far() {
+    let mut h = H::new();
+    let route = h.give_route();
+    h.timed(0.060);
+    h.p.keep_timing(&mut h.st, false);
+    h.timed(0.060);
+    for (key, ms) in [(Key::Comma, -5), (Key::Period, 0), (Key::Period, 5)] {
+        h.key(key);
+        assert_eq!((h.p.offset * 1000.0).round() as i32, ms);
+    }
+    h.key_with(Key::Period, Modifiers::SHIFT);
+    assert_eq!((h.p.offset * 1000.0).round() as i32, 6);
+    assert!(h.p.timing_sample.is_empty() && h.runs(&route).is_empty());
+    assert_eq!(h.io(), 0.0);
+}
+
+// -- the take's tail (PR #32) -------------------------------------------------------------------------------------
+
+/// A take of [a, b) played to its end, every note of the stretch judged a hit, now in its tail.
+fn take_in_tail(h: &mut H, a: f64, b: f64) {
+    assert!(h.p.take_begin(a, b), "{}", h.toast());
+    h.settle();
+    std::thread::sleep(Duration::from_millis(60)); // (some guitar in the ring)
+    for g in h.p.scorer.groups.iter_mut().filter(|g| g.t >= a && g.t < b) {
+        g.state = Some(Judgement::Hit);
+    }
+    let until = Instant::now() + Duration::from_secs(60);
+    while !h.p.take.as_ref().is_some_and(|s| s.in_tail()) {
+        assert!(Instant::now() < until, "no tail: {}", h.toast());
+        h.tick(0.5);
+    }
+}
+
+/// The tail over and the report in: how many of its notes the card has right.
+fn take_hits(h: &mut H) -> usize {
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(r) = h.p.take.as_ref().and_then(|s| s.report.clone()) {
+            return r
+                .events
+                .iter()
+                .filter(|e| e.status == qrs_analysis::take::Status::Hit)
+                .count();
+        }
+        assert!(Instant::now() < until, "no report: {}", h.toast());
+        std::thread::sleep(Duration::from_millis(20));
+        h.p.update(&mut h.st);
+    }
+}
+
+#[test]
+fn a_seek_during_the_takes_tail_keeps_its_verdicts_and_stays_put() {
+    let mut h = H::new();
+    h.settle();
+    take_in_tail(&mut h, 16.0, 24.0);
+    h.p.seek(40.0);
+    assert_eq!(take_hits(&mut h), 8);
+    assert!((h.now() - 40.0).abs() < 0.5, "not sent back: {}", h.now());
+}
+
+#[test]
+fn pressing_play_during_the_takes_tail_isnt_undone() {
+    let mut h = H::new();
+    h.settle();
+    take_in_tail(&mut h, 16.0, 24.0);
+    h.play();
+    assert_eq!(take_hits(&mut h), 8);
+    assert!(h.playing() && h.now() >= 23.0, "{}", h.now());
+}
+
+#[test]
+fn stopping_in_the_takes_tail_goes_back_to_its_lead_in() {
+    let mut h = H::new();
+    h.settle();
+    take_in_tail(&mut h, 16.0, 24.0);
+    h.ctrl(Key::R);
+    assert!(h.p.take.is_none() && !h.playing());
+    assert!(h.now() < 16.0, "{}", h.now());
+}
+
+#[test]
+fn a_take_to_the_songs_end_isnt_a_finished_run() {
+    let mut h = H::new();
+    h.settle();
+    let end = h.p.transport.duration();
+    take_in_tail(&mut h, 56.0, end);
+    h.tick(0.1);
+    assert!(!h.p.recorded, "the run's results over the take's");
+}
+
+/// P61.14 (D943): a run under 50% with every note showing offers fewer notes; taking it leaves the run just judged
+/// as it was and shows them from the next play.
+#[test]
+fn fewer_notes_next_time_after_a_rough_run_at_full() {
+    let mut h = H::with_ladder(|_| {});
+    h.settle();
+    h.played_to(100.0, (0.0, 44.0));
+    let d = h.p.transport.duration();
+    h.p.transport.seek(d);
+    h.p.transport.pause();
+    h.p.countdown_until = None;
+    h.tick(0.1);
+    h.act("review");
+    let offer = |h: &H| h.p.review.as_ref().and_then(|r| r.fewer);
+    assert_eq!(offer(&h), Some(super::review::Fewer::Offered));
+    let (charted, full) = levels(&h);
+    let judged = h.p.scorer.counts().judged();
+    h.act("review:fewer");
+    assert_eq!(offer(&h), Some(super::review::Fewer::Taken));
+    let (now, want) = levels(&h);
+    assert!(want.iter().zip(&full).all(|(w, f)| w < f), "{want:?} {full:?}");
+    assert_eq!(now, charted, "the chart and its results stay");
+    assert_eq!(h.p.scorer.counts().judged(), judged);
+    h.act("review:whole");
+    assert_eq!(levels(&h).0, want, "the next play shows fewer notes");
+}
+
+/// P61.16 (D945): at the smallest window every control in the footer takes a press in at least 24 window pixels each
+/// way, and no two of them take the same press.
+#[test]
+fn footer_hits_are_24_pixels_and_apart() {
+    qrs_ui::units::with_scale(0.7, || {
+        let mut h = H::new();
+        qrs_ui::text::install(&h.st.ctx);
+        h.settle();
+        h.select(16.0, 32.0); // a loop: its chip on the keys' row
+        h.p.hw_on = false;
+        // (980 x 574 is laid out as 1400 x 820 points at 0.7)
+        draw_at(&mut h, 1400.0, 820.0, 4);
+        let ctx = h.st.ctx.clone();
+        let rect = |id: egui::Id| {
+            ctx.read_response(id)
+                .unwrap_or_else(|| panic!("{id:?} not drawn"))
+                .interact_rect
+        };
+        let mut hits: Vec<(&str, egui::Rect)> = [
+            "t-back",
+            "t-play",
+            "t-fwd",
+            "t-restart",
+            "sections-name",
+            "nbn-key",
+            "rec-key",
+            "review-key",
+            "seekbar",
+            "aside-gear",
+        ]
+        .iter()
+        .map(|&n| (n, rect(egui::Id::new(n))))
+        .collect();
+        hits.push(("loop chip", rect(egui::Id::new(("mode-chip", "loop")))));
+        for (n, r) in &hits {
+            assert!(
+                r.width() * 0.7 >= 24.0 && r.height() * 0.7 >= 24.0,
+                "{n}: {r:?} is under 24 pixels"
+            );
+        }
+        let of = |n: &str| hits.iter().find(|h| h.0 == n).unwrap().1;
+        for (i, (a, ra)) in hits.iter().enumerate() {
+            for (b, rb) in &hits[i + 1..] {
+                // (the » stone is round: the restart key has the corner of its square that the stone doesn't)
+                if (*a, *b) == ("t-fwd", "t-restart") {
+                    assert!(
+                        rb.distance_to_pos(ra.center()) >= ra.width() / 2.0,
+                        "restart {rb:?} on the stone {ra:?}"
+                    );
+                    continue;
+                }
+                assert!(
+                    !ra.shrink(0.01).intersects(rb.shrink(0.01)),
+                    "{a} {ra:?} and {b} {rb:?} take the same press"
+                );
+            }
+        }
+        assert!(!of("t-play").intersects(of("t-restart")), "restart inside play");
+        // the three keys are all named or all bare (D1051)
+        let n = h.p.keys_row.len();
+        let named: Vec<bool> = h.p.keys_row[n - 3..]
+            .iter()
+            .map(|r| r.width() > 20.0 + 7.0)
+            .collect();
+        assert!(named.iter().all(|&b| b == named[0]), "some keys named: {named:?}");
+    });
+}
+
+/// R2 M5: what T says when it picks your rig is what the Rig card says it plays.
+#[test]
+fn t_and_the_rig_card_call_the_sound_by_one_name() {
+    let mut arr = part();
+    let v = serde_json::json!({"Key": "Rep_clean", "GearList": {
+        "Amp": {"Key": "Amp_TW22", "KnobValues": {}}, "Cabinet": {"Key": "Cab_Marshall1960a_57_Edge"}}});
+    arr.rig = vec![qrs_formats::rig::RigTone::from_json(&v).unwrap()];
+    arr.base_tone = "Rep_clean".into();
+    let mut h = H::with_part(|_| {}, arr);
+    h.settle();
+    let mut met = false;
+    for _ in 0..8 {
+        h.key(Key::T);
+        h.tick(0.1);
+        if h.p
+            .engine()
+            .is_some_and(|e| matches!(e.tone(), qrs_audio::tone::ToneSpec::Board { .. }))
+        {
+            met = true;
+            let card = h.p.rack.said_plays(&h.st);
+            assert_eq!(h.toast(), format!("Tone: {card}"));
+            assert!(card.starts_with("Song's own"), "{card}");
+        }
+    }
+    assert!(met, "T reaches the rig");
+}
+
+/// D1050 (R3 H1, H2): at the smallest window the recording's badge and the other keys stay clear of the song clock,
+/// and the "no input" chip is never shortened to "input".
+#[cfg(feature = "shots")]
+#[test]
+fn the_keys_row_clears_the_clock_while_recording_with_no_input() {
+    qrs_ui::units::with_scale(0.7, || {
+        let mut h = H::new();
+        qrs_ui::text::install(&h.st.ctx);
+        h.settle();
+        h.p.hw_on = false;
+        // (a staged recording of 12:34, as the screenshots': the harness has no input to record)
+        h.st.rec.stage(std::path::Path::new("."), "recording", "test");
+        for sign in [None, Some(super::sign::Sign::NoInput)] {
+            h.p.ears.staged = sign;
+            // (980 x 574 is laid out as 1400 x 820 points at 0.7)
+            draw_at(&mut h, 1400.0, 820.0, 4);
+            let (left, clock) = h.p.label_line;
+            let row: Vec<egui::Rect> = h.p.keys_row.iter().copied().filter(|r| r.width() > 0.0).collect();
+            for r in &row {
+                assert!(
+                    r.min.x >= left && r.max.x <= clock - 4.0,
+                    "{sign:?}: {r:?} outside {left}..{clock}"
+                );
+            }
+            if sign.is_some() {
+                let chip = h.p.sign_chip().expect("the sign");
+                for shown in [&chip.name, &chip.short, &chip.tag] {
+                    assert!(
+                        !crate::layoutcheck::drops_the_status(shown, &chip.name),
+                        "{shown:?} for {:?}",
+                        chip.name
+                    );
+                }
+            }
+        }
+        h.st.rec.clear_shot();
+    });
+}
+
+/// P61.R3: a speed raised from 70% to 95% is "Speeding up", though it's still under 100%.
+#[test]
+fn a_speed_on_its_way_is_said_from_where_it_was() {
+    let mut h = H::new();
+    h.settle();
+    h.p.apply_speed(0.7);
+    assert!(
+        h.p.preparing_words(Some(0.5))
+            .0
+            .starts_with("Slowing down to 70%")
+    );
+    h.p.apply_speed(0.95);
+    assert!(h.p.preparing_words(Some(0.5)).0.starts_with("Speeding up to 95%"));
+}
+
+/// P61.R3: L before the first section says why nothing loops.
+#[test]
+fn l_before_the_first_section_says_so() {
+    let mut h = H::new();
+    h.settle();
+    h.p.chart.sections.retain(|s| s.start >= 16.0);
+    h.p.transport.seek(1.0);
+    h.key(Key::L);
+    assert!(h.range().is_none());
+    assert!(h.toast().starts_with("No section here yet"), "{}", h.toast());
+}
+
+/// P61.R3: every note played, E before the song's tail saves the run; the song's end doesn't save it twice.
+#[test]
+fn a_run_reviewed_just_before_the_end_is_saved_once() {
+    let mut h = H::new();
+    h.settle();
+    let d = h.p.transport.duration();
+    h.played_to(d - 1.0, (0.0, 0.0));
+    assert!(h.p.scorer.groups.iter().all(|g| g.state.is_some()));
+    let saved = |h: &H| super::history::load(&h.p.reviews_path, &h.p.history_key()).len();
+    assert_eq!(saved(&h), 0);
+    h.key(Key::E);
+    assert_eq!(saved(&h), 1);
+    h.key(Key::E);
+    h.play();
+    h.tick(3.0);
+    assert_eq!(saved(&h), 1);
+}
+
+/// P61.R3: the loop left in a song is kept for Home's Carry on; cleared, it's forgotten.
+#[test]
+fn the_loop_left_behind_is_kept_until_it_is_cleared() {
+    let mut h = H::new();
+    h.settle();
+    h.select(16.0, 32.0);
+    h.p.keep_left_loop(&mut h.st.config);
+    let l = h.st.config.get(super::LEFT_LOOP).expect("kept").clone();
+    assert_eq!((l["a"].as_f64(), l["b"].as_f64()), (Some(16.0), Some(32.0)));
+    assert_eq!(l["part"], "lead");
+    h.act("clear_loop");
+    h.p.keep_left_loop(&mut h.st.config);
+    assert!(h.st.config.get(super::LEFT_LOOP).is_none());
+}
+
+/// D1074 (R4 H1): what a spot reached is remembered. Practised to 100% at 90%, then the song left: the review says
+/// so, the spot's loop comes back at the speed reached, and Home leaves a spot mastered since out of its count.
+#[test]
+fn practice_on_a_spot_is_remembered() {
+    let mut h = H::new();
+    h.p.practice.ladder_on = false;
+    h.settle();
+    h.a_run();
+    h.key(Key::E);
+    h.key(Key::Enter);
+    let range = h.range().expect("the worst spot looped");
+    h.p.climb_done();
+    h.p.set_speed_to(0.9);
+    h.settle();
+    h.pass("clean");
+    super::progress::flush(Duration::from_secs(10));
+    let key = h.p.history_key();
+    let kept = super::progress::load_spots(&h.p.practice.path, &key);
+    let spot = kept[&super::continuous::loop_key(range.0, range.1)];
+    assert_eq!(
+        (spot.acc, spot.acc_speed, spot.speed),
+        (1.0, 0.9, 0.9),
+        "{spot:?}"
+    );
+    assert!(!spot.mastered(), "not at full speed yet");
+    // the song left and opened again: nothing of the session remains
+    h.act("review:leave");
+    h.p.review = None;
+    h.p.spots = Default::default();
+    h.p.practice.ladders.clear();
+    for g in &mut h.p.scorer.groups {
+        g.state = None;
+    }
+    h.p.set_speed_to(1.0);
+    h.settle();
+    h.key(Key::E);
+    assert!(h.p.review_open());
+    h.key(Key::Enter);
+    h.settle();
+    assert_eq!(h.range(), Some(range));
+    assert!((h.speed() - 0.9).abs() < 1e-9, "the speed reached: {}", h.speed());
+    // Home: the loop left behind comes back at its speed too
+    h.p.keep_left_loop(&mut h.st.config);
+    let left = h.st.config.get(super::LEFT_LOOP).expect("kept").clone();
+    assert_eq!(left["speed"].as_f64(), Some(0.9));
+    h.act("clear_loop");
+    h.settle();
+    assert_eq!(h.speed(), 1.0);
+    h.p.practice.ladders.clear();
+    h.p.set_lick_loop(range.0, range.1, "");
+    h.p.left_loop_speed(left["speed"].as_f64());
+    h.settle();
+    assert!((h.speed() - 0.9).abs() < 1e-9, "{}", h.speed());
+}
+
+/// D1074: Home's count leaves out the spots mastered since the run, and says so when they all are.
+#[test]
+fn home_leaves_out_the_spots_mastered_since() {
+    let mut h = H::new();
+    h.settle();
+    h.a_run();
+    let key = h.p.history_key();
+    let run = super::history::load(&h.p.reviews_path, &key)[0].clone();
+    let gist = run.gist.clone().expect("a gist");
+    assert_eq!(gist.places.len(), gist.spots, "{gist:?}");
+    let clean = |at: f64, speed: f64| super::progress::Spot {
+        acc: 1.0,
+        acc_speed: speed,
+        full: true,
+        best_at: at,
+        speed,
+        at,
+    };
+    let spots: std::collections::HashMap<_, _> = gist
+        .places
+        .iter()
+        .map(|p| (p.range, clean(run.at + 10.0, 1.0)))
+        .collect();
+    let after = super::history::since_practice(gist.clone(), run.acc, run.at, &spots);
+    assert_eq!((after.spots, after.done), (0, gist.spots));
+    let lines = super::history::gist_lines(run.acc, Some(&after));
+    assert!(lines[0].contains("clean in practice now"), "{lines:?}");
+    // below full speed, or from before the run, it still counts
+    for (at, speed) in [(run.at + 10.0, 0.9), (run.at - 10.0, 1.0)] {
+        let spots = gist.places.iter().map(|p| (p.range, clean(at, speed))).collect();
+        let same = super::history::since_practice(gist.clone(), run.acc, run.at, &spots);
+        assert_eq!(same, gist);
+    }
+}
+
+/// D1075 (R4 M1): a song in another tuning is asked about on the count-in card, Enter shifts it, and it's never
+/// asked again for that song. A song in your tuning is never asked about.
+#[test]
+fn a_song_in_another_tuning_is_asked_about_once() {
+    let h = H::new();
+    assert!(h.p.tuning_question().is_none(), "E standard: nothing to ask");
+    assert_eq!(h.p.retune_offer(), None);
+    let mut eb = part();
+    eb.tuning = vec![-1; 6];
+    let mut h = H::with_part(|_| {}, eb.clone());
+    assert!(h.counting());
+    let left = h.p.countdown_until.unwrap() - std::time::Instant::now();
+    assert!(left.as_secs_f32() > 6.0, "time to read it: {left:?}");
+    let o = h.p.tuning_question().expect("asked");
+    assert_eq!((o.now.as_str(), o.then.as_str()), ("Eb Standard", "E Standard"));
+    h.key(Key::Enter);
+    assert_eq!(h.p.mixer.pitch, 1);
+    assert!(h.p.tuning_question().is_none());
+    let left = h.p.countdown_until.unwrap() - std::time::Instant::now();
+    assert!(left.as_secs_f32() <= 3.0, "{left:?}");
+    // "I'm tuned to it": remembered for the song, the next opening isn't asked
+    let mut h = H::with_part(|_| {}, eb.clone());
+    h.act("tuning:ok");
+    assert!(h.p.tuning_question().is_none());
+    let answered = h.st.config.get("tuning_answered").cloned().expect("kept");
+    let again = H::with_part(|c| c.set("tuning_answered", answered), eb.clone());
+    assert!(again.p.tuning_question().is_none());
+    // unanswered: gone once the song plays
+    let mut h = H::with_part(|_| {}, eb);
+    h.tick(8.5);
+    assert!(h.playing());
+    h.p.count_in();
+    assert!(h.counting() && h.p.tuning_question().is_none());
+}
+
+/// D1076 (R4 M2): a guitar that gives nothing at all gets the lasting sign and its notes aren't judged, until
+/// something is heard. One that was heard and then rests, or is soft, keeps its misses and no sign.
+#[test]
+fn a_guitar_never_heard_is_not_judged_until_it_is() {
+    use super::sign::Sign;
+    let misses = |h: &H| {
+        h.p.scorer
+            .groups
+            .iter()
+            .filter(|g| g.state == Some(qrs_analysis::Judgement::Miss))
+            .count()
+    };
+    // the volume off: the sign after 15 s of notes, and not one miss
+    let mut h = H::new();
+    h.settle();
+    h.tick(30.0);
+    assert_eq!(h.p.sign(), Some(Sign::Unheard), "{}", h.now());
+    assert_eq!(misses(&h), 0);
+    assert!(h.p.scorer.unheard() > 0);
+    // lasting: stopped, and on a replay from the start
+    h.key(Key::Space);
+    h.tick(10.0);
+    assert_eq!(h.p.sign(), Some(Sign::Unheard));
+    h.p.seek(0.0);
+    h.p.count_in();
+    h.tick(8.0);
+    assert_eq!(h.p.sign(), Some(Sign::Unheard));
+    assert_eq!(misses(&h), 0);
+    // one soft pluck: judged again from there
+    h.p.heard.plucks(1);
+    assert_eq!(h.p.sign(), None);
+    h.tick(8.0);
+    assert!(misses(&h) > 0, "{}", h.now());
+    // a player heard once who then rests or listens: their misses count, no sign
+    let mut h = H::new();
+    h.settle();
+    for _ in 0..super::heard::PLUCKS {
+        h.p.heard.plucks(1);
+        h.tick(0.5);
+    }
+    h.tick(30.0);
+    assert_eq!(h.p.sign(), None);
+    assert!(misses(&h) > 0);
+}
+
+/// D1076: the other input with a signal, and only then.
+#[test]
+fn the_input_with_the_guitar_on_it_is_named() {
+    use super::heard::other_channel;
+    assert_eq!(other_channel(0, &[0.0005, 0.4]), Some(1));
+    assert_eq!(other_channel(1, &[0.4, 0.0005]), Some(0));
+    // quiet hum on the other, a signal on mine, one channel, or all mixed: nothing to say
+    assert_eq!(other_channel(0, &[0.0005, 0.01]), None);
+    assert_eq!(other_channel(0, &[0.2, 0.4]), None);
+    assert_eq!(other_channel(0, &[0.0]), None);
+    assert_eq!(other_channel(-1, &[0.0, 0.4]), None);
+}
+
+/// D1077 (R4 M4): - is slower, = faster, Ctrl = still slower, and Shift - goes back 5 s.
+#[test]
+fn minus_is_slower_and_shift_minus_goes_back() {
+    let mut h = H::new();
+    h.settle();
+    h.p.transport.seek(30.0);
+    h.key(Key::Minus);
+    h.settle();
+    assert!((h.speed() - 0.95).abs() < 1e-9, "{}", h.speed());
+    h.ctrl(Key::Equals);
+    h.settle();
+    assert!((h.speed() - 0.9).abs() < 1e-9, "{}", h.speed());
+    h.key(Key::Equals);
+    h.settle();
+    assert!((h.speed() - 0.95).abs() < 1e-9, "{}", h.speed());
+    h.p.transport.seek(30.0);
+    let at = h.now();
+    h.key_with(Key::Minus, Modifiers::SHIFT);
+    assert!(h.now() < at - 4.0, "{} from {at}", h.now());
+    assert!((h.speed() - 0.95).abs() < 1e-9);
+}
+
+#[test]
+fn a_mastered_loop_is_named_once() {
+    let mut h = H::new();
+    h.p.practice.ladder_on = true;
+    h.settle();
+    h.key(Key::L);
+    h.settle();
+    h.pass("clean");
+    assert!(!h.toast().contains("clean twice"), "{}", h.toast());
+    h.pass("clean");
+    assert!(h.toast().contains(": clean twice at full speed"), "{}", h.toast());
+    assert!(h.toast().contains("plays the whole song"), "{}", h.toast());
+    h.p.toast = None;
+    h.pass("clean");
+    h.pass("clean");
+    assert!(!h.toast().contains("clean twice"), "once: {}", h.toast());
+}
+
+/// P62.9: Y switches the lyrics of the view in front, the tab's or the highway's, and leaves the other's alone.
+#[test]
+fn y_switches_the_lyrics_of_the_view_in_front() {
+    let mut h = H::new();
+    h.settle();
+    assert!(h.p.tab_lyrics && h.p.hw_lyrics, "both on at first");
+    h.p.hw_on = false;
+    h.key(Key::Y);
+    assert!(!h.p.tab_lyrics && h.p.hw_lyrics);
+    assert!(h.toast().starts_with("Lyrics under the notes: "), "{}", h.toast());
+    h.p.hw_on = true;
+    h.key(Key::Y);
+    assert!(!h.p.tab_lyrics && !h.p.hw_lyrics);
+    assert!(
+        h.toast().starts_with("Lyrics over the highway: "),
+        "{}",
+        h.toast()
+    );
+    h.key_with(Key::Y, Modifiers::SHIFT);
+    assert!(h.p.hw_lyrics, "Shift Y, the highway's key before");
 }

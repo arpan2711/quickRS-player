@@ -35,6 +35,7 @@ impl Lstm {
             }
         };
 
+        crate::limits::check(model)?;
         let expected = expected_weight_count(cfg)?;
         if expected != model.weights.len() {
             return Err(Error::WeightCountMismatch {

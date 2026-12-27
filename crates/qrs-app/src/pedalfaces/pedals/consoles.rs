@@ -2,13 +2,16 @@
 //! speaker cabinet and the spring reverb box in brown tolex. After the effects mockups' `space_tape`,
 //! `machine_vibe`, `rotary122` and `spring63`. None has a footswitch: the pilot lamp (or the badge) turns them on.
 
-use eframe::egui::{Align2, Color32, Pos2, Stroke};
+use std::f32::consts::FRAC_1_SQRT_2;
+
+use eframe::egui::{Align2, Color32, Rect, Stroke, Vec2};
 
 use qrs_audio::board::catalog::{HEAD_BITS, HEADS};
 
 use super::super::Lettering;
 use super::face::{ChK, Chs, Lab, LabPos, Led, Look, Pr, Spec, Sw, kn};
 use super::kit::{self, C, Cv, Finish, Ks};
+use super::metal;
 
 pub fn of(id: &str) -> Option<Spec> {
     Some(match id {
@@ -194,6 +197,7 @@ fn space_tape() -> Spec {
         c: 0xe2231a,
         jewel: true,
         bezel: true,
+        slit: false,
     });
     s.switch = Sw::Area(jx - 16.0, jy - 16.0, 60.0, 32.0);
     s
@@ -499,7 +503,7 @@ fn tape_art(pr: &Pr) {
         let lit = heads & (1 << i) != 0 && pr.on();
         let c = pr.f.p(tx + hx, ty + 23.0);
         if lit {
-            pr.p.circle_filled(c, pr.f.s(7.0), Color32::from_rgba_unmultiplied(80, 240, 130, 60));
+            super::super::light::lamp_glow(pr.p, c, pr.f.s(3.8), [80, 240, 130], false);
         }
         pr.p.circle_filled(
             c,
@@ -600,28 +604,19 @@ fn tape_art(pr: &Pr) {
         30.0,
     );
     let (hx, hy) = o(900.0, 196.0);
-    pr.t(
+    // (the name and the positions of a control: never left out)
+    pr.key(
         "HEAD SELECT",
         hx,
-        hy - 122.0,
-        Align2::CENTER_CENTER,
-        12.0,
+        hy - 126.0,
+        15.0,
         TINK,
         Lettering::Condensed,
         200.0,
     );
     for (t, lab) in HEADS.iter().enumerate() {
         let (x, y) = kit::polar(hx, hy, 96.0, -135.0 + 45.0 * t as f32);
-        pr.t(
-            lab,
-            x,
-            y,
-            Align2::CENTER_CENTER,
-            11.0,
-            TINK,
-            Lettering::Condensed,
-            50.0,
-        );
+        pr.key(lab, x, y, 13.5, TINK, Lettering::Condensed, 50.0);
     }
     pr.t(
         "REPEAT HEADS",
@@ -640,38 +635,31 @@ fn tape_art(pr: &Pr) {
 const VW: f32 = 528.0;
 const VH: f32 = 363.0;
 const VINK: C = 0x1d1d1f;
+/// The controls' middle and the line all their names stand on.
+const VMID: f32 = 201.0;
+const VLINE: f32 = 283.0;
+/// The lamp: its middle across and its radius.
+const LAMP: (f32, f32) = (103.0, 68.0);
 
 fn machine_vibe() -> Spec {
     let mut s = Spec::new("vibe", VW, VH, vibe_body, vibe_art);
     s.look = look(0x2a2a2c, VINK);
     s.radius = 18.0;
     s.wide = true;
+    // (every name on one line, VLINE)
+    let lab = |x: f32| Lab::new(LabPos::At(x, VLINE), 10.0, VINK).style(Lettering::Wide);
     s.knobs = vec![
-        kn(
-            0,
-            232.0,
-            214.0,
-            30.0,
-            Ks::Chrome,
-            Lab::new(LabPos::At(232.0, 290.0), 9.0, VINK).style(Lettering::Wide),
-        ),
-        kn(
-            1,
-            440.0,
-            208.0,
-            46.0,
-            Ks::Chrome,
-            Lab::new(LabPos::At(440.0, 296.0), 9.0, VINK).style(Lettering::Wide),
-        ),
+        kn(0, 224.0, VMID, 28.0, Ks::Chrome, lab(224.0)),
+        kn(1, 437.0, VMID, 43.0, Ks::Chrome, lab(437.0)),
     ];
     s.choices = vec![Chs {
         i: 2,
-        x: 276.0,
-        y: 176.0,
-        w: 108.0,
+        x: 274.0,
+        y: VMID - 42.0,
+        w: 90.0,
         h: 70.0,
         k: ChK::Toggle,
-        lab: Lab::new(LabPos::At(330.0, 290.0), 9.0, 0x5a5a5c).text("MODE"),
+        lab: lab(319.0).text("MODE"),
         opts: &["CHORUS", "VIBRATO"],
         ink: VINK,
     }];
@@ -682,6 +670,7 @@ fn machine_vibe() -> Spec {
         c: 0xe2231a,
         jewel: true,
         bezel: true,
+        slit: false,
     });
     s.switch = Sw::Area(VW - 56.0, 323.0, 32.0, 32.0);
     s
@@ -710,7 +699,7 @@ fn vibe_body(cv: &mut Cv, s: &Spec) {
         );
         cv.stroke(&p, &kit::col(0, 0.35), 1.0);
     }
-    // the brushed panel
+    // the panel, sandblasted
     let (px, py, pw, ph) = (18.0, 18.0, w - 36.0, 300.0);
     cv.rect(px, py + 2.0, pw, ph, 9.0, &kit::col(0, 0.5));
     if let Some(p) = kit::rrect(px, py, pw, ph, 9.0) {
@@ -724,8 +713,7 @@ fn vibe_body(cv: &mut Cv, s: &Spec) {
                 &[(0.0, 0xd6d7d3, 1.0), (0.5, 0xb9bab6, 1.0), (1.0, 0xa2a39f, 1.0)],
             ),
         );
-        let m = cv.mask(&p);
-        kit::brushed(cv, &m, (px, py, pw, ph), 17, 1.4);
+        metal::blasted(cv, &p, (px, py, pw, ph));
     }
     for (x, y) in [
         (32.0, 32.0),
@@ -750,26 +738,37 @@ fn vibe_body(cv: &mut Cv, s: &Spec) {
         ),
     );
     // the lamp's window
-    let (lx, ly, lr) = (110.0, 214.0, 52.0);
-    cv.circle(lx, ly + 3.0, lr + 7.0, &kit::col(0, 0.4));
+    let (lx, ly, lr) = (LAMP.0, VMID, LAMP.1);
+    kit::kshadow(cv, lx, ly, lr + 6.0, 0.45);
     cv.circle(
         lx,
         ly,
         lr + 7.0,
         &kit::chrome(lx - lr, ly - lr, 2.0 * lr, 2.0 * lr),
     );
-    cv.circle(lx, ly, lr, &kit::col(0x2a1704, 1.0));
+    cv.circle(
+        lx,
+        ly,
+        lr,
+        &kit::rad(
+            lx,
+            ly,
+            lr,
+            lr,
+            &[(0.0, 0x8a5216, 1.0), (0.6, 0x54300b, 1.0), (1.0, 0x2a1704, 1.0)],
+        ),
+    );
     // the intensity scale
     for t in 0..11 {
         let a = -135.0 + 27.0 * t as f32;
-        let (x0, y0) = kit::polar(440.0, 208.0, 52.0, a);
-        let (x1, y1) = kit::polar(440.0, 208.0, 58.0, a);
+        let (x0, y0) = kit::polar(437.0, VMID, 48.0, a);
+        let (x1, y1) = kit::polar(437.0, VMID, 53.0, a);
         cv.line(x0, y0, x1, y1, &kit::col(0x2a2a2c, 1.0), 1.6);
     }
     for t in 0..11 {
         let a = -135.0 + 27.0 * t as f32;
-        let (x0, y0) = kit::polar(232.0, 214.0, 35.0, a);
-        let (x1, y1) = kit::polar(232.0, 214.0, 40.0, a);
+        let (x0, y0) = kit::polar(224.0, VMID, 32.0, a);
+        let (x1, y1) = kit::polar(224.0, VMID, 37.0, a);
         cv.line(x0, y0, x1, y1, &kit::col(0x2a2a2c, 1.0), 1.2);
     }
     // the jacks on the lower strip
@@ -800,48 +799,67 @@ fn vibe_art(pr: &Pr) {
         Lettering::Wide,
         420.0,
     );
-    // the lamp glows while it's on, under a grid of holes
-    let (lx, ly, lr) = (110.0, 214.0, 52.0);
+    // (the names stay on the panel, over its screws)
+    pr.keep(VW - 24.0, 111.0, 24.0, 252.0);
+    pr.keep(0.0, 297.0, VW, 66.0);
+    // the lamp glows while it's on, behind a wire guard
+    let (lx, ly, lr) = (LAMP.0, VMID, LAMP.1);
     if pr.on() {
         let c = pr.f.p(lx, ly);
+        use super::super::light::pool;
+        pr.p.circle_filled(c, pr.f.s(lr), Color32::from_rgba_unmultiplied(160, 70, 0, 120));
         for (k, col) in [
-            (1.0, Color32::from_rgba_unmultiplied(160, 70, 0, 120)),
-            (0.7, Color32::from_rgba_unmultiplied(242, 154, 29, 200)),
-            (0.42, Color32::from_rgb(255, 207, 94)),
-            (0.18, Color32::from_rgb(255, 243, 200)),
+            (1.0, Color32::from_rgb(242, 154, 29)),
+            (0.8, Color32::from_rgb(255, 207, 94)),
+            (0.42, Color32::from_rgb(255, 243, 200)),
         ] {
-            pr.p.circle_filled(c, pr.f.s(lr * k), col);
+            pool(
+                pr.p,
+                Rect::from_center_size(c, Vec2::splat(2.0 * pr.f.s(lr * k))),
+                col,
+            );
         }
     }
-    let step = 8.0;
-    let mut y = ly - lr + step / 2.0;
-    while y < ly + lr {
-        let mut x = lx - lr + step / 2.0;
-        while x < lx + lr {
-            let d = ((x - lx).powi(2) + (y - ly).powi(2)).sqrt();
-            if d < lr - 2.0 {
-                pr.p.circle_stroke(
-                    pr.f.p(x, y),
-                    pr.f.s(3.6),
-                    Stroke::new(pr.f.s(2.4), Color32::from_rgba_unmultiplied(20, 12, 4, 210)),
+    // a wire guard: chords both ways that end at the bezel, each with a thread of light on its upper edge
+    let guard = Stroke::new(pr.f.s(2.6), Color32::from_rgba_unmultiplied(26, 15, 5, 225));
+    let gleam = Stroke::new(pr.f.s(0.7), Color32::from_rgba_unmultiplied(255, 214, 150, 70));
+    let (r, step) = (lr - 0.5, 11.0);
+    for (ux, uy) in [(1.0f32, 1.0f32), (1.0, -1.0)] {
+        let (ux, uy) = (ux * FRAC_1_SQRT_2, uy * FRAC_1_SQRT_2);
+        for n in -6i32..=6 {
+            let o = n as f32 * step;
+            let h = (r * r - o * o).max(0.0).sqrt();
+            // the chord's middle is off the centre by `o` along the normal (-uy, ux)
+            let (mx, my) = (lx - uy * o, ly + ux * o);
+            for (dy, st) in [(0.0, guard), (-1.0, gleam)] {
+                pr.p.line_segment(
+                    [
+                        pr.f.p(mx - ux * h, my - uy * h + dy),
+                        pr.f.p(mx + ux * h, my + uy * h + dy),
+                    ],
+                    st,
                 );
             }
-            x += step;
         }
-        y += step;
     }
+    // the bezel's lip covers the wires' ends and shades the glass under it
+    pr.p.circle_stroke(
+        pr.f.p(lx, ly),
+        pr.f.s(lr - 0.5),
+        Stroke::new(pr.f.s(3.0), Color32::from_rgb(28, 18, 9)),
+    );
     pr.t(
         "LAMP",
         lx,
-        284.0,
+        VLINE,
         Align2::CENTER_CENTER,
-        9.0,
-        0x2a2a2c,
+        10.0,
+        VINK,
         Lettering::Wide,
         80.0,
     );
     for t in 0..11 {
-        let (x, y) = kit::polar(440.0, 208.0, 68.0, -135.0 + 27.0 * t as f32);
+        let (x, y) = kit::polar(437.0, VMID, 62.0, -135.0 + 27.0 * t as f32);
         pr.t(
             &t.to_string(),
             x,
@@ -881,7 +899,8 @@ fn vibe_art(pr: &Pr) {
 // -- the rotary cabinet ----------------------------------------------------------------------------------------------------------------
 
 const KW: f32 = 320.0;
-const KH: f32 = 450.0;
+/// (P61 R3: was 450, tall slats over nothing; shorter it stands larger on its stage)
+const KH: f32 = 400.0;
 const GOLD: C = 0xe8cf9a;
 
 fn rotary() -> Spec {
@@ -889,20 +908,18 @@ fn rotary() -> Spec {
     s.look = look(0x5c3a22, GOLD);
     s.radius = 8.0;
     s.ext = [6.0, 0.0, 6.0, 6.0];
-    let lab = Lab::new(LabPos::At(0.0, 0.0), 7.0, GOLD);
-    for (i, x) in [(1usize, 156.0f32), (2, 214.0), (3, 268.0)] {
-        let mut l = lab;
-        l.pos = LabPos::At(x, 426.0);
-        s.knobs.push(kn(i, x, 403.0, 12.5, Ks::Brass, l));
+    for (i, x) in [(1usize, 176.0f32), (2, 229.0), (3, 276.0)] {
+        let l = Lab::new(LabPos::At(x, 371.0), 10.0, GOLD);
+        s.knobs.push(kn(i, x, 342.0, 15.0, Ks::Brass, l));
     }
     s.choices = vec![Chs {
         i: 0,
-        x: 28.0,
-        y: 386.0,
-        w: 80.0,
-        h: 44.0,
+        x: 22.5,
+        y: 317.0,
+        w: 122.0,
+        h: 52.0,
         k: ChK::HalfMoon,
-        lab: Lab::new(LabPos::At(68.0, 430.0), 7.0, GOLD),
+        lab: Lab::new(LabPos::At(83.5, 373.0), 10.0, GOLD),
         opts: &["SLOW", "FAST"],
         ink: 0xf2d48a,
     }];
@@ -913,10 +930,33 @@ fn rotary() -> Spec {
         c: 0xe2231a,
         jewel: true,
         bezel: true,
+        slit: false,
     });
     s.switch = Sw::Area(KW / 2.0 - 64.0, 30.0, 156.0, 20.0);
     s
 }
+
+/// The upper louvre (the horn's) and the lower one (the drum's): x, y, width, height.
+const HORN: (f32, f32, f32, f32) = (36.0, 65.0, 248.0, 92.0);
+const DRUM: (f32, f32, f32, f32) = (36.0, 193.0, 248.0, 90.0);
+/// The horn's hub, and how far its two mouths reach.
+const HUB: (f32, f32) = (160.0, 111.0);
+
+/// One arm of the horn, its mouth `s` of the way out (1 = across the cabinet, 0 = pointing at us; negative = the
+/// left arm).
+fn horn(s: f32) -> [(f32, f32); 4] {
+    let (x0, x1) = (HUB.0 + 8.0 * s, HUB.0 + 100.0 * s);
+    let near = 1.0 + 0.12 * (1.0 - s.abs());
+    [
+        (x0, HUB.1 - 8.0),
+        (x1, HUB.1 - 34.0 * near),
+        (x1, HUB.1 + 34.0 * near),
+        (x0, HUB.1 + 8.0),
+    ]
+}
+
+/// A louvre's slats: how far apart, how tall each.
+const SLAT: (f32, f32) = (16.0, 7.5);
 
 fn louvre(cv: &mut Cv, x: f32, y: f32, w: f32, h: f32) {
     cv.rect(
@@ -946,7 +986,7 @@ fn louvre(cv: &mut Cv, x: f32, y: f32, w: f32, h: f32) {
 fn slats(cv: &mut Cv, x: f32, y: f32, w: f32, h: f32) {
     let mut yy = y;
     while yy < y + h {
-        let sh = 9.0f32.min(y + h - yy);
+        let sh = SLAT.1.min(y + h - yy);
         cv.rect(
             x,
             yy,
@@ -961,7 +1001,7 @@ fn slats(cv: &mut Cv, x: f32, y: f32, w: f32, h: f32) {
                 &[(0.0, 0x7d5535, 1.0), (0.66, 0x5e3c23, 1.0), (1.0, 0x3e2716, 1.0)],
             ),
         );
-        yy += 16.0;
+        yy += SLAT.0;
     }
     cv.rect(x, y, w, 8.0, 0.0, &kit::col(0, 0.35));
 }
@@ -1009,35 +1049,33 @@ fn rotary_body(cv: &mut Cv, _s: &Spec) {
             &[(0.0, 0xf0d28a, 1.0), (0.55, 0xc99a3e, 1.0), (1.0, 0x9c7225, 1.0)],
         ),
     );
-    // the horn behind the upper louvre
-    louvre(cv, 36.0, 66.0, 248.0, 128.0);
-    let (hx, hy) = (36.0 + 13.0, 66.0 + 35.0);
-    let horn = kit::lin(
+    // the horn behind the upper louvre, the drum behind the lower one
+    let (x, y, lw, lh) = HORN;
+    louvre(cv, x, y, lw, lh);
+    let shade = kit::lin(
         0.0,
-        hy,
+        HUB.1 - 27.0,
         0.0,
-        hy + 60.0,
-        &[(0.0, 0xb59a7c, 1.0), (0.5, 0x7d6650, 1.0), (1.0, 0x3c2f24, 1.0)],
+        HUB.1 + 27.0,
+        &[(0.0, 0xc9ad8b, 1.0), (0.5, 0x806750, 1.0), (1.0, 0x38291d, 1.0)],
     );
-    if let Some(p) = kit::svg_path("M 126 22 L 204 4 Q 214 30 204 56 L 126 38 Z", hx, hy, 1.0) {
-        cv.fill(&p, &horn);
+    for side in [1.0, -1.0] {
+        if let Some(p) = kit::poly(&horn(side)) {
+            cv.fill(&p, &shade);
+        }
+        cv.ellipse(HUB.0 + side * 100.0, HUB.1, 7.0, 33.0, &kit::col(0x1a120c, 1.0));
     }
-    cv.ellipse(hx + 205.0, hy + 30.0, 7.0, 26.0, &kit::col(0x1a120c, 1.0));
-    if let Some(p) = kit::svg_path("M 100 24 L 34 14 Q 28 30 34 46 L 100 36 Z", hx, hy, 1.0) {
-        cv.fill(&p, &horn);
-    }
-    cv.circle(hx + 113.0, hy + 30.0, 15.0, &horn);
-    cv.circle(hx + 113.0, hy + 30.0, 5.0, &kit::col(0x1a120c, 1.0));
-    slats(cv, 36.0, 66.0, 248.0, 128.0);
-    // the drum behind the lower one
-    louvre(cv, 36.0, 214.0, 248.0, 150.0);
+    cv.circle(HUB.0, HUB.1, 14.0, &shade);
+    slats(cv, x, y, lw, lh);
+    let (x, y, lw, lh) = DRUM;
+    louvre(cv, x, y, lw, lh);
     for i in 0..4 {
-        let x = 36.0 + 20.0 + i as f32 * 64.0;
+        let x = x + 20.0 + i as f32 * 64.0;
         cv.rect(
             x,
-            214.0,
+            y,
             30.0,
-            150.0,
+            lh,
             0.0,
             &kit::lin(
                 x,
@@ -1048,23 +1086,23 @@ fn rotary_body(cv: &mut Cv, _s: &Spec) {
             ),
         );
     }
-    slats(cv, 36.0, 214.0, 248.0, 150.0);
+    slats(cv, x, y, lw, lh);
     // the control plinth
     cv.rect(
         16.0,
-        382.0,
+        316.0,
         w - 32.0,
-        54.0,
+        72.0,
         6.0,
         &kit::lin(
             0.0,
-            382.0,
+            316.0,
             0.0,
-            436.0,
+            388.0,
             &[(0.0, 0x2e1d11, 1.0), (1.0, 0x1d120a, 1.0)],
         ),
     );
-    if let Some(p) = kit::rrect(17.0, 383.0, w - 34.0, 52.0, 6.0) {
+    if let Some(p) = kit::rrect(17.0, 317.0, w - 34.0, 70.0, 6.0) {
         cv.stroke(&p, &kit::col(0xb88a3a, 1.0), 1.5);
     }
     // feet
@@ -1087,59 +1125,140 @@ fn rotary_body(cv: &mut Cv, _s: &Spec) {
 }
 
 fn rotary_art(pr: &Pr) {
-    pr.t(
+    pr.key(
         "ROTARY 122",
         KW / 2.0,
         40.0,
-        Align2::CENTER_CENTER,
-        11.0,
+        13.0,
         0x3a2410,
         Lettering::Condensed,
         120.0,
     );
-    pr.t(
-        "HORN",
-        250.0,
-        204.0,
-        Align2::CENTER_CENTER,
-        7.0,
-        0x9b8a6a,
-        Lettering::Condensed,
-        40.0,
-    );
-    pr.t(
-        "DRUM",
-        250.0,
-        374.0,
-        Align2::CENTER_CENTER,
-        7.0,
-        0x9b8a6a,
-        Lettering::Condensed,
-        40.0,
-    );
-    if pr.on() {
-        // the horn turning: an arrow round it, faster looking when fast
-        let fast = pr.b.v[0] >= 0.5;
-        let a = Color32::from_rgba_unmultiplied(242, 181, 60, if fast { 230 } else { 150 });
-        let pts: Vec<Pos2> = (0..=24)
-            .map(|i| {
-                let t = std::f32::consts::PI * (i as f32 / 24.0);
-                pr.f.p(160.0 + 138.0 * t.cos(), 132.0 + 22.0 * t.sin())
-            })
-            .collect();
-        pr.p.add(eframe::egui::Shape::line(
-            pts,
-            Stroke::new(pr.f.s(2.2).max(1.0), a),
-        ));
-        let tip = [pr.f.p(22.0, 137.0), pr.f.p(36.0, 131.0), pr.f.p(33.0, 146.0)];
-        pr.p.add(eframe::egui::Shape::convex_polygon(tip.to_vec(), a, Stroke::NONE));
+    for (t, y) in [("HORN", 175.0), ("DRUM", 301.5)] {
+        pr.key(t, KW / 2.0, y, 12.0, GOLD, Lettering::Condensed, 60.0);
     }
+    // (the names stay on the plinth, over its brass line)
+    pr.keep(0.0, 385.0, KW, 15.0);
+    pr.keep(0.0, 300.0, 19.0, 90.0);
+    pr.keep(KW - 19.0, 300.0, 19.0, 90.0);
+    if pr.on() {
+        behind_slats(pr, pr.b.v[0] >= 0.5);
+    }
+}
+
+/// A fast horn: one smooth blur, brightest along its middle and where the mouths turn back.
+fn horn_blur(pr: &Pr) -> eframe::egui::Mesh {
+    let mut m = eframe::egui::Mesh::default();
+    // (how far out, how solid)
+    let cols = [
+        (0.0, 0.75),
+        (20.0, 0.6),
+        (50.0, 0.55),
+        (75.0, 0.65),
+        (90.0, 0.8),
+        (98.0, 0.6),
+        (106.0, 0.0),
+    ];
+    for side in [1.0, -1.0] {
+        let first = m.vertices.len() as u32;
+        for (x, a) in cols {
+            let flare = 8.0 + 26.0 * x / 100.0;
+            for (y, c, k) in [
+                (-flare - 7.0, 0xdcc09c, 0.0),
+                (-flare * 0.6, 0xdcc09c, 0.8),
+                (0.0, 0xb3946f, 1.0),
+                (flare * 0.6, 0x5f4732, 0.9),
+                (flare + 7.0, 0x5f4732, 0.0),
+            ] {
+                m.colored_vertex(pr.f.p(HUB.0 + side * x, HUB.1 + y), kit::c32a(c, a * k));
+            }
+        }
+        for i in 0..cols.len() as u32 - 1 {
+            for j in 0..4 {
+                let q = first + i * 5 + j;
+                m.add_triangle(q, q + 1, q + 5);
+                m.add_triangle(q + 1, q + 5, q + 6);
+            }
+        }
+    }
+    m
+}
+
+/// What moves behind the louvres while it's on: the horn, blurred as far as it turns, and the valves' glow under the
+/// drum. Drawn in the gaps between the slats only.
+fn behind_slats(pr: &Pr, fast: bool) {
+    let gaps = |(x, y, w, h): (f32, f32, f32, f32), draw: &dyn Fn(&eframe::egui::Painter)| {
+        let mut top = y + SLAT.1;
+        while top < y + h {
+            let r = pr.f.rect(x, top, w, (SLAT.0 - SLAT.1).min(y + h - top));
+            draw(&pr.p.with_clip_rect(r.intersect(pr.p.clip_rect())));
+            top += SLAT.0;
+        }
+    };
+    // (how far out each arm's mouth stands and how solid it is: a slow horn, its trail behind it)
+    let ghosts = [(0.52, 0.12), (0.68, 0.16), (0.82, 0.22), (0.92, 1.0)];
+    gaps(HORN, &|p| {
+        p.rect_filled(
+            pr.f.rect(HORN.0, HORN.1, HORN.2, HORN.3),
+            0.0,
+            Color32::from_rgb(19, 12, 7),
+        );
+        if fast {
+            p.add(eframe::egui::Shape::mesh(horn_blur(pr)));
+        }
+        for &(s, a) in ghosts.iter().filter(|_| !fast) {
+            for side in [s, -s] {
+                let [a0, b0, b1, a1] = horn(side);
+                let at = |(x, y): (f32, f32)| pr.f.p(x, y);
+                let mid = |(x0, y0): (f32, f32), (x1, y1): (f32, f32), t: f32| {
+                    (x0 + (x1 - x0) * t, y0 + (y1 - y0) * t)
+                };
+                // lit along its top, dark under it
+                for (t0, t1, c) in [(0.0, 1.0, 0x5f4732), (0.0, 0.66, 0x9c7f61), (0.0, 0.3, 0xdcc09c)] {
+                    let pts = [mid(a0, a1, t0), mid(b0, b1, t0), mid(b0, b1, t1), mid(a0, a1, t1)];
+                    p.add(eframe::egui::Shape::convex_polygon(
+                        pts.map(at).to_vec(),
+                        kit::c32a(c, a),
+                        Stroke::NONE,
+                    ));
+                }
+                if a >= 1.0 {
+                    let c = at((b0.0, HUB.1));
+                    let size = |k: f32| Vec2::new(pr.f.s(8.0 * k), pr.f.s(34.0 * k));
+                    p.add(eframe::egui::Shape::ellipse_filled(
+                        c,
+                        size(1.03),
+                        Color32::from_rgb(214, 186, 150),
+                    ));
+                    p.add(eframe::egui::Shape::ellipse_filled(
+                        c,
+                        size(0.9),
+                        Color32::from_rgb(30, 20, 13),
+                    ));
+                }
+            }
+        }
+        for (r, c) in [(14.0, 0x6d5239), (11.0, 0xb3946f)] {
+            p.circle_filled(pr.f.p(HUB.0, HUB.1), pr.f.s(r), kit::c32(c));
+        }
+    });
+    gaps(DRUM, &|p| {
+        let (x, y, w, h) = DRUM;
+        for (cx, a) in [(0.3, 120), (0.7, 120), (0.5, 90)] {
+            let r = Rect::from_center_size(
+                pr.f.p(x + w * cx, y + h * 0.86),
+                Vec2::new(pr.f.s(130.0), pr.f.s(110.0)),
+            );
+            super::super::light::pool(p, r, Color32::from_rgba_unmultiplied(255, 132, 36, a));
+        }
+    });
 }
 
 // -- the spring reverb box -------------------------------------------------------------------------------------------------------------
 
 const PW: f32 = 1034.0;
-const PH: f32 = 587.0;
+/// (P57.30: was 587 tall, about 80 % of it blank cloth; the box is now its control panel over a band of grille)
+const PH: f32 = 392.0;
 const PCREAM: C = 0xf0e3c2;
 
 fn spring() -> Spec {
@@ -1148,48 +1267,49 @@ fn spring() -> Spec {
     s.radius = 16.0;
     s.wide = true;
     s.ext = [0.0, 28.0, 0.0, 8.0];
-    let lab = |x: f32| Lab::new(LabPos::At(x, 42.0), 11.0, PCREAM);
+    let lab = |x: f32| Lab::new(LabPos::At(x, 46.0), 13.0, PCREAM);
     s.knobs = vec![
         kn(
             0,
             560.0,
-            94.0,
-            33.0,
+            108.0,
+            40.0,
             Ks::Numbered(0x3b2314, PCREAM, 0x6a4128),
             lab(560.0),
         ),
         kn(
             2,
             690.0,
-            94.0,
-            33.0,
+            108.0,
+            40.0,
             Ks::Numbered(0x3b2314, PCREAM, 0x6a4128),
             lab(690.0).text("MIXER"),
         ),
         kn(
             1,
             820.0,
-            94.0,
-            33.0,
+            108.0,
+            40.0,
             Ks::Numbered(0x3b2314, PCREAM, 0x6a4128),
             lab(820.0),
         ),
     ];
     s.led = Some(Led {
         x: 954.0,
-        y: 90.0,
-        r: 11.0,
+        y: 102.0,
+        r: 12.0,
         c: 0xe2231a,
         jewel: true,
         bezel: true,
+        slit: false,
     });
-    s.switch = Sw::Area(934.0, 70.0, 40.0, 56.0);
+    s.switch = Sw::Area(932.0, 78.0, 44.0, 60.0);
     s
 }
 
 fn spring_body(cv: &mut Cv, _s: &Spec) {
     let (w, h) = (PW, PH);
-    // the handle
+    // the handle: a padded leather strap, light along its top, a row of stitches down each edge
     cv.rect(
         w / 2.0 - 120.0,
         -26.0,
@@ -1201,10 +1321,21 @@ fn spring_body(cv: &mut Cv, _s: &Spec) {
             -26.0,
             0.0,
             4.0,
-            &[(0.0, 0x4a3020, 1.0), (1.0, 0x2a1a10, 1.0)],
+            &[
+                (0.0, 0x5c3d28, 1.0),
+                (0.2, 0x8a6040, 1.0),
+                (0.5, 0x553722, 1.0),
+                (1.0, 0x22140b, 1.0),
+            ],
         ),
     );
+    for y in [-20.5, -4.5] {
+        if let Some(l) = qrs_ui::raster::polyline(&[(w / 2.0 - 100.0, y), (w / 2.0 + 100.0, y)]) {
+            cv.dashed(&l, &kit::col(0xd8bd8c, 0.6), 1.5, 6.0, 4.0);
+        }
+    }
     for x in [w / 2.0 - 132.0, w / 2.0 + 108.0] {
+        cv.rect(x + 2.0, -5.0, 24.0, 14.0, 3.0, &kit::col(0, 0.4));
         cv.rect(
             x,
             -8.0,
@@ -1234,7 +1365,7 @@ fn spring_body(cv: &mut Cv, _s: &Spec) {
         cv.stroke(&p, &kit::col(0, 0.25), 2.0);
     }
     // the control panel
-    let (px, py, pw, ph) = (34.0, 30.0, w - 68.0, 112.0);
+    let (px, py, pw, ph) = (34.0, 28.0, w - 68.0, 140.0);
     cv.rect(px, py + 3.0, pw, ph, 5.0, &kit::col(0, 0.45));
     if let Some(p) = kit::rrect(px, py, pw, ph, 5.0) {
         cv.fill(
@@ -1249,8 +1380,8 @@ fn spring_body(cv: &mut Cv, _s: &Spec) {
         );
         cv.stroke(&p, &kit::col(0xc9a86a, 1.0), 2.0);
     }
-    // the grille in its cream welt
-    let (gx, gy, gw, gh) = (34.0, 172.0, w - 68.0, h - 212.0);
+    // the grille in its cream welt: an oxblood cloth with a gold thread, a brass badge on it
+    let (gx, gy, gw, gh) = (34.0, 196.0, w - 68.0, h - 228.0);
     cv.rect(
         gx - 6.0,
         gy - 6.0,
@@ -1272,27 +1403,54 @@ fn spring_body(cv: &mut Cv, _s: &Spec) {
                 gx + gw / 2.0,
                 gy + gh * 0.4,
                 gw * 0.6,
-                gh * 0.8,
-                &[(0.0, 0xd6c49c, 1.0), (0.55, 0xc8b48a, 1.0), (1.0, 0xad9a70, 1.0)],
+                gh * 0.9,
+                &[(0.0, 0x6e2a24, 1.0), (0.6, 0x5a211c, 1.0), (1.0, 0x3e1612, 1.0)],
             ),
         );
         let m = cv.mask(&p);
-        kit::cloth(cv, &m, (gx, gy, gw, gh), 0x5a3c19, 0.2, 4.0);
+        // (threads wide enough apart to be threads at every size: 4 units were a moire in a small window)
+        kit::cloth(cv, &m, (gx + 2.0, gy + 2.0, gw, gh), 0x000000, 0.3, 9.0);
+        kit::cloth(cv, &m, (gx, gy, gw, gh), 0xd9b46a, 0.3, 9.0);
         cv.rect(
             gx,
             gy,
             gw,
-            12.0,
+            14.0,
             6.0,
             &kit::lin(
                 0.0,
                 gy,
                 0.0,
-                gy + 12.0,
-                &[(0.0, 0x281a0a, 0.4), (1.0, 0x281a0a, 0.0)],
+                gy + 14.0,
+                &[(0.0, 0x140806, 0.55), (1.0, 0x140806, 0.0)],
             ),
         );
     }
+    // the badge: a brass plate with a dark enamel field (its script is live)
+    let (bx, by, bw, bh) = (w - 290.0, gy + gh / 2.0 - 26.0, 220.0, 52.0);
+    cv.rect(bx + 2.0, by + 4.0, bw, bh, 8.0, &kit::col(0, 0.45));
+    cv.rect(
+        bx,
+        by,
+        bw,
+        bh,
+        8.0,
+        &kit::lin(
+            0.0,
+            by,
+            0.0,
+            by + bh,
+            &[(0.0, 0xf3dc9a, 1.0), (0.45, 0xc39a48, 1.0), (1.0, 0x8a6424, 1.0)],
+        ),
+    );
+    cv.rect(
+        bx + 5.0,
+        by + 5.0,
+        bw - 10.0,
+        bh - 10.0,
+        5.0,
+        &kit::col(0x2a140e, 1.0),
+    );
     // feet
     for fx in [60.0, w - 120.0] {
         cv.rect(fx, h - 2.0, 60.0, 10.0, 6.0, &kit::col(0x0d0d0d, 1.0));
@@ -1300,10 +1458,12 @@ fn spring_body(cv: &mut Cv, _s: &Spec) {
 }
 
 fn spring_art(pr: &Pr) {
+    // (the control panel's top line)
+    pr.keep(34.0, 26.0, PW - 68.0, 7.0);
     pr.t(
         "\u{2019}63 SPRING",
         64.0,
-        72.0,
+        84.0,
         Align2::LEFT_CENTER,
         36.0,
         PCREAM,
@@ -1313,17 +1473,28 @@ fn spring_art(pr: &Pr) {
     pr.t(
         "REVERBERATION UNIT \u{b7} ONE TANK, TWO SPRINGS",
         66.0,
-        110.0,
+        124.0,
         Align2::LEFT_CENTER,
         10.5,
         0xcbb68c,
         Lettering::Condensed,
         440.0,
     );
+    // the badge's script
+    pr.ta(
+        "Reverb",
+        PW - 180.0,
+        196.0 + (PH - 228.0) / 2.0 - 2.0,
+        Align2::CENTER_CENTER,
+        34.0,
+        0xf0d58c,
+        Lettering::Script,
+        190.0,
+    );
     pr.t(
         "PILOT",
         954.0,
-        120.0,
+        146.0,
         Align2::CENTER_CENTER,
         8.5,
         0xcbb68c,

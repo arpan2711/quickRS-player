@@ -7,13 +7,20 @@
 //!
 //!   click X Y        move there, press, release (on separate frames, as a hand does)
 //!   move X Y         hover
+//!   drag X Y X2 Y2   press at X Y, move to X2 Y2 with the button held, let go
 //!   scroll DY        mouse wheel at the pointer, in points (negative scrolls down)
 //!   key NAME         press and release a key (egui's names: Enter, Escape, Tab, F2, ArrowDown, A, ...), with
 //!                    modifiers before it if wanted: `key Ctrl+R`, `key Shift+Enter`, `key Ctrl+Shift+Z`
 //!   text STRING      type the text
 //!   wait MS          let the app run that long
 //!   shot NAME        save the window as DIR/NAME.png
+//!   hush / ring      nobody plays the stand-in guitar / it rings again (it rings from the start)
 //!   unplug / replug  pull the stand-in guitar interface out / plug it back in (the null backend's test hook, P54.41)
+//!   perf NAME        the frames since the last `perf` into DIR/NAME.csv (QUICKRS_FRAMES=mem; tools/perfcheck.py)
+//!   gpulost          destroy the GPU device, as a driver reset or update does
+//!   sleep / wake     as Windows says the PC is going to sleep, and woke
+//!   crash            panic in the next frame
+//!   pluck BPM        the stand-in guitar plucks its note BPM times a minute (0: holds it)
 //!   quit             close the window as its close button does (the exit saves run)
 //!   size W H         resize the window to W x H points (P54.41's churn)
 //!   theme NAME       midnight | graphite | daylight, for this run (not saved)
@@ -31,6 +38,16 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use egui::{Event, Modifiers, PointerButton, Pos2};
+
+/// `gpulost` asked for: `App::ui` has the device (it destroys it).
+pub static GPU_LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `crash` asked for.
+pub static CRASH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Started again by quickRS itself (`--resume`): the log goes on, and the commands already given aren't run again.
+fn resumed() -> bool {
+    std::env::args().any(|a| a == "--resume")
+}
 
 /// The drive folder, when drive mode is on.
 pub fn dir() -> Option<&'static PathBuf> {
@@ -92,7 +109,9 @@ pub fn check() -> anyhow::Result<()> {
             );
         }
         std::fs::create_dir_all(d)?;
-        let _ = std::fs::write(d.join("log.txt"), "");
+        if !resumed() {
+            let _ = std::fs::write(d.join("log.txt"), "");
+        }
         if !d.join("cmd.txt").exists() {
             let _ = std::fs::write(d.join("cmd.txt"), "");
         }
@@ -132,9 +151,15 @@ enum Step {
     Wait(Duration),
     Until(Instant),
     Shot(String),
+    Perf(String),
+    Tally(String),
     Quit,
     Size(egui::Vec2),
+    Pixels(egui::Vec2),
     Done(String),
+    /// A command that acts at once, in its turn (run as the script was read, an `unplug` after a long wait came at
+    /// the start).
+    Run(Box<dyn FnOnce()>),
 }
 
 pub struct Driver {
@@ -148,9 +173,18 @@ pub struct Driver {
 
 impl Driver {
     pub fn new() -> Option<Driver> {
+        let done = dir().filter(|_| resumed()).map(|d| {
+            let text = std::fs::read_to_string(d.join("cmd.txt")).unwrap_or_default();
+            let n = text
+                .lines()
+                .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+                .count();
+            (text.lines().count(), n)
+        });
+        let (read, n) = done.unwrap_or_default();
         on().then(|| Driver {
-            read: 0,
-            n: 0,
+            read,
+            n,
             steps: VecDeque::new(),
             pos: Pos2::new(1.0, 1.0),
             shooting: None,
@@ -192,7 +226,44 @@ impl Driver {
         // sets its own zoom, so every click landed 9 % up and left and missed: P54.42, D666)
         let p = Pos2::new(at(0), at(1));
         let m = Modifiers::NONE;
+        let arg = rest.trim().to_string();
+        let first = at(0);
+        let mut run = |f: Box<dyn FnOnce()>| self.steps.push_back(Step::Run(f));
         match cmd {
+            "gpulost" => run(Box::new(|| {
+                GPU_LOST.store(true, std::sync::atomic::Ordering::Relaxed)
+            })),
+            "crash" => run(Box::new(|| {
+                CRASH.store(true, std::sync::atomic::Ordering::Relaxed)
+            })),
+            #[cfg(windows)]
+            "logoff" => run(Box::new(|| {
+                crate::endsession::log_off();
+            })),
+            "sleep" => run(Box::new(|| {
+                crate::sleep::suspend();
+            })),
+            "wake" => run(Box::new(|| {
+                crate::sleep::resume();
+            })),
+            "theme" => run(Box::new(move || {
+                qrs_ui::theme::set_theme(qrs_ui::theme::ThemeName::parse(&arg))
+            })),
+            "textsize" => run(Box::new(move || {
+                qrs_ui::text::set_text_size(first.clamp(50.0, 300.0) as u32)
+            })),
+            "unplug" | "replug" => {
+                let out = cmd == "unplug";
+                run(Box::new(move || qrs_audio::backend::null::set_unplugged(out)))
+            }
+            // (nobody plays the stand-in guitar, or it rings again: perfcheck's idle and paused figures)
+            "hush" | "ring" => {
+                let on = cmd == "hush";
+                run(Box::new(move || qrs_audio::backend::null::set_hushed(on)))
+            }
+            "pluck" => run(Box::new(move || {
+                qrs_audio::backend::null::set_pluck(first.max(0.0) as u32)
+            })),
             "click" => {
                 self.steps.push_back(Step::Events(vec![Event::PointerMoved(p)]));
                 self.steps.push_back(Step::Events(vec![Event::PointerButton {
@@ -207,6 +278,23 @@ impl Driver {
                     pressed: false,
                     modifiers: m,
                 }]));
+                self.steps.push_back(Step::Until(Instant::now()));
+            }
+            "drag" => {
+                let to = Pos2::new(at(2), at(3));
+                let button = |pos, pressed| Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: m,
+                };
+                self.steps.push_back(Step::Events(vec![Event::PointerMoved(p)]));
+                self.steps.push_back(Step::Events(vec![button(p, true)]));
+                for k in 1..=12 {
+                    let q = p + (to - p) * (k as f32 / 12.0);
+                    self.steps.push_back(Step::Events(vec![Event::PointerMoved(q)]));
+                }
+                self.steps.push_back(Step::Events(vec![button(to, false)]));
                 self.steps.push_back(Step::Until(Instant::now()));
             }
             "move" => self.steps.push_back(Step::Events(vec![Event::PointerMoved(p)])),
@@ -240,13 +328,16 @@ impl Driver {
                 .steps
                 .push_back(Step::Wait(Duration::from_millis(at(0).max(0.0) as u64))),
             "shot" => self.steps.push_back(Step::Shot(rest.trim().to_string())),
+            "perf" => self.steps.push_back(Step::Perf(rest.trim().to_string())),
+            "tally" => self.steps.push_back(Step::Tally(rest.trim().to_string())),
             "quit" => self.steps.push_back(Step::Quit),
             "size" => self
                 .steps
                 .push_back(Step::Size(egui::vec2(at(0).max(200.0), at(1).max(150.0)))),
-            "theme" => qrs_ui::theme::set_theme(qrs_ui::theme::ThemeName::parse(rest.trim())),
-            "textsize" => qrs_ui::text::set_text_size(at(0).clamp(50.0, 300.0) as u32),
-            "unplug" | "replug" => qrs_audio::backend::null::set_unplugged(cmd == "unplug"),
+            // (the window's inside in physical pixels, whatever the scale)
+            "pixels" => self
+                .steps
+                .push_back(Step::Pixels(egui::vec2(at(0).max(200.0), at(1).max(150.0)))),
             _ => {
                 log(&format!("error {} unknown command {line}", self.n));
                 return;
@@ -319,6 +410,38 @@ impl Driver {
                     self.shooting = Some(name);
                     return;
                 }
+                Step::Tally(name) => {
+                    if let Some(d) = dir() {
+                        crate::perf::ask_tally(d.join(format!("{name}.txt")));
+                    }
+                }
+                Step::Perf(name) => {
+                    let csv = crate::app::take_frames();
+                    if let Some(d) = dir() {
+                        let _ = std::fs::write(d.join(format!("{name}.csv")), csv);
+                        // where its textures were made: place, how many, ms
+                        let made: String = qrs_ui::paint::take_made_by()
+                            .iter()
+                            .map(|(at, n, us)| format!("{at}\t{n}\t{:.1}\n", *us as f64 / 1000.0))
+                            .collect();
+                        let px = ctx.content_rect().size() * ctx.pixels_per_point();
+                        let atlas = ctx.fonts(|f| (f.font_image_size(), f.font_atlas_fill_ratio()));
+                        let made = format!(
+                            "window {:.0}x{:.0} atlas {}x{} full {:.2} playing {}\n{made}",
+                            px.x,
+                            px.y,
+                            atlas.0[0],
+                            atlas.0[1],
+                            atlas.1,
+                            crate::perf::PLAYING.load(std::sync::atomic::Ordering::Relaxed)
+                        );
+                        let _ = std::fs::write(d.join(format!("{name}.made")), made);
+                    }
+                }
+                Step::Pixels(v) => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(v / ctx.pixels_per_point()));
+                    return;
+                }
                 Step::Size(v) => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(v));
                     return;
@@ -328,6 +451,7 @@ impl Driver {
                     return;
                 }
                 Step::Done(line) => log(&line),
+                Step::Run(f) => f(),
             }
         }
     }

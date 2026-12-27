@@ -1,11 +1,10 @@
 //! `quickrs-cli sections`: which bars and sections of a part repeat (P18.1, qrs-analysis similar.rs).
 //!
-//!   quickrs-cli sections song.feedpak --arr rhythm [--spans "28.2-45.1,62.0-79.3"] [--novel 0-200] [--bars]
+//!   quickrs-cli sections song.feedpak --arr rhythm [--spans "28.2-45.1,62.0-79.3"] [--bars]
 //!
 //! Prints each section's bars as group letters (the same letter = the same bar; "A+5" = bar A moved up five
 //! semitones, a 12-bar's IV; "-" = no notes), the similarity matrix of the sections (or of the given spans), the
-//! sections that repeat with the bars where they differ, and with --novel the bars of that span unlike anything in
-//! --spans ("new here" in a whole-song stretch after the spans were learned).
+//! sections that repeat with the bars where they differ.
 
 use std::path::PathBuf;
 
@@ -25,9 +24,6 @@ pub struct Args {
     /// compare these chart spans instead of the sections: "a-b,c-d,..." (seconds)
     #[arg(long)]
     pub spans: Option<String>,
-    /// the bars of this span ("a-b") that nothing in --spans resembles ("new here")
-    #[arg(long)]
-    pub novel: Option<String>,
     /// also list every bar with its time and notes
     #[arg(long)]
     pub bars: bool,
@@ -191,35 +187,6 @@ pub fn run(arr: &Arrangement, a: Args) -> anyhow::Result<()> {
                         join(&diff)
                     )
                 }
-            );
-        }
-    }
-    if let Some(n) = &a.novel {
-        let span = parse_span(n)?;
-        let learned: Vec<(f64, f64)> = spans.iter().map(|s| s.1).filter(|_| a.spans.is_some()).collect();
-        let novel = similar::novel_bars_in(&bars, &learned, span);
-        println!(
-            "\nNew in {:.1}-{:.1} s compared with {}: {} bar{}",
-            span.0,
-            span.1,
-            if learned.is_empty() {
-                "nothing"
-            } else {
-                "the spans"
-            },
-            novel.len(),
-            if novel.len() == 1 { "" } else { "s" }
-        );
-        for b in &novel {
-            println!(
-                "  bar {:>3}  {:>7.2}-{:<7.2} {}% covered{}  {} new note{}",
-                b.number,
-                b.t0,
-                b.t1,
-                (b.best_similarity * 100.0).round().max(0.0) as i64,
-                b.best_at.map(|t| format!(" (like {t:.1} s)")).unwrap_or_default(),
-                b.new_events.len(),
-                if b.new_events.len() == 1 { "" } else { "s" }
             );
         }
     }

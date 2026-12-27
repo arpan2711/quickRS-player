@@ -488,7 +488,7 @@ pub static MODELS: &[ModelDef] = &[
         "SCMP",
         "a studio rack compressor",
         "A clean feed-forward compressor with every control: evens out strumming without colouring it.",
-        [154, 161, 169],
+        [42, 44, 49],
         Rack,
         &[
             db("threshold", "Threshold", -40.0, 0.0, -18.0),
@@ -1163,7 +1163,7 @@ pub static MODELS: &[ModelDef] = &[
     model!(
         "amp_tangerine",
         Amp,
-        "Tangerine 50",
+        "Clementine 50",
         "AMP",
         "Orange Rockerverb 50",
         "Thick, furry British crunch with fat low mids: stoner rock, indie, Britpop.",
@@ -1401,7 +1401,7 @@ pub static MODELS: &[ModelDef] = &[
         "PEQ",
         "a 4-band parametric rack EQ",
         "Four bands with their own frequencies: surgical shaping after the cab.",
-        [154, 161, 169],
+        [38, 43, 53],
         Rack,
         &[
             db("bass", "Bass", -12.0, 12.0, 0.0),
@@ -1714,7 +1714,7 @@ pub static MODELS: &[ModelDef] = &[
         "PLT",
         "an EMT 140 plate",
         "Dense, bright and smooth: the studio reverb of 60s and 70s records.",
-        [154, 161, 169],
+        [46, 68, 54],
         Rack,
         &[
             sec("time", "Time", 0.5, 6.0, 2.2),
@@ -1952,14 +1952,6 @@ pub fn is_added(id: &str, key: &str) -> bool {
     ADDED.iter().any(|(m, ks)| *m == id && ks.contains(&key))
 }
 
-/// Our models the room files under a family (`ModelDef::family`), in the catalogue's order.
-pub fn of_family(kind: Kind) -> impl Iterator<Item = (usize, &'static ModelDef)> {
-    MODELS
-        .iter()
-        .enumerate()
-        .filter(move |(_, m)| m.family() == kind && !m.file)
-}
-
 /// Our own models (not counting the file models).
 pub fn ours() -> usize {
     MODELS.iter().filter(|m| !m.file).count()
@@ -1977,6 +1969,16 @@ mod tests {
                 assert!(!w.contains("  "), "{}: {w:?}", m.id);
             }
         }
+    }
+
+    /// Tangerine is the distortion's name alone (D1045); a sound saved with the amp of that id still gets the amp.
+    #[test]
+    fn one_unit_is_called_tangerine() {
+        let named = |w: &str| MODELS.iter().filter(|m| m.name.contains(w)).count();
+        assert_eq!((named("Tangerine"), named("Clementine")), (1, 1));
+        let saved = serde_json::json!({"model": "amp_tangerine", "on": true, "knobs": {"gain": 7.0}});
+        let b = crate::board::Block::from_json(&saved).unwrap();
+        assert_eq!((b.def().name, b.get("gain")), ("Clementine 50", Some(7.0)));
     }
 
     #[test]

@@ -118,7 +118,7 @@ fn default_levels_sit_near_the_guitars() {
 
 #[test]
 fn json_round_trips_and_unknown_models_are_dropped() {
-    let mut b = presets()[2].1.clone();
+    let mut b = preset("Lead").unwrap();
     b.level_db = -3.5;
     b.blocks[0].on = false;
     let j = b.to_json();
@@ -151,7 +151,7 @@ fn json_round_trips_and_unknown_models_are_dropped() {
 
 #[test]
 fn the_running_board_follows_edits_in_place() {
-    let base = presets()[0].1.clone();
+    let base = preset("Clean").unwrap();
     let mut p = BoardProcessor::new(&base, RATE);
     let x = guitar(0.5);
     let mut y = x.clone();
@@ -193,7 +193,7 @@ fn the_running_board_follows_edits_in_place() {
     let gain = next.blocks[2].def().knob_index("gain").expect("the amp's gain");
     assert!((p.slots[2].v[gain] - 8.0).abs() < 1e-6, "the amp's gain");
     // a whole new board is a swap, not an edit
-    assert!(diff(&next, &presets()[3].1, RATE).is_none());
+    assert!(diff(&next, &preset("Metal").unwrap(), RATE).is_none());
 }
 
 #[test]
@@ -261,6 +261,8 @@ fn rs_gear_becomes_a_board() {
     )
     .unwrap();
     let t = RigTone::from_json(&v).unwrap();
+    // (a quiet guitar: on one whose idle noise would be heard a clean tone gets a shallow gate too, P56.1)
+    set_noise_floor(Some(-85.0));
     let b = rs_gear::board_for(&t);
     let ids: Vec<&str> = b.blocks.iter().map(|x| x.def().id).collect();
     assert_eq!(
@@ -276,7 +278,7 @@ fn rs_gear_becomes_a_board() {
     // (P41.1, D161: levelled to the song tones' loudness, then RS's volume within 3 dB)
     let at = super::level::board_lufs(&b, false) + b.level_db;
     assert!(
-        (at - super::level::TARGET_LUFS - super::level::rs_trim(t.volume_db)).abs() < 0.3,
+        (at - super::level::TARGET_LUFS).abs() < 0.3,
         "{at} LUFS at level {}",
         b.level_db
     );
@@ -317,6 +319,7 @@ fn rs_gear_becomes_a_board() {
     assert_eq!(b.blocks[1].get("key"), Some(0.0), "keyed on the input");
     assert_eq!(b.blocks[1].get("range"), Some(-60.0), "a firm gate on high gain");
     assert!(hiss_gain_db(&b) < 0.0, "the gate shuts on idle hiss");
+    set_noise_floor(None);
 }
 
 #[test]
@@ -755,7 +758,13 @@ fn guitar_sound_is_unchanged_by_the_new_controls() {
             serde_json::json!(fingerprint(&run(i, m.defaults(), &x))),
         );
     }
-    for (name, b) in presets() {
+    for (name, mut b) in presets() {
+        // (P61: only their level moved, by 0.1 and 0.2 dB: at the one they were blessed with)
+        match name {
+            "Clean" => b.level_db = 0.0,
+            "Ambient" => b.level_db = 3.0,
+            _ => {}
+        }
         now.insert(
             format!("preset:{name}"),
             serde_json::json!(fingerprint(&render(&b, RATE, &x))),
@@ -776,7 +785,9 @@ fn guitar_sound_is_unchanged_by_the_new_controls() {
     // (P41.2, D166/D168: the Rectifier, the JCM800 and the tweed's low end revoiced toward the owner's captures and
     // the Rectifier quieter turned down, the acoustic sim revoiced; with the presets on them. The Twin's knobs were
     // put in its panel's order with the same sound: its fingerprint holds.)
-    const CHANGED: [&str; 15] = [
+    // (P58.11: the plate's Time made its decay time)
+    const CHANGED: [&str; 16] = [
+        "model:plate",
         "model:gate",
         "preset:Fuzz",
         "model:amp_bass",
@@ -962,5 +973,41 @@ fn no_amp_or_cab_is_named_like_an_effect() {
         for w in ["reverb", "delay", "echo", "chorus", "fuzz", "drive"] {
             assert!(!n.contains(w), "{} ({}) has \"{w}\" in its name", m.name, m.id);
         }
+    }
+}
+
+/// The decay time (RT60, s) of a reverb at `time`: T20 from the Schroeder curve of its impulse response.
+fn rt60(id: &str, time: f32) -> f32 {
+    let m = catalog::find(id).unwrap();
+    let mut v = MODELS[m].defaults();
+    v[MODELS[m].knob_index("time").unwrap()] = time;
+    let mut x = vec![0.0f32; RATE as usize * 14];
+    x[0] = 1.0;
+    let y = run(m, v, &x);
+    let mut tail: Vec<f64> = y
+        .iter()
+        .rev()
+        .scan(0.0f64, |a, s| {
+            *a += (*s as f64).powi(2);
+            Some(*a)
+        })
+        .collect();
+    tail.reverse();
+    let db: Vec<f64> = tail.iter().map(|e| 10.0 * (e / tail[0]).log10()).collect();
+    let at = |d: f64| db.iter().position(|v| *v <= d).unwrap() as f32 / RATE as f32;
+    3.0 * (at(-25.0) - at(-5.0))
+}
+
+/// P58.11 (D886): the plate's Time is its decay time (the review measured 1.2 s at Time 2.2 and 3.1 s at 6); the
+/// hall's was right and stays.
+#[test]
+fn reverb_time_is_the_decay_time() {
+    let got: Vec<(&str, f32, f32)> = [("plate", 1.0), ("plate", 2.2), ("plate", 6.0), ("hall", 3.0)]
+        .into_iter()
+        .map(|(id, t)| (id, t, rt60(id, t)))
+        .collect();
+    println!("Time against RT60: {got:?}");
+    for (id, t, rt) in got {
+        assert!((rt / t - 1.0).abs() < 0.2, "{id} at {t}: {rt:.2} s");
     }
 }

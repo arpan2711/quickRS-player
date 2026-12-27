@@ -1,6 +1,7 @@
 //! Takes (new in quickRS, P17.10-P17.12 (Phase 18's P18.2 and P18.5), D29, D30; no Python source): record a
-//! stretch of the part (a count-in, then the stretch once at the speed you're at), analyse it in the background
-//! (qrs-analysis take.rs) and show what you played: a result card (the score, the timing, a strip of the bars, the
+//! stretch of the part (a count-in, then the stretch once at the speed you're at), judged by the live scorer as it
+//! is played (the highway's own verdicts: since 2026-12 there is no second, offline scorer), described from the
+//! recording in the background (qrs-analysis take.rs `report`) and shown: a result card (the score, the timing, a strip of the bars, the
 //! problems in words), "your tab" on the tab (the chart's notes coloured right / wrong / missed, the fret you played
 //! instead beside a wrong one, extra notes as ghosts), and the take to listen back to over the song.
 //! - Capture: every frame the dry guitar is copied off the capture ring into the take (here, on the UI thread: the
@@ -21,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
+use qrs_analysis::detect::{self, Live, Pluck};
 use qrs_analysis::take::{Status, TakeInput, TakeJob, TakeReport, TakeTiming, Tendency};
 use qrs_analysis::{Judgement, SampleSource};
 use qrs_audio::rt::Clip;
@@ -34,9 +36,20 @@ use super::tab::TabView;
 use super::{LOOP_LEAD_IN, PlayerView};
 use crate::library::{caps, txt};
 use crate::state::AppState;
+use crate::takepart::{Head, Part, SCRAP};
+use crate::takesave::Takes;
 
-/// Seconds of guitar kept after the stretch's end (its last note rings, a late pluck still counts).
+/// Seconds of guitar kept after the stretch's end (its last note rings, a late pluck still counts); at least as
+/// long as the scorer needs to judge the stretch's last note (`tail_secs`).
 const TAIL: f32 = 0.45;
+
+/// How long the take goes on listening after the stretch's end (wall seconds) at `speed`: `TAIL`, or the scorer's
+/// late window and a pluck's sound coming in (chart seconds), whichever is longer.
+pub fn tail_secs(speed: f64) -> f32 {
+    TAIL.max(((detect::LATE + detect::IN_FLIGHT) / speed.max(0.1)) as f32)
+}
+/// What's said of a take that ended before its report.
+const KEPT: &str = "kept as far as it got";
 /// Listen back: the song's level under the take.
 const SONG_UNDER: f32 = 0.55;
 /// A hit further off than this (ms) shows as early / late on the tab.
@@ -156,9 +169,10 @@ pub enum Phase {
     /// Counting in (the song from the stretch's lead-in).
     CountIn,
     Recording,
-    /// The stretch is over; the guitar is kept a moment longer (until then).
+    /// The stretch is over (the song paused at its end); the guitar is kept a moment longer (until then) and the
+    /// scorer still listens, so the stretch's last notes are judged.
     Tail(Instant),
-    /// The analysis being started (its input handed over on another thread).
+    /// The report being started (its input handed over on another thread).
     Starting(Receiver<TakeJob>),
     Analysing(Box<TakeJob>),
     Done,
@@ -179,17 +193,23 @@ pub struct Session {
     pub label: String,
     /// The last frame (when), to tell a seek from playing on.
     last_wall: Instant,
-    /// Started by a lesson's Record step.
-    pub lesson: bool,
     pub phase: Phase,
     cap: Option<Capture>,
     last_now: f64,
+    /// When the stretch ended (the tail's start).
+    tail_since: Option<Instant>,
+    /// What was judged, kept early: the player moved on (a seek, another chart) before the tail was over, and the
+    /// scorer forgot it (`take_settle`).
+    live: Option<detect::LiveTake>,
     pub report: Option<Arc<TakeReport>>,
-    /// The guitar timing (`input_offset`, s) the report was made with: the card's delay offer is from there, so it
-    /// doesn't move on again once taken.
-    report_io: f64,
     /// What was analysed (the take, mono, and where it is): for saving and listening back.
     input: Option<Arc<TakeInput>>,
+    /// What writing it needs, until it's written: a session that goes with this still here writes itself (`leave`).
+    keep: Option<Keep>,
+    /// The sound it was played through (P57.6), and the take through it once listening back has made it (None
+    /// inside: "as is", heard dry).
+    sound: Option<TakeSound>,
+    wet: Arc<std::sync::OnceLock<Option<Vec<f32>>>>,
     /// "Your tab" over the chart: (scorer group, how it went).
     marks: Vec<(usize, Option<Judgement>)>,
     pub overlay: bool,
@@ -198,6 +218,56 @@ pub struct Session {
     pub since: Instant,
     /// Screenshot mode: the analysis' progress shown.
     shot_progress: Option<f32>,
+}
+
+/// The sound a take was played through (P57.6, D736): the tone as the engine had it when the take started, the
+/// input gain before it and the board's input trim. Listening back plays the take's DI through it.
+#[derive(Clone)]
+pub struct TakeSound {
+    pub tone: qrs_audio::tone::ToneSpec,
+    pub gain: f32,
+    pub trim_db: f32,
+}
+
+impl TakeSound {
+    pub fn of(e: &qrs_audio::Engine) -> TakeSound {
+        TakeSound {
+            tone: e.tone(),
+            gain: e.input_gain(),
+            trim_db: e.board_trim_db(),
+        }
+    }
+}
+
+/// A take's DI (`x`, mono at `rate`) through the sound it was played with, as the guitar was heard (before the
+/// Guitar volume), off the audio thread. None for "as is": an amp modeller or a microphone makes its own sound, and
+/// the take is heard as recorded.
+pub fn through_sound(sound: &TakeSound, rate: u32, x: &[f32]) -> Option<Vec<f32>> {
+    let mut tone = qrs_audio::tone::make_tone(&sound.tone, rate)?;
+    let _ = tone.board(qrs_audio::board::BoardCmd::InputTrim(sound.trim_db));
+    let mut y: Vec<f32> = x.iter().map(|s| s * sound.gain).collect();
+    for c in y.chunks_mut(128) {
+        tone.process(c);
+        while tone.trash().is_some() {}
+    }
+    Some(y)
+}
+
+/// What a take is filed under, and where.
+pub(super) struct Keep {
+    pub takes: Takes,
+    /// Artist, title, part.
+    pub names: (String, String, String),
+    pub pitch: i32,
+    /// Its guitar on the disk while it's recorded (`takepart`).
+    pub part: Option<Part>,
+}
+
+/// Whichever way a take under way ends (the song left, the app closed, another take), what was recorded is kept.
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.leave();
+    }
 }
 
 /// Listening back: the mix being made, then the clip playing (its id, the chart time it starts at, the speed).
@@ -209,7 +279,7 @@ struct Listen {
 }
 
 impl Session {
-    fn new(a: f64, b: f64, speed: f64, lesson: bool) -> Session {
+    fn new(a: f64, b: f64, speed: f64) -> Session {
         Session {
             a,
             b,
@@ -219,19 +289,48 @@ impl Session {
             group_times: Vec::new(),
             label: String::new(),
             last_wall: Instant::now(),
-            report_io: 0.0,
-            lesson,
             phase: Phase::CountIn,
             cap: None,
             last_now: f64::NEG_INFINITY,
+            tail_since: None,
+            live: None,
             report: None,
             input: None,
+            keep: None,
+            sound: None,
+            wet: Arc::default(),
             marks: Vec::new(),
             overlay: false,
             listen: None,
             since: Instant::now(),
             shot_progress: None,
         }
+    }
+
+    /// The one way out of a take not yet written (P61, D1013): what was recorded of it is written as it stands,
+    /// without a report. False when there's nothing (more) to keep.
+    fn leave(&mut self) -> bool {
+        let Some(mut k) = self.keep.take() else {
+            return false;
+        };
+        let part_way = matches!(self.phase, Phase::Recording) && self.last_now < self.b - 0.3;
+        if part_way && self.last_now < self.a + SCRAP {
+            return false;
+        }
+        let input = self.input.clone().or_else(|| {
+            let cap = self.cap.take().filter(|c| !c.samples.is_empty())?;
+            Some(Arc::new(take_input(
+                &self.arr,
+                k.names,
+                k.pitch,
+                (self.a, self.b),
+                self.speed,
+                cap,
+            )))
+        });
+        let Some(input) = input else { return false };
+        k.takes.save(input, None, part_way, k.part.take());
+        true
     }
 
     /// Whether it's counting in, recording or analysing.
@@ -246,6 +345,12 @@ impl Session {
     #[cfg(test)]
     pub(super) fn set_marks(&mut self, marks: Vec<(usize, Option<Judgement>)>) {
         self.marks = marks;
+    }
+
+    /// Tests: the stretch over, still listening.
+    #[cfg(test)]
+    pub(super) fn in_tail(&self) -> bool {
+        matches!(self.phase, Phase::Tail(_))
     }
 
     /// Whether it's counting in or recording (the rec lamp).
@@ -309,8 +414,9 @@ pub fn tab_marks(report: &TakeReport, group_times: &[f64]) -> Vec<(usize, Option
 }
 
 /// Listen back: the take (mono, `take_rate`) over the song's stereo `song` (at `song_rate`, the same stretch at the
-/// same speed), as one stereo clip at the song's rate. Without the song, the take alone.
-pub fn mix(take: &[f32], take_rate: u32, song: Option<&[f32]>, song_rate: u32) -> Vec<f32> {
+/// same speed), as one stereo clip at the song's rate. Without the song, the take alone. `raise`: a dry DI, brought
+/// up to a useful level; a take through its sound is left at the level it was heard at (P57.6).
+pub fn mix(take: &[f32], take_rate: u32, song: Option<&[f32]>, song_rate: u32, raise: bool) -> Vec<f32> {
     let take: Vec<f32> = if take_rate == song_rate || song.is_none() {
         take.to_vec()
     } else {
@@ -318,7 +424,7 @@ pub fn mix(take: &[f32], take_rate: u32, song: Option<&[f32]>, song_rate: u32) -
     };
     let peak = take.iter().fold(0.0f32, |m, s| m.max(s.abs()));
     // (a quiet DI take brought up to a useful level, never past full scale)
-    let gain = if peak > 1e-4 {
+    let gain = if raise && peak > 1e-4 {
         (0.7 / peak).clamp(1.0, 8.0)
     } else {
         1.0
@@ -373,12 +479,12 @@ pub(super) enum TakeClick {
 impl PlayerView {
     // -- recording ---------------------------------------------------------------------------------------------
 
-    /// Start a take of [a, b] at the speed the song is at: the count-in from its lead-in. `lesson`: the Record step's.
-    pub(super) fn take_begin(&mut self, a: f64, b: f64, lesson: bool) -> bool {
+    /// Start a take of [a, b] at the speed the song is at: the count-in from its lead-in.
+    pub(super) fn take_begin(&mut self, a: f64, b: f64) -> bool {
         if !self.has_input() {
             self.say(
                 "A take needs your instrument: ",
-                "no input (Settings, F2 > Audio input / output)",
+                "no input (Settings › Sound, F2)",
             );
             return false;
         }
@@ -391,11 +497,21 @@ impl PlayerView {
             self.transport.pause();
         }
         let speed = self.speed();
-        let mut s = Session::new(a, b, speed, lesson);
+        let mut s = Session::new(a, b, speed);
         s.chart_id = self.chart.id;
         s.arr = Arc::new(self.chart.arr.clone());
         s.group_times = self.scorer.groups.iter().map(|g| g.t).collect();
         s.label = bars_label(&s.arr, a, b);
+        s.keep = Some(Keep {
+            takes: self.takes.clone(),
+            names: (
+                self.entry.artist.clone(),
+                self.entry.display_title(),
+                self.part_name.clone(),
+            ),
+            pitch: self.mixer.pitch,
+            part: None,
+        });
         self.take = Some(s);
         self.seek_lead_in(a);
         self.count_in();
@@ -403,7 +519,7 @@ impl PlayerView {
         true
     }
 
-    /// Ctrl R outside a lesson: a take of the loop (or the selection).
+    /// Ctrl R: a take of the loop (or the selection).
     pub(super) fn take_record_loop(&mut self) {
         if self.take.as_ref().is_some_and(Session::going) {
             self.take_abort("Take stopped");
@@ -422,7 +538,7 @@ impl PlayerView {
             self.loop_b = Some(b);
         }
         let nbn = self.nbn;
-        if self.take_begin(a, b, false) {
+        if self.take_begin(a, b) {
             if nbn {
                 // (a take is played through: note by note waits until it's over, D121)
                 self.say_for(
@@ -438,22 +554,59 @@ impl PlayerView {
         }
     }
 
-    /// Stop a take under way (nothing kept).
+    /// The guitar up to now copied into a take being recorded (it's about to end).
+    fn take_pull(&mut self) {
+        let engine = self.engine().cloned();
+        if let (Some(cap), Some(e)) = (self.take.as_mut().and_then(|s| s.cap.as_mut()), engine) {
+            cap.pull(e.capture());
+        }
+    }
+
+    /// The song is closing (or, not `quitting`, the PC going to sleep): a take under way is over and kept as it
+    /// stands (D968, D970); one still being analysed too when `quitting`.
+    pub(crate) fn take_keep(&mut self, quitting: bool) {
+        self.take_pull();
+        let over = |s: &Session| s.keep.is_some() && (quitting || s.recording());
+        if self.take.as_ref().is_some_and(over)
+            && let Some(mut s) = self.take.take()
+            && s.leave()
+        {
+            self.say("Take stopped  \u{b7}  ", KEPT);
+        }
+    }
+
+    /// Stop a take under way; what was recorded of it is kept.
     pub(super) fn take_abort(&mut self, why: &str) {
-        if let Some(s) = self.take.take()
+        self.take_abort_or(why, "");
+    }
+
+    /// The same, saying `tail` when there was nothing to keep.
+    fn take_abort_or(&mut self, why: &str, tail: &str) {
+        self.take_pull();
+        let mut s = self.take.take();
+        if let Some(s) = &s
             && let Phase::Analysing(job) = &s.phase
         {
             job.cancel();
+        }
+        // (stopped in the tail: the song, held at the stretch's end, goes back to its lead-in as at a take's end;
+        // not once you've gone elsewhere)
+        if let Some(s) = &s
+            && let Phase::Tail(_) = s.phase
+            && s.live.is_none()
+            && !self.transport.playing()
+        {
+            self.seek_lead_in(s.a);
         }
         self.countdown_until = None;
         if self.transport.playing() {
             self.transport.pause();
         }
-        #[cfg(feature = "lessons")]
-        if let Some(c) = self.coach.as_mut() {
-            c.take = super::practise::Take::Ready;
+        if s.as_mut().is_some_and(Session::leave) {
+            self.say(format!("{why}  \u{b7}  "), KEPT);
+        } else {
+            self.say(why, tail);
         }
-        self.say(why, "");
     }
 
     /// Every frame with the guitar: the take's guitar copied off the ring, its plucks placed in the chart; the
@@ -468,7 +621,7 @@ impl PlayerView {
         let chart_id = self.chart.id;
         let src = e.capture();
         let mut stop = false;
-        let mut abort: Option<&str> = None;
+        let mut abort: Option<(&str, &str)> = None;
         {
             let Some(s) = self.take.as_mut() else { return };
             match s.phase {
@@ -484,7 +637,22 @@ impl PlayerView {
                         start,
                         src.rate(),
                     ));
+                    if let Some(k) = s.keep.as_mut() {
+                        let (artist, title, part) = k.names.clone();
+                        k.part = Some(k.takes.part(Head {
+                            artist,
+                            title,
+                            part,
+                            from: s.a,
+                            to: s.b,
+                            speed: s.speed,
+                            rate: cap.rate,
+                            t0: cap.timing(s.speed).chart_time(0.0),
+                            stamp: crate::takesave::stamp_now(),
+                        }));
+                    }
                     s.cap = Some(cap);
+                    s.sound = Some(TakeSound::of(e));
                     s.phase = Phase::Recording;
                     s.last_now = now;
                     s.last_wall = Instant::now();
@@ -492,6 +660,9 @@ impl PlayerView {
                 Phase::Recording | Phase::Tail(_) => {
                     if let Some(cap) = s.cap.as_mut() {
                         cap.pull(src);
+                        if let Some(p) = s.keep.as_mut().and_then(|k| k.part.as_mut()) {
+                            p.push(&cap.samples);
+                        }
                         for o in onsets {
                             if let Some(st_) = o.song_time {
                                 cap.pluck(o.index, st_ - shift, s.speed);
@@ -502,21 +673,20 @@ impl PlayerView {
                         let wrapped = now < s.last_now - 0.5;
                         let wall = s.last_wall.elapsed().as_secs_f64();
                         if chart_id != s.chart_id {
-                            abort = Some("Take stopped: the part changed");
+                            abort = Some(("Take stopped: the part changed", ""));
                         } else if (speed_now - s.speed).abs() > 1e-6 {
-                            abort = Some("Take stopped: the speed changed");
+                            abort = Some(("Take stopped: the speed changed", ""));
+                        } else if s.last_now < s.b - 0.3 && jumped(s.last_now, now, wall, s.speed) {
+                            // (also past its end: not a whole take)
+                            abort = Some(("Take stopped: the song jumped ahead", ""));
                         } else if now >= s.b - 0.005 || ((wrapped || !playing) && s.last_now >= s.b - 0.3) {
                             stop = true;
                         } else if wrapped || !playing {
-                            abort = Some(if cfg!(feature = "lessons") {
-                                "Take stopped part way: Ctrl R (or Enter in a lesson) for another"
-                            } else {
-                                "Take stopped part way: Ctrl R for another"
-                            });
-                        } else if jumped(s.last_now, now, wall, s.speed) {
-                            abort = Some("Take stopped: the song jumped ahead");
+                            abort = Some(("Take stopped part way", ": Ctrl R for another"));
                         }
-                        s.last_now = s.last_now.max(now);
+                        if abort.is_none() {
+                            s.last_now = s.last_now.max(now); // (else where it got to, for `leave`)
+                        }
                     }
                     s.last_wall = Instant::now();
                 }
@@ -524,21 +694,78 @@ impl PlayerView {
             }
         }
         if stop {
+            // (the song stays at the stretch's end until the tail is over: the seek back to its lead-in would
+            // forget what the scorer judged, `Scorer::reset_from`)
             if self.transport.playing() {
                 self.transport.pause();
             }
-            let a = self.take.as_ref().map(|s| s.a).unwrap_or(0.0);
-            self.seek_lead_in(a);
             if let Some(s) = self.take.as_mut() {
-                s.phase = Phase::Tail(Instant::now() + Duration::from_secs_f32(TAIL));
+                s.phase = Phase::Tail(Instant::now() + Duration::from_secs_f32(tail_secs(s.speed)));
+                s.tail_since = Some(Instant::now());
             }
-        } else if let Some(why) = abort {
-            self.take_abort(why);
+        } else if let Some((why, tail)) = abort {
+            self.take_abort_or(why, tail);
+        }
+        self.take_tail_score(e, onsets);
+    }
+
+    /// The scorer is about to forget what it judged (a seek, another chart): a take whose stretch is over keeps it
+    /// first, or its card would call every note missed.
+    pub(super) fn take_settle(&mut self) {
+        let Some(s) = self.take.as_mut() else { return };
+        let over = match s.phase {
+            Phase::Tail(_) => true,
+            // (the last moment: the take still ends as a whole one, `take_frame`)
+            Phase::Recording => s.last_now >= s.b - 0.3,
+            _ => false,
+        };
+        if over
+            && s.live.is_none()
+            && let Some(cap) = s.cap.as_ref()
+        {
+            s.live = Some(self.scorer.outcome(s.a, s.b, cap.start));
         }
     }
 
-    /// Every frame: a take's tail over, the analysis started; its report in, kept, saved and shown (a lesson's
-    /// Record step hears of it); "your tab" on the tab until the song plays again; listening back.
+    /// The tail: the song is paused at the stretch's end, so the frame's scoring doesn't run; the scorer is fed
+    /// the plucks still coming (placed in the chart by the take's own mapping, or by their song time in the frame
+    /// the song stopped) and moved on to where the stretch would be now, up to its late window, so a note at the
+    /// stretch's end is judged as it would have been with the song playing.
+    fn take_tail_score(&mut self, e: &qrs_audio::Engine, onsets: &[qrs_audio::rt::Onset]) {
+        let Some(s) = self.take.as_ref() else { return };
+        let (Phase::Tail(_), Some(since), Some(cap)) = (&s.phase, s.tail_since, s.cap.as_ref()) else {
+            return;
+        };
+        // (the song played again, or a note-by-note wait: those feed the scorer themselves, and a pluck fed twice
+        // would be placed twice)
+        if s.live.is_some() || self.transport.playing() || self.waiting.is_some() {
+            return;
+        }
+        let timing = cap.timing(s.speed);
+        let start = cap.start;
+        let (b, speed) = (s.b, s.speed);
+        let (av, io) = (self.offset, self.input_offset);
+        self.scorer
+            .feed(onsets.iter().filter(|o| o.index >= start).map(|o| Pluck {
+                index: o.index,
+                song_time: match o.song_time {
+                    Some(st) => crate::timing_cal::chart_pluck(st, av, io),
+                    None => timing.chart_time((o.index - start) as f64),
+                },
+            }));
+        let latency = e.status().input.as_ref().map(|i| i.latency).unwrap_or(0.0) - io;
+        let live = Live {
+            source: e.capture(),
+            level: e.meters().level,
+            latency,
+        };
+        let now = (b + since.elapsed().as_secs_f64() * speed).min(b + detect::LATE);
+        self.scorer
+            .update(now, Some(&live), qrs_audio::clock::now_ns() as f64 / 1e9);
+    }
+
+    /// Every frame: a take's tail over, the analysis started; its report in, kept, saved and shown;
+    /// "your tab" on the tab until the song plays again; listening back.
     pub(super) fn take_tick(&mut self, st: &mut AppState) {
         // listening back stops when the song plays
         if (self.transport.playing() || self.countdown_until.is_some())
@@ -549,37 +776,28 @@ impl PlayerView {
         self.take_listen_tick();
         let mut report_in: Option<TakeReport> = None;
         let mut failed: Option<&str> = None;
+        let mut seek_back: Option<f64> = None;
+        let playing_now = self.transport.playing();
         {
-            let artist = self.entry.artist.clone();
-            let title = self.entry.display_title();
-            let part = self.part_name.clone();
-            let pitch = self.mixer.pitch;
             let Some(s) = self.take.as_mut() else { return };
+            let (names, pitch) = s
+                .keep
+                .as_ref()
+                .map_or_else(Default::default, |k| (k.names.clone(), k.pitch));
             match &mut s.phase {
                 Phase::Tail(until) if Instant::now() >= *until => {
                     let cap = s.cap.take();
+                    // (not once you've gone elsewhere or pressed play)
+                    seek_back = (s.live.is_none() && !playing_now).then_some(s.a);
+                    // what the scorer judged in the stretch, before the seek back forgets it
+                    let live = s.live.take().unwrap_or_else(|| {
+                        cap.as_ref()
+                            .map(|c| self.scorer.outcome(s.a, s.b, c.start))
+                            .unwrap_or_default()
+                    });
                     match cap {
                         Some(cap) if !cap.samples.is_empty() => {
-                            let timing = cap.timing(s.speed);
-                            // (the take is filed under the song and the part as the player names them)
-                            let mut arr = (*s.arr).clone();
-                            arr.artist = artist;
-                            arr.title = title;
-                            arr.name = part;
-                            if pitch != 0 {
-                                // the song was pitch-shifted: the take is checked against what it sounded like
-                                arr.tuning.resize(arr.tuning.len().max(6), 0);
-                                for t in &mut arr.tuning {
-                                    *t += pitch;
-                                }
-                            }
-                            let input = Arc::new(TakeInput {
-                                arr,
-                                from: s.a,
-                                to: s.b,
-                                samples: cap.samples,
-                                timing,
-                            });
+                            let input = Arc::new(take_input(&s.arr, names, pitch, (s.a, s.b), s.speed, cap));
                             s.input = Some(input.clone());
                             // (the analysis gets its own copy, made on its thread: no hitch after a long take)
                             let (tx, rx) = std::sync::mpsc::channel();
@@ -587,7 +805,7 @@ impl PlayerView {
                                 std::thread::Builder::new()
                                     .name("take-start".into())
                                     .spawn(move || {
-                                        let _ = tx.send(TakeJob::start((*input).clone()));
+                                        let _ = tx.send(TakeJob::start((*input).clone(), live));
                                     });
                             s.phase = match started {
                                 Ok(_) => Phase::Starting(rx),
@@ -622,14 +840,8 @@ impl PlayerView {
                 _ => {}
             }
         }
-        #[cfg(feature = "lessons")]
-        if let Some(c) = self.coach.as_mut()
-            && self
-                .take
-                .as_ref()
-                .is_some_and(|s| s.lesson && matches!(s.phase, Phase::Starting(_) | Phase::Analysing(_)))
-        {
-            c.take = super::practise::Take::Analysing;
+        if let Some(a) = seek_back {
+            self.seek_lead_in(a);
         }
         if let Some(why) = failed {
             if let Some(s) = self.take.as_mut()
@@ -637,14 +849,12 @@ impl PlayerView {
             {
                 s.phase = Phase::Failed("the analysis didn't finish".into());
             }
-            #[cfg(feature = "lessons")]
-            if let Some(c) = self.coach.as_mut() {
-                c.take = super::practise::Take::Ready;
-            }
-            self.say(why, "try another");
+            let kept = self.take.as_mut().is_some_and(Session::leave);
+            self.say(why, if kept { KEPT } else { "try another" });
         }
         if let Some(r) = report_in {
-            self.take_report(st, r);
+            self.take_report(r);
+            self.keep_timing(st, true); // (the take's notes, as the scorer timed them live)
         }
         // "your tab" stays until the song plays again
         let playing = self.transport.playing() || self.countdown_until.is_some();
@@ -666,27 +876,20 @@ impl PlayerView {
         }
     }
 
-    /// A take's report: kept, put on the tab, saved, and (a lesson's) handed to the Record step.
-    fn take_report(&mut self, st: &mut AppState, r: TakeReport) {
+    /// A take's report: kept, put on the tab and saved.
+    fn take_report(&mut self, r: TakeReport) {
         let Some(s) = self.take.as_mut() else { return };
         let marks = tab_marks(&r, &s.group_times);
-        if let Some(input) = s.input.clone() {
+        if let Some(input) = s.input.clone()
+            && let Some(mut k) = s.keep.take()
+        {
             // saved by Phase 18's writer (`<takes>/<artist - title>/`, the last 10 of a stretch), off this thread;
             // the takes folder is `<data>/takes` unless Settings > Library changed it (P23.9)
-            let (root, report) = (st.config.takes_dir(&st.data.root), r.clone());
-            let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
-            let _ = std::thread::Builder::new()
-                .name("take-save".into())
-                .spawn(move || {
-                    if let Err(e) = qrs_analysis::take::save_take(&root, &input, Some(&report), &stamp) {
-                        crate::applog::write(&format!("take: not saved: {e}"));
-                    }
-                });
+            k.takes.save(input, Some(r.clone()), false, k.part.take());
         }
         s.marks = marks;
         s.overlay = true;
         s.phase = Phase::Done;
-        let (lesson, speed) = (s.lesson, s.speed);
         // (None: nothing in the stretch could be checked, never a pass)
         let acc = r.accuracy_checked();
         // what to do next (P54.9) rather than what went wrong, when there's a step to give
@@ -697,16 +900,6 @@ impl PlayerView {
             Some(format!("next: {}", lower_first(&next)))
         };
         s.report = Some(Arc::new(r));
-        s.report_io = self.input_offset;
-        #[cfg(feature = "lessons")]
-        if lesson && self.coach.is_some() {
-            let pass = self.coach.as_ref().map(|c| c.riff.pass).unwrap_or(0.9);
-            let outcome = super::practise::take_outcome(acc, speed, pass);
-            self.take_result(st, outcome);
-            return;
-        }
-        #[cfg(not(feature = "lessons"))]
-        let _ = (lesson, speed, st);
         match acc {
             Some(a) => self.say(
                 format!("Take: {}%  ·  ", (a * 100.0).round() as i64),
@@ -770,7 +963,8 @@ impl PlayerView {
         };
         let t0 = timing.chart_time(i0 as f64);
         let t1 = timing.chart_time(n as f64);
-        let samples: Vec<f32> = input.samples[i0..].to_vec();
+        let sound = s.sound.clone();
+        let wet = Arc::clone(&s.wet);
         self.stop_synth();
         if self.transport.playing() {
             self.transport.pause();
@@ -783,7 +977,13 @@ impl PlayerView {
         let _ = std::thread::Builder::new()
             .name("take-listen".into())
             .spawn(move || {
-                let samples = restretch_take(&samples, rate, speed / played_at);
+                // (the whole take through its sound once, kept for the next listen: P57.6, D736)
+                let wet = wet.get_or_init(|| sound.and_then(|snd| through_sound(&snd, rate, &input.samples)));
+                let (from, raise) = match wet {
+                    Some(w) => (w.get(i0..).unwrap_or_default(), false),
+                    None => (input.samples.get(i0..).unwrap_or_default(), true),
+                };
+                let samples = restretch_take(from, rate, speed / played_at);
                 let clip = match song {
                     Some(song) => {
                         // (the song's stretch from where the take starts, the take's length long)
@@ -793,12 +993,12 @@ impl PlayerView {
                         track.extend(qrs_audio::synth::track_clip(&song, a.max(0.0), b, speed, semis));
                         Clip {
                             rate: song.rate,
-                            samples: mix(&samples, rate, Some(&track), song.rate),
+                            samples: mix(&samples, rate, Some(&track), song.rate, raise),
                         }
                     }
                     None => Clip {
                         rate,
-                        samples: mix(&samples, rate, None, rate),
+                        samples: mix(&samples, rate, None, rate, raise),
                     },
                 };
                 let _ = tx.send(clip);
@@ -920,9 +1120,9 @@ impl PlayerView {
         self.say_for("Next: ", what.join("  ·  "), 3.0);
     }
 
-    /// Whether the console shows the take's card (a take outside a lesson).
+    /// Whether the console shows the take's card.
     pub(super) fn take_panel_up(&self) -> bool {
-        !self.in_lesson() && self.take.as_ref().is_some_and(|s| !s.lesson)
+        self.take.is_some()
     }
 
     // -- drawing --------------------------------------------------------------------------------------------------
@@ -976,7 +1176,7 @@ impl PlayerView {
         }
     }
 
-    /// The take's card in the console (outside a lesson): what it is, then counting in / recording / analysing, or
+    /// The take's card in the console: what it is, then counting in / recording / analysing, or
     /// the result; its keys.
     pub(super) fn draw_take_panel(&mut self, ui: &Ui, area: Rect) {
         let Some(s) = self.take.as_ref() else { return };
@@ -1028,20 +1228,12 @@ impl PlayerView {
         let going = s.going();
         let done = s.report.is_some();
         let listening = s.listen.is_some();
-        // (a take is the best witness to the timing: 30+ notes of the song as played to what's heard; when they sat
-        // one way, offer the delay that centres them: `gtime_set`, as the results card's offer does)
-        // (only a take at full speed: below it the notes' offsets are in stretched time and don't map back; none once
-        // the delay it offers is set)
-        let offer = s
-            .report
-            .as_ref()
-            .filter(|r| !going && (r.speed - 1.0).abs() < 0.01)
-            .and_then(|r| {
-                crate::timing_cal::take_offer(r.timing.n, r.timing.median_ms, r.timing.spread_ms)
-                    .and_then(|d| crate::timing_cal::take_target(s.report_io, d))
-                    .map(|target| (target, r.timing.median_ms))
-            })
-            .filter(|&(target, _)| (target - self.input_offset).abs() > 0.0005);
+        // (what Auto calibrate set from this take's notes, timed live, as the results card says it: with an Undo; the
+        // results card alone says it's still learning)
+        let offer = self
+            .timing_note
+            .clone()
+            .filter(|n| done && !going && matches!(n, crate::timing_cal::TimingNote::Set { .. }));
         let r_offer = Rect::from_min_size(pos2(x, r_row1.min.y - bh - px(8.0)), vec2(w, bh));
         let room_end = if offer.is_some() {
             r_offer.min.y - px(26.0)
@@ -1064,7 +1256,7 @@ impl PlayerView {
             r: Some(12.0),
             ..Default::default()
         };
-        // (once it's recorded, the key stops the analysis, as the lesson's take key says: P37.4b)
+        // (once it's recorded, the key stops the analysis: P37.4b)
         let (label, primary) = if going && matches!(s.phase, Phase::Analysing(_)) {
             ("Stop the analysis", false)
         } else if going {
@@ -1072,14 +1264,11 @@ impl PlayerView {
         } else {
             ("Record again", !done)
         };
-        if let Some((target, median)) = offer {
+        if let Some(note) = offer {
+            let (words, button_) = super::timing_note_row(&note, self.instrument.noun_cap());
             txt(
                 &p,
-                &format!(
-                    "Your notes ran {:.0} ms {} on average.",
-                    median.abs(),
-                    if median < 0.0 { "early" } else { "late" }
-                ),
+                &words,
                 pos2(x, r_offer.min.y - px(19.0)),
                 12.0,
                 th.caption,
@@ -1087,21 +1276,10 @@ impl PlayerView {
                 Align2::LEFT_TOP,
                 Some(w),
             );
-            if button(
-                ui,
-                r_offer,
-                "take-offer",
-                &format!(
-                    "Set {} delay to {}",
-                    self.instrument.noun_cap(),
-                    crate::settings::delay_label(target)
-                ),
-                "",
-                style(false),
-            )
-            .clicked()
+            if let Some((label, act)) = button_
+                && button(ui, r_offer, "take-offer", label, "", style(false)).clicked()
             {
-                acts.push(format!("gtime_set:{target}"));
+                acts.push(act.into());
             }
         }
         if button(ui, r_row1, "take-rec", label, "Ctrl R", style(primary)).clicked() {
@@ -1443,16 +1621,44 @@ fn take_badge(at: Pos2, w: f32, gap: f32) -> Rect {
     Rect::from_min_size(pos2(x0, at.y - bh / 2.0), vec2(bw, bh))
 }
 
+/// What's analysed and saved: the take filed under the song and the part as the player names them (artist, title,
+/// part), and checked against the pitch it sounded at.
+fn take_input(
+    arr: &qrs_formats::Arrangement,
+    (artist, title, part): (String, String, String),
+    pitch: i32,
+    (from, to): (f64, f64),
+    speed: f64,
+    cap: Capture,
+) -> TakeInput {
+    let timing = cap.timing(speed);
+    let mut arr = arr.clone();
+    arr.artist = artist;
+    arr.title = title;
+    arr.name = part;
+    if pitch != 0 {
+        arr.tuning.resize(arr.tuning.len().max(6), 0);
+        for t in &mut arr.tuning {
+            *t += pitch;
+        }
+    }
+    TakeInput {
+        arr,
+        from,
+        to,
+        samples: cap.samples,
+        timing,
+    }
+}
+
 impl PlayerView {
     #[cfg(any(test, feature = "shots"))]
-    /// Screenshot mode: a take of the 8 s before the moment shown: "take_analysing" (outside a lesson, part way
-    /// through its analysis), "take_result" (its card and "your tab", a made-up report), or for a lesson's Record
-    /// step "lesson" (the result, the coach staged already) and "lesson_analysing".
+    /// Screenshot mode: a take of the 8 s before the moment shown: "take_analysing" (part way through its
+    /// analysis) or "take_result" (its card and "your tab", a made-up report).
     pub(super) fn stage_take(&mut self, what: &str) {
         let now = self.now();
         let (a, b) = (now - 9.0, now - 1.0);
-        let lesson = what.starts_with("lesson");
-        let mut s = Session::new(a, b, 1.0, lesson);
+        let mut s = Session::new(a, b, 1.0);
         s.chart_id = self.chart.id;
         s.arr = Arc::new(self.chart.arr.clone());
         s.group_times = self.scorer.groups.iter().map(|g| g.t).collect();
@@ -1474,7 +1680,7 @@ impl PlayerView {
                 samples: Vec::new(),
                 timing: TakeTiming::linear(rate, a, 1.0),
             };
-            let job = TakeJob::start(input);
+            let job = TakeJob::start(input, Default::default());
             job.cancel();
             s.phase = Phase::Analysing(Box::new(job));
             s.shot_progress = Some(0.62);
@@ -1484,12 +1690,9 @@ impl PlayerView {
             s.overlay = true;
             s.phase = Phase::Done;
             s.report = Some(Arc::new(r));
-            s.report_io = self.input_offset;
         }
-        if !lesson {
-            self.loop_a = Some(a);
-            self.loop_b = Some(b);
-        }
+        self.loop_a = Some(a);
+        self.loop_b = Some(b);
         self.take = Some(s);
         // the tab at the take's start, so its rows are in view
         self.transport.seek((a + 0.3 + self.offset).max(0.0));

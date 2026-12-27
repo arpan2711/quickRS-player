@@ -9,6 +9,7 @@
 #[cfg(all(windows, feature = "asio"))]
 pub mod asio;
 pub mod cpal_host;
+pub mod linux;
 pub mod null;
 pub mod system;
 #[cfg(windows)]
@@ -73,6 +74,9 @@ pub struct Hardware {
     /// The adapter's own name (e.g. "Rocksmith Guitar Adapter"), when different from the endpoint name.
     pub adapter_name: String,
     pub bus: Bus,
+    /// Linux: the system default input is a microphone (the other backends say it by name and bus).
+    #[serde(default)]
+    pub microphone: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,6 +203,27 @@ pub fn oerr(m: impl std::fmt::Display) -> OpenError {
     OpenError(m.to_string())
 }
 
+static ONLY_NULL: AtomicBool = AtomicBool::new(false);
+
+/// From now on this process sees and opens only the no-device backend: no sound card or driver is listed, watched or
+/// opened (screenshot mode, and drive mode without its own audio; D900). It can't be turned off again.
+pub fn only_null() {
+    ONLY_NULL.store(true, Ordering::Relaxed);
+}
+
+/// `only_null` was called.
+pub fn is_only_null() -> bool {
+    ONLY_NULL.load(Ordering::Relaxed)
+}
+
+fn allowed(b: Backend) -> bool {
+    b == Backend::Null || !is_only_null()
+}
+
+fn refused(b: Backend) -> OpenError {
+    oerr(format!("{} isn't used in this mode", b.label()))
+}
+
 /// Every device every backend can see.
 pub fn enumerate() -> Vec<DeviceInfo> {
     enumerate_except(None)
@@ -223,6 +248,12 @@ pub fn asio_helper() {
     asio::helper();
 }
 
+/// Load the ASIO drivers in this process, without the helper: the examples that try real devices call it (D898).
+pub fn asio_in_process() {
+    #[cfg(all(windows, feature = "asio"))]
+    asio::in_process();
+}
+
 /// The ASIO drivers left out because they crashed or hung the helper (none elsewhere).
 pub fn asio_left_out() -> Vec<String> {
     #[cfg(all(windows, feature = "asio"))]
@@ -237,6 +268,9 @@ pub fn asio_left_out() -> Vec<String> {
 
 /// The ASIO drivers installed (names only; nothing is loaded).
 pub fn asio_driver_names() -> Vec<String> {
+    if !allowed(Backend::Asio) {
+        return Vec::new();
+    }
     #[cfg(all(windows, feature = "asio"))]
     {
         asio::driver_names()
@@ -249,6 +283,9 @@ pub fn asio_driver_names() -> Vec<String> {
 
 /// One backend's devices.
 pub fn enumerate_only(b: Backend) -> Vec<DeviceInfo> {
+    if !allowed(b) {
+        return Vec::new();
+    }
     match b {
         #[cfg(windows)]
         Backend::Wasapi => wasapi::enumerate(),
@@ -262,6 +299,9 @@ pub fn enumerate_only(b: Backend) -> Vec<DeviceInfo> {
 }
 
 pub fn open_input(req: &InputRequest, make: MakeInput) -> Result<Box<dyn Stream>, OpenError> {
+    if !allowed(req.device.backend) {
+        return Err(refused(req.device.backend));
+    }
     match req.device.backend {
         #[cfg(windows)]
         Backend::Wasapi => wasapi::open_input(req, make),
@@ -275,6 +315,9 @@ pub fn open_input(req: &InputRequest, make: MakeInput) -> Result<Box<dyn Stream>
 }
 
 pub fn open_output(req: &OutputRequest, make: MakeOutput) -> Result<Box<dyn Stream>, OpenError> {
+    if !allowed(req.device.backend) {
+        return Err(refused(req.device.backend));
+    }
     match req.device.backend {
         #[cfg(windows)]
         Backend::Wasapi => wasapi::open_output(req, make),
@@ -296,6 +339,9 @@ pub fn open_duplex(
 ) -> Result<Box<dyn Stream>, OpenError> {
     if inp.device != out.device {
         return Err(oerr("duplex needs the same device for input and output"));
+    }
+    if !allowed(inp.device.backend) {
+        return Err(refused(inp.device.backend));
     }
     match inp.device.backend {
         #[cfg(all(windows, feature = "asio"))]

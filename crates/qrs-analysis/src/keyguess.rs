@@ -76,25 +76,49 @@ pub fn key_of(notes: impl IntoIterator<Item = (i32, f64)>) -> Option<Key> {
 /// normalised), so the harmony of the rhythm and bass parts outweighs a lead's blue notes; and a minor guess whose
 /// major third is about as strong as its minor third is the major key (a blues: the major triad under b3 and b7).
 pub fn parts_key<'a>(arrs: impl IntoIterator<Item = &'a qrs_formats::model::Arrangement>) -> Option<Key> {
+    key_of_parts(arrs.into_iter().filter_map(part_weights))
+}
+
+/// One part's say in the song's key: how long each pitch class sounds in it, as shares of one.
+pub type Weights = [f64; 12];
+
+/// None for a part with next to no notes.
+pub fn part_weights(arr: &qrs_formats::model::Arrangement) -> Option<Weights> {
+    let opens = arr.open_string_midi();
+    let mut h = [0.0; 12];
+    for n in arr
+        .notes
+        .iter()
+        .chain(arr.chords.iter().flat_map(|c| c.notes.iter()))
+    {
+        h[sounding(arr, &opens, n).rem_euclid(12) as usize] += n.sustain.max(0.15);
+    }
+    let sum: f64 = h.iter().sum();
+    (sum >= MIN_WEIGHT).then(|| h.map(|x| x / sum))
+}
+
+/// The `parts` of a package, read one at a time and each dropped once weighed (round 2 M2: a pack of 64 parts naming
+/// one big chart held 64 copies of it). Stops when `stop` is set.
+pub fn other_parts(
+    pkg: &mut qrs_formats::Package,
+    parts: &[qrs_formats::ArrangementInfo],
+    stop: &std::sync::atomic::AtomicBool,
+) -> Vec<Weights> {
+    parts
+        .iter()
+        .take_while(|_| !stop.load(std::sync::atomic::Ordering::Relaxed))
+        .filter_map(|i| part_weights(&pkg.load_info(i, 1.0).ok()?))
+        .collect()
+}
+
+/// `parts_key` from the parts' weights.
+pub fn key_of_parts(parts: impl IntoIterator<Item = Weights>) -> Option<Key> {
     let mut hist = [0.0; 12];
     let mut any = false;
-    for arr in arrs {
-        let opens = arr.open_string_midi();
-        let mut h = [0.0; 12];
-        for n in arr
-            .notes
-            .iter()
-            .chain(arr.chords.iter().flat_map(|c| c.notes.iter()))
-        {
-            h[sounding(arr, &opens, n).rem_euclid(12) as usize] += n.sustain.max(0.15);
-        }
-        let sum: f64 = h.iter().sum();
-        if sum < MIN_WEIGHT {
-            continue;
-        }
+    for h in parts {
         any = true;
         for i in 0..12 {
-            hist[i] += h[i] / sum;
+            hist[i] += h[i];
         }
     }
     if !any {

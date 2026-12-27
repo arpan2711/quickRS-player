@@ -1,16 +1,22 @@
-//! The generic brushed-silver unit (P37.1, D101; the audit's mock 3): any block without a designed face whose every
-//! control is real (a NAM capture, an IR, a capture whose skin doesn't map, a future model without art). Its real
-//! name on a black plate, a NAM or IR stamp, a line of facts, and exactly the block's own front knobs from
+//! The generic unit (P37.1, D101): any block without a designed face whose every control is real (a NAM capture, an IR,
+//! a capture whose skin doesn't map, a future model without art). A studio rack piece since P61 (it was brushed silver,
+//! then a grille head): a brushed black faceplate between two ears, condensed capitals, cream scales. Its real name in
+//! amber in a glass display, a NAM or IR mark, a line of facts, and exactly the block's own front knobs from
 //! `def().knobs` (drawn from the list, so knobs added to a model later appear by themselves). A file block with no
 //! file shows "No capture loaded: you hear your dry guitar".
 
-use eframe::egui::{Align2, Color32, Painter, Rect, Stroke, Vec2, pos2, vec2};
+use eframe::egui::{Align2, Color32, Painter, Pos2, Rect, Stroke, Vec2, pos2, vec2};
 use qrs_audio::board::{Block, Face, Unit};
 use qrs_ui::knobs::{self, KnobStyle, Scale};
 use qrs_ui::raster::Image;
 use qrs_ui::text::{self, Style};
 
-use super::{Detail, Hot, Layout};
+use super::amps::{self, Cv, vnoise};
+use super::{Detail, Hot, Layout, Lettering, lettering, matrix, names};
+
+/// A rack ear's width, and the space between it and what's on the plate (points at 1x).
+const EAR: f32 = 19.0;
+const IN: f32 = EAR + 8.0;
 
 /// The unit's dials and switches (front controls).
 fn split(b: &Block) -> (Vec<usize>, Vec<usize>) {
@@ -41,12 +47,24 @@ pub(super) fn layout(b: &Block, r: Rect, _detail: Detail) -> Layout {
         panel: r,
         ..Default::default()
     };
-    let plate_h = 22.0 * s;
+    let plate_h = 23.0 * s;
+    // (8 points clear of the NAM / IR mark: the lamp touched it, P61; more on a small face, where the mark's word
+    // keeps its size and the mark is wider for its height)
+    let mark = 80.0 + 24.0 * ((1.9 - s) / 0.9).clamp(0.0, 1.0);
+    let stamped = def.file;
     l.name = Rect::from_min_size(
-        pos2(r.min.x + 14.0 * s, r.min.y + 10.0 * s),
-        vec2((w * 0.62).min(w - 110.0 * s).max(40.0), plate_h),
+        pos2(r.min.x + IN * s, r.min.y + 11.0 * s),
+        vec2(
+            (w * 0.62)
+                .min(w - (2.0 * IN + if stamped { mark + 18.0 } else { 40.0 }) * s)
+                .max(30.0),
+            plate_h,
+        ),
     );
-    l.led = pos2(r.max.x - 92.0 * s, r.min.y + 21.0 * s);
+    l.led = pos2(
+        r.max.x - (IN + if stamped { mark } else { 14.0 }) * s,
+        r.min.y + 22.5 * s,
+    );
     l.switch = Rect::from_center_size(l.led, vec2(18.0 * s, 18.0 * s));
     let top = r.min.y + 58.0 * s;
     let bottom = r.max.y - 14.0 * s;
@@ -54,15 +72,15 @@ pub(super) fn layout(b: &Block, r: Rect, _detail: Detail) -> Layout {
         // knobs across, then the switches across under them
         let mid = bottom - 34.0 * s;
         let y = (top + mid) / 2.0 + 2.0 * s;
-        let step = (w - 28.0 * s) / dials.len() as f32;
+        let step = (w - 2.0 * IN * s) / dials.len() as f32;
         let d = (step * 0.62).min((mid - top) * 0.55).clamp(12.0, 46.0 * s);
         for (j, &i) in dials.iter().enumerate() {
             l.knobs
-                .push((i, pos2(r.min.x + 14.0 * s + step * (j as f32 + 0.5), y), d));
+                .push((i, pos2(r.min.x + IN * s + step * (j as f32 + 0.5), y), d));
         }
-        let cstep = (w - 28.0 * s) / chs.len() as f32;
+        let cstep = (w - 2.0 * IN * s) / chs.len() as f32;
         for (j, &i) in chs.iter().enumerate() {
-            let c = pos2(r.min.x + 14.0 * s + cstep * (j as f32 + 0.5), bottom - 8.0 * s);
+            let c = pos2(r.min.x + IN * s + cstep * (j as f32 + 0.5), bottom - 8.0 * s);
             l.choices
                 .push((i, Rect::from_center_size(c, vec2(cstep * 0.88, 16.0 * s))));
         }
@@ -70,10 +88,10 @@ pub(super) fn layout(b: &Block, r: Rect, _detail: Detail) -> Layout {
     }
     let n = def.front_len();
     let y = (top + bottom) / 2.0 + 2.0 * s;
-    let step = (w - 28.0 * s) / n.max(1) as f32;
+    let step = (w - 2.0 * IN * s) / n.max(1) as f32;
     let d = (step * 0.62).min((bottom - top) * 0.62).clamp(12.0, 46.0 * s);
     for i in 0..n {
-        let c = pos2(r.min.x + 14.0 * s + step * (i as f32 + 0.5), y);
+        let c = pos2(r.min.x + IN * s + step * (i as f32 + 0.5), y);
         if matches!(def.knobs[i].unit, Unit::Choice(_)) {
             l.choices.push((
                 i,
@@ -86,138 +104,176 @@ pub(super) fn layout(b: &Block, r: Rect, _detail: Detail) -> Layout {
     l
 }
 
-/// The grille head's body art (P55.1, D530): per height (124 points: one row of controls; 176: knobs over switches),
-/// a left cap, a middle tile and a right cap, rendered at `ART_PX` px a point (tools/ampface).
-const ART: [[&[u8]; 3]; 2] = [
-    [
-        include_bytes!("../../../../assets/ampface/grille_124_l.webp"),
-        include_bytes!("../../../../assets/ampface/grille_124_m.webp"),
-        include_bytes!("../../../../assets/ampface/grille_124_r.webp"),
-    ],
-    [
-        include_bytes!("../../../../assets/ampface/grille_176_l.webp"),
-        include_bytes!("../../../../assets/ampface/grille_176_m.webp"),
-        include_bytes!("../../../../assets/ampface/grille_176_r.webp"),
-    ],
-];
-
-/// The body art's resolution (px a point).
-#[cfg(test)]
-const ART_PX: u32 = 4;
-
 /// The face's inks (P55.1, D531): all on the dark body, so the same in every theme (D291).
 pub mod inks {
     use eframe::egui::Color32;
     /// Labels, values, ladder detents, the hover ring.
     pub const LABEL: Color32 = Color32::from_rgb(0xe2, 0xde, 0xd4);
-    /// The facts line under the badge.
+    /// The facts line under the display.
     pub const FACTS: Color32 = Color32::from_rgb(0xc4, 0xbe, 0xb0);
     /// The facts line of a block that plays nothing of its own (red stays miss / error, D310: this is that).
     pub const MISSING: Color32 = Color32::from_rgb(0xff, 0x8a, 0x7a);
     /// Text on an ivory (chosen) option.
     pub const ON_IVORY: Color32 = Color32::from_rgb(0x1c, 0x1d, 0x20);
-    /// The badge (the name plate) and its cream rim.
-    pub const BADGE: Color32 = Color32::from_rgb(0x17, 0x18, 0x1b);
-    pub const BADGE_RIM: Color32 = Color32::from_rgba_premultiplied(0x54, 0x50, 0x46, 0x60);
-    pub const NAME: Color32 = Color32::from_rgb(0xf2, 0xf2, 0xf0);
+    /// The name in its display, and the glass behind it.
+    pub const NAME: Color32 = Color32::from_rgb(0xff, 0xba, 0x4d);
+    pub const GLASS: Color32 = Color32::from_rgb(0x0d, 0x09, 0x05);
     /// The pilot lamp: green while it plays, amber while it plays nothing of its own (never red), dark when off.
     pub const LAMP: Color32 = Color32::from_rgb(0x3e, 0xd4, 0x6d);
     pub const LAMP_IDLE: Color32 = Color32::from_rgb(0xff, 0xb3, 0x47);
-    pub const LAMP_OFF: Color32 = Color32::from_rgb(0x4a, 0x4d, 0x52);
     /// A miniature's knob dots.
     pub const DOT: Color32 = Color32::from_rgba_premultiplied(0xb1, 0xae, 0xa6, 0xc8);
 }
 
-/// The body art decoded once (premultiplied, so a resize doesn't darken the anti-aliased edge).
-struct Art {
-    l: image::RgbaImage,
-    m: image::RgbaImage,
-    r: image::RgbaImage,
+fn hex(c: Color32) -> u32 {
+    (c.r() as u32) << 16 | (c.g() as u32) << 8 | c.b() as u32
 }
 
-fn art(two: bool) -> &'static Art {
-    static ARTS: std::sync::OnceLock<[Art; 2]> = std::sync::OnceLock::new();
-    let load = |i: usize| {
-        let dec = |j: usize| {
-            let mut im = image::load_from_memory(ART[i][j])
-                .expect("assets/ampface sprite")
-                .to_rgba8();
-            for p in im.pixels_mut() {
-                let a = p[3] as u32;
-                for c in 0..3 {
-                    p[c] = ((p[c] as u32 * a + 127) / 255) as u8;
-                }
-            }
-            im
-        };
-        Art {
-            l: dec(0),
-            m: dec(1),
-            r: dec(2),
-        }
+/// The rack piece's body (cached per size): the brushed plate, its ears and screws, the display's glass, the knobs'
+/// printed scales. Light from the upper left.
+pub(super) fn body(b: &Block, r: Rect, l: &Layout, ppp: f32) -> Image {
+    let Some(mut cv) = Cv::new(r, ppp) else {
+        return Image::new(1, 1);
     };
-    &ARTS.get_or_init(|| [load(0), load(1)])[two as usize]
-}
-
-/// Whether a block's unit is the two-row one (knobs over switches: 176 points tall at 1x).
-fn two_rows(b: &Block) -> bool {
     let (dials, chs) = split(b);
-    !dials.is_empty() && !chs.is_empty()
-}
-
-/// The panel: the grille head (P55.1, D530; was brushed aluminium with screws): the caps at the ends and copies of the
-/// middle between them, stretched to fill, all scaled to the face's height (cached per size by the caller).
-pub(super) fn body(b: &Block, r: Rect, _l: &Layout, ppp: f32) -> Image {
-    grille_body(two_rows(b), r.width() * ppp, r.height() * ppp)
-}
-
-/// The grille head `w` x `h` pixels (rounded as `Cv` rounds).
-pub fn grille_body(two: bool, w: f32, h: f32) -> Image {
-    use image::imageops::{self, FilterType};
-    let (w, h) = (w.round().max(2.0) as u32, h.round().max(2.0) as u32);
-    let a = art(two);
-    let k = h as f32 / a.l.height() as f32;
-    let cap = ((a.l.width() as f32 * k).round() as u32).clamp(1, w / 2);
-    let mut out = image::RgbaImage::new(w, h);
-    let mid = w - 2 * cap;
-    if mid > 0 {
-        // (whole copies of the tile, stretched to fill: its texture wraps, so the joins don't show)
-        let n = (mid as f32 / (a.m.width() as f32 * k)).round().max(1.0) as u32;
-        let tw = a.m.width();
-        let strip = image::RgbaImage::from_fn(tw * n, a.m.height(), |x, y| *a.m.get_pixel(x % tw, y));
-        imageops::replace(
-            &mut out,
-            &imageops::resize(&strip, mid, h, FilterType::CatmullRom),
-            cap as i64,
-            0,
+    let two = !dials.is_empty() && !chs.is_empty();
+    let s = (r.height() / if two { 176.0 } else { 124.0 }).clamp(0.05, 3.0);
+    let px = 1.0 / ppp;
+    let rad = 3.5 * s;
+    let small = r.height() < 70.0;
+    cv.rr(r, rad, 0x050506, 1.0);
+    let q = r.shrink(px);
+    let (w, h) = (q.width(), q.height());
+    let ear = EAR * s;
+    cv.pattern(q, rad - px, |x, y| {
+        // black anodised metal, brushed along: long fine streaks, a broad sheen slanting across from the upper left
+        let g = (vnoise(x / (26.0 * s), y / (0.34 * s), 3) - 0.5) * 0.034
+            + (vnoise(x / (5.0 * s), y / (0.26 * s), 8) - 0.5) * 0.018;
+        let at = (x + 0.55 * y) / w;
+        let sheen =
+            0.050 * (-((at - 0.27) / 0.17).powi(2)).exp() + 0.020 * (-((at - 0.86) / 0.10).powi(2)).exp();
+        let down = 0.018 - 0.036 * y / h;
+        // (the ears are the chassis behind: a step back, darker)
+        let back = if x < ear || x > w - ear { -0.028 } else { 0.0 };
+        let v = 0.125 + g * (1.0 + 6.0 * sheen) + sheen + down + back;
+        [v, v * 1.005, v * 1.03, 1.0]
+    });
+    // the bevel
+    let e = px * 0.5;
+    for (a, z, c, al) in [
+        (
+            pos2(q.min.x + rad, q.min.y + e),
+            pos2(q.max.x - rad, q.min.y + e),
+            0xffffff,
+            0.30,
+        ),
+        (
+            pos2(q.min.x + e, q.min.y + rad),
+            pos2(q.min.x + e, q.max.y - rad),
+            0xffffff,
+            0.14,
+        ),
+        (
+            pos2(q.min.x + rad, q.max.y - e),
+            pos2(q.max.x - rad, q.max.y - e),
+            0x000000,
+            0.7,
+        ),
+    ] {
+        cv.seg(a, z, px, c, al);
+    }
+    // the front plate's edges over the ears: lit at the left, its shade on the right ear
+    let (x0, x1) = (r.min.x + ear, r.max.x - ear);
+    let (y0, y1) = (r.min.y + px, r.max.y - px);
+    let shade = |x: f32, d: f32| {
+        (
+            Rect::from_x_y_ranges((x.min(x + d))..=(x.max(x + d)), y0..=y1),
+            x,
+            d,
+        )
+    };
+    for (q, x, d) in [shade(x0, -2.5 * s), shade(x1, 5.0 * s)] {
+        cv.rr_grad(
+            q,
+            0.0,
+            pos2(x, y0),
+            pos2(x + d, y0),
+            &[(0.0, 0, 0.62), (1.0, 0, 0.0)],
         );
     }
-    imageops::replace(
-        &mut out,
-        &imageops::resize(&a.l, cap, h, FilterType::CatmullRom),
-        0,
-        0,
-    );
-    imageops::replace(
-        &mut out,
-        &imageops::resize(&a.r, cap, h, FilterType::CatmullRom),
-        (w - cap) as i64,
-        0,
-    );
-    let mut rgba = out.into_raw();
-    for p in rgba.chunks_exact_mut(4) {
-        let a = p[3] as u32;
-        if a > 0 && a < 255 {
-            for c in 0..3 {
-                p[c] = ((p[c] as u32 * 255 + a / 2) / a).min(255) as u8;
-            }
+    cv.seg(pos2(x0 + e, y0), pos2(x0 + e, y1), px, 0xffffff, 0.22);
+    cv.seg(pos2(x1 - e, y0), pos2(x1 - e, y1), px, 0x000000, 0.6);
+    // the ears' slots, each with its slotted screw
+    for cx in [r.min.x + ear * 0.5, r.max.x - ear * 0.5] {
+        for cy in [r.min.y + h * 0.2, r.max.y - h * 0.2] {
+            let c = pos2(cx, cy);
+            let slot = Rect::from_center_size(c, vec2(12.5, 8.0) * s);
+            cv.rr(slot.translate(vec2(0.0, px)), 4.0 * s, 0xffffff, 0.16);
+            cv.rr(slot, 4.0 * s, 0x030303, 1.0);
+            cv.disc(c + vec2(0.5, 0.8) * s, 3.7 * s, 0x000000, 0.6);
+            cv.screw(c, 3.3 * s);
         }
     }
-    Image {
-        w: w as usize,
-        h: h as usize,
-        rgba,
+    // the display: a lip in the metal, the glass sunk in it, a sheen across its upper left
+    let g = l.name;
+    let gr = 2.6 * s;
+    cv.rr_v(
+        g.expand(2.0 * s),
+        gr + 2.0 * s,
+        &[(0.0, 0x000000, 0.75), (0.5, 0x0b0b0c, 0.9), (1.0, 0x5a5c60, 0.85)],
+    );
+    cv.rr(g.expand(0.6 * s), gr + 0.6 * s, 0x000000, 1.0);
+    let (gw, gh) = (g.width(), g.height());
+    let bg = amps::rgbf(hex(inks::GLASS));
+    cv.pattern(g, gr, |x, y| {
+        let mid = ((x / gw - 0.35) / 0.55).powi(2) + ((y / gh - 0.55) / 0.7).powi(2);
+        let warm = 0.045 * (1.0 - mid).max(0.0);
+        // (the shade its lip throws in from the top)
+        let lip = (y / (3.0 * s)).clamp(0.0, 1.0);
+        let slant = x + 0.9 * y;
+        let edge = gw * 0.42;
+        let glass = if slant < edge {
+            0.030 + 0.045 * (1.0 - y / gh)
+        } else if (edge + 5.0 * s..edge + 9.0 * s).contains(&slant) {
+            0.022
+        } else {
+            0.0
+        };
+        let k = 0.55 + 0.45 * lip;
+        [
+            (bg[0] + warm + glass) * k,
+            (bg[1] + warm * 0.62 + glass) * k,
+            (bg[2] + warm * 0.22 + glass * 1.05) * k,
+            1.0,
+        ]
+    });
+    if small || super::mini_now() {
+        return cv.image();
     }
+    // the scales: cream, printed on the plate (a capture's Gain has its own marks, one per capture, drawn live)
+    let def = b.def();
+    let cream = hex(inks::LABEL);
+    for &(i, c, d) in &l.knobs {
+        let kd = def.knobs[i];
+        if def.file && kd.key == "gain" {
+            continue;
+        }
+        let zero = kd.centred().then(|| kd.to_u(0.0));
+        for j in 0..=20 {
+            let u = j as f32 / 20.0;
+            let long = j % 10 == 0 || zero.is_some_and(|z| (z - u).abs() < 0.02);
+            let (sn, cs) = (-135.0 + 270.0 * u).to_radians().sin_cos();
+            let at = |v: f32| c + vec2(sn, -cs) * (d * 0.5 + v * s);
+            cv.seg(
+                at(3.4),
+                at(if long { 7.6 } else { 5.8 }),
+                if long { 1.0 } else { 0.7 } * s,
+                cream,
+                if long { 0.8 } else { 0.45 },
+            );
+        }
+    }
+    cv.image()
 }
 
 /// A knob's value as read on the unit: a capture step of -1 is "as captured" (the sound agent's Gain on NAM blocks).
@@ -275,7 +331,8 @@ fn words(b: &Block) -> (String, String, Option<&'static str>) {
     if !def.file {
         return (def.shown_name(), def.kind.label().to_uppercase(), stamp);
     }
-    let item = crate::captures::with(|l| l.get(b.asset).cloned());
+    let heard = crate::player::board::captures::heard_asset(b);
+    let item = crate::captures::with(|l| l.get(heard).cloned());
     match item {
         Some(i) => {
             let mut facts = vec![kind.to_string()];
@@ -299,11 +356,18 @@ fn words(b: &Block) -> (String, String, Option<&'static str>) {
         }
         None => (
             if b.asset == 0 {
-                "No capture loaded".into()
+                // (short enough for the Rig card's display whole)
+                if def.id == "cab_ir" {
+                    "No file"
+                } else {
+                    "No capture"
+                }
+                .into()
             } else {
                 "Its file isn't in your library".into()
             },
-            "you hear yourself dry".into(),
+            // (the display says it, and the room's line under the face what to do: no third one here, P61)
+            String::new(),
             stamp,
         ),
     }
@@ -334,62 +398,8 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
     // (a miniature, P37.12: knobs as dots, no print)
     let mini = super::mini_now();
     let small = r.height() < 70.0 || mini;
-    // the plate
-    // the badge on the grille band: a raised dark plate with a cream rim (P55.1)
-    p.rect_filled(
-        l.name.translate(vec2(0.0, 1.2 * s)),
-        4.0 * s,
-        Color32::from_black_alpha(120),
-    );
-    p.rect_filled(l.name, 4.0 * s, inks::BADGE);
-    p.rect_stroke(
-        l.name,
-        4.0 * s,
-        Stroke::new((0.9 * s).max(0.75), inks::BADGE_RIM),
-        eframe::egui::StrokeKind::Inside,
-    );
     if !small {
-        // (a long name wraps onto two smaller lines on the plate, never cut, P37.6c)
-        let white = inks::NAME;
-        let big = Style::new((12.5 * s).clamp(6.0, 20.0), 800, white);
-        let room = l.name.width() - 14.0 * s;
-        if text::width(p.ctx(), &name, big) <= room {
-            text::draw(
-                p,
-                &name,
-                pos2(l.name.min.x + 8.0 * s, l.name.center().y),
-                Align2::LEFT_CENTER,
-                big,
-                Some(room),
-            );
-        } else {
-            let st = Style::new((9.0 * s).clamp(5.0, 15.0), 800, white);
-            let lh = l.name.height() / 2.0;
-            // (two lines only where they fit the plate: at a card's size the smallest letters are taller than half
-            // the plate and the second line ran over the kind line, P54.16; one line, cut, there)
-            if text::line_height(p.ctx(), st) <= lh * 1.08 {
-                let lines = text::wrap(p.ctx(), &name, st, room);
-                for (n, line) in lines.iter().take(2).enumerate() {
-                    text::draw(
-                        p,
-                        line,
-                        pos2(l.name.min.x + 8.0 * s, l.name.min.y + lh * (n as f32 + 0.5)),
-                        Align2::LEFT_CENTER,
-                        st,
-                        Some(room),
-                    );
-                }
-            } else {
-                text::draw(
-                    p,
-                    &name,
-                    pos2(l.name.min.x + 8.0 * s, l.name.center().y),
-                    Align2::LEFT_CENTER,
-                    st,
-                    Some(room),
-                );
-            }
-        }
+        name_in(p, &name, l.name.shrink2(vec2(7.0 * s, 1.5 * s)), s);
         // (the facts line only where it clears the knobs' labels under it: with large text on a small face it ran
         // through them, "you hear yourself dry" over "In Out Gain"; the plate says it already, P54.35)
         let fy = l.name.max.y + 10.0 * s;
@@ -398,43 +408,74 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
         let label_top = l
             .knobs
             .iter()
-            .map(|&(_, c, d)| c.y - d * 0.85 - 4.0 * s)
+            .map(|&(_, c, d)| c.y - d * 0.5 - 13.5 * s)
             .fold(f32::INFINITY, f32::min)
             - text::line_height(p.ctx(), Style::caps(lab, ink)) / 2.0;
         if fy + text::line_height(p.ctx(), Style::caps(fz, ink)) / 2.0 <= label_top {
-            text::caps(
+            print(
                 p,
                 &facts,
-                pos2(l.name.min.x + 2.0 * s, fy),
-                fz,
-                if missing(b) { inks::MISSING } else { inks::FACTS },
+                pos2(l.name.min.x, fy),
                 Align2::LEFT_CENTER,
-                Some(r.width() - 30.0 * s),
+                fz * 1.12,
+                if missing(b) { inks::MISSING } else { inks::FACTS },
+                r.width() - 2.0 * IN * s,
             );
         }
     }
     // the mark (NAM / IR) at the top right (P54.16, D310: the red stamp's place; the glyph alone when small)
     if let Some(word) = stamp {
         let h = (18.0 * s).clamp(9.0, 30.0);
-        qrs_ui::capmark::on_face(
-            p,
-            pos2(r.max.x - 18.0 * s, r.min.y + 12.0 * s),
-            Align2::RIGHT_TOP,
-            if small { h.min(px_glyph()) } else { h },
-            word == "IR",
-        );
+        let at = pos2(r.max.x - IN * s, r.min.y + 13.5 * s);
+        if small {
+            qrs_ui::capmark::on_face(p, at, Align2::RIGHT_TOP, h.min(px_glyph()), word == "IR");
+        } else {
+            badge(p, at, h, word);
+        }
     }
     // the LED (lit while on; amber while it plays nothing of its own)
     let lit = if missing(b) { inks::LAMP_IDLE } else { inks::LAMP };
-    let lr = 4.5 * s;
-    p.circle_filled(l.led, lr + 1.5 * s, Color32::from_black_alpha(90));
-    p.circle_filled(l.led, lr, if b.on { lit } else { inks::LAMP_OFF });
+    let lr = 5.8 * s;
+    amps::jewel(p, l.led, lr * 2.0, hex(lit), b.on, false);
     if hot.switch {
-        p.circle_stroke(l.led, lr + 4.0 * s, Stroke::new(1.0, ink));
+        p.circle_stroke(l.led, lr + 3.0 * s, Stroke::new(1.0, ink));
     }
     // the knobs
     // (a miniature's dots are light on this dark body, P55.1)
     let dot = super::knob_dot(Face::Rack, r.height()).0;
+    // (each label's room: to its nearest neighbour in its row)
+    let room_of = |i: usize, c: Pos2, d: f32| {
+        let pitch = l
+            .knobs
+            .iter()
+            .filter(|o| o.0 != i && (o.1.y - c.y).abs() < d * 0.5)
+            .map(|o| (o.1.x - c.x).abs())
+            .fold(f32::INFINITY, f32::min);
+        if pitch.is_finite() {
+            (pitch - 4.0 * s).max(d)
+        } else {
+            d * 2.6
+        }
+    };
+    // (P57.31: one print size for a row's labels, the smallest any of them needs: "Input" was set larger than
+    // "Output" and "Treble" beside it. P61 R3: 11 px capitals where there's room)
+    let ppp = p.pixels_per_point();
+    let lab0 = ((8.5 * s).clamp(5.0, 13.0) * 1.25).max((names::cap_px(ppp) / names::CAP / ppp).min(12.0 * s));
+    let wide = |t: &str| names::breadth(p.ctx(), t, Lettering::Condensed).max(0.1);
+    let fitted: Vec<(f32, f32)> = l
+        .knobs
+        .iter()
+        .filter(|k| !small && k.0 < def.knobs.len())
+        .map(|&(i, c, d)| (c.y, lab0.min(room_of(i, c, d) / wide(def.knobs[i].label))))
+        .collect();
+    let row_size = |c: Pos2, d: f32| {
+        fitted
+            .iter()
+            .filter(|f| (f.0 - c.y).abs() < d * 0.5)
+            .map(|f| f.1)
+            .fold(lab0, f32::min)
+            .max(6.0)
+    };
     for &(i, c, d) in &l.knobs {
         if mini {
             p.circle_filled(c, dot, inks::DOT);
@@ -453,8 +494,7 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
             d,
             u,
             Scale {
-                zero: kd.centred().then(|| kd.to_u(0.0)),
-                ticks: steps.is_none(),
+                ticks: false,
                 ..Default::default()
             },
             Some(KnobStyle::Chrome),
@@ -474,51 +514,50 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
         if small {
             continue;
         }
-        let lab = (8.5 * s).clamp(5.0, 13.0);
         // (P41.3: a small face, as in the Rig tile, ran its labels together, "InputOutp... TrebleGate": each label
         // and value fits the space to its neighbours, in smaller print, then shortened, never over the next one)
-        let pitch = l
-            .knobs
-            .iter()
-            .filter(|o| o.0 != i && (o.1.y - c.y).abs() < d * 0.5)
-            .map(|o| (o.1.x - c.x).abs())
-            .fold(f32::INFINITY, f32::min);
-        let room_w = if pitch.is_finite() {
-            (pitch - 4.0 * s).max(d)
+        let room_w = room_of(i, c, d);
+        let lab_l = row_size(c, d);
+        let label = if wide(kd.label) * lab_l <= room_w + 0.5 {
+            kd.label
         } else {
-            d * 2.6
+            short(kd.label)
         };
-        let (label, lab_l) = fit_label(p.ctx(), kd.label, lab, room_w, ink);
-        // (clear of the tick arc round the knob, P37.6c: "Input", "Lo-mid" sat on it)
-        text::caps(
+        // (clear of the tick arc round the knob, P37.6c: "Input", "Lo-mid" sat on it; P57.31: two more points, the
+        // top tick touched it)
+        print(
             p,
             label,
-            pos2(c.x, c.y - d * 0.85 - 4.0 * s),
+            pos2(c.x, c.y - d * 0.5 - 13.5 * s),
+            Align2::CENTER_CENTER,
             lab_l,
             ink,
-            Align2::CENTER_CENTER,
-            None,
+            room_w,
         );
         let shown = hot.active == Some(i) || hot.hover == Some(i) || detail == Detail::Full;
         if shown {
             let full = knob_text(b, i);
-            let v = if text::width(p.ctx(), &full, Style::new(lab, 800, ink)) > room_w {
-                // ("6.5 · 4 of 4" reads "6.5" where it doesn't fit)
-                full.split(" \u{b7} ").next().unwrap_or(&full).to_string()
+            let vs = lab_l * 0.92;
+            let v = if wide(&full) * vs > room_w {
+                // ("6.5 · 4 of 4" reads "6.5" where it doesn't fit; "one capture" / "as captured" a dash, their
+                // words in the knob's hint: in the Rig tile they read "one…", QA P57.28)
+                match full.as_str() {
+                    "one capture" if wide("only one") * vs <= room_w => "only one".to_string(),
+                    "one capture" | "as captured" => "\u{2014}".to_string(),
+                    _ => full.split(" \u{b7} ").next().unwrap_or(&full).to_string(),
+                }
             } else {
                 full
             };
-            let mut vs = lab;
-            while vs > 5.0 && text::width(p.ctx(), &v, Style::new(vs, 800, ink)) > room_w {
-                vs -= 0.5;
-            }
-            text::draw(
+            // (in the unit's own condensed capitals, P61 R3: the app's letters under the knobs weren't the gear's)
+            print(
                 p,
                 &v,
-                pos2(c.x, c.y + d * 0.5 + 9.0 * s),
+                pos2(c.x, c.y + d * 0.5 + 10.0 * s),
                 Align2::CENTER_CENTER,
-                Style::new(vs, 800, ink),
-                Some(room_w),
+                vs,
+                ink,
+                room_w,
             );
         }
     }
@@ -572,53 +611,182 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
                     },
                 );
                 if !small {
-                    text::draw(
+                    print(
                         p,
                         o,
                         or.center(),
                         Align2::CENTER_CENTER,
-                        Style::new(
-                            (8.0 * s).clamp(5.0, 12.0),
-                            800,
-                            if on { inks::ON_IVORY } else { ink },
-                        ),
-                        Some(cw - 2.0),
+                        lab0.min(cr.height() * 0.78) * 0.94,
+                        if on { inks::ON_IVORY } else { ink },
+                        cw - 4.0 * s,
                     );
                 }
             }
         }
         if !small {
-            text::caps(
+            print(
                 p,
                 kd.label,
-                pos2(cr.center().x, cr.min.y - 9.0 * s),
-                (8.5 * s).clamp(5.0, 13.0),
-                ink,
+                pos2(cr.center().x, cr.min.y - 7.5 * s),
                 Align2::CENTER_CENTER,
-                None,
+                lab0.min(12.0 * s),
+                ink,
+                cr.width(),
             );
         }
     }
 }
 
-/// A knob's label that fits `w`: smaller print down to 5 pt, then its short form ("Output" "OUT"), never cut into
-/// its neighbour's. Returns (the words, their size).
-fn fit_label(
-    ctx: &eframe::egui::Context,
-    label: &'static str,
-    size: f32,
-    w: f32,
-    ink: Color32,
-) -> (&'static str, f32) {
-    let fits = |s: &str, z: f32| text::width(ctx, s, Style::caps(z, ink)) <= w;
-    let mut z = size;
-    while z > 5.0 && !fits(label, z) {
-        z -= 0.5;
+/// The unit's print: condensed capitals.
+fn print(p: &Painter, s: &str, at: Pos2, al: Align2, size: f32, ink: Color32, max_w: f32) {
+    lettering(p, s, at, al, size, ink, max_w, Lettering::Condensed, true);
+}
+
+/// The NAM (or IR) badge engraved in the plate (P61 R3; it was the app's violet sticker): the mark's own glyph and its
+/// word in a pill, cut into the metal and filled with its violet, dulled. Its right top at `at`, `h` high.
+fn badge(p: &Painter, at: Pos2, h: f32, word: &str) {
+    let ir = word == "IR";
+    let size = h * 0.5;
+    let tw = names::breadth(p.ctx(), word, Lettering::Wide) * size;
+    let gs = h * 0.56;
+    let lead = if ir { 0.0 } else { gs * 1.6 + h * 0.24 };
+    let w = h * 0.84 + lead + tw;
+    let r = Rect::from_min_size(pos2(at.x - w, at.y), vec2(w, h));
+    let px = 1.0 / p.pixels_per_point();
+    let fill = if ir {
+        inks::FACTS
+    } else {
+        Color32::from_rgb(0xb3, 0xa9, 0xdc)
+    };
+    let cut = (h * 0.035).max(px);
+    // the far edge of the cut catches the light, the near one is in shade, then the paint
+    for (d, c) in [
+        (vec2(cut, cut), Color32::from_white_alpha(46)),
+        (vec2(-cut, -cut), Color32::from_black_alpha(230)),
+        (Vec2::ZERO, fill),
+    ] {
+        let q = r.translate(d);
+        p.rect_stroke(
+            q,
+            h * 0.5,
+            Stroke::new((h * 0.055).max(px), c),
+            eframe::egui::StrokeKind::Inside,
+        );
+        if !ir {
+            let c_at = pos2(q.min.x + h * 0.42 + gs * 0.8, q.center().y);
+            qrs_ui::capmark::glyph(p, c_at, gs, c);
+        }
+        lettering(
+            p,
+            word,
+            pos2(q.min.x + h * 0.42 + lead, q.center().y),
+            Align2::LEFT_CENTER,
+            size,
+            c,
+            f32::INFINITY,
+            Lettering::Wide,
+            true,
+        );
     }
-    if fits(label, z) {
-        return (label, z);
+}
+
+/// A capture's name in its display: in amber dots (P61 R3), else, where they'd have no room, in condensed capitals on
+/// one line or two, cut only past that (P37.6c); a name in letters neither has (Cyrillic) in the app's.
+fn name_in(p: &Painter, name: &str, r: Rect, s: f32) {
+    if matrix::show(p, name, r, inks::NAME) {
+        return;
     }
-    let short = match label {
+    let slim = name.chars().all(|c| (' '..='\u{ff}').contains(&c));
+    let k = if slim { 1.25 } else { 1.0 };
+    let (big, two) = ((12.4 * s).clamp(8.0, 32.0) * k, (8.4 * s).clamp(7.0, 21.6) * k);
+    let style = |z: f32| Style::new(z, 800, inks::NAME);
+    let width = |t: &str, z: f32| {
+        if slim {
+            names::breadth(p.ctx(), t, Lettering::Condensed) * z
+        } else {
+            text::width(p.ctx(), t, style(z))
+        }
+    };
+    let set = |t: &str, y: f32, z: f32| {
+        let at = pos2(r.min.x, y);
+        if slim {
+            print(p, t, at, Align2::LEFT_CENTER, z, inks::NAME, r.width());
+        } else {
+            text::draw(p, t, at, Align2::LEFT_CENTER, style(z), Some(r.width()));
+        }
+    };
+    if width(name, big) <= r.width() {
+        set(name, r.center().y, big);
+        return;
+    }
+    let step = r.height() / 2.0;
+    // (a tile's display is too low for two lines: they ran into each other)
+    let line = if slim {
+        two * 1.2
+    } else {
+        text::line_height(p.ctx(), style(two)) * 0.8
+    };
+    if step < line {
+        let mut z = two;
+        while z > 5.5 && width(name, z) > r.width() {
+            z -= 0.5;
+        }
+        set(name, r.center().y, z);
+        return;
+    }
+    let lines = two_lines(name, r.width(), |t| width(t, two));
+    for (i, t) in lines.iter().enumerate() {
+        let y = if lines.len() == 1 { 0.5 } else { i as f32 } * step + step * 0.5;
+        set(t, r.min.y + y, two);
+    }
+}
+
+/// `s` broken at its spaces into at most two lines `w` wide, the second cut with "\u{2026}" when there's more.
+fn two_lines(s: &str, w: f32, width: impl Fn(&str) -> f32) -> Vec<String> {
+    let cut = |t: &str| {
+        let mut t: String = t.trim().to_string();
+        if width(&t) <= w {
+            return t;
+        }
+        while !t.is_empty() && width(&format!("{t}\u{2026}")) > w {
+            t.pop();
+        }
+        format!("{}\u{2026}", t.trim_end())
+    };
+    if width(s) <= w {
+        return vec![s.trim().to_string()];
+    }
+    // (both lines fit: about as long as each other, never "3" alone on the second)
+    let even = s
+        .match_indices(' ')
+        .map(|(i, _)| (width(&s[..i]).max(width(s[i..].trim())), i))
+        .min_by(|a, b| a.0.total_cmp(&b.0));
+    if let Some((widest, i)) = even
+        && widest <= w
+    {
+        return vec![s[..i].to_string(), s[i..].trim().to_string()];
+    }
+    // (else the last break that keeps the first line in; a first word too long for the line is cut across)
+    let breaks = s.match_indices(' ').map(|(i, _)| i).chain([s.len()]);
+    let at = breaks.take_while(|&i| width(&s[..i]) <= w).last();
+    let at = at.filter(|&i| i > 0).unwrap_or_else(|| {
+        s.char_indices()
+            .map(|(i, _)| i)
+            .take_while(|&i| width(&s[..i]) <= w)
+            .last()
+            .unwrap_or(0)
+    });
+    let (a, b) = s.split_at(at);
+    if b.trim().is_empty() {
+        vec![cut(a)]
+    } else {
+        vec![a.to_string(), cut(b)]
+    }
+}
+
+/// A knob's label in short, where the whole word doesn't fit even small.
+fn short(label: &'static str) -> &'static str {
+    match label {
         "Input" => "In",
         "Output" => "Out",
         "Treble" => "Treb",
@@ -630,8 +798,7 @@ fn fit_label(
         "Volume" => "Vol",
         "Master" => "Mstr",
         _ => label.get(..label.len().min(4)).unwrap_or(label),
-    };
-    (short, z)
+    }
 }
 
 /// Whether a silver unit's choice is drawn as a stepper (its options don't fit its row).
@@ -695,14 +862,22 @@ mod tests {
         ]
     }
 
-    /// The body's mean colour between two heights (points at 1x) across its middle, as rendered.
-    fn band(two: bool, y0: f32, y1: f32) -> [f64; 3] {
-        let h = if two { 176.0 } else { 124.0 };
-        let im = grille_body(two, 466.0 * 2.0, h * 2.0);
+    /// The body of a NAM amp `h` tall, `ppp` pixels a point.
+    fn drawn(id: &str, h: f32, ppp: f32) -> (Image, Rect, Layout) {
+        let b = Block::of(id).expect("model");
+        let sz = board_size(&b);
+        let r = Rect::from_min_size(Pos2::ZERO, sz * (h / sz.y));
+        let l = layout(&b, r, Detail::Full);
+        (body(&b, r, &l, ppp), r, l)
+    }
+
+    /// The body's mean colour over `q` (points).
+    fn mean(im: &Image, r: Rect, q: Rect) -> [f64; 3] {
+        let k = im.w as f32 / r.width();
         let mut sum = [0.0; 3];
         let mut n = 0.0;
-        for y in (y0 * 2.0) as usize..(y1 * 2.0) as usize {
-            for x in 60..im.w - 60 {
+        for y in (q.min.y * k) as usize..(q.max.y * k) as usize {
+            for x in (q.min.x * k) as usize..(q.max.x * k) as usize {
                 let p = &im.rgba[(y * im.w + x) * 4..][..4];
                 assert_eq!(p[3], 255, "the body is opaque inside ({x}, {y})");
                 for c in 0..3 {
@@ -715,89 +890,74 @@ mod tests {
     }
 
     #[test]
-    fn the_grille_head_renders_at_every_size() {
-        // the open unit at 2.4x on a 150% screen, the board, the rig tile, the chain, a catalogue card, the list
-        for two in [false, true] {
-            let h = if two { 176.0 } else { 124.0 };
-            for (w, hh) in [
-                (600.0 * 3.6, h * 3.6),
-                (466.0, h),
-                (466.0 * 0.6, h * 0.6),
-                (300.0, 90.0),
-                (185.0, 55.0),
-                (64.0, 19.0),
-                (240.0, 124.0),
-                (3.0, 40.0),
-                (1.0, 1.0),
-            ] {
-                let im = grille_body(two, w, hh);
-                assert_eq!(
-                    (im.w, im.h),
-                    (w.round().max(2.0) as usize, hh.round().max(2.0) as usize)
-                );
-                assert_eq!(im.rgba.len(), im.w * im.h * 4);
-                if im.w >= 40 && im.h >= 15 {
-                    // rounded corners see through (where they're a few pixels round), the middle is solid
-                    if im.h >= 50 {
-                        assert!(im.rgba[3] < 128, "corner at {w}x{hh}");
-                    }
-                    let mid = ((im.h / 2) * im.w + im.w / 2) * 4;
-                    assert_eq!(im.rgba[mid + 3], 255, "middle at {w}x{hh}");
+    fn the_rack_piece_renders_at_every_size() {
+        // the open unit on a 4K screen, the room, the board, the rig tile, the chain
+        for id in ["amp_nam", "pedal_nam", "cab_ir"] {
+            for (h, ppp) in [(300.0, 3.6), (300.0, 1.4), (124.0, 1.0), (55.0, 1.0), (19.0, 1.0)] {
+                let (im, r, _) = drawn(id, h, ppp);
+                assert_eq!(im.h, (r.height() * ppp).round() as usize);
+                let mid = ((im.h / 2) * im.w + im.w / 2) * 4;
+                assert_eq!(im.rgba[mid + 3], 255, "{id} at {h}: the middle");
+                if h > 100.0 {
+                    assert!(im.rgba[3] < 128, "{id} at {h}: the corner is round");
                 }
             }
         }
     }
 
     #[test]
-    fn the_new_assets_load() {
-        for two in [false, true] {
-            let a = art(two);
-            let h = if two { 176 } else { 124 } * ART_PX;
-            assert_eq!(a.l.height(), h);
-            assert_eq!(a.m.height(), h);
-            assert_eq!(a.r.height(), h);
-            assert_eq!(a.l.width(), 32 * ART_PX);
-            assert_eq!(a.r.width(), 32 * ART_PX);
-            assert_eq!(a.m.width(), 128 * ART_PX);
-        }
-    }
-
-    #[test]
     fn the_inks_read_on_the_body() {
-        for two in [false, true] {
-            let panel = band(two, 60.0, if two { 160.0 } else { 110.0 });
-            let tolex = band(two, 38.0, 46.0);
-            let grille = band(two, 10.0, 31.0);
-            // labels, values and the choices' print on the panel
-            assert!(contrast(rgb(inks::LABEL), panel) >= 7.0, "labels {panel:?}");
-            let off = over(Color32::from_white_alpha(20), panel);
-            assert!(contrast(rgb(inks::LABEL), off) >= 4.5, "an option's print");
-            assert!(
-                contrast(rgb(inks::ON_IVORY), rgb(inks::LABEL)) >= 7.0,
-                "the chosen option's print"
-            );
-            // the facts line on the tolex under the grille (a missing file's in a light red)
-            assert!(contrast(rgb(inks::FACTS), tolex) >= 4.5, "facts {tolex:?}");
-            assert!(contrast(rgb(inks::MISSING), tolex) >= 4.5, "missing");
-            // the name on its badge, and the badge apart from the grille band
-            assert!(contrast(rgb(inks::NAME), rgb(inks::BADGE)) >= 7.0);
-            assert!(
-                contrast(rgb(inks::BADGE), grille) >= 2.0,
-                "badge on the grille {grille:?}"
-            );
-            // the grille band is told from the tolex at the list's size (the art lead's caveat, D530)
-            assert!(
-                contrast(grille, tolex) >= 1.8,
-                "grille {grille:?} / tolex {tolex:?}"
-            );
-            // a miniature's dots and the lamp off still show
-            assert!(contrast(over(inks::DOT, panel), panel) >= 3.0, "dots");
-            assert!(contrast(rgb(inks::LAMP_OFF), panel) >= 1.5, "lamp off");
-        }
+        let (im, r, l) = drawn("amp_nam", 248.0, 1.0);
+        // labels, facts and values on the plate; the name in its display, in the brightest of the glass's sheen
+        let y = l.name.max.y;
+        let plate = mean(
+            &im,
+            r,
+            Rect::from_min_max(pos2(80.0, y + 8.0), pos2(500.0, y + 30.0)),
+        );
+        assert!(contrast(rgb(inks::LABEL), plate) >= 7.0, "labels {plate:?}");
+        assert!(contrast(rgb(inks::FACTS), plate) >= 4.5, "facts");
+        assert!(contrast(rgb(inks::MISSING), plate) >= 4.5, "missing");
+        let g = l.name.shrink(6.0);
+        let glass = mean(
+            &im,
+            r,
+            Rect::from_min_size(g.min, vec2(g.width() * 0.2, g.height())),
+        );
+        assert!(contrast(rgb(inks::NAME), glass) >= 7.0, "name {glass:?}");
+        let off = over(Color32::from_white_alpha(20), plate);
+        assert!(contrast(rgb(inks::LABEL), off) >= 4.5, "an option's print");
+        assert!(contrast(rgb(inks::ON_IVORY), rgb(inks::LABEL)) >= 7.0);
+        assert!(contrast(over(inks::DOT, plate), plate) >= 3.0, "dots");
         // the pilot lamp is green or amber, never red (red is miss / REC / error, D310)
         let [r, g, _, _] = inks::LAMP.to_srgba_unmultiplied();
         assert!(g > r);
         let [r, g, b, _] = inks::LAMP_IDLE.to_srgba_unmultiplied();
         assert!(r > g && g > b && g as f32 > r as f32 * 0.6, "amber, not red");
+    }
+
+    /// A long name takes two lines and is cut only past them.
+    /// The speaker-file unit has no file, not "No capture" (P61 R3).
+    #[test]
+    fn an_empty_unit_says_what_it_lacks() {
+        let says = |id: &str| words(&Block::new(qrs_audio::board::catalog::find(id).unwrap())).0;
+        assert_eq!(says("cab_ir"), "No file");
+        assert_eq!(says("amp_nam"), "No capture");
+    }
+
+    #[test]
+    fn a_long_name_breaks_at_a_space() {
+        let w = |s: &str| s.chars().count() as f32;
+        assert_eq!(two_lines("one two three", 8.0, w), ["one two", "three"]);
+        assert_eq!(
+            two_lines("one two three four", 8.0, w),
+            ["one two", "three f\u{2026}"]
+        );
+        assert_eq!(
+            two_lines("onetwothreefour five", 8.0, w),
+            ["onetwoth", "reefour\u{2026}"]
+        );
+        assert_eq!(two_lines("short", 8.0, w), ["short"]);
+        assert_eq!(two_lines("one two three 4", 13.0, w), ["one two", "three 4"]);
     }
 }

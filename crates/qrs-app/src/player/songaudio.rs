@@ -1,6 +1,6 @@
 //! The song's own audio in the player (P20.3, new in the Rust port): a stemmed feedpak's stem mixer (level, mute
 //! and solo per stem) and pitch shift (-12..+12 semitones, the speed unchanged). Both are remembered per song in
-//! userdata.json (`song_audio`).
+//! userdata.json (`song_audio`), with the song's chart sync (`PlayerView::offset`, the `,` and `.` keys).
 //!
 //! A new stem mix is summed on a worker thread and swapped into the engine where the song is (`replace_song`). A
 //! pitch shift (and slow-down, which may come with it) is a `StretchJob` like the slow-down's; when only the mix or
@@ -161,8 +161,12 @@ impl PlayerView {
         s
     }
 
-    fn save_song_audio(&self, st: &mut AppState) {
-        st.userdata.set_song_audio(&self.sid, self.mixer.saved());
+    /// Save the song's own settings: its pitch and mix, and its chart sync (`offset`), all kept together.
+    pub(super) fn save_song_audio(&self, st: &mut AppState) {
+        let mut a = self.mixer.saved();
+        a.sync_ms = (self.offset * 1000.0).round() as i32;
+        a.sync_fixed = self.sync_fixed;
+        st.userdata.set_song_audio(&self.sid, a);
     }
 
     /// The pitch keys: up or down a semitone (0: back to the original).
@@ -254,10 +258,19 @@ impl PlayerView {
     /// `immediate` (or a new speed) it plays at once from where it's ready; otherwise the version playing keeps on
     /// until the new one is ready at the playhead.
     pub(super) fn restretch(&mut self, speed: f64, immediate: bool) {
-        let Source::Engine { e, song } = &self.transport.source else {
+        let Source::Engine { e, song } = &mut self.transport.source else {
             return;
         };
+        // (the output's rate changed since the song was opened: the engine's copy is at the new one, P61)
+        if song.rate != e.rate()
+            && let Some(s) = e.song()
+        {
+            *song = s;
+        }
         let (e, song) = (e.clone(), song.clone());
+        if (e.speed() - speed).abs() > 1e-9 {
+            self.speed_was = e.speed();
+        }
         if let Some(j) = self.mixer.pending.take() {
             j.cancel();
         }
@@ -304,6 +317,16 @@ impl PlayerView {
     pub(super) fn update_song_audio(&mut self) {
         let Some(e) = self.engine().cloned() else { return };
         let playing = self.transport.playing();
+        // the output's rate changed: the slowed or shifted version was made for the old one and the engine dropped
+        // it (or refused it), so make it again at the speed that was set (P61)
+        if let Some(j) = &self.stretch
+            && j.buffer.rate != e.rate()
+        {
+            let speed = j.speed;
+            j.cancel();
+            self.stretch = None;
+            self.restretch(speed, true);
+        }
         if self
             .mixer
             .pitch_at

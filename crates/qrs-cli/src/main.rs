@@ -6,16 +6,15 @@
 //!   quickrs-cli json song --arr lead [-o chart.json] [--indent 2]
 //!
 //!   quickrs-cli feedpak song.psarc [-o OUT.feedpak] [--song-key KEY] [--dir]
-//!   quickrs-cli lessons check [lesson.json ...] [--no-builtin] [--config C] [--dir D] [--index I]
-//!   quickrs-cli sections song --arr rhythm [--spans "a-b,c-d"] [--novel a-b] [--bars]
+//!   quickrs-cli sections song --arr rhythm [--spans "a-b,c-d"] [--bars]
 //!   quickrs-cli take take.wav song --arr lead --from A --to B [--speed S] [--offset-ms N] [--json out.json]
 //!   quickrs-cli take-check song --arr lead --from A --to B [--tone dry|clean|...] [--out-dir D]
 //!   quickrs-cli transcribe recording.wav [--from s] [--to s]
-//!   quickrs-cli jam render [-o DIR] [--key A --scale natural-minor --chords "i VI III VII" --bpm N] / jam scale
 //!   quickrs-cli nam info|bench|render capture.nam [--ir cab.wav] / nam standard test.nam
 //!   quickrs-cli sums quickRS-0.2.0-windows-x64.zip [more.zip ...] [-o SHA256SUMS.txt] [--sign release-key.p8]
 //!   quickrs-cli release-key new release-key.p8   (once: the key that signs releases; prints its public half)
 //!   quickrs-cli keys [--find [FILE ...]] [--save] [--check]
+//!   quickrs-cli song-levels DIR... [--sample N] [--json out.json]
 //!
 //! tab and json also accept a loose .sng or .xml arrangement file.
 
@@ -39,14 +38,12 @@ mod chords_cmd;
 mod corpus_cmd;
 #[cfg(feature = "dev")]
 mod idle_cmd;
-mod jam_cmd;
-#[cfg(feature = "lessons")]
-mod lessons_cmd;
 mod library_cmd;
 #[cfg(feature = "dev")]
 mod listen_cmd;
 mod nam_cmd;
 mod sections_cmd;
+mod songlevels_cmd;
 mod take_cmd;
 mod verify;
 
@@ -152,15 +149,12 @@ enum Cmd {
     /// NAM captures and IR cabs: a capture's details, its CPU cost, a riff through it
     #[command(subcommand)]
     Nam(nam_cmd::Args),
-    /// The amp room's jam engine offline: render drum styles, the click, a drone, a chord loop and a looper demo as
-    /// WAVs, or print a scale's fretboard map
-    Jam(jam_cmd::Args),
     /// Which bars and sections of a part repeat: bar patterns, a similarity matrix, the bars that differ
     Sections(sections_cmd::Args),
-    /// Analyse a take (a recording of the guitar over a stretch) against the chart: right, wrong (and what was
-    /// played), missed, extra, timing, bar by bar, the problems in words, the chart's tab and yours
+    /// A take (a recording of the guitar over a stretch) scored by the live scorer, as the app scores it: right,
+    /// wrong (and what was played), missed, extra, timing, bar by bar, the problems in words, the chart's tab and yours
     Take(take_cmd::TakeArgs),
-    /// Check the take analysis on the synth: a passage played clean and with errors put in
+    /// Check the take report on the synth: a passage played clean and with errors put in
     TakeCheck(take_cmd::CheckArgs),
     /// Every pluck in a recording with its pitch and a string/fret (no chart)
     Transcribe(take_cmd::TranscribeArgs),
@@ -176,10 +170,8 @@ enum Cmd {
     Chordname(chordname_cmd::Args),
     /// Scan the library folders like the app (psarc and feedpak), group duplicates, report
     Library(library_cmd::Args),
-    /// Lessons: check every item against the library (song, part, stretch, phrase, scale shape)
-    #[cfg(feature = "lessons")]
-    #[command(subcommand)]
-    Lessons(lessons_cmd::Cmd),
+    /// Every song's loudness (LUFS, as the player's even level measures it) and the spread
+    SongLevels(songlevels_cmd::Args),
     /// Convert one .psarc song to a feedpak (spec 1.19.0): every part with its difficulty ladder, the audio
     /// rewrapped losslessly, preview, lyrics, cover. Port of `python -m rsfeedpak convert`.
     Feedpak {
@@ -701,12 +693,10 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Devices(args) => audio_cmds::devices(args),
         Cmd::Play(args) => audio_cmds::play(&keys, args),
         Cmd::Library(args) => library_cmd::run(&keys, args),
-        #[cfg(feature = "lessons")]
-        Cmd::Lessons(c) => lessons_cmd::run(&keys, c),
+        Cmd::SongLevels(args) => songlevels_cmd::run(&keys, args),
         #[cfg(feature = "dev")]
         Cmd::Board(args) => board_cmd::run(&keys, args),
         Cmd::Nam(args) => nam_cmd::run(args),
-        Cmd::Jam(args) => jam_cmd::run(args),
         Cmd::Synth(args) => {
             let arr = load(&keys, &args.file, args.arr.as_deref(), args.mastery)?;
             audio_cmds::synth(&arr, args)

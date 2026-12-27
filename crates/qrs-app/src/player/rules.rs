@@ -11,8 +11,8 @@
 //!   with the review page up. A take being recorded stops on a speed change (it's scored at one speed).
 //! - The count-in (D121): config `countdown` (on by default). Every "play from here" that counted in goes through
 //!   `count_in`: a song opening, the first Play, a review spot, continuous, the whole song again, a take, a
-//!   lesson's step, closing the review onto a song that was playing. A seek during a count-in keeps counting in
-//!   from the new place. Off, they all play at once.
+//!   lesson's step, closing the review onto a song that was playing. (Back from the amp room it's a bar of the song's
+//!   own: held.rs, P63.7.) A seek during a count-in keeps counting in from the new place. Off, they all play at once.
 //! - The review page pauses the song and remembers where it was; closed (E, Esc, its x) it's back there, the
 //!   range as it was, playing again (after the count-in) if it was. A spot's loop replaces your range while you
 //!   practise it; leaving the spot (its x) gives your range back. Not over a take being recorded (it says so).
@@ -64,8 +64,14 @@ impl PlayerView {
     /// Play from where the song is: after the count-in when it's on, else at once.
     pub(super) fn count_in(&mut self) {
         self.fresh = false;
+        self.count_bar = None;
         if self.countdown_on {
-            self.countdown_until = Some(Instant::now() + Duration::from_secs_f32(COUNTDOWN));
+            let secs = if self.tune_ask && self.retune_offer().is_some() {
+                super::COUNTDOWN_ASK
+            } else {
+                COUNTDOWN
+            };
+            self.countdown_until = Some(Instant::now() + Duration::from_secs_f32(secs));
         } else {
             self.countdown_until = None;
             if !self.transport.playing() {

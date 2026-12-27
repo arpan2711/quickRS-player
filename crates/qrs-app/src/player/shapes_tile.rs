@@ -16,6 +16,7 @@ use qrs_formats::model::HandShape;
 use qrs_ui::paint::{self, Fill};
 use qrs_ui::text::{self, Style};
 use qrs_ui::theme::t;
+use qrs_ui::tip::Tip;
 use qrs_ui::units::{pixels, px};
 use qrs_ui::widgets::{self, Segmented, interact};
 
@@ -42,8 +43,10 @@ const PANEL_W: f32 = 330.0;
 const MAIN_H: f32 = 92.0;
 /// The large box's width.
 const BIG_W: f32 = 100.0;
-/// Below this tile-column height the next shapes fold to a line of names (D492).
-const COMPACT_BELOW: f32 = 470.0;
+/// Below this tile-column height the next shapes fold to a line of names (D492): only where the whole tile (244) hardly
+/// fits. It was 470, which layout A's shorter column (P54.37) is under at every usual window, so the boxes never showed
+/// (D703).
+const COMPACT_BELOW: f32 = 280.0;
 
 /// The tile's (and the panel's) height: the next shapes as boxes, or as a line of names (`compact`).
 pub fn body_h(compact: bool) -> f32 {
@@ -271,7 +274,13 @@ pub fn draw_hand_box(p: &egui::Painter, rect: Rect, sh: &HandShape, n: usize, ca
         arpeggio: sh.arpeggio,
         notes: Vec::new(),
     };
-    draw_box(p, rect, &geom(&h, n, capo, super::from_capo(), false), false);
+    draw_box(
+        p,
+        rect,
+        &geom(&h, n, capo, super::from_capo(), false),
+        false,
+        false,
+    );
 }
 
 /// A hold as the chord tile's hand shape, to be named the way the chord tile names it (P54.9, D424).
@@ -294,6 +303,9 @@ pub struct ShapesTile {
     ours: Vec<Hold>,
     rs_steps: Vec<Step>,
     ours_steps: Vec<Step>,
+    /// The longest names the folded pill can show in this part, and the part and source they're of (D1096).
+    pub(super) longest: Vec<String>,
+    longest_of: Option<(u64, Source)>,
     /// Screenshot mode: the part as if its chart had no hand shapes.
     no_rs: bool,
 }
@@ -304,6 +316,7 @@ impl ShapesTile {
     pub fn stage(&mut self, no_rs: bool) {
         self.no_rs = no_rs;
         self.of = None;
+        self.longest_of = None;
     }
 
     fn update(&mut self, chart: &super::Chart) {
@@ -330,8 +343,8 @@ impl ShapesTile {
 }
 
 /// Draw a chord box in `rect` (the marks above and the fret number at the side inside it). `strong`: the shape now
-/// (accent dots, finger numbers), else a quieter one.
-fn draw_box(p: &egui::Painter, rect: Rect, g: &BoxGeom, strong: bool) {
+/// (accent dots), else a quieter one. `fingers`: the finger in each dot, where it's large enough to read.
+fn draw_box(p: &egui::Painter, rect: Rect, g: &BoxGeom, strong: bool, fingers: bool) {
     let th = t();
     let big = rect.height() >= px(80.0);
     let mark_h = if big { px(14.0) } else { px(11.0) };
@@ -384,20 +397,17 @@ fn draw_box(p: &egui::Painter, rect: Rect, g: &BoxGeom, strong: bool) {
             None,
         );
     }
-    let mark = if big { 10.0 } else { 9.0 };
     for (s, m) in g.top.iter().enumerate() {
         let x = left + s as f32 * dx;
         let y = top - px(3.0) - if g.nut { px(3.0) } else { 0.0 };
         match m {
+            // (drawn, not typed: two muted strings side by side ran their marks into each other at the text floor, R3)
             Top::Muted => {
-                text::draw(
-                    p,
-                    "\u{d7}",
-                    pos2(x, y),
-                    Align2::CENTER_BOTTOM,
-                    Style::new(mark, 800, th.caption),
-                    None,
-                );
+                let arm = (dx / 2.0 - px(1.5)).min(if big { px(3.5) } else { px(3.0) });
+                let c = pos2(x, y - arm - px(1.0));
+                for d in [vec2(arm, arm), vec2(arm, -arm)] {
+                    p.line_segment([c - d, c + d], Stroke::new(pixels(1.5), th.caption));
+                }
             }
             Top::Open => {
                 let r = if big { px(3.5) } else { px(2.5) };
@@ -427,7 +437,7 @@ fn draw_box(p: &egui::Painter, rect: Rect, g: &BoxGeom, strong: bool) {
             fill,
         );
     }
-    let numbers = strong && r >= px(5.5);
+    let numbers = fingers && r >= px(5.5);
     for d in &g.dots {
         let c = pos2(left + d.string as f32 * dx, y_of(d.row));
         paint::dot(p, c, r, fill);
@@ -452,7 +462,8 @@ fn draw_box(p: &egui::Painter, rect: Rect, g: &BoxGeom, strong: bool) {
 impl PlayerView {
     /// A hold's name as the chord tile would show it (D424: the shape under a capo), else "Position 5" / "Shape".
     fn hold_name(&self, h: &Hold) -> String {
-        if h.is_position() {
+        // (one string held is a note, not a chord: no chord name for it)
+        if h.is_position() || h.frets.iter().filter(|&&f| f >= 0).count() == 1 {
             return format!("Position {}", super::shown_fret(self.chart.arr.capo, h.pos));
         }
         let n = self.shape_name(&as_shape(h));
@@ -486,6 +497,8 @@ impl PlayerView {
         }
         if self.ear {
             self.shapes_pill.clear();
+            self.shapes.longest.clear();
+            self.shapes.longest_of = None;
             return;
         }
         self.shapes.update(&self.chart);
@@ -499,6 +512,16 @@ impl PlayerView {
                 .unwrap_or_default(),
         };
         self.shapes_pill = pill;
+        // (the pill's width: every name the part has, the few with the most letters measured, D1096)
+        let of = Some((self.chart.id, src));
+        if self.shapes.longest_of != of {
+            let mut names: Vec<String> = stp.iter().map(|s| self.hold_name(&holds[s.first])).collect();
+            names.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()).then_with(|| a.cmp(b)));
+            names.dedup();
+            names.truncate(6);
+            self.shapes.longest = names.iter().map(|n| format!("next {n}")).collect();
+            self.shapes.longest_of = of;
+        }
     }
 
     /// The Shapes panel in the full screen's dock (P54.30, D495; P54.33): the tile's body at its compact size on a
@@ -553,14 +576,23 @@ impl PlayerView {
             pos2(card.max.x - px(CLOSE_SLOT) - sw, hy - px(12.0)),
             vec2(sw, px(24.0)),
         );
-        let seg = widgets::fit_segmented(&ctx, sw, seg, None);
-        let (rects, hit) = widgets::segmented(ui, sr, id, &seg);
+        // (on the play column's tile the switch shows under the pointer only, P57.19; the dock's panel keeps it)
+        let show = id != "shapes-src"
+            || ctx
+                .pointer_hover_pos()
+                .is_some_and(|m| card.contains(m) && ui.clip_rect().contains(m));
+        let (rects, hit) = if show {
+            let seg = widgets::fit_segmented(&ctx, sw, seg, None);
+            widgets::segmented(ui, sr, id, &seg)
+        } else {
+            (Vec::new(), None)
+        };
         if !has_rs && let Some(r0) = rects.first() {
             p.rect_filled(r0.expand(px(1.0)), px(8.0), th.base.gamma_multiply(0.6));
             if interact(ui, *r0, (id, "rs-tip"), Sense::hover()).hovered() {
                 self.tip = Some((
-                    "No RS shapes in this part".into(),
-                    "Its chart has no hand shapes: quickRS works them out from the notes".into(),
+                    Tip::new("No RS shapes in this part")
+                        .note("Its chart has no hand shapes: quickRS works them out from the notes"),
                     pos2(r0.center().x, r0.min.y - px(6.0)),
                     Align2::CENTER_BOTTOM,
                 ));
@@ -577,7 +609,8 @@ impl PlayerView {
             }
             _ => {}
         }
-        let title_w = sr.min.x - lx - px(10.0);
+        // (the switch's room is the heading's while it doesn't show: "NEXT  ·  IN 0.7 S" was cut to "0.7 S", D1088)
+        let title_w = if show { sr.min.x } else { sr.max.x } - lx - px(10.0);
         let main_y = card.min.y + pad_y + px(24.0) + px(8.0);
         let next_y = main_y + main_h + px(10.0);
         let caps = |s: &str, pos: Pos2, color: Color32, anchor: Align2, max_w: Option<f32>| {
@@ -661,7 +694,8 @@ impl PlayerView {
         );
         caps(&head, pos2(lx, hy), head_col, Align2::LEFT_CENTER, Some(title_w));
         let bx = Rect::from_min_size(pos2(lx, main_y), vec2(px(BIG_W), main_h));
-        draw_box(&p, bx, &geom(bh, n, capo, from_capo, on), on);
+        // (the next shape with its fingers and the riff's notes too, only quieter: that's when the hand needs them, D703)
+        draw_box(&p, bx, &geom(bh, n, capo, from_capo, true), on, true);
         let tx = bx.max.x + px(14.0);
         let tww = card.max.x - pad_x - tx;
         let name = self.hold_name(bh);
@@ -814,7 +848,7 @@ impl PlayerView {
                 pos2(sx, next_y),
                 vec2((slot_w - px(10.0)).min(px(62.0)), px(52.0)),
             );
-            draw_box(&p, sb, &geom(h, n, capo, from_capo, false), false);
+            draw_box(&p, sb, &geom(h, n, capo, from_capo, false), false, false);
             let cx = sb.center().x + px(7.0);
             let nm = self.hold_name(h);
             let arp = format!("{nm} arp");
@@ -885,8 +919,8 @@ mod tests {
         let mut c = qrs_library::Config::default();
         assert!(!migrate_panel_key(&mut c), "nothing to carry over");
         assert!(
-            !is_open(&c, Page::Tab, KEY) && is_open(&c, Page::Highway, KEY),
-            "open by default on the highway, a pill on the tab (D562)"
+            !is_open(&c, Page::Tab, KEY) && !is_open(&c, Page::Highway, KEY),
+            "a pill by default on both (D562, D1116)"
         );
         c.set(OLD_PANEL_FOLDED, true);
         assert!(migrate_panel_key(&mut c));

@@ -15,8 +15,6 @@ default = ["dev"]
 # build and `cargo run`; the release zips build without it (tools/package.ps1, ../quickRS-public/package.ps1, the Mac
 # and Linux bundles: --no-default-features), D202
 dev = []
-# the `lessons check` command (off by default with the app's Lessons page, D152)
-lessons = []
 # the pedalboard's real brand names (off in the shared build, D58)
 brands = ["qrs-audio/brands"]
 

@@ -17,16 +17,21 @@ use crate::update::{self, Phase, Version};
 
 const BUG: &str = "Something wrong, or an idea? Report a bug opens a new issue on quickRS's GitHub page in your browser, with this version and your system filled in: say what happened and what you did just before. If quickRS crashed or showed an error, attach the log file (Show the log file). Nothing is sent without you.";
 
+/// What an update leaves alone (always shown), and how it's fetched and checked (folded, P61.18).
 #[cfg(any(windows, target_os = "macos"))]
-const ABOUT: &str = "Update now downloads the new version from quickRS's GitHub releases, checks it against the \
+const KEPT: &str = "Your keys, settings, scores, licks and song folders are never touched.";
+#[cfg(any(windows, target_os = "macos"))]
+const CHECKED: &str = "Update now downloads the new version from quickRS's GitHub releases, checks it against the \
     release's SHA256SUMS.txt (a download that doesn't match is refused), puts the new program files in place of the \
-    old ones and starts quickRS again. Your keys, settings, scores, licks and song folders are never touched. If \
-    quickRS's folder can't be written to, the release page opens in your browser instead.";
+    old ones and starts quickRS again. If quickRS's folder can't be written to, the release page opens in your \
+    browser instead.";
 /// Linux (P54.43, D676): an AppImage isn't swapped in place (D74); Update now opens the release page.
 #[cfg(not(any(windows, target_os = "macos")))]
-const ABOUT: &str = "Update now opens the new version's release page on quickRS's GitHub in your browser: \
-    download the new AppImage (or .tar.gz) there and put it in place of this one. Your keys, settings, scores, licks \
-    and song folders are kept in your data folder, so the new version finds them.";
+const KEPT: &str = "Your keys, settings, scores, licks and song folders are kept in your data folder, so the new \
+    version finds them.";
+#[cfg(not(any(windows, target_os = "macos")))]
+const CHECKED: &str = "Update now opens the new version's release page on quickRS's GitHub in your browser: \
+    download the new AppImage (or .tar.gz) there and put it in place of this one.";
 
 impl SettingsView {
     pub(super) fn draw_about(&mut self, ui: &mut Ui, st: &mut AppState, body: Rect) -> f32 {
@@ -64,7 +69,7 @@ impl SettingsView {
         );
         paint::card(&p, card, 24.0, false);
         let x = card.min.x + pad;
-        let mut y = self.heading(&p, "QUICKRS", x, card.min.y + pad, None, "", "");
+        let mut y = self.heading(&p, "quickRS", x, card.min.y + pad, None, "", "");
         text::draw(
             &p,
             &format!("Version {}", Version::current()),
@@ -80,7 +85,7 @@ impl SettingsView {
             y,
             wd,
             "Check for updates on start",
-            "at most once a day, from quickRS's GitHub releases",
+            "once a day at most, from GitHub",
             st.config.bool(update::KEY_CHECK, true),
             &format!("toggle:{}", update::KEY_CHECK),
             "md",
@@ -141,10 +146,15 @@ impl SettingsView {
         // the right card: what an update does, and a skipped version
         let skipped = st.config.str(update::KEY_SKIP, "");
         let x2 = body.min.x + colw + gap;
-        let about = text::wrap(&ctx, ABOUT, cap, wd);
+        let about = text::wrap(&ctx, KEPT, cap, wd);
+        let checked = text::wrap(&ctx, CHECKED, cap, wd);
+        let checked_open = self.folds.is_open("updcheck");
         // (each line as tall as the font draws it: at text 125 the last line ran out of the card)
         let lh = text::line_height(&ctx, cap).max(px(19.0));
-        let mut h2 = 2.0 * pad + hh + about.len() as f32 * lh;
+        let mut h2 = 2.0 * pad + hh + about.len() as f32 * lh + px(10.0) + px(widgets::FOLD_ROW_H);
+        if checked_open {
+            h2 += px(10.0) + checked.len() as f32 * lh;
+        }
         // (a Desktop shortcut, P54.39d, D612: Windows; Linux's app-menu entry, P54.43, D672; the line says when
         // there's one already)
         let has_desktop = crate::shortcut::OFFERED;
@@ -158,7 +168,20 @@ impl SettingsView {
         paint::card(&p, card2, 24.0, false);
         let x2 = x2 + pad;
         let y2 = self.heading(&p, "WHAT AN UPDATE CHANGES", x2, card2.min.y + pad, None, "", "");
-        let mut y2 = caption_lines(&p, ABOUT, x2, y2, wd, 13.0, about.len());
+        let mut y2 = caption_lines(&p, KEPT, x2, y2, wd, 13.0, about.len()) + px(10.0);
+        let (h, open) = self.fold(
+            ui,
+            x2 - px(10.0),
+            y2,
+            wd + px(20.0),
+            "updcheck",
+            "How updates are checked",
+            "",
+        );
+        y2 += h;
+        if open {
+            y2 = caption_lines(&p, CHECKED, x2, y2 + px(10.0), wd, 13.0, checked.len());
+        }
         if has_desktop {
             y2 += px(18.0);
             let there = crate::shortcut::exists();
@@ -244,12 +267,12 @@ impl SettingsView {
         // the first-time setup again (P23.14; at the panel's top before P35.3) and Reset all (P35.7), side by side
         let top = card3.max.y + gap;
         let setup_words = "The welcome's steps again: your songs and RS's keys, your guitar, and the extras (the \
-                           look, the note widget, low latency, NAM captures). Nothing changes until you change it.";
+                           look, the note widget, NAM captures). Nothing changes until you change it.";
         let reset_words = "Every page but your tone back to its defaults. Kept: your song folders, RS's keys, \
-                           scores, your tones and each input's level check. It asks first.";
+                           scores, your sounds and each input's calibration. It asks first.";
         let sl = text::wrap(&ctx, setup_words, cap, wd);
         let rl = text::wrap(&ctx, reset_words, cap, wd);
-        let h = 2.0 * pad + hh + sl.len().max(rl.len()) as f32 * px(19.0) + px(14.0) + bh;
+        let h = 2.0 * pad + hh + sl.len().max(rl.len()) as f32 * px(19.0) + px(22.0) + bh;
         for (i, (title, words, n, label, action, danger)) in [
             (
                 "FIRST-TIME SETUP",

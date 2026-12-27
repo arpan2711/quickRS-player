@@ -89,6 +89,12 @@ pub(crate) fn key_px(p: &Painter, pr: PxRect, r: Option<f64>, st: State) {
     paint::quiet_well_px(p, pr, r, d, floor(st), CATCH);
 }
 
+/// A quiet key's well at `rect`, radius `r` points (for keys an app draws itself).
+pub fn key(p: &Painter, rect: egui::Rect, r: Option<f32>, st: State) {
+    let pr = PxRect::of(rect, p.pixels_per_point());
+    key_px(p, pr, r.map(f64::from), st);
+}
+
 /// A switch's track: the well, its floor lit a little when on.
 pub(crate) fn track_px(p: &Painter, pr: PxRect, on: bool) {
     let f = if on { floor_on() } else { floor(State::Normal) };
@@ -123,6 +129,22 @@ mod tests {
                 "{msg}"
             );
         }
+        theme::set_theme(ThemeName::Midnight);
+    }
+
+    /// On Black (P59, a near-black #121214 since the owner found #000 too strong) a well sinks below the page like the
+    /// other dark themes', without reaching #000 at rest; hover still lifts it, on still lights it, the thumb is graphite.
+    #[test]
+    fn black_wells_sink_below_the_page() {
+        let _lock = crate::raster::THEME_LOCK.lock();
+        theme::set_theme(ThemeName::Black);
+        let th = t();
+        let (n, h, d) = (floor(State::Normal), floor(State::Hover), floor(State::Pressed));
+        assert!(lum(n) < lum(th.base) && lum(d) <= lum(n));
+        assert!(lum(h) > lum(n) && lum(th.screen) <= lum(th.base));
+        assert!(lum(floor_on()) > lum(n) + 20.0 && lum(floor_on()) < 100.0);
+        let (top, bot, sheen) = thumb_colours();
+        assert!(lum(top) > lum(bot) && lum(top) < 100.0 && lum(sheen) < 150.0);
         theme::set_theme(ThemeName::Midnight);
     }
 

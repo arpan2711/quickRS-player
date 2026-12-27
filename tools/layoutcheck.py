@@ -2,11 +2,17 @@
 mode and sums up what the app's checker (crates/qrs-app/src/layoutcheck.rs) found in each shot: overlapping text (or
 words on one line under 2 px apart), text cut without "…", a short label cut with "…" (P54.13), text out of its box,
 stretched or squashed art, text under the readable floor, a control with no words left (a chip showing only "×") and
-a floating panel over the tab's cursor or next row (P54.39a, D573).
+a floating panel over the tab's cursor or next row (P54.39a, D573), and a Settings button under a panel painted after it
+(P57.29); a word part under a box painted over it (`sliced`) and a chip's short form that loses its "no" (`meaning`);
+two lines of words nearer than 1.25 of their size (`tight`, D1088); and, with `--big-text`, a key that is there at
+100% text and missing with larger text (`lost_key`, D1053).
+
+    python tools/layoutcheck.py --sizes 980x574 --big-text 125
 
     python tools/layoutcheck.py                         # the default matrix and shots (about 25 minutes)
     python tools/layoutcheck.py --sizes 980x574,1366x768 --shots 00_home,10_player
-    python tools/layoutcheck.py --set text_scale=1.4    # a config override for the run (e.g. the largest text size)
+    python tools/layoutcheck.py --set text_size=140     # a config override for the run (here the text size, a percent)
+    python tools/layoutcheck.py --theme black           # every shot in one theme
     python tools/layoutcheck.py --report OUT            # sum up an earlier run again, no rendering
 
 Each size goes to OUT/<W>x<H>/ (PNG + <shot>.layout.json); OUT/summary.txt and summary.json have the table and every
@@ -17,6 +23,7 @@ checker reports the pixels per point it ran at, and this tool checks it is the a
 """
 import argparse
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -26,7 +33,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 FAST = ROOT / "target" / "fast" / "quickrs.exe"
-KINDS = ["overlap", "cut", "short", "spill", "stretched", "small", "empty", "covered"]
+KINDS = ["overlap", "cut", "short", "spill", "stretched", "small", "empty", "covered", "buried", "sliced", "meaning",
+         "tight", "lost_key"]
 
 SIZES = ["980x574", "1024x768", "1280x720", "1366x768", "1440x900", "1600x900", "1920x1080", "2560x1440",
          "3440x1440", "3840x2160", "980x1150"]
@@ -38,18 +46,20 @@ SHOTS = [
     "00_home", "00w_home_whats_new", "40_device_offer", "41_note_widget", "41b_note_widget_chords", "93_home_amp",
     "01_library", "02_library_selected", "03_picker", "04_playlist_menu", "05_new_playlist", "07_loading",
     "04_search", "42_saved_licks", "50_library_ranks",
-    "08_count_in", "10_player", "11_player_guitar_neck", "12_tiles_tuner_lyrics", "12c_tiles_scrolled",
+    "08_count_in", "10_player", "11_player_guitar_neck", "12_tiles_tuner", "12c_tiles_scrolled",
     "12f_tuner_arc", "13_selection_loop", "13d_sections", "13h_tab_tools", "13i_tab_full", "13l_highway",
     "13p_tab_both", "13p_tab_staff", "14_controls", "14b_controls_sound", "14c_controls_view", "15_paused",
     "16_toast", "18_indicators", "19_shortcuts", "37b_review_key_menu", "37d_lamps_row", "44_ear_mode",
-    "49_note_by_note", "70_board_tile", "71_board_view",
+    "49_note_by_note", "70_board_tile",
+    "12t_setup", "12t_setup_end", "12u_setup_dot", "12u_tiles_budget", "12u_tiles_paused", "12v_score_hover",
     "30_results", "31_results_practice", "32_no_audio", "33_review", "34_review_spot", "36_review_history",
     "20_settings_audio", "20_settings_tone", "20_settings_display", "20_settings_timing", "20_settings_library",
-    "20_settings_about", "20_settings_practice", "20b_settings_input_level", "20f_settings_all_devices",
+    "20_settings_about", "20p_settings_experimental", "20_settings_practice", "20b_settings_input_level", "20f_settings_all_devices",
+    "20p_cursor_sound", "20p_cursor_timing", "20p_cursor_display", "20p_find_delay", "20p_find_nothing",
     "91b_settings_library_keys", "20n_settings_nam_manage",
     "95_setup_input", "95c_setup_level", "95h_setup_timing", "95h0c_setup_playresult", "97_calibrate_calibrate",
     "first_setup",
-    "38_room_rig", "38_room_sounds", "38_room_catalogue-", "38_room_info-",
+    "96_page_",
 ]
 
 
@@ -74,6 +84,8 @@ def make_data(out, lib):
     keys = ROOT.parent / "rocksmith-player" / "keys.json"
     if not (data / "keys.json").exists() and keys.exists():
         shutil.copy(keys, data / "keys.json")
+    if (data / "userdata.json").exists():
+        shutil.copy(data / "userdata.json", data / "userdata.start.json")
     cfg = data / "config.json"
     c = json.loads(cfg.read_text(encoding="utf-8")) if cfg.exists() else {}
     c["library_dirs"] = [str(lib / "songs")]
@@ -81,12 +93,15 @@ def make_data(out, lib):
     return data, c
 
 
-def render(exe, data, cfg, out, size, shots, song, floor):
+def render(exe, data, cfg, out, size, shots, song, floor, theme=None):
     out.mkdir(parents=True, exist_ok=True)
     for f in out.glob("*"):
         f.unlink()
     # (every size starts from the same settings: the app saves its config on the way out)
     (data / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    # (and the same user data: the Rig tile's shots put a sound on the song, P56.4)
+    if (data / "userdata.start.json").exists():
+        shutil.copy(data / "userdata.start.json", data / "userdata.json")
     env = dict(os.environ)
     for k in list(env):
         if k.startswith("QUICKRS_SHOT"):
@@ -96,10 +111,41 @@ def render(exe, data, cfg, out, size, shots, song, floor):
     env["QUICKRS_LAYOUT_FLOOR"] = str(floor)
     if song:
         env["QUICKRS_SHOT_SONG"] = song
-    r = subprocess.run([str(exe), "--screenshots", str(out), "--size", size], env=env,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3600)
+    # (--theme: every shot in that theme, its other themes' variants left out)
+    cmd = [str(exe), "--screenshots", str(out), "--size", size] + (["--theme", theme] if theme else [])
+    r = subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=3600)
+    if r.returncode:
+        print(r.stderr.decode(errors="replace")[-2000:], file=sys.stderr)
     n = len(list(out.glob("*.layout.json")))
     print(f"{size}: {n} shot(s)" + (f" (exit {r.returncode})" if r.returncode else ""), flush=True)
+
+
+def still_there(keys):
+    """A key's name with the clock taken out: two runs a minute apart read "Latest · 21:47" and "21:50"."""
+    return Counter(re.sub(r"\b\d\d:\d\d\b", "##:##", k) for k in keys)
+
+
+def lost_keys(base, big):
+    """Adds a `lost_key` problem to each report in `big` for a key drawn in `base` and not in it (a key that says its
+    first words only, "Find" for "Find on TONE3000", is the same key)."""
+    for f in sorted(big.glob("*.layout.json")):
+        before = base / f.name
+        if not before.exists():
+            continue
+        rep = json.loads(f.read_text(encoding="utf-8"))
+        was = still_there(json.loads(before.read_text(encoding="utf-8")).get("keys", []))
+        now = still_there(rep.get("keys", []))
+        lost, short = was - now, now - was
+        for k in list(lost):
+            for g in list(short):
+                if k.startswith(g + " "):
+                    n = min(lost[k], short[g])
+                    lost[k] -= n
+                    short[g] -= n
+        lost = +lost
+        if lost:
+            rep["problems"] += [{"kind": "lost_key", "text": k} for k in sorted(lost)]
+            f.write_text(json.dumps(rep, indent=2), encoding="utf-8")
 
 
 def summarise(out, sizes):
@@ -108,7 +154,7 @@ def summarise(out, sizes):
         d = out / size
         if not d.exists():
             continue
-        w, h = (int(v) for v in size.split("x"))
+        w, h = (int(v) for v in size.split("@")[0].split("x"))
         counts = Counter()
         shots = {}
         least = None
@@ -150,6 +196,14 @@ def describe(p):
         return f'small: "{p["text"]}" {p["px"]} px'
     if k == "empty":
         return f'empty: "{p["text"]}" shows no words at {p["rect"]}'
+    if k == "sliced":
+        return f'sliced: "{p["text"]}" {p["rect"]} under a box {p["box"]}'
+    if k == "meaning":
+        return f'meaning lost: {p["text"]} {p["rect"]}'
+    if k == "tight":
+        return f'tight: "{p["text"]}" / "{p["other"]}" {p["step"]} px, wants {p["need"]} {p["rect"]}'
+    if k == "lost_key":
+        return f'lost key: "{p["text"]}" is there at 100% text, not here'
     if k == "covered":
         return f'covered: "{p["text"]}" {p["rect"]} over the {p["other"]} {p["other_rect"]}'
     return json.dumps(p)
@@ -193,6 +247,8 @@ def main():
     ap.add_argument("--lib", help="the test library (songs/ and data/; default ../quickRS-testlib)")
     ap.add_argument("--exe", help="the quickrs.exe to check (default: target/fast, built first)")
     ap.add_argument("--out", help="where the shots and reports go (default: <lib>/shots/layoutcheck)")
+    ap.add_argument("--theme", help="every shot in this theme: midnight, graphite, black or daylight (default: each its own)")
+    ap.add_argument("--big-text", type=int, metavar="PCT", help="also render each size with text this large (112 or 125) and compare its keys with the 100%% run's")
     ap.add_argument("--no-build", action="store_true")
     ap.add_argument("--report", metavar="OUT", help="only sum up the run in OUT again")
     a = ap.parse_args()
@@ -219,9 +275,17 @@ def main():
         except ValueError:
             cfg[k] = v
     shots = split(a.shots) or SHOTS
+    folders = []
     for size in sizes:
-        render(exe, data, cfg, out / size, size, shots, a.song, a.floor)
-    report(out, sizes)
+        base = {**cfg, "text_size": 100} if a.big_text else cfg
+        render(exe, data, base, out / size, size, shots, a.song, a.floor, a.theme)
+        folders.append(size)
+        if a.big_text:
+            big = f"{size}@{a.big_text}"
+            render(exe, data, {**cfg, "text_size": a.big_text}, out / big, size, shots, a.song, a.floor, a.theme)
+            lost_keys(out / size, out / big)
+            folders.append(big)
+    report(out, folders)
 
 
 if __name__ == "__main__":

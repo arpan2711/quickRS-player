@@ -79,6 +79,10 @@ pub struct Params {
     pub glow: f32,
 }
 
+/// The main action's tint on the dark themes (D932): the accent at 34 % over a navy or grey face came out khaki, so
+/// the glass is tinted a deeper, warmer amber than the ink-and-edge accent.
+pub const PRIMARY_TINT: Color32 = Color32::from_rgb(255, 162, 0);
+
 /// The light's direction: up-left, 45 degrees (screen y down).
 const LIGHT: [f32; 2] = [-std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2];
 /// The far side's reflection, against the lit side's.
@@ -87,7 +91,7 @@ const FAR: f32 = 0.45;
 impl Params {
     /// A key on a panel: nearly clear glass, a crisp rim, a short shadow.
     pub fn key(state: State) -> Params {
-        let dark = t().dark;
+        let (dark, rim_k) = (t().dark, t().rim_k);
         let (tint_a, rim, sheen, glow): (f32, f32, f32, f32) = match state {
             State::Normal => (0.07, 0.75, 0.12, 0.0),
             State::Hover => (0.10, 0.92, 0.16, 0.0),
@@ -104,7 +108,8 @@ impl Params {
             amount: 14.0,
             dispersion: 0.25,
             rim_col: Color32::WHITE,
-            rim,
+            // (on Black the rim carries the edge a shadow can't)
+            rim: (rim * rim_k).min(1.0),
             rim_w: 1.0,
             falloff: 1.3,
             sheen,
@@ -142,8 +147,14 @@ impl Params {
             Color32::WHITE
         };
         let key = Params::key(state);
+        // (Midnight's navy under it pulls the amber to olive: a redder tint there, R1 L1)
+        let tc = match theme::theme() {
+            theme::ThemeName::Midnight => Color32::from_rgb(255, 150, 0),
+            _ if th.dark => PRIMARY_TINT,
+            _ => a,
+        };
         Params {
-            tint: Color32::from_rgba_unmultiplied(a.r(), a.g(), a.b(), (k * 255.0) as u8),
+            tint: Color32::from_rgba_unmultiplied(tc.r(), tc.g(), tc.b(), (k * 255.0) as u8),
             rim_col,
             rim: key.rim + 0.15,
             thick: if th.dark { key.thick } else { 0.0 },
@@ -153,14 +164,14 @@ impl Params {
 
     /// A floating panel (settings, dialogs, cards): a wide lens over the page, a soft rim, a long soft shadow.
     pub fn panel() -> Params {
-        let dark = t().dark;
+        let (dark, rim_k) = (t().dark, t().rim_k);
         Params {
             tint: Color32::TRANSPARENT,
             bezel: 22.0,
             amount: 30.0,
             dispersion: 0.3,
             rim_col: Color32::WHITE,
-            rim: if dark { 0.42 } else { 0.7 },
+            rim: (if dark { 0.42 } else { 0.7 } * rim_k).min(1.0),
             rim_w: 1.0,
             falloff: 1.4,
             sheen: if dark { 0.06 } else { 0.1 },

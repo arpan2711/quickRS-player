@@ -648,6 +648,20 @@ pub struct Current {
     pub last: f64,
 }
 
+/// One frame as heard: the chord it names and the notes in it (None: quiet, or no chord).
+pub type Frame = Option<(Guess, Vec<HeardNote>)>;
+
+/// The work of one frame, apart from the `Listener`, for a caller that mustn't hold its lock over it.
+pub fn hear(sp: &mut Spectra, x: &[f32], rate: u32, lowest: i32) -> Frame {
+    let tail = &x[x.len() * 3 / 4..];
+    let rms = (tail.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / tail.len().max(1) as f64).sqrt();
+    if rms < QUIET {
+        return None;
+    }
+    let heard = notes(sp, x, rate, lowest);
+    name(&heard).map(|g| (g, heard))
+}
+
 /// Names the chord as the input comes: feed it a frame every 50 ms or so.
 pub struct Listener {
     sp: Spectra,
@@ -679,14 +693,12 @@ impl Listener {
 
     /// One frame (the latest samples) at time `t` (seconds); true when the chord shown changed.
     pub fn feed(&mut self, x: &[f32], rate: u32, lowest: i32, t: f64) -> bool {
-        let tail = &x[x.len() * 3 / 4..];
-        let rms = (tail.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / tail.len().max(1) as f64).sqrt();
-        let frame = if rms < QUIET {
-            None
-        } else {
-            let heard = notes(&mut self.sp, x, rate, lowest);
-            name(&heard).map(|g| (g, heard))
-        };
+        let frame = hear(&mut self.sp, x, rate, lowest);
+        self.take(frame, t)
+    }
+
+    /// `feed`'s other half: a frame already heard (`hear`) counted.
+    pub fn take(&mut self, frame: Frame, t: f64) -> bool {
         self.recent.push_back(frame);
         while self.recent.len() > VOTES {
             self.recent.pop_front();

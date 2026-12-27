@@ -223,6 +223,7 @@ fn run(
 }
 
 fn main() {
+    qrs_audio::backend::asio_in_process();
     let args: Vec<String> = std::env::args().collect();
     let jitter: f64 = args
         .get(2)

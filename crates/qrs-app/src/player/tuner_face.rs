@@ -31,7 +31,7 @@ pub enum Face {
 }
 
 impl Face {
-    /// In the order the dots and Settings show them.
+    /// In the order Settings shows them.
     pub const ALL: [Face; 5] = [Face::Arc, Face::Needle, Face::Strobe, Face::Pedal, Face::Digital];
 
     /// Its key in config.json (`tuner_face`).
@@ -58,12 +58,6 @@ impl Face {
             Face::Pedal => "Pedal LEDs",
             Face::Arc => "Rack arc lamps",
         }
-    }
-
-    /// The next in `ALL` (a click on the tuner's caption).
-    pub fn next(self) -> Face {
-        let i = Face::ALL.iter().position(|&f| f == self).unwrap_or(0);
-        Face::ALL[(i + 1) % Face::ALL.len()]
     }
 
     /// The face's units (the mockups'): width x height.
@@ -130,8 +124,9 @@ impl Default for Anim {
 }
 
 impl Anim {
-    /// Step to `now` (seconds) toward the reading. Returns true while something still moves.
-    fn step(&mut self, now: f64, r: &Reading) -> bool {
+    /// Step to `now` (seconds) toward the reading. Returns true while something `face` shows still moves (a note held
+    /// a few cents off settles on every face but the strobe, whose bands drift on: D1064).
+    fn step(&mut self, now: f64, r: &Reading, face: Face) -> bool {
         // (a long gap, the first frame or a screenshot's held clock: settle at once)
         let dt = self.last.map_or(1.0, |l| (now - l) as f32);
         self.last = Some(now);
@@ -206,28 +201,31 @@ impl Anim {
         for (i, v) in self.glow.iter_mut().enumerate() {
             ease(v, if lamp_on == Some(i) { 1.0 } else { 0.0 }, 0.04, 0.22);
         }
-        let settled_led = self
-            .led
-            .iter()
-            .chain(self.glow.iter())
-            .all(|v| *v < 0.01 || *v > 0.99);
-        self.vel.abs() > 0.5
-            || (tgt - self.needle).abs() > 0.2
-            || sp.abs() > 0.01
-            || !settled_led
-            || (self.lamp > 0.01 && self.lamp < 0.99)
+        let easing = |v: &[f32]| v.iter().any(|v| *v > 0.01 && *v < 0.99);
+        easing(&[self.lamp])
+            || match face {
+                Face::Needle => self.vel.abs() > 0.5 || (tgt - self.needle).abs() > 0.2,
+                Face::Strobe => sp.abs() > 0.01 || easing(&[self.lock]),
+                Face::Pedal => easing(&self.led),
+                Face::Arc => easing(&self.glow),
+                Face::Digital => false,
+            }
     }
 }
 
 /// Draw `face` (not Digital: the tile draws that one itself) in `r` (its height from `Face::height`).
 pub fn draw(p: &Painter, r: Rect, face: Face, a: &mut Anim, rd: &Reading) {
+    let _steady = qrs_ui::text::steady();
     // (the dial's lettering is drawn to it: the text size leaves it be, D241)
     qrs_ui::text::fixed(|| draw_dial(p, r, face, a, rd))
 }
 
 fn draw_dial(p: &Painter, r: Rect, face: Face, a: &mut Anim, rd: &Reading) {
+    if !p.clip_rect().intersects(r) {
+        return; // (scrolled out of sight: nothing to draw, and nothing that moves)
+    }
     let now = p.ctx().input(|i| i.time);
-    if a.step(now, rd) {
+    if a.step(now, rd, face) {
         crate::repaint::request_moving(p.ctx());
     }
     let (w, h) = face.size();
@@ -584,7 +582,8 @@ fn label(
     align: Align2,
 ) {
     let px = fit.s(size);
-    if px < 4.0 {
+    // (type stops shrinking at its smallest size, so the finest print ran into itself on a small face: it goes, P62.7)
+    if px < 4.0 || size < 10.0 && px * p.pixels_per_point() < 5.8 {
         return;
     }
     text::draw(p, s, fit.p(x, y), align, Style::new(px, weight, col), None);
@@ -1520,22 +1519,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn faces_round_trip_and_cycle() {
+    fn faces_round_trip() {
         for f in Face::ALL {
             assert_eq!(Face::parse(f.key()), f);
         }
         assert_eq!(Face::parse("nonsense"), Face::Arc, "the owner's default");
         assert_eq!(Face::default(), Face::Arc);
-        let mut f = Face::Arc;
-        let mut seen = vec![f];
-        for _ in 0..4 {
-            f = f.next();
-            seen.push(f);
-        }
-        assert_eq!(f.next(), Face::Arc);
-        seen.sort_by_key(|f| f.key());
-        seen.dedup();
-        assert_eq!(seen.len(), 5, "every face once");
     }
 
     #[test]
@@ -1547,12 +1536,12 @@ mod tests {
             heard: Some("A2"),
             semis: 0,
         };
-        a.step(0.0, &rd(0.0));
+        a.step(0.0, &rd(0.0), Face::Arc);
         assert!(
             a.glow[10] > 0.99 && a.led[5] > 0.99 && a.lamp > 0.99,
             "in tune: middle lamp, green LED, lamp lit"
         );
-        a.step(10.0, &rd(-30.0));
+        a.step(10.0, &rd(-30.0), Face::Arc);
         assert!(a.glow[4] > 0.99 && a.led[2] > 0.99, "{:?} {:?}", a.glow, a.led);
         assert!((a.needle + 30.0).abs() < 0.01, "snapped after a long gap");
         // nothing heard: the needle rests pinned left, everything dark
@@ -1564,7 +1553,24 @@ mod tests {
                 heard: None,
                 semis: 0,
             },
+            Face::Arc,
         );
         assert!(a.needle < -56.0 && a.glow.iter().all(|g| *g < 0.01));
+    }
+
+    /// R3 L2: a string left ringing a few cents off kept a paused song drawing at the screen's full rate.
+    #[test]
+    fn a_held_note_settles_on_every_face_but_the_strobe() {
+        let rd = Reading {
+            cents: Some(4.0),
+            in_tune: true,
+            heard: Some("A2"),
+            semis: 0,
+        };
+        for face in Face::ALL {
+            let mut a = Anim::default();
+            let moves = (0..300).map(|i| a.step(f64::from(i) / 60.0, &rd, face)).last();
+            assert_eq!(moves, Some(face == Face::Strobe), "{face:?}");
+        }
     }
 }

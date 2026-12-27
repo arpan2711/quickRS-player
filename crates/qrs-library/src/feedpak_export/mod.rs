@@ -739,6 +739,9 @@ fn manifest_attrs(pkg: &mut Package) -> HashMap<String, Map<String, Value>> {
         let Ok(bytes) = archive.read_entry(&entry) else {
             continue;
         };
+        if qrs_formats::limits::check_json(&bytes).is_err() {
+            continue;
+        }
         let Ok(t) = String::from_utf8(bytes) else { continue };
         let Ok(doc) = serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')) else {
             continue;
@@ -1292,12 +1295,22 @@ fn part_path(out: &Path) -> PathBuf {
 
 /// Write the pack as a .feedpak zip (manifest first; audio and images stored, text deflated), atomically.
 pub fn write_zip(files: &BTreeMap<String, Vec<u8>>, out: &Path, stamp: Option<Stamp>) -> Res<()> {
-    use zip::write::SimpleFileOptions;
     if let Some(dir) = out.parent() {
         std::fs::create_dir_all(dir).map_err(|e| ExportError(e.to_string()))?;
     }
     let tmp = part_path(out);
-    let f = std::fs::File::create(&tmp).map_err(|e| ExportError(e.to_string()))?;
+    let written = zip_to(files, &tmp, stamp)
+        .and_then(|()| crate::paths::rename_retrying(&tmp, out).map_err(|e| ExportError(e.to_string())));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// `write_zip`'s file, whole and on the disk.
+fn zip_to(files: &BTreeMap<String, Vec<u8>>, tmp: &Path, stamp: Option<Stamp>) -> Res<()> {
+    use zip::write::SimpleFileOptions;
+    let f = std::fs::File::create(tmp).map_err(|e| ExportError(e.to_string()))?;
     let mut zw = zip::ZipWriter::new(f);
     // as Python: none is now, and before 1980 (zip's epoch) is 1980-01-01
     let (y, mo, d, h, mi, s) = stamp
@@ -1325,8 +1338,8 @@ pub fn write_zip(files: &BTreeMap<String, Vec<u8>>, out: &Path, stamp: Option<St
         zw.write_all(&files[name])
             .map_err(|e| ExportError(e.to_string()))?;
     }
-    zw.finish().map_err(|e| ExportError(e.to_string()))?;
-    std::fs::rename(&tmp, out).map_err(|e| ExportError(e.to_string()))
+    let f = zw.finish().map_err(|e| ExportError(e.to_string()))?;
+    f.sync_all().map_err(|e| ExportError(e.to_string()))
 }
 
 /// Write the pack in its directory form (song.feedpak/), for hand editing: into `song.feedpak.part/`, renamed into
@@ -1338,29 +1351,53 @@ pub fn write_dir(files: &BTreeMap<String, Vec<u8>>, out: &Path) -> Res<()> {
     if tmp.exists() {
         std::fs::remove_dir_all(&tmp).map_err(io)?;
     }
+    let written = dir_to(files, &tmp).and_then(|()| swap_dir(files, &tmp, out));
+    if written.is_err() {
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+    written
+}
+
+/// `write_dir`'s files, on the disk.
+fn dir_to(files: &BTreeMap<String, Vec<u8>>, tmp: &Path) -> Res<()> {
+    let io = |e: std::io::Error| ExportError(e.to_string());
     for (name, data) in files {
         let target = tmp.join(name);
         if let Some(d) = target.parent() {
             std::fs::create_dir_all(d).map_err(io)?;
         }
-        std::fs::write(&target, data).map_err(io)?;
+        let mut f = std::fs::File::create(&target).map_err(io)?;
+        f.write_all(data).map_err(io)?;
+        f.sync_all().map_err(io)?;
     }
-    if out.is_dir() {
-        // replaced only when it's a pack (or a half one: nothing in it a pack doesn't write), never another folder
-        let ours: std::collections::HashSet<&str> =
-            files.keys().filter_map(|k| k.split('/').next()).collect();
-        let pack = out.join("manifest.yaml").is_file()
-            || std::fs::read_dir(out)
-                .map_err(io)?
-                .flatten()
-                .all(|e| ours.contains(e.file_name().to_string_lossy().as_ref()));
-        if !pack {
-            let _ = std::fs::remove_dir_all(&tmp);
-            return err(format!("{} is a folder that isn't a feedpak", out.display()));
-        }
-        std::fs::remove_dir_all(out).map_err(io)?;
+    Ok(())
+}
+
+/// The whole pack `tmp` put at `out`. An old pack there is moved aside first and only deleted once the new one is in
+/// its place (P61: it was deleted first, and lost when the rename then failed).
+fn swap_dir(files: &BTreeMap<String, Vec<u8>>, tmp: &Path, out: &Path) -> Res<()> {
+    let io = |e: std::io::Error| ExportError(e.to_string());
+    if !out.is_dir() {
+        return crate::paths::rename_retrying(tmp, out).map_err(io);
     }
-    std::fs::rename(&tmp, out).map_err(io)
+    // replaced only when it's a pack (or a half one: nothing in it a pack doesn't write), never another folder
+    let ours: std::collections::HashSet<&str> = files.keys().filter_map(|k| k.split('/').next()).collect();
+    let pack = out.join("manifest.yaml").is_file()
+        || std::fs::read_dir(out)
+            .map_err(io)?
+            .flatten()
+            .all(|e| ours.contains(e.file_name().to_string_lossy().as_ref()));
+    if !pack {
+        return err(format!("{} is a folder that isn't a feedpak", out.display()));
+    }
+    let old = part_path(out);
+    crate::paths::rename_retrying(out, &old).map_err(io)?;
+    if let Err(e) = crate::paths::rename_retrying(tmp, out) {
+        let _ = std::fs::rename(&old, out);
+        return Err(io(e));
+    }
+    let _ = std::fs::remove_dir_all(&old);
+    Ok(())
 }
 
 /// 'Artist - Title' made safe for Windows, macOS and Linux file names (rsfeedpak/library.py `file_name`).
@@ -1764,5 +1801,42 @@ mod tests {
         std::io::Read::read_to_string(&mut z.by_name("arrangements/lead.json").unwrap(), &mut text).unwrap();
         assert_eq!(text, "{\"notes\": []}\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P61: a pack that can't be put in place leaves no `.part` behind.
+    #[test]
+    fn a_failed_write_leaves_no_part_file() {
+        let d = tempfile::tempdir().unwrap();
+        let out = d.path().join("x.feedpak");
+        std::fs::create_dir_all(out.join("keep")).unwrap();
+        let files: BTreeMap<String, Vec<u8>> = [("manifest.yaml".to_string(), b"title: x\n".to_vec())].into();
+        assert!(write_zip(&files, &out, None).is_err());
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
+    }
+
+    /// P61: a folder pack that can't be replaced (a file of it open) stays whole.
+    #[cfg(windows)]
+    #[test]
+    fn an_open_folder_pack_is_not_lost() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let out = d.path().join("x.feedpak");
+        let files: BTreeMap<String, Vec<u8>> = [
+            ("a.json".to_string(), b"{}".to_vec()),
+            ("manifest.yaml".to_string(), b"title: x\n".to_vec()),
+            ("z.json".to_string(), b"{}".to_vec()),
+        ]
+        .into();
+        write_dir(&files, &out).unwrap();
+        let _open = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(out.join("z.json"))
+            .unwrap();
+        assert!(write_dir(&files, &out).is_err());
+        for name in files.keys() {
+            assert!(out.join(name).is_file(), "{name} is gone");
+        }
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1, "no .part left");
     }
 }

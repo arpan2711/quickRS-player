@@ -33,6 +33,8 @@ pub fn init(cache: PathBuf) {
     std::panic::set_hook(Box::new(move |info| {
         let bt = std::backtrace::Backtrace::force_capture();
         write(&format!("panic: {info}\n{bt}"));
+        // what's queued is written in case this takes the app down (bounded: never a deadlock, D971)
+        qrs_library::saver::flush(std::time::Duration::from_secs(3));
         default(info);
     }));
     write(&format!(

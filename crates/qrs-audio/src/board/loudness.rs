@@ -2,7 +2,7 @@
 //! amp alone into its home cab, its gain (or volume) at 0..10 and the rest at defaults, on the listening set's guitar
 //! chords or finger bass line, and prints `AMP_LUFS` (integrated BS.1770 loudness). The amp room reads it to keep the
 //! level when an amp is swapped for another: the board's level moves by the outgoing amp's loudness minus the new
-//! one's, at their gains (`swap_trim`), so a Twin at 3 swapped for a Rectifier at 3 doesn't jump 9 LU. New code.
+//! one's, at their gains (qrs-app's `board/change.rs`), so a Twin at 3 swapped for a Rectifier at 3 doesn't jump 9 LU. New code.
 
 use super::catalog::{Kind, ModelDef};
 use super::{Block, MODELS};
@@ -139,15 +139,6 @@ pub fn block_lufs(b: &Block) -> Option<f32> {
     lufs_at(d.id, b.get(gain_key(d)).unwrap_or(5.0))
 }
 
-/// The level change (dB) that keeps the sound as loud when amp `old` is swapped for `new` (0 when either isn't in
-/// the table), within +-12 dB.
-pub fn swap_trim(old: &Block, new: &Block) -> f32 {
-    match (block_lufs(old), block_lufs(new)) {
-        (Some(a), Some(b)) => (a - b).clamp(-12.0, 12.0),
-        _ => 0.0,
-    }
-}
-
 /// The amps of ours (for the table's test).
 pub fn amps() -> impl Iterator<Item = &'static ModelDef> {
     MODELS.iter().filter(|m| m.kind == Kind::Amp && !m.file)
@@ -170,16 +161,5 @@ mod tests {
                 assert!((-60.0..0.0).contains(&v), "{}: {v} LUFS", m.id);
             }
         }
-    }
-
-    #[test]
-    fn a_swap_keeps_the_level() {
-        let a = Block::of("amp_clean").unwrap().with("gain", 3.0);
-        let b = Block::of("amp_modern").unwrap().with("gain", 3.0);
-        let t = swap_trim(&a, &b);
-        let (la, lb) = (block_lufs(&a).unwrap(), block_lufs(&b).unwrap());
-        assert!((lb + t - la).abs() < 0.01 || t.abs() >= 12.0);
-        assert_eq!(swap_trim(&a, &a), 0.0);
-        assert_eq!(swap_trim(&a, &Block::of("green").unwrap()), 0.0);
     }
 }

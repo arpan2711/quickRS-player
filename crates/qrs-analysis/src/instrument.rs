@@ -61,7 +61,7 @@ impl Instrument {
     }
 
     /// What the player's instrument is called in a sentence (P37.6a, D131): "guitar" or "bass" (a 5-string is a
-    /// bass too); `NEUTRAL` is the word for either.
+    /// bass too).
     pub fn noun(self) -> &'static str {
         if self.is_bass() { "bass" } else { "guitar" }
     }
@@ -74,14 +74,6 @@ impl Instrument {
     /// `noun` in a caps heading ("GUITAR", "BASS").
     pub fn noun_upper(self) -> &'static str {
         if self.is_bass() { "BASS" } else { "GUITAR" }
-    }
-
-    /// The word for either instrument, where a line doesn't know which.
-    pub const NEUTRAL: &'static str = "instrument";
-
-    /// How a note is struck on it, in a sentence: "strum" on a guitar, "pluck" on a bass.
-    pub fn strike(self) -> &'static str {
-        if self.is_bass() { "pluck" } else { "strum" }
     }
 
     /// A line written for a guitar, said for this instrument: on a bass "guitar" is "bass" and "strum" is "pluck"
@@ -178,7 +170,6 @@ mod tests {
         assert_eq!(Instrument::Bass.noun(), "bass");
         assert_eq!(Instrument::Bass5.noun_cap(), "Bass");
         assert_eq!(Instrument::Bass5.noun_upper(), "BASS");
-        assert_eq!(Instrument::Guitar.strike(), "strum");
         let line = "Strum a muted chord: YOUR GUITAR's strums, strumming and strummed guitars.";
         assert_eq!(Instrument::Guitar.say(line), line);
         assert_eq!(
@@ -227,6 +218,24 @@ mod tests {
                 pitch_for(Instrument::Guitar, &mut sp, w, rate),
                 pitch(&mut sp, w, rate)
             );
+        }
+    }
+
+    /// P62.18: a 7- or 8-string guitar's low strings on the tuner: low B, F# and Drop E's E1, within 5 cents.
+    #[test]
+    fn a_guitar_reads_down_to_an_8_strings_low_e() {
+        let rate = 48000;
+        let mut sp = Spectra::new();
+        for m in [28.0, 30.0, 33.0, 35.0] {
+            for amp in [0.02f32, 0.2, 0.6] {
+                for x in [
+                    testsig::ks_pluck(m, rate, 1.0, amp, 0.6, m as u32),
+                    testsig::additive_pluck(m, rate, 1.0, amp, &[0.6, 1.0, 0.7, 0.4, 0.2], 0.008, 1.5),
+                ] {
+                    let (hz, clarity) = pitch_for(Instrument::Guitar, &mut sp, &x[4800..4800 + 4096], rate);
+                    assert!(cents(hz, m).abs() < 5.0, "{m} {amp}: {hz} Hz ({clarity})");
+                }
+            }
         }
     }
 

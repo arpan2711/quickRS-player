@@ -76,11 +76,6 @@ impl DataDir {
         self.root.join("keys.json")
     }
 
-    /// Lessons beyond the built-in ones (`*.json`, P13.3).
-    pub fn lessons(&self) -> PathBuf {
-        self.root.join("lessons")
-    }
-
     /// The daily copies of the user's files and the ones made before an update or a restore (P54.39c, D594).
     pub fn backups(&self) -> PathBuf {
         self.root.join("backups")
@@ -91,7 +86,18 @@ impl DataDir {
 /// place, so a crash or power cut never leaves half a file (or an empty one). The temporary file's name is this
 /// write's own (`<name>.<pid>-<n>.tmp`), so two writes at once (two threads, or a second quickRS) never share one
 /// (P54.13; it was a fixed `<name>.tmp`).
+/// A save of `path` still queued (`saver`) goes first, and one that had failed is dropped: this is newer.
 pub fn write_atomic(path: &Path, data: &(impl AsRef<[u8]> + ?Sized)) -> std::io::Result<()> {
+    crate::saver::settle(path);
+    let written = write_now(path, data.as_ref());
+    if written.is_ok() {
+        crate::saver::superseded(path);
+    }
+    written
+}
+
+/// `write_atomic` itself, with nothing to wait for (the writer thread's).
+pub(crate) fn write_now(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -103,7 +109,7 @@ pub fn write_atomic(path: &Path, data: &(impl AsRef<[u8]> + ?Sized)) -> std::io:
             std::fs::create_dir_all(dir)?;
         }
         let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(data.as_ref())?;
+        f.write_all(data)?;
         f.sync_all()?;
         drop(f);
         rename_retrying(&tmp, path)
@@ -116,7 +122,7 @@ pub fn write_atomic(path: &Path, data: &(impl AsRef<[u8]> + ?Sized)) -> std::io:
 }
 
 /// A rename over a file another program holds for a moment (an antivirus scan, a sync tool): tried a few times.
-fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
     let mut tries = 0;
     loop {
         match std::fs::rename(from, to) {
@@ -157,6 +163,8 @@ pub enum FileNote {
     SaveFailed { path: PathBuf, why: String },
     /// It saved again after a failure.
     Saved { path: PathBuf },
+    /// Something made once (a take) couldn't be saved and is gone: what, why.
+    Lost { what: String, why: String },
 }
 
 fn notes() -> &'static std::sync::Mutex<(Vec<FileNote>, std::collections::HashSet<PathBuf>)> {
@@ -191,6 +199,15 @@ fn note_save(path: &Path, err: Option<&std::io::Error>) {
     }
 }
 
+/// Note that `what` couldn't be saved, for the player to be told.
+pub fn note_lost(what: &str, why: &str) {
+    let lost = FileNote::Lost {
+        what: what.into(),
+        why: why.into(),
+    };
+    notes().lock().unwrap_or_else(|e| e.into_inner()).0.push(lost);
+}
+
 /// Whether a user file's last save failed (it's saved again at exit).
 pub fn save_failing(path: &Path) -> bool {
     notes().lock().unwrap_or_else(|e| e.into_inner()).1.contains(path)
@@ -223,6 +240,7 @@ const READ_RETRY_MS: u64 = 150;
 /// Read a JSON file's top-level object, telling a missing file from one that's there but can't be read (the
 /// latter tried again a few times first, a lock from a sync tool usually lasting a moment).
 pub fn read_json_file(path: &Path) -> JsonFile {
+    crate::saver::settle(path); // (a save just asked for is read back)
     read_json_file_with(path, |p| std::fs::read(p))
 }
 
@@ -317,6 +335,7 @@ mod tests {
             FileNote::Damaged { path: p, .. }
             | FileNote::SaveFailed { path: p, .. }
             | FileNote::Saved { path: p } => p.starts_with(dir.path()),
+            FileNote::Lost { .. } => false,
         };
         let got: Vec<FileNote> = take_file_notes().into_iter().filter(mine).collect();
         assert_eq!(

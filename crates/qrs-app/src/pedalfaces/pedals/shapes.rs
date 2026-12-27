@@ -3,11 +3,12 @@
 //! radio. After the mockups' `grin_fuzz`, `carnaby`, `rocket`, `top_shelf`, `tear_jerker`, `quack_box` and
 //! `pocket_radio`.
 
-use eframe::egui::{Align2, Color32, Pos2, Stroke, vec2};
+use eframe::egui::{Align2, Color32, Mesh, Pos2, Shape, Stroke, pos2, vec2};
 
 use super::super::Lettering;
 use super::face::{ChK, Chs, Lab, LabPos, Led, Look, Pr, RED, Spec, Sw, kn, led};
 use super::kit::{self, C, Cv, Finish, Ks};
+use super::metal;
 
 pub fn of(id: &str) -> Option<Spec> {
     Some(match id {
@@ -278,6 +279,7 @@ fn rocket() -> Spec {
         c: RED,
         jewel: false,
         bezel: false,
+        slit: false,
     });
     s.switch = Sw::Stomp(OW / 2.0, 0.82 * OH, 20.0);
     s
@@ -423,7 +425,7 @@ const SFH: f32 = 36.0;
 
 fn top_shelf() -> Spec {
     let mut s = Spec::new("treble_boost", SW, SH, shelf_body, shelf_art);
-    s.look = look(0x8d939b, 0x16171a, Finish::Hammer);
+    s.look = look(0x9aa0a8, 0x16171a, Finish::None);
     s.ext = [0.0, 0.0, 34.0, 40.0];
     s.radius = 6.0;
     s.knobs = vec![
@@ -451,10 +453,14 @@ fn top_shelf() -> Spec {
         c: 0xf0352e,
         jewel: true,
         bezel: true,
+        slit: false,
     });
     s.switch = Sw::Slide(52.0, SH - 22.0, 34.0, 7.0);
     s
 }
+
+/// Top Shelf's hammer blows, across: 2 to 4 mm on the real paint (P61 R4: as large as its knobs, it was crumpled foil).
+const DENT: f32 = 6.5;
 
 fn shelf_body(cv: &mut Cv, s: &Spec) {
     let (w, h, fh) = (SW, SH, SFH);
@@ -517,8 +523,7 @@ fn shelf_body(cv: &mut Cv, s: &Spec) {
             &front,
             &kit::lin(0.0, h - fh, 0.0, h, &[(0.0, 0x6c7279, 1.0), (1.0, 0x4a4f55, 1.0)]),
         );
-        let m = cv.mask(&front);
-        kit::hammer(cv, &m, (0.0, h - fh, w, fh), 3);
+        metal::hammered(cv, &front, (0.0, h - fh, w, fh), DENT, 0.3, 0xffffff, None);
         cv.stroke(&front, &kit::col(0, 0.6), 1.1);
     }
     if let Some(top) = kit::rpoly(
@@ -530,8 +535,9 @@ fn shelf_body(cv: &mut Cv, s: &Spec) {
             &top,
             (0.0, 0.0, w, h - fh),
             &kit::body_grad(s.look.c, 0.0, 0.0, w, h - fh),
-            Finish::Hammer,
+            Finish::None,
         );
+        metal::hammered(cv, &top, (0.0, 0.0, w, h - fh), DENT, 0.38, 0xffffff, None);
     }
     cv.rect(4.0, h - fh + 0.5, w - 8.0, 1.0, 0.0, &kit::col(0xffffff, 0.25));
     // the black label strip
@@ -618,9 +624,9 @@ fn shelf_art(pr: &Pr) {
     pr.t(
         "PILOT",
         275.0,
-        118.0,
+        119.0,
         Align2::CENTER_CENTER,
-        6.0,
+        8.0,
         0x16171a,
         Lettering::Condensed,
         40.0,
@@ -660,29 +666,33 @@ fn shelf_art(pr: &Pr) {
 // -- the wah ------------------------------------------------------------------------------------------------------------------------
 
 const AW: f32 = 220.0;
-const AH: f32 = 561.0;
+/// (P61 R3: was 561; shorter it is drawn larger, and its foot's names with it)
+const AH: f32 = 510.0;
 const WALL: f32 = 15.0;
 const TX0: f32 = WALL + 2.0;
+/// The gauge runs down the base's left flange between these.
+const GY0: f32 = 0.1 * AH;
+const GY1: f32 = 0.8 * AH;
 const TX1: f32 = AW - WALL - 2.0;
 const TY0: f32 = 0.05 * AH;
 const TY1: f32 = 0.85 * AH;
 
 fn tear_jerker() -> Spec {
     let mut s = Spec::new("wah", AW, AH, wah_body, wah_art);
-    s.look = look(0x1d1e21, 0xc9cdd3, Finish::Crinkle);
+    s.look = look(0x2a2c30, 0xc9cdd3, Finish::Crinkle);
     s.radius = 22.0;
     let tread_r = (TX1 - TX0) / 2.0 - 6.0;
-    let lab = Lab::new(LabPos::Below, 6.0, 0xc9cdd3).gap(3.0);
+    let lab = Lab::new(LabPos::Below, 8.0, 0xc9cdd3).gap(3.0);
     s.knobs = vec![
         // the treadle itself is the Pedal knob: drag it up for the toe
         kn(0, AW / 2.0, (TY0 + TY1) / 2.0, tread_r, Ks::Hidden, Lab::none()),
-        kn(2, 132.0, 518.0, 11.0, Ks::Mxr, lab),
-        kn(3, 184.0, 518.0, 11.0, Ks::Mxr, lab),
+        kn(2, 131.0, 461.0, 11.0, Ks::Mxr, lab),
+        kn(3, 186.0, 461.0, 11.0, Ks::Mxr, lab),
     ];
     s.choices = vec![Chs {
         i: 1,
         x: 18.0,
-        y: 496.0,
+        y: 439.0,
         w: 72.0,
         h: 44.0,
         k: ChK::Toggle,
@@ -690,14 +700,42 @@ fn tear_jerker() -> Spec {
         opts: &["PEDAL", "AUTO"],
         ink: 0xc9cdd3,
     }];
-    s.led = led(AW - WALL / 2.0, 0.07 * AH, 2.4);
-    s.switch = Sw::Area(TX0 + 10.0, TY0 + 6.0, TX1 - TX0 - 20.0, 30.0);
+    s.led = led(AW - flange(GY0), GY0, 3.0);
+    s.switch = Sw::Area(64.0, TY0 + 6.0, AW - 128.0, 30.0);
     s
 }
 
+/// The base's left edge and the treadle's at a height: both narrow towards the toe, which is further away.
+fn base_edge(y: f32) -> f32 {
+    34.0 * (1.0 - y / (AH - 9.0))
+}
+
+fn tread_edge(y: f32) -> f32 {
+    58.0 - 36.0 * (y - TY0) / (TY1 - TY0)
+}
+
+/// The middle of the flange left of the treadle.
+fn flange(y: f32) -> f32 {
+    (base_edge(y) + tread_edge(y)) / 2.0
+}
+
+/// A piece of the treadle from `y0` to `y1`, `inset` inside its edge.
+fn tread_part(y0: f32, y1: f32, inset: f32, r: f32) -> Option<tiny_skia::Path> {
+    let (a, b) = (tread_edge(y0) + inset, tread_edge(y1) + inset);
+    kit::rpoly(&[(a, y0), (AW - a, y0), (AW - b, y1), (b, y1)], &[r; 4])
+}
+
+/// The smooth plate in the rubber that carries the name.
+const PLATE: (f32, f32) = (106.0, 238.0);
+
 fn wah_body(cv: &mut Cv, s: &Spec) {
     let (w, h) = (AW, AH);
-    let Some(shell) = kit::rrect(0.0, 0.0, w, h - 5.0, 22.0) else {
+    // the cast base, wider at the heel
+    let e = base_edge(0.0);
+    let Some(shell) = kit::rpoly(
+        &[(e, 3.0), (w - e, 3.0), (w, h - 9.0), (0.0, h - 9.0)],
+        &[26.0, 26.0, 12.0, 12.0],
+    ) else {
         return;
     };
     kit::enclosure(
@@ -707,6 +745,8 @@ fn wah_body(cv: &mut Cv, s: &Spec) {
         &kit::body_grad(s.look.c, 0.0, 0.0, w, h),
         Finish::Crinkle,
     );
+    let m = cv.mask(&shell);
+    cv.stroke_in(&shell, &kit::col(0xffffff, 0.22), 2.6, &m);
     cv.rect(
         3.0,
         h - 9.0,
@@ -715,41 +755,35 @@ fn wah_body(cv: &mut Cv, s: &Spec) {
         3.0,
         &kit::chrome_v(3.0, h - 9.0, w - 6.0, 9.0),
     );
-    let m = cv.mask(&shell);
-    cv.fill_in(
-        &tiny_skia::PathBuilder::from_rect(tiny_skia::Rect::from_xywh(0.0, 0.0, WALL, h).unwrap()),
-        &kit::col(0, 0.22),
-        &m,
-    );
-    cv.fill_in(
-        &tiny_skia::PathBuilder::from_rect(tiny_skia::Rect::from_xywh(w - WALL, 0.0, WALL, h).unwrap()),
-        &kit::col(0xffffff, 0.05),
-        &m,
-    );
-    // the treadle and its diamond tread
-    cv.rect(TX0, TY0 + 3.0, TX1 - TX0, TY1 - TY0, 14.0, &kit::col(0, 0.55));
-    cv.rect(
-        TX0,
-        TY0,
-        TX1 - TX0,
-        TY1 - TY0,
-        14.0,
-        &kit::lin(0.0, TY0, 0.0, TY1, &[(0.0, 0x3a3c41, 1.0), (1.0, 0x121315, 1.0)]),
-    );
-    if let Some(p) = kit::rrect(TX0, TY0, TX1 - TX0, TY1 - TY0, 14.0) {
-        cv.stroke(&p, &kit::col(0, 1.0), 1.0);
+    // the treadle's shadow: the toe stands high, so it falls further there
+    for i in 0..7 {
+        let g = i as f32 * 1.7;
+        let (a, b) = (tread_edge(TY0) - g, tread_edge(TY1) - g);
+        if let Some(p) = kit::rpoly(
+            &[
+                (a + 18.0, TY0 + 30.0 - g),
+                (w - a + 19.0, TY0 + 30.0 - g),
+                (w - b + 4.0, TY1 + 26.0 + g),
+                (b + 2.0, TY1 + 26.0 + g),
+            ],
+            &[16.0; 4],
+        ) {
+            cv.fill_in(&p, &kit::col(0, 0.13), &m);
+        }
     }
-    let (rx0, rx1, ry0, ry1) = (TX0 + 8.0, TX1 - 8.0, TY0 + 10.0, TY1 - 12.0);
-    if let Some(p) = kit::rrect(rx0, ry0, rx1 - rx0, ry1 - ry0, 9.0) {
-        let m = cv.mask(&p);
-        kit::diamond(cv, &m, (rx0, ry0, rx1 - rx0, ry1 - ry0));
-        cv.stroke(&p, &kit::col(0x0a0a0b, 1.0), 1.0);
-    }
-    // the hinge axle and its nuts
+    // the hinge: an axle across the base and its nuts
     let ay = 0.865 * h;
-    cv.rect(4.0, ay - 5.0, w - 8.0, 10.0, 3.0, &kit::col(0x0b0b0c, 1.0));
-    cv.rect(4.0, ay - 5.0, w - 8.0, 3.0, 2.0, &kit::col(0x3a3c40, 0.7));
-    for x in [6.0f32, w - 6.0] {
+    cv.rect(
+        4.0,
+        ay - 5.0,
+        w - 8.0,
+        10.0,
+        3.0,
+        &kit::chrome_v(4.0, ay - 5.0, w - 8.0, 10.0),
+    );
+    cv.rect(4.0, ay - 5.0, w - 8.0, 10.0, 3.0, &kit::col(0, 0.45));
+    for x in [9.0f32, w - 9.0] {
+        kit::kshadow(cv, x, ay, 7.5, 0.5);
         let hex: Vec<(f32, f32)> = (0..6)
             .map(|i| {
                 let a = (60.0 * i as f32).to_radians();
@@ -762,86 +796,205 @@ fn wah_body(cv: &mut Cv, s: &Spec) {
         }
         cv.circle(x, ay, 3.4, &kit::dome(x, ay, 3.4));
     }
-    // the gauge on the left wall
-    let (gx, g0, g1) = (7.5f32, 0.1 * h, 0.8 * h);
-    for i in 0..11 {
-        let t = i as f32 / 10.0;
-        let y = g1 - (g1 - g0) * t;
-        let xx = gx + 2.0 - 24.0 * t * (1.0 - t) * 0.25;
-        let big = i % 5 == 0;
-        cv.rect(
-            xx - if big { 3.0 } else { 1.8 },
-            y - 0.4,
-            if big { 6.0 } else { 3.6 },
-            0.8,
-            0.0,
-            &kit::col(0x7d8188, 1.0),
+    // the treadle's thick casting: its heel faces us
+    let hb = tread_edge(TY1);
+    if let Some(p) = kit::rpoly(
+        &[
+            (hb - 1.0, TY1 - 18.0),
+            (w - hb + 1.0, TY1 - 18.0),
+            (w - hb - 1.0, TY1 + 15.0),
+            (hb + 1.0, TY1 + 15.0),
+        ],
+        &[4.0, 4.0, 7.0, 7.0],
+    ) {
+        cv.fill(
+            &p,
+            &kit::lin(
+                0.0,
+                TY1 - 2.0,
+                0.0,
+                TY1 + 15.0,
+                &[
+                    (0.0, 0x8b9198, 1.0),
+                    (0.25, 0x4a4e54, 1.0),
+                    (0.8, 0x1c1e21, 1.0),
+                    (1.0, 0x0c0d0e, 1.0),
+                ],
+            ),
         );
+        cv.stroke(&p, &kit::col(0, 0.8), 0.8);
+    }
+    // its top: a chrome rim, then the rubber mat standing on it
+    let Some(top) = tread_part(TY0, TY1, 0.0, 14.0) else {
+        return;
+    };
+    cv.fill(
+        &top,
+        &kit::lin(
+            40.0,
+            TY0,
+            w - 40.0,
+            TY1,
+            &[
+                (0.0, 0xf6f8fa, 1.0),
+                (0.3, 0x9ba2a9, 1.0),
+                (0.5, 0xe2e5e8, 1.0),
+                (0.75, 0x6a7077, 1.0),
+                (1.0, 0xcdd1d6, 1.0),
+            ],
+        ),
+    );
+    cv.stroke(&top, &kit::col(0, 0.8), 0.8);
+    if let Some(p) = tread_part(TY0 + 4.0, TY1 - 4.0, 4.0, 11.0) {
+        cv.fill(&p, &kit::col(0x050506, 1.0));
+    }
+    let Some(mat) = tread_part(TY0 + 6.0, TY1 - 8.0, 6.5, 9.0) else {
+        return;
+    };
+    cv.fill(&mat, &kit::col(0x0b0b0c, 1.0));
+    let mm = cv.mask(&mat);
+    // ribs, closer together towards the toe
+    let (mut y, end) = (TY0 + 7.0, TY1 - 8.0);
+    while y < end {
+        let t = (y - TY0) / (TY1 - TY0);
+        let pitch = 5.2 + 7.4 * t;
+        let rib = pitch * 0.66;
+        if let Some(p) = kit::rrect(0.0, y, w, rib, 0.0) {
+            let lit = 1.0 - 0.45 * t;
+            cv.fill_in(
+                &p,
+                &kit::lin(
+                    0.0,
+                    y,
+                    0.0,
+                    y + rib,
+                    &[
+                        (0.0, kit::mix(0x26272a, 0x5d6066, lit), 1.0),
+                        (0.35, kit::mix(0x1b1c1f, 0x37393d, lit), 1.0),
+                        (1.0, 0x131415, 1.0),
+                    ],
+                ),
+                &mm,
+            );
+        }
+        y += pitch;
+    }
+    // (the mat's round shoulders: dark down both sides)
+    cv.fill_in(
+        &mat,
+        &kit::lin(
+            tread_edge(TY1),
+            0.0,
+            w - tread_edge(TY1),
+            0.0,
+            &[
+                (0.0, 0, 0.5),
+                (0.2, 0, 0.0),
+                (0.4, 0xffffff, 0.05),
+                (0.75, 0, 0.0),
+                (1.0, 0, 0.6),
+            ],
+        ),
+        &mm,
+    );
+    // the name's plate
+    if let Some(p) = tread_part(PLATE.0 + 2.0, PLATE.1 + 3.0, 8.5, 8.0) {
+        cv.fill(&p, &kit::col(0, 0.6));
+    }
+    if let Some(p) = tread_part(PLATE.0, PLATE.1, 8.5, 8.0) {
+        cv.fill(
+            &p,
+            &kit::lin(
+                50.0,
+                PLATE.0,
+                150.0,
+                PLATE.1,
+                &[
+                    (0.0, 0x4a4d53, 1.0),
+                    (0.4, 0x1d1e21, 1.0),
+                    (0.42, 0x141517, 1.0),
+                    (1.0, 0x0c0d0e, 1.0),
+                ],
+            ),
+        );
+        cv.stroke(&p, &kit::chrome_v(0.0, PLATE.0, w, PLATE.1 - PLATE.0), 1.8);
+    }
+    // the gauge down the left flange
+    for i in 0..11 {
+        let y = GY1 - (GY1 - GY0) * i as f32 / 10.0;
+        let half = if i % 5 == 0 { 5.0 } else { 3.0 };
+        let x = flange(y) - 1.0;
+        cv.rect(x - half, y - 0.6, half * 2.0, 1.2, 0.0, &kit::col(0xb2b6bd, 1.0));
     }
 }
 
 fn wah_art(pr: &Pr) {
-    let (w, h) = (AW, AH);
+    let w = AW;
     let u = pr.u(0);
     // the treadle's tilt: lit at the toe when it's down, at the heel when it's back
-    let tread = pr.f.rect(TX0 + 2.0, TY0 + 2.0, TX1 - TX0 - 4.0, TY1 - TY0 - 4.0);
+    let mut tilt = Mesh::default();
     let (top, bottom) = (
-        Color32::from_white_alpha((10.0 + 36.0 * u) as u8),
-        Color32::from_black_alpha((20.0 + 60.0 * u) as u8),
+        Color32::from_white_alpha((4.0 + 30.0 * u) as u8),
+        Color32::from_black_alpha((10.0 + 70.0 * u) as u8),
     );
-    kit::vgrad(pr.p, tread, top, bottom);
-    // the moulded script, raised
-    let ty = 0.25 * h;
-    for (dx, dy, c) in [(1.2, 1.6, 0x060607), (-0.8, -0.9, 0x4a4c51), (0.0, 0.0, 0x2e3034)] {
-        pr.rot(
-            "Tear Jerker",
-            w / 2.0 + dx,
-            ty + dy,
-            40.0,
-            c,
-            Lettering::Script,
-            -8.0,
-        );
+    for (y, c) in [(TY0 + 8.0, top), (TY1 - 10.0, bottom)] {
+        let x = tread_edge(y) + 7.0;
+        tilt.colored_vertex(pr.f.p(x, y), c);
+        tilt.colored_vertex(pr.f.p(w - x, y), c);
     }
-    for (dx, dy, c) in [(0.8, 1.0, 0x060607), (-0.5, -0.6, 0x46484d), (0.0, 0.0, 0x2e3034)] {
-        pr.ta(
-            "quickRS",
-            w / 2.0 + dx,
-            0.775 * h + dy,
-            Align2::CENTER_CENTER,
-            12.0,
-            c,
-            Lettering::Heavy,
-            120.0,
+    tilt.add_triangle(0, 1, 2);
+    tilt.add_triangle(1, 2, 3);
+    pr.p.add(Shape::mesh(tilt));
+    // the chrome script, on its own plate
+    // (drawn small, its shadow and shine would only blur it)
+    let small = pr.f.s(1.0) * pr.p.pixels_per_point() < 0.7;
+    let coats = [(1.2, 1.8, 0x060607), (-0.5, -0.6, 0xffffff), (0.0, 0.0, 0xcfd3d9)];
+    for (dx, dy, c) in if small {
+        vec![(-0.25, 0.0, 0xf2f4f6), (0.25, 0.0, 0xf2f4f6)]
+    } else {
+        coats.to_vec()
+    } {
+        for (t, x, y) in [("Tear", 94.0, 155.0), ("Jerker", 108.0, 192.0)] {
+            pr.rot(t, x + dx, y + dy, 37.0, c, Lettering::Script, -8.0);
+        }
+    }
+    // (the names stay over the chrome strip)
+    pr.keep(0.0, AH - 11.0, AW, 11.0);
+    // (a ring round each little knob: black on black they were lost)
+    for x in [131.0, 186.0] {
+        pr.p.circle_stroke(
+            pr.f.p(x, 461.0),
+            pr.f.s(12.6),
+            Stroke::new(pr.f.s(1.2).max(0.8), Color32::from_gray(118)),
         );
     }
     // the gauge's pointer
-    let (gx, g0, g1) = (7.5f32, 0.1 * h, 0.8 * h);
-    let yp = g1 - (g1 - g0) * u;
-    let xp = gx + 2.0 - 24.0 * u * (1.0 - u) * 0.25 + 5.0;
+    let yp = GY1 - (GY1 - GY0) * u;
+    let xp = flange(yp) + 2.0;
     let tri: Vec<Pos2> = vec![
-        pr.f.p(xp - 4.0, yp - 3.2),
-        pr.f.p(xp + 3.0, yp),
-        pr.f.p(xp - 4.0, yp + 3.2),
+        pr.f.p(xp - 7.0, yp - 5.0),
+        pr.f.p(xp + 5.0, yp),
+        pr.f.p(xp - 7.0, yp + 5.0),
     ];
     pr.p.circle_filled(
         pr.f.p(xp, yp),
-        pr.f.s(6.0),
-        Color32::from_rgba_unmultiplied(242, 181, 60, 50),
+        pr.f.s(9.0),
+        Color32::from_rgba_unmultiplied(242, 181, 60, 45),
     );
-    pr.p.add(eframe::egui::Shape::convex_polygon(
+    pr.p.add(Shape::convex_polygon(
         tri,
         Color32::from_rgb(242, 181, 60),
         Stroke::NONE,
     ));
-    pr.rot("TOE", 6.0, g0 - 10.0, 5.5, 0x9aa0aa, Lettering::Condensed, -90.0);
-    pr.rot("HEEL", 6.0, g1 + 12.0, 5.5, 0x9aa0aa, Lettering::Condensed, -90.0);
+    for (t, y) in [("TOE", GY0 - 17.0), ("HEEL", GY1 + 20.0)] {
+        pr.rot(t, flange(y), y, 9.0, 0xc9cdd3, Lettering::Condensed, -90.0);
+    }
     pr.t(
         "MODE",
         54.0,
-        492.0,
+        447.5,
         Align2::CENTER_CENTER,
-        6.0,
+        8.0,
         0xc9cdd3,
         Lettering::Condensed,
         60.0,
@@ -856,7 +1009,7 @@ const PURPLE: C = 0x7a52c7;
 
 fn quack_box() -> Spec {
     let mut s = Spec::new("env_filter", QW, QH, quack_body, quack_art);
-    s.look = look(0xb7bdc4, 0xd9dce1, Finish::Brushed);
+    s.look = look(0xb7bdc4, 0xd9dce1, Finish::None);
     s.radius = 14.0;
     let lab = Lab::new(LabPos::Below, 7.5, 0xd9dce1).gap(8.0);
     s.knobs = vec![
@@ -891,8 +1044,9 @@ fn quack_body(cv: &mut Cv, s: &Spec) {
         &shell,
         (0.0, 0.0, w, h),
         &kit::body_grad(s.look.c, 0.0, 0.0, w, h),
-        Finish::Brushed,
+        Finish::None,
     );
+    metal::blasted(cv, &shell, (0.0, 0.0, w, h));
     let (px, py, pw, ph) = (16.0, 16.0, w - 32.0, 190.0);
     cv.rect(px, py + 1.5, pw, ph, 9.0, &kit::col(0, 0.45));
     cv.rect(px, py, pw, ph, 9.0, &kit::col(0x1e2026, 1.0));
@@ -975,15 +1129,15 @@ fn quack_art(pr: &Pr) {
     let def = pr.b.def();
     for (i, (lo, hi)) in [(2usize, ("FAST", "SLOW")), (3, ("SHORT", "LONG"))] {
         let (bx, by) = (372.0, 86.0 + (i - 2) as f32 * 50.0);
-        pr.t(
+        // (the knob's name, always there)
+        pr.key(
             def.knobs[i].label,
-            bx + 34.0,
+            bx + 52.5,
             by + 13.0,
-            Align2::LEFT_CENTER,
-            6.8,
+            10.0,
             0xd9dce1,
             Lettering::Condensed,
-            40.0,
+            39.0,
         );
         pr.t(
             &format!("{lo} \u{2013} {hi}"),
@@ -1024,7 +1178,9 @@ const YW: f32 = 330.0;
 const YH: f32 = 253.0;
 const DX0: f32 = 30.0;
 const DX1: f32 = YW - 30.0;
-const DY: f32 = 25.0;
+/// The dial's glass: its top and height.
+const DY: f32 = 20.0;
+const DH: f32 = 40.0;
 const RIGHT: f32 = 20.0 + 0.55 * YW + 18.0;
 
 fn pocket_radio() -> Spec {
@@ -1038,10 +1194,10 @@ fn pocket_radio() -> Spec {
     ];
     s.choices = vec![Chs {
         i: 0,
-        x: DX0 - 3.0,
-        y: DY - 0.5,
-        w: DX1 - DX0 + 6.0,
-        h: 27.0,
+        x: DX0 - 8.0,
+        y: DY,
+        w: DX1 - DX0 + 16.0,
+        h: DH,
         k: ChK::Art,
         lab: Lab::none(),
         opts: &[],
@@ -1051,6 +1207,9 @@ fn pocket_radio() -> Spec {
     s.switch = Sw::Stomp(YW - 38.0, 206.0, 17.0);
     s
 }
+
+/// The chrome name badge on the yellow: x, y, width, height.
+const BADGE: (f32, f32, f32, f32) = (RIGHT - 1.0, 155.0, 98.0, 25.0);
 
 fn radio_body(cv: &mut Cv, s: &Spec) {
     let (w, h) = (YW, YH);
@@ -1073,27 +1232,23 @@ fn radio_body(cv: &mut Cv, s: &Spec) {
         11.0,
         &kit::chrome_v(14.0, 14.0, w - 28.0, 52.0),
     );
-    cv.rect(17.0, 17.0, w - 34.0, 46.0, 9.0, &kit::col(0xf3ead0, 1.0));
+    // (its glass sits in a black surround; the light behind it is live)
+    cv.rect(17.5, 17.5, w - 35.0, 45.0, 8.5, &kit::col(0x17120a, 1.0));
+    // (a tile shows only the body: the amber glass is there too)
     cv.rect(
-        DX0 - 6.0,
-        DY - 3.0,
-        DX1 - DX0 + 12.0,
-        32.0,
-        5.0,
-        &kit::col(0x2a2416, 1.0),
-    );
-    for i in 0..=40 {
-        let x = DX0 + (DX1 - DX0) * i as f32 / 40.0;
-        let big = i % 5 == 0;
-        cv.rect(
-            x - 0.35,
-            DY + 2.0,
-            0.7,
-            if big { 6.0 } else { 3.5 },
+        DX0 - 8.0,
+        DY,
+        DX1 - DX0 + 16.0,
+        DH,
+        2.5,
+        &kit::lin(
             0.0,
-            &kit::col(0x3a3020, 1.0),
-        );
-    }
+            DY,
+            0.0,
+            DY + DH,
+            &[(0.0, 0xd98c2c, 1.0), (0.5, 0xeebb62, 1.0), (1.0, 0xd98c2c, 1.0)],
+        ),
+    );
     // the grille
     let (gx, gy, gw, gh) = (20.0, 78.0, 0.55 * w, h - 96.0);
     cv.rect(
@@ -1123,102 +1278,154 @@ fn radio_body(cv: &mut Cv, s: &Spec) {
         }
         cv.fill(&p, &kit::satin(gx, gy, gw, gh));
     }
+    let (bx, by, bw, bh) = BADGE;
+    cv.rect(bx + 0.8, by + 2.0, bw, bh, 7.0, &kit::col(0x3a2c08, 0.5));
+    if let Some(p) = kit::rrect(bx, by, bw, bh, 7.0) {
+        cv.fill(
+            &p,
+            &kit::lin(
+                bx,
+                by,
+                bx,
+                by + bh,
+                &[
+                    (0.0, 0xffffff, 1.0),
+                    (0.48, 0xd3d8dd, 1.0),
+                    (0.52, 0xb4bac1, 1.0),
+                    (1.0, 0xe9ecef, 1.0),
+                ],
+            ),
+        );
+        cv.stroke(&p, &kit::col(0x5c5236, 1.0), 0.8);
+    }
+}
+
+/// The dial's glass at `t` across (0 = its left end).
+fn dial_x(t: f32) -> f32 {
+    DX0 + (DX1 - DX0) * t
 }
 
 fn radio_art(pr: &Pr) {
-    let def = pr.b.def();
     let sel = pr.b.v[0].round().clamp(0.0, 2.0) as usize;
-    // the dial's window, lit when it's on
-    let win = pr.f.rect(DX0 - 3.0, DY - 0.5, DX1 - DX0 + 6.0, 27.0);
-    let glass = if pr.on() {
-        Color32::from_rgba_unmultiplied(255, 236, 170, 70)
+    // the dial's glass: amber, lit from behind while it's on
+    let glass = pr.f.rect(DX0 - 8.0, DY, DX1 - DX0 + 16.0, DH);
+    let (edge, mid) = if pr.on() {
+        (Color32::from_rgb(238, 150, 40), Color32::from_rgb(255, 205, 104))
     } else {
-        Color32::from_rgba_unmultiplied(0, 0, 0, 40)
+        (Color32::from_rgb(168, 146, 98), Color32::from_rgb(188, 168, 120))
     };
-    pr.p.rect_filled(win, pr.f.s(4.0), glass);
-    for (t, fx) in [
-        ("55", 0.0),
-        ("70", 0.25),
-        ("100", 0.5),
-        ("140", 0.75),
-        ("KC", 1.0),
-    ] {
+    pr.p.rect_filled(glass, pr.f.s(2.5), edge);
+    let half = pr.f.s(DH / 2.0 - 1.0);
+    let band = glass.shrink(pr.f.s(0.7));
+    let mid_y = band.center().y;
+    kit::vgrad(pr.p, band.with_max_y(mid_y), edge, mid);
+    kit::vgrad(pr.p, band.with_min_y(mid_y), mid, edge);
+    if pr.on() {
+        // two bulbs behind it
+        for t in [0.27, 0.73] {
+            let c = pr.f.p(dial_x(t), DY + DH * 0.5);
+            let r = eframe::egui::Rect::from_center_size(c, vec2(half * 4.4, half * 2.0));
+            super::super::light::pool(pr.p, r, Color32::from_rgba_unmultiplied(255, 240, 190, 150));
+        }
+    }
+    // the shadow of the case along its top
+    kit::vgrad(
+        pr.p,
+        glass
+            .with_max_y(glass.min.y + pr.f.s(5.0))
+            .shrink2(vec2(pr.f.s(0.7), 0.0)),
+        Color32::from_black_alpha(110),
+        Color32::TRANSPARENT,
+    );
+    let (ink, faint) = (0x201203, if pr.on() { 0x55300a } else { 0x38230a });
+    for i in 0..=36 {
+        let x = dial_x(i as f32 / 36.0);
+        let tall = if i % 6 == 0 { 6.5 } else { 4.0 };
+        pr.p.rect_filled(pr.f.rect(x - 0.5, DY + 3.0, 1.0, tall), 0.0, kit::c32(faint));
+    }
+    for (t, fx) in [("55", 0.0), ("75", 1.0 / 3.0), ("110", 2.0 / 3.0), ("160", 1.0)] {
         pr.t(
             t,
-            DX0 + (DX1 - DX0) * fx,
-            DY + 12.0,
+            dial_x(fx),
+            DY + 15.0,
             Align2::CENTER_CENTER,
-            4.8,
-            0x3a3020,
+            8.0,
+            faint,
             Lettering::Condensed,
             20.0,
         );
     }
-    for (k, (t, fx)) in [("RADIO", 1.0 / 6.0), ("PHONE", 0.5), ("8-BIT", 5.0 / 6.0)]
-        .into_iter()
-        .enumerate()
-    {
-        let c = if k == sel { 0xb0261f } else { 0x8a6a50 };
+    for (k, t) in ["RADIO", "PHONE", "8-BIT"].into_iter().enumerate() {
+        let (c, size) = if k == sel { (ink, 13.0) } else { (faint, 11.0) };
         pr.t(
             t,
-            DX0 + (DX1 - DX0) * fx,
-            DY + 20.5,
+            dial_x((1.0 + 2.0 * k as f32) / 6.0),
+            DY + 30.5,
             Align2::CENTER_CENTER,
-            6.8,
+            size,
             c,
             Lettering::Condensed,
             60.0,
         );
     }
-    // the needle at the chosen band
-    let nx = DX0 + (DX1 - DX0) * (1.0 + 2.0 * sel as f32) / 6.0;
+    // the needle over the chosen band, its shadow on the scale behind
+    let nx = dial_x((1.0 + 2.0 * sel as f32) / 6.0);
     pr.p.rect_filled(
-        pr.f.rect(nx - 0.9, DY - 1.0, 1.8, 28.0),
+        pr.f.rect(nx + 1.2, DY + 1.0, 2.0, 21.5),
         0.0,
-        Color32::from_rgb(210, 35, 27),
+        Color32::from_black_alpha(70),
     );
+    let red = Color32::from_rgb(196, 24, 18);
+    pr.p.rect_filled(pr.f.rect(nx - 1.1, DY + 0.5, 2.2, 17.5), 0.0, red);
+    pr.p.add(Shape::convex_polygon(
+        vec![
+            pr.f.p(nx - 3.6, DY + 17.0),
+            pr.f.p(nx + 3.6, DY + 17.0),
+            pr.f.p(nx, DY + 23.0),
+        ],
+        red,
+        Stroke::NONE,
+    ));
+    // the glass's own shine
+    let shine = [
+        pos2(glass.min.x + glass.width() * 0.62, glass.min.y),
+        pos2(glass.min.x + glass.width() * 0.72, glass.min.y),
+        pos2(glass.min.x + glass.width() * 0.66, glass.max.y),
+        pos2(glass.min.x + glass.width() * 0.56, glass.max.y),
+    ];
+    pr.p.add(Shape::convex_polygon(
+        shine.to_vec(),
+        Color32::from_white_alpha(22),
+        Stroke::NONE,
+    ));
     pr.t(
         "TYPE",
-        YW - 24.0,
-        DY + 36.0,
+        YW - 22.0,
+        75.0,
         Align2::RIGHT_CENTER,
-        5.8,
+        8.0,
         0x3a3020,
         Lettering::Condensed,
         30.0,
     );
-    let _ = def;
-    let (gx, gy, gw, gh) = (20.0, 78.0, 0.55 * YW, YH - 96.0);
-    let (tx, ty) = (gx + gw / 2.0, gy + gh * 0.55);
-    pr.rot(
+    pr.ta(
         "Pocket Radio",
-        tx + 1.2,
-        ty + 2.0,
-        32.0,
-        0x1a160c,
-        Lettering::Script,
-        -8.0,
-    );
-    pr.rot("Pocket Radio", tx, ty, 32.0, 0xe8ecef, Lettering::Script, -8.0);
-    pr.t(
-        "SIX TRANSISTOR",
-        RIGHT + 48.0,
-        172.0,
+        BADGE.0 + BADGE.2 / 2.0,
+        BADGE.1 + BADGE.3 / 2.0,
         Align2::CENTER_CENTER,
-        5.0,
-        0x3a3020,
-        Lettering::Condensed,
-        80.0,
+        20.0,
+        0x241c10,
+        Lettering::Script,
+        BADGE.2 - 10.0,
     );
     pr.t(
         "ON AIR",
         RIGHT + 18.0,
-        220.0,
+        221.0,
         Align2::CENTER_CENTER,
-        6.0,
+        8.0,
         0x3a3020,
         Lettering::Condensed,
         40.0,
     );
-    let _ = vec2(0.0, 0.0);
 }

@@ -6,6 +6,8 @@
 //! puts the low E at the bottom (RS's own option). Notes take the scorer's judgements (the tab's glyph
 //! groups). The camera follows the hand (`qrs_analysis::hwcamera::RsCamera`), or the planned "Steady" one (D32).
 
+use qrs_ui::tip::Tip;
+use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -17,7 +19,7 @@ fn clock() -> f64 {
 }
 
 use eframe::egui;
-use egui::{Align2, CursorIcon, Pos2, Rect, Sense, Ui, Vec2, vec2};
+use egui::{Align2, Color32, CursorIcon, Pos2, Rect, Sense, Ui, Vec2, vec2};
 use qrs_analysis::Judgement;
 use qrs_analysis::chordname;
 use qrs_analysis::hwcamera::{self, CamOpts, CamPlan, RsCamera};
@@ -28,15 +30,19 @@ use qrs_ui::paint::{self, Fill};
 use qrs_ui::text::{self, Style};
 
 mod gfx;
+pub mod lyric_ink;
 mod notes;
 mod scene;
 mod skin;
+pub use skin::warm;
 mod stage;
 mod view;
 use qrs_ui::theme::t;
 use qrs_ui::units::px;
 use qrs_ui::widgets::interact;
-pub use skin::{Backdrop, GEM_SIZES, HW_SHADE, LOOK_STEPS, NoteColours, Tune, preview};
+pub use skin::{
+    Backdrop, GEM_DEFAULT, GEM_SIZES, HW_SHADE, LOOK_STEPS, LookStep, NoteColours, Tune, preview,
+};
 pub use stage::{STAGE_KEYS, StageOpts};
 
 use super::{Chart, ipos, mid, mid_y, snap};
@@ -50,8 +56,8 @@ pub const SPEED_DEFAULT: usize = 3;
 /// one (holds still, moves only in gaps; D32).
 pub const CAMERAS: [&str; 2] = ["RS", "Steady"];
 pub const CAMERA_DEFAULT: usize = 0;
-/// The most strings the highway draws as their own lanes (a 7-string chart; P53.4).
-pub const MAX_STRINGS: usize = 7;
+/// The most strings the highway draws as their own lanes (an 8-string chart; P53.4, P62.18).
+pub const MAX_STRINGS: usize = 8;
 /// Note sizes: how much closer the camera comes than RS's (P37.6d, D143); `SIZE_DEFAULT` (1) is RS's.
 /// Config "hw_size" holds the percentage (100).
 pub const SIZES: [f32; 5] = [0.85, 1.0, 1.25, 1.5, 1.8];
@@ -116,7 +122,7 @@ pub struct Hud {
 /// What the player should do after a frame of the highway: actions, and a tooltip to show.
 pub struct HwOut {
     pub acts: Vec<&'static str>,
-    pub tip: Option<(String, String, Pos2, Align2)>,
+    pub tip: Option<(Tip, Pos2, Align2)>,
 }
 
 /// A note as the highway draws it (from the tab's glyphs, so it shares the scorer's groups).
@@ -129,10 +135,16 @@ struct HwNote {
     tech: Techs,
     slide_to: i32,
     bend: f64,
+    /// It rings on into the next note on its string.
+    links: bool,
+    /// The note before on its string rings on into it (a slide's landing, a bend's release): not picked again, so it's
+    /// drawn as more of that note's tail, with no gem (`link_notes`; public issue #15).
+    linked: bool,
+    /// The bend it starts from, when linked.
+    from_bend: f64,
     /// Its chord in `Cache::chords`.
     chord: Option<usize>,
-    /// Its fret number shows on the floor: where RS prints it (the chart's "numbered" flag, P54.10), or, for a chart
-    /// without the flag, the first note on its fret since the hand's window changed.
+    /// Its fret number shows on the floor: every fretted single note that isn't a repeat of the previous note.
     num: bool,
     /// The fretting finger the chart gives (-1 none): a small digit beside the gem (`hints`).
     finger: i32,
@@ -146,6 +158,8 @@ struct HwChord {
     name: String,
     /// The same chord again in the same hand shape: RS draws it as an empty frame.
     repeat: bool,
+    /// All notes in this chord are fret-hand muted (a dead-string scratch strum).
+    fret_mute: bool,
     /// Fingers and frets per string (-1 none).
     fingers: Vec<i32>,
     frets: Vec<i32>,
@@ -158,6 +172,8 @@ struct Cache {
     camera: usize,
     /// The key the chord names were numbered in (None: as charted).
     numerals: Option<Key>,
+    /// The floor's fret numbers on every new single note (`Highway::every_number`), not RS's own.
+    every_number: bool,
     plan: CamPlan,
     /// RS's camera over the part.
     rs: RsCamera,
@@ -203,6 +219,9 @@ pub struct Highway {
     pub full: bool,
     /// Chord names as numbers in this key (the player's chord-names key); None: as charted.
     pub numerals: Option<Key>,
+    /// The floor's fret numbers (P57.2, D738; config `hw_fret_numbers`, Controls › View): on every single note that
+    /// isn't a repeat (PR #27's rule), or, by default, where RS prints them (D250).
+    pub every_number: bool,
     /// The background: Live, a still stage picture, Plain or Light (config "hw_backdrop", Settings › Display, D).
     pub backdrop: Backdrop,
     /// The note colours (P43.2, config "hw_colours") and the note boxes' size (P43.3, an index in `GEM_SIZES`,
@@ -223,6 +242,8 @@ pub struct Highway {
     /// The highest the highway reaches on screen this frame (its far end with a chord's box and name over the top
     /// string; a y in points): the lyric band stays above it.
     pub sky: f32,
+    /// Its toolbar's plate as last drawn (messages keep left of it, P61 H5).
+    pub tools_plate: Rect,
     /// The highway's lanes on screen last frame, as a staircase of rects (`View::lanes`, P54.33).
     pub lanes: Vec<Rect>,
     cache: Option<Cache>,
@@ -231,7 +252,7 @@ pub struct Highway {
     /// The toolbar's last hover or change (it's see-through at rest, solid while in use).
     tools_used: Option<Instant>,
     /// The skin's images (loaded on the first frame) and the last frame's clock (for the look's crossfades).
-    tex: Option<skin::Tex>,
+    tex: Option<std::rc::Rc<skin::Tex>>,
     last_frame: Option<f64>,
 }
 
@@ -255,6 +276,7 @@ impl Highway {
             size: SIZE_DEFAULT,
             full: false,
             numerals: None,
+            every_number: false,
             backdrop,
             colours: NoteColours::default(),
             gem: skin::GEM_DEFAULT,
@@ -266,6 +288,7 @@ impl Highway {
             lyrics_key: None,
             sky: 0.0,
             lanes: Vec::new(),
+            tools_plate: Rect::NOTHING,
             cache: None,
             judged: Vec::new(),
             tools_used: None,
@@ -275,6 +298,11 @@ impl Highway {
     }
 
     /// The note size (an index in `SIZES`).
+    pub fn with_every_number(mut self, every: bool) -> Highway {
+        self.every_number = every;
+        self
+    }
+
     pub fn with_size(mut self, size: usize) -> Highway {
         self.size = size.min(SIZES.len() - 1);
         self
@@ -300,6 +328,14 @@ impl Highway {
         let n = (self.size as i32 + d).clamp(0, SIZES.len() as i32 - 1) as usize;
         self.tools_used = Some(Instant::now());
         std::mem::replace(&mut self.size, n) != n
+    }
+
+    /// The colour behind the lyric line over the stage this frame (P60.2, D865): the background's sky as drawn.
+    pub fn sky_ground(&self) -> Color32 {
+        match &self.cache {
+            Some(c) => c.look.sky(self.backdrop, &self.tune),
+            None => skin::still_sky(self.backdrop, &self.tune),
+        }
     }
 
     /// The next background (`Backdrop::ALL`'s order, round to Live).
@@ -331,11 +367,12 @@ impl Highway {
     }
 
     fn cache(&mut self, chart: &Chart) -> &Cache {
-        if self
-            .cache
-            .as_ref()
-            .is_none_or(|c| c.id != chart.id || c.camera != self.camera || c.numerals != self.numerals)
-        {
+        if self.cache.as_ref().is_none_or(|c| {
+            c.id != chart.id
+                || c.camera != self.camera
+                || c.numerals != self.numerals
+                || c.every_number != self.every_number
+        }) {
             let numerals = self.numerals;
             let name_of = |name: &str| match numerals {
                 Some(key) if !name.trim().is_empty() => chordname::name_in_key(name.trim(), key),
@@ -362,12 +399,15 @@ impl Highway {
                             && shape_at(ch.time).is_some_and(|s| pv.time >= s.start - 1e-3)
                     }
                 };
+                let fret_mute = ch.techniques.has(Techs::FRET_HAND_MUTE)
+                    || (!ch.notes.is_empty() && ch.notes.iter().all(|n| n.has(Techs::FRET_HAND_MUTE)));
                 chords.push(HwChord {
                     t: ch.time,
                     lo: fretted.clone().min().unwrap_or(0),
                     hi: fretted.max().unwrap_or(0),
                     name: name_of(&name_from_notes(ch, &opens, chart.arr.capo)),
                     repeat,
+                    fret_mute,
                     fingers: ch.fingers.clone(),
                     frets: ch.frets.clone(),
                     hold_end: shape_at(ch.time).map_or(ch.time, |s| s.end),
@@ -391,6 +431,7 @@ impl Highway {
                             chart.arr.capo,
                         )),
                         repeat: false,
+                        fret_mute: false,
                         fingers: s.fingers.clone(),
                         frets: s.frets.clone(),
                         hold_end: s.end,
@@ -409,6 +450,9 @@ impl Highway {
                     tech: g.tech,
                     slide_to: g.slide_to,
                     bend: g.bend,
+                    links: g.links,
+                    linked: false,
+                    from_bend: 0.0,
                     chord: g
                         .in_chord
                         .then(|| chords.partition_point(|c| c.t < g.t - 3e-3))
@@ -418,6 +462,7 @@ impl Highway {
                 })
                 .collect();
             notes.sort_by(|a, b| a.t.total_cmp(&b.t));
+            link_notes(&mut notes);
             let mut an: Vec<_> = chart
                 .arr
                 .anchors
@@ -446,21 +491,10 @@ impl Highway {
                 chart.arr.phrases.clone()
             };
             let rs = RsCamera::new(&an, &phrases, chart.length);
-            // floor numbers: where the chart says (RS's "numbered" notes); else the first single note on each fret per
-            // anchor
-            if !notes.iter().any(|n| n.num) {
-                let mut ai = 0;
-                let mut seen: Vec<i32> = Vec::new();
-                for n in notes.iter_mut() {
-                    while ai + 1 < an.len() && an[ai + 1].0 <= n.t + 1e-3 {
-                        ai += 1;
-                        seen.clear();
-                    }
-                    if n.chord.is_none() && n.fret > 0 && !seen.contains(&n.fret) {
-                        seen.push(n.fret);
-                        n.num = true;
-                    }
-                }
+            if self.every_number {
+                assign_floor_numbers(&mut notes);
+            } else {
+                rs_floor_numbers(&mut notes, &an);
             }
             let mut chord_notes = vec![Vec::new(); chords.len()];
             for (i, n) in notes.iter().enumerate() {
@@ -512,6 +546,7 @@ impl Highway {
                 id: chart.id,
                 camera: self.camera,
                 numerals,
+                every_number: self.every_number,
                 plan,
                 rs,
                 notes,
@@ -602,20 +637,22 @@ impl Highway {
         let dt = self.last_frame.map_or(10.0, |l| (t_clock - l).clamp(0.0, 10.0)) as f32;
         self.last_frame = Some(t_clock);
         if self.tex.is_none() {
-            self.tex = Some(skin::Tex::load(ui.ctx()));
+            let t0 = std::time::Instant::now();
+            self.tex = Some(skin::Tex::shared(ui.ctx()));
+            crate::app::perf_note("highway textures", t0);
         }
         if let Some(c) = self.cache.as_mut() {
             c.look.step(now, streak, dt, self.backdrop);
         }
-        // the amp breathes with the playing: a pulse on each hit (Live only: Still's amp stays as it is)
-        let pulse = if !live {
+        // the speakers' valves answer the playing: a lift on each hit (Live only: a still stage stays as it is)
+        let hit = if !live {
             0.0
         } else {
             marks
                 .iter()
                 .flatten()
                 .filter(|(j, _)| *j != Judgement::Miss)
-                .map(|(_, age)| (1.0 - age / 0.35).max(0.0))
+                .map(|(_, age)| skin::hit_lift(*age))
                 .fold(0.0f32, f32::max)
         };
         let backdrop = self.backdrop;
@@ -624,7 +661,7 @@ impl Highway {
         let n_str = chart.n_strings.clamp(4, MAX_STRINGS);
         let camera = self.camera;
         let zoom = SIZES[self.size.min(SIZES.len() - 1)];
-        let tex = self.tex.take().expect("loaded");
+        let tex = self.tex.clone().expect("loaded");
         let (colours, gem, tune, stage_opts) = (
             self.colours,
             skin::GEM_SIZES[self.gem.min(skin::GEM_SIZES.len() - 1)],
@@ -649,7 +686,6 @@ impl Highway {
         v.keep_numbers(cam, zoom);
         let sky = v.sky(cam, zoom);
         let lanes = v.lanes(cam, zoom, 10);
-        let glow = (0.35 + 0.45 * c.look.heat + 0.6 * pulse) * c.look.dim();
         scene::draw(
             &p,
             &v,
@@ -657,7 +693,7 @@ impl Highway {
             &marks,
             &scene::Skin {
                 tex: &tex,
-                glow,
+                hit,
                 clock: t_clock,
                 backdrop,
                 colours,
@@ -666,11 +702,18 @@ impl Highway {
                 stage: stage_opts,
             },
         );
-        self.tex = Some(tex);
         self.sky = sky;
         self.lanes = lanes;
-        self.draw_hud(ui, well);
-        let out = self.tools(ui, well);
+        // (over a dark stage the smoked glass in every theme, D1032)
+        let out = if backdrop.is_light() {
+            self.draw_hud(ui, well);
+            self.tools(ui, well)
+        } else {
+            qrs_ui::theme::in_art(|| {
+                self.draw_hud(ui, well);
+                self.tools(ui, well)
+            })
+        };
         // the stage's lights and sky move paused too: 30 frames a second then (playing, the player asks for every
         // frame, D632)
         crate::repaint::request_after(ui.ctx(), crate::repaint::LIVE);
@@ -681,6 +724,7 @@ impl Highway {
     /// highway runs to the right of the middle, so no note passes there). "×3" in the heat's colour, then the count
     /// and "streak"; it appears with the first tier (10 notes, x2) and fades as the arc cools when the streak breaks.
     fn draw_hud(&self, ui: &mut Ui, well: Rect) {
+        let _steady = qrs_ui::text::steady();
         let Hud { streak, mult, heat } = self.hud;
         let show = heat.clamp(0.0, 1.0);
         if show <= 0.01 {
@@ -790,6 +834,7 @@ impl Highway {
             .unwrap_or_else(|| (None, width_with(None)));
         let h = snap(key + 2.0 * pad);
         let plate = Rect::from_min_size(ipos(well.max.x - px(16.0) - w, well.min.y + px(12.0)), vec2(w, h));
+        self.tools_plate = plate;
         let over = ctx
             .input(|i| i.pointer.hover_pos())
             .is_some_and(|h| plate.contains(h));
@@ -820,8 +865,7 @@ impl Highway {
             if resp.hovered() {
                 ctx.set_cursor_icon(CursorIcon::PointingHand);
                 out.tip = Some((
-                    "Tab or the RS-style highway".into(),
-                    "V".into(),
+                    Tip::new("Tab or the RS-style highway").keys("V"),
                     tip_at(r),
                     Align2::RIGHT_TOP,
                 ));
@@ -838,8 +882,7 @@ impl Highway {
             self.size_key = r;
             if resp.hovered() && !self.pop_open {
                 out.tip = Some((
-                    "Highway: note speed, note size, camera".into(),
-                    String::new(),
+                    Tip::new("Highway: note speed, note size, camera"),
                     tip_at(r),
                     Align2::RIGHT_TOP,
                 ));
@@ -849,7 +892,7 @@ impl Highway {
             }
             x = r.max.x + gap;
         }
-        // the lyric band over the stage on or off (Shift Y)
+        // the lyric band over the stage on or off (Y)
         if let Some(on) = self.lyrics_key {
             let r = Rect::from_min_size(ipos(x, cy - snap(key / 2.0)), vec2(lyr_w, key));
             let resp = interact(&tu, r, ("hw-tool", "lyrics"), Sense::click());
@@ -878,7 +921,7 @@ impl Highway {
             if resp.hovered() {
                 ctx.set_cursor_icon(CursorIcon::PointingHand);
                 let label = if on { "Hide the lyrics" } else { "Show the lyrics" };
-                out.tip = Some((label.into(), "Shift Y".into(), tip_at(r), Align2::RIGHT_TOP));
+                out.tip = Some((Tip::new(label).keys("Y"), tip_at(r), Align2::RIGHT_TOP));
             }
             if resp.clicked() {
                 out.acts.push("hw_lyrics");
@@ -910,7 +953,7 @@ impl Highway {
                 } else {
                     ("Full screen", "F")
                 };
-                out.tip = Some((label.into(), k.into(), tip_at(r), Align2::RIGHT_TOP));
+                out.tip = Some((Tip::new(label).keys(k), tip_at(r), Align2::RIGHT_TOP));
             }
             if resp.clicked() {
                 out.acts.push("tab_full");
@@ -964,6 +1007,79 @@ impl Cache {
     fn window_now(&self, t: f64) -> Option<(i32, i32)> {
         let k = self.switch.partition_point(|&s| s <= t + 1e-3);
         (k > 0).then(|| (self.anchors[k - 1].2, self.anchors[k - 1].3))
+    }
+}
+
+/// Where the floor's fret numbers go (`hw_fret_numbers`).
+pub const FRET_NUMBERS_KEY: &str = "hw_fret_numbers";
+
+/// The floor's fret numbers from the config: "every" for every new single note, else RS's own (the default, D738).
+pub fn every_number_from(cfg: &qrs_library::Config) -> bool {
+    cfg.str(FRET_NUMBERS_KEY, "rs") == "every"
+}
+
+/// RS's own floor numbers (D250): where the chart says (its "numbered" notes, already on `num`); for a chart without
+/// the flag, the first single note on each fret per anchor (`an`: start, end, fret, width; sorted).
+fn rs_floor_numbers(notes: &mut [HwNote], an: &[(f64, f64, i32, i32)]) {
+    if notes.iter().any(|n| n.num) {
+        return;
+    }
+    let mut ai = 0;
+    let mut seen: Vec<i32> = Vec::new();
+    for n in notes.iter_mut() {
+        while ai + 1 < an.len() && an[ai + 1].0 <= n.t + 1e-3 {
+            ai += 1;
+            seen.clear();
+        }
+        if n.chord.is_none() && n.fret > 0 && !seen.contains(&n.fret) {
+            seen.push(n.fret);
+            n.num = true;
+        }
+    }
+}
+
+/// Marks each note that the one before it on its string rings on into (public issue #15): that one is flagged so and
+/// ends where this starts. In 150 charts all but one of 6,654 such pairs meet within 2 ms; a note after a gap is a new
+/// one whatever the flag says.
+fn link_notes(notes: &mut [HwNote]) {
+    let mut last: HashMap<i32, usize> = HashMap::new();
+    for i in 0..notes.len() {
+        if let Some(&k) = last.get(&notes[i].string) {
+            let p = &notes[k];
+            if p.links && p.t < notes[i].t && (p.t + p.sus - notes[i].t).abs() < 0.01 {
+                let bend = p.bend;
+                notes[i].linked = true;
+                notes[i].from_bend = bend;
+            }
+        }
+        last.insert(notes[i].string, i);
+    }
+}
+
+/// Assign floor fret numbers to single fretted notes: every note shows its fret number unless it repeats the
+/// previous note (same string and fret within 2 s, with no other note or chord in between). Simultaneous single
+/// notes on the same fret only print one number so they don't overdraw each other.
+fn assign_floor_numbers(notes: &mut [HwNote]) {
+    let mut prev: Option<(i32, i32, f64)> = None;
+    let mut last_shown: Option<(i32, f64)> = None;
+    for n in notes.iter_mut() {
+        n.num = false;
+        if n.chord.is_some() {
+            prev = None;
+            continue;
+        }
+        if n.fret <= 0 {
+            prev = Some((n.string, 0, n.t));
+            continue;
+        }
+        let same_as_prev =
+            prev.is_some_and(|(ps, pf, pt)| ps == n.string && pf == n.fret && (n.t - pt) <= 2.0);
+        let dup_at_same_t = last_shown.is_some_and(|(lf, lt)| lf == n.fret && (n.t - lt).abs() < 3e-3);
+        if !same_as_prev && !dup_at_same_t {
+            n.num = true;
+            last_shown = Some((n.fret, n.t));
+        }
+        prev = Some((n.string, n.fret, n.t));
     }
 }
 
@@ -1152,5 +1268,169 @@ mod tests {
         assert_eq!(gem_from(&cfg), 2);
         cfg.set("hw_gem", 100);
         assert_eq!(gem_from(&cfg), 0);
+    }
+
+    /// P57.2 (D738): PR #27's numbering is a switch; RS's own numbers (D250) stay the default, and a chart that
+    /// flags its numbers keeps exactly those.
+    #[test]
+    fn rs_numbers_stay_the_default() {
+        let mut cfg = qrs_library::Config::default();
+        assert!(!every_number_from(&cfg));
+        assert!(!Highway::new(false, 0, 0, Backdrop::Live).every_number);
+        cfg.set(FRET_NUMBERS_KEY, "every");
+        assert!(every_number_from(&cfg));
+        cfg.set(FRET_NUMBERS_KEY, "rs");
+        assert!(!every_number_from(&cfg));
+        let mk = |t: f64, fret: i32, num: bool| HwNote {
+            t,
+            string: 0,
+            fret,
+            sus: 0.0,
+            group: None,
+            tech: Techs::NONE,
+            slide_to: 0,
+            bend: 0.0,
+            links: false,
+            linked: false,
+            from_bend: 0.0,
+            chord: None,
+            num,
+            finger: -1,
+        };
+        // the chart's flags kept as they are
+        let mut flagged = vec![mk(1.0, 5, true), mk(1.5, 7, false), mk(2.0, 9, false)];
+        rs_floor_numbers(&mut flagged, &[(0.0, 9.0, 5, 4)]);
+        let shown: Vec<bool> = flagged.iter().map(|n| n.num).collect();
+        assert_eq!(shown, [true, false, false]);
+        // no flags: the first note on each fret per anchor
+        let mut plain = vec![
+            mk(1.0, 5, false),
+            mk(1.5, 5, false),
+            mk(2.0, 7, false),
+            mk(5.0, 5, false),
+        ];
+        rs_floor_numbers(&mut plain, &[(0.0, 4.0, 5, 4), (4.0, 9.0, 5, 4)]);
+        let shown: Vec<bool> = plain.iter().map(|n| n.num).collect();
+        assert_eq!(shown, [true, false, true, true]);
+    }
+
+    #[test]
+    fn floor_numbers_show_on_every_non_repeated_single_note() {
+        let mk = |t: f64, string: i32, fret: i32, chord: Option<usize>| HwNote {
+            t,
+            string,
+            fret,
+            sus: 0.0,
+            group: None,
+            tech: Techs::NONE,
+            slide_to: 0,
+            bend: 0.0,
+            links: false,
+            linked: false,
+            from_bend: 0.0,
+            chord,
+            num: false,
+            finger: -1,
+        };
+        let mut notes = vec![
+            mk(1.0, 0, 5, None),     // first note: shown
+            mk(1.25, 0, 5, None),    // repeat same string & fret: hidden
+            mk(1.5, 0, 5, None),     // repeat again: hidden
+            mk(1.75, 0, 7, None),    // different fret: shown
+            mk(2.0, 1, 7, None),     // same fret, different string: shown
+            mk(2.25, 1, 0, None),    // open string: no floor number, resets previous note
+            mk(2.5, 1, 7, None),     // back to 7 after open: shown
+            mk(2.75, 0, 3, Some(0)), // chord note: no single-note number, resets previous note
+            mk(3.0, 1, 7, None),     // after chord: shown
+            mk(6.0, 1, 7, None),     // same note after > 2 s rest: shown
+            mk(7.0, 0, 9, None),     // simultaneous double-stop same fret: first shown
+            mk(7.0, 1, 9, None),     // simultaneous same fret: skip duplicate overdraw
+            mk(8.0, 0, 5, None),     // simultaneous different frets: both shown
+            mk(8.0, 1, 7, None),
+        ];
+        assign_floor_numbers(&mut notes);
+        let shown: Vec<bool> = notes.iter().map(|n| n.num).collect();
+        assert_eq!(
+            shown,
+            vec![
+                true, false, false, true, true, false, true, false, true, true, true, false, true, true,
+            ]
+        );
+    }
+
+    /// Public issue #15 (a slide's landing drawn as a note to pick): a note that the one before rings on into is
+    /// linked, from a chord's own string only; a note after a gap, or on another string, is picked.
+    #[test]
+    fn a_slides_landing_and_a_bends_release_are_linked() {
+        let mk = |t: f64, string: i32, sus: f64, bend: f64, links: bool| HwNote {
+            t,
+            string,
+            fret: 7,
+            sus,
+            group: None,
+            tech: Techs::NONE,
+            slide_to: 0,
+            bend,
+            links,
+            linked: false,
+            from_bend: 0.0,
+            chord: None,
+            num: false,
+            finger: -1,
+        };
+        let mut notes = vec![
+            mk(40.188, 4, 0.089, 0.0, true),  // a slide ...
+            mk(40.277, 4, 0.088, 0.0, false), // ... its landing
+            mk(40.365, 4, 0.0, 0.0, false),   // picked: nothing links into it
+            mk(50.0, 3, 0.5, 2.0, true),      // a bend ...
+            mk(50.0, 2, 0.5, 0.0, false),     // (struck with it, not linked)
+            mk(50.5, 2, 0.5, 0.0, false),     // picked, on the string that isn't
+            mk(50.5, 3, 0.5, 0.0, true),      // ... its release
+            mk(51.4, 3, 0.5, 0.0, false),     // after a gap: picked
+            mk(60.0, 1, 0.5, 0.0, true),      // links into nothing
+        ];
+        link_notes(&mut notes);
+        let linked: Vec<bool> = notes.iter().map(|n| n.linked).collect();
+        assert_eq!(
+            linked,
+            [false, true, false, false, false, false, true, false, false]
+        );
+        assert_eq!(notes[6].from_bend, 2.0);
+    }
+
+    /// The link is each string's own: a chord with one string ringing on doesn't take the pick from the next note on
+    /// another.
+    #[test]
+    fn a_chords_link_is_per_string() {
+        use qrs_formats::model::{Arrangement, Chord, Note};
+        let note = |t: f64, string: i32, sustain: f64, techniques: Techs| Note {
+            sustain,
+            techniques,
+            ..Note::new(t, string, 5)
+        };
+        let nota = super::super::Nota {
+            show: true,
+            snap: false,
+            rests: true,
+            beams: true,
+            triplets: true,
+        };
+        let chart = |own: Techs| {
+            let arr = Arrangement {
+                notes: vec![note(2.0, 1, 0.5, Techs::NONE), note(2.0, 2, 0.5, Techs::NONE)],
+                chords: vec![Chord {
+                    time: 1.0,
+                    notes: vec![note(1.0, 1, 1.0, own), note(1.0, 2, 1.0, Techs::NONE)],
+                    techniques: Techs::LINK_NEXT,
+                    sustain: 1.0,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let c = Chart::new(arr, 10.0, &nota);
+            c.glyphs.iter().map(|g| (g.string, g.links)).collect::<Vec<_>>()
+        };
+        assert_eq!(chart(Techs::LINK_NEXT)[..2], [(1, true), (2, false)]);
+        assert_eq!(chart(Techs::NONE)[..2], [(1, true), (2, true)]);
     }
 }

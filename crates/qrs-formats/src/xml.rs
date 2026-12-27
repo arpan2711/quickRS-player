@@ -11,6 +11,7 @@ use roxmltree::{Document, Node};
 
 use crate::error::{Error, Result};
 use crate::ladder::{Ladder, LadderLevel, LadderPhrase, cap_level};
+use crate::limits::{self, MAX_LADDER_EVENTS, MAX_LEVELS, MAX_PHRASES};
 use crate::model::{Arrangement, Beat, Chord, Note, Section, Techs};
 use crate::sng::py_round;
 
@@ -131,6 +132,7 @@ fn parse(source: &[u8], mastery: f64, want_ladder: bool) -> Result<(Arrangement,
     let src = std::str::from_utf8(source)
         .map_err(|e| Error::Arrangement(format!("invalid XML: {e}")))?
         .trim_start_matches('\u{feff}');
+    crate::limits::check_xml(src)?;
     let doc = Document::parse(src).map_err(|e| Error::Arrangement(format!("invalid XML: {e}")))?;
     let root = doc.root_element();
     let tag = root.tag_name().name();
@@ -219,7 +221,9 @@ fn parse(source: &[u8], mastery: f64, want_ladder: bool) -> Result<(Arrangement,
                 .filter(|s| !s.is_empty())
                 .or_else(|| ct.attribute("displayName"))
                 .unwrap_or("")
-                .to_string(),
+                .chars()
+                .take(crate::sane::MAX_NAME)
+                .collect(),
             frets: (0..6).map(|s| i(ct, &format!("fret{s}"), -1)).collect(),
             fingers: (0..6).map(|s| i(ct, &format!("finger{s}"), -1)).collect(),
         })
@@ -234,8 +238,14 @@ fn parse(source: &[u8], mastery: f64, want_ladder: bool) -> Result<(Arrangement,
         .collect();
     arr.phrases = crate::model::sorted_times(iterations.iter().map(|it| it.0));
 
+    limits::count(phrases.len(), MAX_PHRASES, "phrases")?;
+    limits::count(iterations.len(), MAX_PHRASES, "phrase iterations")?;
+    let level_els = path(root, "levels", "level");
+    limits::count(level_els.len(), MAX_LEVELS, "levels")?;
+    let ranges = crate::sng::phrase_ranges(iterations.iter().map(|it| it.0));
+
     let mut levels: BTreeMap<i32, Vec<Node>> = BTreeMap::new();
-    for level in path(root, "levels", "level") {
+    for level in level_els {
         let mut events: Vec<Node> = path(level, "notes", "note");
         events.extend(path(level, "chords", "chord"));
         events.sort_by(|a, b| f(*a, "time", 0.0).total_cmp(&f(*b, "time", 0.0)));
@@ -243,6 +253,7 @@ fn parse(source: &[u8], mastery: f64, want_ladder: bool) -> Result<(Arrangement,
     }
     arr.has_levels = levels.len() > 1;
     if levels.is_empty() {
+        crate::sane::arrangement(&mut arr);
         return Ok((arr, None));
     }
     let level_events = |max_diff: i32| -> &Vec<Node> {
@@ -258,9 +269,7 @@ fn parse(source: &[u8], mastery: f64, want_ladder: bool) -> Result<(Arrangement,
     if iterations.is_empty() {
         selected = levels.values().next_back().unwrap().clone();
     } else {
-        for (k, &(start, phrase_id)) in iterations.iter().enumerate() {
-            let lo = if k == 0 { f64::NEG_INFINITY } else { start };
-            let hi = iterations.get(k + 1).map(|x| x.0).unwrap_or(f64::INFINITY);
+        for (&(_, phrase_id), &(lo, hi)) in iterations.iter().zip(&ranges) {
             let max_diff = usize::try_from(phrase_id)
                 .ok()
                 .and_then(|p| phrases.get(p))
@@ -333,14 +342,15 @@ fn parse(source: &[u8], mastery: f64, want_ladder: bool) -> Result<(Arrangement,
     (arr.notes, arr.chords) = to_events(&selected);
     arr.notes
         .sort_by(|a, b| a.time.total_cmp(&b.time).then(a.string.cmp(&b.string)));
+    crate::sane::arrangement(&mut arr);
     if !want_ladder || iterations.is_empty() || levels.len() <= 1 {
         return Ok((arr, None));
     }
     let mut ladder = Ladder::default();
+    let mut held = 0usize;
     for (k, &(start, phrase_id)) in iterations.iter().enumerate() {
-        let lo = if k == 0 { f64::NEG_INFINITY } else { start };
+        let (lo, hi) = ranges[k];
         let next = iterations.get(k + 1).map(|x| x.0);
-        let hi = next.unwrap_or(f64::INFINITY);
         let pidx = usize::try_from(phrase_id).ok();
         let top = cap_level(pidx.and_then(|p| phrases.get(p)).copied().unwrap_or(0) as i64);
         let mut hero = [0; 3];
@@ -355,18 +365,25 @@ fn parse(source: &[u8], mastery: f64, want_ladder: bool) -> Result<(Arrangement,
             }
         }
         let levels = (0..=top)
-            .map(|d| {
+            .map_while(|d| {
                 let events = level_events(d);
                 let a = events.partition_point(|e| f(*e, "time", 0.0) < lo);
                 let b = events.partition_point(|e| f(*e, "time", 0.0) < hi);
+                held += b.max(a) - a;
+                if held > MAX_LADDER_EVENTS {
+                    return None;
+                }
                 let (notes, chords) = to_events(&events[a..b.max(a)]);
-                LadderLevel {
+                Some(LadderLevel {
                     notes,
                     chords,
                     ..Default::default()
-                }
+                })
             })
             .collect();
+        if held > MAX_LADDER_EVENTS {
+            return Ok((arr, None));
+        }
         ladder.phrases.push(LadderPhrase {
             start,
             end: next.unwrap_or(arr.song_length.max(start)),
@@ -391,5 +408,6 @@ fn parse(source: &[u8], mastery: f64, want_ladder: bool) -> Result<(Arrangement,
         })
         .collect();
     ladder.link_with_breaks(&linked);
+    crate::sane::ladder(&mut ladder);
     Ok((arr, Some(ladder)))
 }

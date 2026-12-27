@@ -250,7 +250,11 @@ fn write_samples(src: &[f32], fmt: &Fmt, dst: &mut [u8]) {
         }
         Sample::I16 => {
             for (s, d) in src.iter().zip(dst.chunks_exact_mut(2)) {
-                d.copy_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+                // (TPDF-dithered and rounded, P58.11: it was truncated)
+                let v = (s.clamp(-1.0, 1.0) * 32767.0 + crate::rt::tpdf(1.0))
+                    .round()
+                    .clamp(-32768.0, 32767.0);
+                d.copy_from_slice(&(v as i16).to_le_bytes());
             }
         }
         Sample::I24 => {
@@ -308,6 +312,7 @@ fn hardware(store: &IPropertyStore) -> Hardware {
         instance_paths: if path.is_empty() { vec![] } else { vec![path] },
         adapter_name: prop_string(store, &PKEY_ADAPTER_NAME).unwrap_or_default(),
         bus,
+        microphone: false,
     }
 }
 

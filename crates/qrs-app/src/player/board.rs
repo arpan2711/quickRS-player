@@ -1,31 +1,32 @@
-//! The Pedalboard tile and its big view (PLAN.md P14.3-P14.4, D26).
+//! The Rig tile (the Pedalboard tile before P37.12; PLAN.md P14.3-P14.4, D26), and the rack it shares with the
+//! amp room.
 //!
 //! The tile: the song's tones (the one playing lit; SONG follows the chart's tone changes), the chain as small
 //! pedals (click one to show it, double-click or its light to switch it, drag to move it, + to add one), the
 //! shown block's face with every control (drag a knob up or down, Shift for fine, the wheel for steps,
 //! double-click for its default; ‹ › try the other models of its kind; the footswitch), the input and output
-//! meters and DRY, which bypasses everything while held on to compare. The expand key opens the big view: the
-//! whole board with its cables, a large editor with a picture of what the block does, a browser of all 54 models,
-//! the starting boards and yours, Save as, an input level check.
+//! meters and DRY, which bypasses everything while held on to compare. The expand key opens the amp room, where the
+//! rest is done (`room/page`). The board's own big view and editor went at P63.12: nothing opened them any more.
 //!
 //! Edits go to the running board in place (tails ring on) and are kept when the mouse lets go: a song's tone in
-//! userdata.json (`rigs`), your own board in config.json (`tone_board`).
+//! userdata.json (`rigs`), your own board in config.json (`tone_board`). The header names the sound that's on, a
+//! drop-down of your sounds (`sounds.rs`); a change lights a Save key that keeps it as one (`savechip.rs`, P56.4).
 
+use qrs_ui::tip::{Gesture, Tip};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use egui::epaint::CubicBezierShape;
 use egui::{
     Align2, Color32, CursorIcon, Event, Key, Painter, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2,
 };
-use qrs_audio::board::picture::{self, Picture};
 use qrs_audio::board::{self, Block, Board, Face, Kind, MAX_BLOCKS, MODELS, Unit, catalog};
+use qrs_audio::rt::ToneFade;
 use qrs_audio::tone::ToneSpec;
 use qrs_ui::icons::Icon;
 use qrs_ui::keys;
 use qrs_ui::paint::{self, Fill};
 use qrs_ui::text::{self, Style};
-use qrs_ui::theme::{IVORY_INK, t};
+use qrs_ui::theme::t;
 use qrs_ui::units::px;
 use qrs_ui::widgets::{self, RoundKind, interact};
 
@@ -33,13 +34,21 @@ use super::PlayerView;
 use super::tiles::CLOSE_SLOT;
 use crate::pedalboard::{self as pb, SongRig};
 use crate::pedalfaces::{self as faces, Detail, Hot};
+use crate::room::rigs::at_level;
 use crate::state::AppState;
 
-mod back;
 pub(crate) mod captures;
+pub(crate) mod change;
 mod edit;
+pub(crate) mod keep;
+mod puton;
+mod rows;
+mod savechip;
 mod sounds;
-pub(crate) use edit::{UnitPage, sweet_text};
+#[cfg(test)]
+mod tiletests;
+pub(crate) mod trying;
+pub(crate) use trying::Trial;
 
 /// A tone picked by hand on the tile (it holds until the song or part changes, or SONG is turned back on).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -55,7 +64,7 @@ pub enum Picker {
     Models { at: usize, kind: Kind },
 }
 
-/// A knob being turned: which copy of the face holds it (`tag`: the tile, the board, the editor, the room's open
+/// A knob being turned: which copy of the face holds it (`tag`: the tile, the room's open
 /// unit...), the block and knob, where the drag started and the knob's turn there. Only the face with the same tag
 /// moves or ends it (B1, P37.1: two copies of one face used to fight over it, and the knob never turned).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -69,13 +78,15 @@ pub(crate) struct KnobDrag {
     pub len: f32,
 }
 
-/// A block being dragged along a strip to a new place; `tag` is the strip doing it (B2).
+/// A block being dragged along the chain to a new place.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MoveDrag {
-    pub tag: &'static str,
     pub uid: u32,
     pub grab: f32,
     pub x: f32,
+    /// Down from the unit's top to the pointer, and the lifted unit's top (a chain in rows).
+    pub grab_y: f32,
+    pub y: f32,
     pub moved: bool,
     /// The pass its strip last drew it in: the button coming up is the strip's to see (and drop) the next pass;
     /// `board_update` runs first and ends only a move whose strip has gone (P38.1).
@@ -133,35 +144,25 @@ impl Act {
     }
 }
 
-/// Where a block dropped on a strip lands: the count of the strip's other blocks whose centres are left of the
-/// dropped one's centre. Only the rects of the strip doing the dragging count (B2).
-pub(crate) fn drop_index(rects: &[(u32, Rect)], uid: u32, centre_x: f32) -> usize {
-    rects
-        .iter()
-        .filter(|(u, r)| *u != uid && r.center().x < centre_x)
-        .count()
-}
-
-/// Where a lifted block would land on its strip (`rects`), marked: an accent bar in the gap it would drop into
-/// (nothing while it would land where it already is). `gap` is the strip's gap between blocks, `y` the bar's span.
-fn drop_marker(p: &egui::Painter, rects: &[(u32, Rect)], uid: u32, centre_x: f32, gap: f32, y: (f32, f32)) {
-    let to = drop_index(rects, uid, centre_x);
-    if rects.iter().position(|(u, _)| *u == uid) == Some(to) {
-        return;
-    }
-    let others: Vec<Rect> = rects.iter().filter(|(u, _)| *u != uid).map(|(_, r)| *r).collect();
-    let x = match (to.checked_sub(1).and_then(|i| others.get(i)), others.get(to)) {
-        (Some(a), Some(b)) => (a.max.x + b.min.x) / 2.0,
-        (Some(a), None) => a.max.x + gap / 2.0,
-        (None, Some(b)) => b.min.x - gap / 2.0,
-        (None, None) => return,
-    };
+/// Where a lifted block would land on the chain: an accent bar at `x`, over `y`.
+fn drop_mark(p: &egui::Painter, x: f32, y: (f32, f32)) {
     let th = t();
     let bar = Rect::from_min_max(pos2(x - px(1.5), y.0), pos2(x + px(1.5), y.1));
     paint::glow(p, bar, th.accent, 6.0, Some(0.5), Some(px(1.5)));
     p.rect_filled(bar, px(1.5), th.accent);
     for yy in [y.0, y.1] {
         p.circle_filled(pos2(x, yy), px(3.5), th.accent);
+    }
+}
+
+/// The Needle Comp's ratio key under `at`, its keys' tray centred on `c`: 4 and 8 on top, 12 and 20 under them
+/// (the face's `RATIO_KEYS`).
+pub(crate) fn ratio_key(c: Pos2, at: Pos2) -> f32 {
+    match (at.x >= c.x, at.y >= c.y) {
+        (false, false) => 4.0,
+        (true, false) => 8.0,
+        (false, true) => 12.0,
+        (true, true) => 20.0,
     }
 }
 
@@ -174,185 +175,181 @@ struct WheelSpot {
 }
 
 pub struct BoardUi {
-    /// Where the chain strip drew its units last frame (uid, rect): the room's "i" dots (P37.13).
-    pub chips: Vec<(u32, Rect)>,
-    /// Where it drew its + (the room's tutorial lights it), and whether the room's add mode lights it amber
-    /// (P54.24).
-    pub add_rect: Rect,
-    pub slot_lit: bool,
+    /// Where the chain drew its units last frame (uid, rect).
+    #[cfg(test)]
+    chips: Vec<(u32, Rect)>,
+    /// The Rig card's rows for this song's tones (P62.19).
+    chain_rows: usize,
     /// The engine's clip count last seen, until when the input meter shows CLIP, and when it was last said.
     clips_seen: Option<u32>,
     clip_until: Option<Instant>,
     clip_said: Option<Instant>,
     pub rig: Option<SongRig>,
     rig_for: String,
+    /// `inputguard::played` when this rig's song was opened: what's played since teaches the hand.
+    hand_since: u64,
+    /// Where the song was last frame, and since when the guitar has been at rest.
+    pos_seen: f64,
+    rest_from: Option<Instant>,
+    /// A test's guitar: the input's level (0..1), where there is no engine.
+    #[cfg(test)]
+    pub test_input: Option<f32>,
     /// The song's tone in force now (followed from the chart).
     pub song_tone: usize,
     pub pick: Option<Pick>,
     mine: Option<Board>,
-    /// The block shown on the tile and in the editor.
+    /// The rig on trial over the song: what plays while there is one (P63.4).
+    trying: Option<trying::Trial>,
+    /// The piece left out while a key is held (`Rack::without`).
+    without: Option<u32>,
+    /// Pieces changed for others, as they were; the rigs they were on, with the level each had; every level quickRS gave
+    /// the board here; the rig after the last change, with the one it was made as loud as; and the rig being evened after
+    /// a change (`change`).
+    /// `hearing`: a piece heard in another's place before it's chosen.
+    left: Vec<change::Left>,
+    evened: Vec<Board>,
+    gave: Vec<f32>,
+    like: Option<(Board, Board)>,
+    evening: Option<change::Evening>,
+    hearing: Option<change::Hearing>,
+    /// The block shown on the tile.
     pub sel: Option<u32>,
     pub picker: Option<Picker>,
-    /// The big view is up.
-    pub open: bool,
     drag: Option<KnobDrag>,
     pub(crate) moving: Option<MoveDrag>,
     dirty: bool,
     wheeled: Option<Instant>,
     /// Everything bypassed, to compare with the dry guitar.
     pub dry: bool,
-    sent: Option<Board>,
-    browse: Option<Kind>,
-    /// Save as: the name being typed.
-    pub naming: Option<String>,
-    menu: bool,
-    undo: Option<(Board, String)>,
-    /// The input check: until when, and the highest peak heard.
-    level: Option<(Instant, f32)>,
-    level_note: Option<String>,
+    pub(crate) sent: Option<Board>,
+    /// Whose board that was (`send` tells a song going on to its next tone from another rig put on).
+    sent_for: Option<Source>,
+    /// Save as: the name being typed (P56.4).
+    naming: Option<savechip::Naming>,
     wheel: Vec<WheelSpot>,
     tile_rect: Rect,
-    /// The big view shows the selected block's editor (else the whole board).
-    pub editing: bool,
-    /// The editor's model list is open.
-    model_menu: bool,
-    /// A block's A/B: the slot not playing, and whether B is playing.
-    ab: Option<Ab>,
-    /// Edits that can be undone (the board before, what changed, a tag: 0, or the amp room's note of its own state
-    /// to put back with it, `step_as_one`), newest last; and redone.
-    hist: Vec<(Board, String, u64)>,
-    redo: Vec<(Board, String, u64)>,
-    /// A tagged step just undone (false) or redone (true): the amp room puts its own state back for it.
-    pub(crate) stepped: Option<(u64, bool)>,
+    /// Edits that can be undone (the board before, what changed), newest last; and redone.
+    hist: Vec<(Board, String)>,
+    redo: Vec<(Board, String)>,
     /// The board as last kept, and which board that is (the history is per board).
     kept: Option<Board>,
     kept_for: String,
-    /// The starting point last put on a block: (block, name).
-    last_start: Option<(u32, &'static str)>,
-    /// Tap tempo: the taps, and the tempo they make.
-    taps: Vec<Instant>,
-    tap_bpm: Option<f32>,
-    /// The cab editor: the mic's angle on the speaker (it only sets how far from the centre), a drag on its pad.
-    mic_angle: f32,
-    pad_drag: Option<usize>,
-    /// Screenshots: the editor's knob shown as hovered (QUICKRS_BOARD_HOVER, a knob key).
-    shot_hover: Option<String>,
-    /// The editor shows what's behind the panel (an amp's back, a drive's insides), for models that have it.
-    pub back: bool,
-    /// The back-panel control under the mouse last frame (the tip column beside the art explains it).
-    back_hot: Option<usize>,
-    /// How brightly the back panel's power tubes glow, following the board's output (smoothed).
-    glow: f32,
-    /// A board to hear instead of the one shown (the amp room's A/B against the saved sound, a sound previewed).
+    /// What's heard instead of the board shown (the amp room's Compare, a tone heard from its row): the one record of
+    /// it. What the screen says you're hearing is read from here, so it can't disagree (P61.R3 H1).
     pub audition: Option<Board>,
-    /// The board is drawn on the amp room's stage (no aluminium board under it).
-    pub stage: bool,
-    /// Your saved sounds listed on the tile (P23.3), and what putting one on changed (for Back).
+    /// This is the amp room's rack, not the player's Rig card's.
+    pub in_room: bool,
+    /// Your saved sounds listed on the tile (P23.3), and the picks that can be taken back, newest last (P56.4).
     sounds: Option<sounds::SoundPick>,
-    sound_before: Option<sounds::Before>,
-    /// The captures dialog (NAM captures and IR cabs, P31).
-    pub captures: Option<captures::Dialog>,
+    steps: Vec<sounds::Step>,
+    /// The last edit kept, to offer saving for; your board just saved as a sound (which board it was on, when); the
+    /// last edit made; where what plays comes from, as last worked out (`savechip`).
+    offer: Option<savechip::Offer>,
+    saved_mine: Option<(String, Instant)>,
+    edited_at: Option<Instant>,
+    known: Option<savechip::Known>,
+    /// Song complete's "Keep this sound" (P63.7).
+    keep: Option<keep::Seen>,
+    /// The song has moved on to another tone, and the tile stays on the one in use (FOLLOW reads HOLDING).
+    holding: bool,
+    /// The pass the tile was last drawn in.
+    tile_pass: u64,
+    /// The toast said now stays a little longer (it says what a save did).
+    linger: bool,
+    /// Screenshots: `rigs` and `rig_sounds` as they were before a shot changed them.
+    #[cfg(feature = "shots")]
+    shot_was: Option<[Option<serde_json::Value>; 2]>,
+    /// Where the tile's parts are, for the driver (`savechip::Spots`).
+    spots: savechip::Spots,
+    /// The two IR cabs an amp of ours put off (`captures::engage_keeping`).
+    ir_pair: Vec<u32>,
+    /// A capture unit whose file is asked for: the amp room's gear has the captures.
+    pub choose: Option<u32>,
     /// The frame `begin_frame` last ran in (it runs once a frame, whoever calls it first).
     frame: u64,
     /// Faces and strips drawn now are under an overlay: drawn only, nothing turns or takes the wheel (B1, B4).
     pub inert: bool,
-    /// The starting board last put on your board from the tile's pills (song with no rig): lit, and MINE reads
+    /// The starting board last put on your board from the tile's pills (song with no rig): lit, and YOURS reads
     /// BACK until it's taken back (B6).
     tile_preset: Option<usize>,
-}
-
-/// What kind of control a face's control is.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Ctl {
-    Knob,
-    Fader {
-        across: bool,
-    },
-    Choice,
-    /// The cab editor's mic pad (the Mic knob) and distance slider.
-    Pad,
-}
-
-/// The control under the mouse (or being turned): its knob, where it is, what it is.
-#[derive(Clone, Copy, Debug)]
-struct HotCtl {
-    knob: usize,
-    rect: Rect,
-    ctl: Ctl,
-}
-
-/// A block's two settings to compare.
-#[derive(Clone, Copy, Debug)]
-struct Ab {
-    uid: u32,
-    other: [f32; board::MAX_KNOBS],
-    on_b: bool,
 }
 
 impl Default for BoardUi {
     fn default() -> Self {
         BoardUi {
+            #[cfg(test)]
             chips: Vec::new(),
             clips_seen: None,
             clip_until: None,
             clip_said: None,
             rig: None,
             rig_for: String::new(),
+            hand_since: crate::inputguard::played(),
+            pos_seen: 0.0,
+            rest_from: None,
+            #[cfg(test)]
+            test_input: None,
             song_tone: 0,
             pick: None,
             mine: None,
+            trying: None,
+            without: None,
+            left: Vec::new(),
+            evened: Vec::new(),
+            gave: Vec::new(),
+            like: None,
+            evening: None,
+            hearing: None,
             sel: None,
             picker: None,
-            open: false,
             drag: None,
             moving: None,
             dirty: false,
             wheeled: None,
             dry: false,
             sent: None,
-            browse: None,
+            sent_for: None,
             naming: None,
-            menu: false,
-            undo: None,
-            level: None,
-            level_note: None,
             wheel: Vec::new(),
             tile_rect: Rect::NOTHING,
-            editing: false,
-            model_menu: false,
-            ab: None,
             hist: Vec::new(),
             redo: Vec::new(),
-            stepped: None,
             kept: None,
             kept_for: String::new(),
-            last_start: None,
-            taps: Vec::new(),
-            tap_bpm: None,
-            mic_angle: -0.6,
-            pad_drag: None,
-            shot_hover: None,
-            back: false,
-            back_hot: None,
-            glow: 0.0,
             audition: None,
-            stage: false,
+            in_room: false,
             sounds: None,
-            sound_before: None,
-            captures: None,
+            steps: Vec::new(),
+            offer: None,
+            saved_mine: None,
+            edited_at: None,
+            known: None,
+            keep: None,
+            holding: false,
+            tile_pass: 0,
+            linger: false,
+            #[cfg(feature = "shots")]
+            shot_was: None,
+            spots: Default::default(),
+            ir_pair: Vec::new(),
+            choose: None,
             frame: u64::MAX,
             inert: false,
             tile_preset: None,
-            add_rect: Rect::NOTHING,
-            slot_lit: false,
+            chain_rows: 1,
         }
     }
 }
 
+/// Whose board plays, and is drawn, edited and kept: `Rack::source` alone decides.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Source {
+pub(crate) enum Source {
+    /// One of the song's tones.
     Song(usize),
+    /// The rig outside songs.
     Mine,
+    /// A rig on trial over the song (P63.4), and which: kept nowhere.
+    Trying(u32),
 }
 
 /// What the board's UI needs of the song it's shown with (nothing in the amp room: no song, the board is yours).
@@ -365,21 +362,20 @@ pub struct SongCtx {
     pub part_name: String,
     /// The part's tones only (`rig`, `base_tone`, `tones`): what `SongRig` reads.
     pub arr: qrs_formats::Arrangement,
-    /// The chart's beats (the editor's tempo sync).
-    pub btimes: Vec<f64>,
-    /// The song's position now.
+    /// The song's position now, and whether it's playing.
     pub pos: f64,
+    pub playing: bool,
 }
 
-/// The pedalboard's state and UI (the tile, the big view, the block editor), owned by the player and by the amp
-/// room (D47): everything it needs of its host is here, and what it says or asks goes out through `said`, `tip`
+/// The pedalboard's state and UI (the tile, the faces with their controls, the history), owned by the player and by
+/// the amp room (D47): everything it needs of its host is here, and what it says or asks goes out through `said`, `tip`
 /// and `reqs` for the host to show.
 pub struct Rack {
     pub board: BoardUi,
     pub song: SongCtx,
     pub engine: Option<std::sync::Arc<qrs_audio::Engine>>,
     /// The tooltip to draw this frame (text, key, where, anchor).
-    pub tip: Option<(String, String, Pos2, Align2)>,
+    pub tip: Option<(Tip, Pos2, Align2)>,
     /// Toasts to show: (text, tail).
     pub said: Vec<(String, String)>,
     pub reqs: Vec<super::PlayerReq>,
@@ -430,11 +426,12 @@ impl Rack {
 
 impl PlayerView {
     /// The rack in step with the player: the engine, the song's position, and the part when it changed.
-    fn rack_sync(&mut self) {
+    pub(super) fn rack_sync(&mut self) {
         let e = self.transport.engine().cloned();
         let r = &mut self.rack;
         r.engine = e;
         r.song.pos = self.transport.position();
+        r.song.playing = self.transport.playing();
         if r.song.sid != self.sid || r.song.part_name != self.part_name || r.song.title != self.entry.title {
             r.song.title = self.entry.title.clone();
             r.song.display_title = self.entry.display_title();
@@ -448,15 +445,17 @@ impl PlayerView {
                 ..Default::default()
             };
         }
-        if r.song.btimes.len() != self.chart.btimes.len() {
-            r.song.btimes = self.chart.btimes.clone();
-        }
     }
 
     /// What the rack said, its tooltip and its requests, to the player's.
     fn rack_drain(&mut self) {
+        let secs = if std::mem::take(&mut self.rack.board.linger) {
+            3.5
+        } else {
+            1.6
+        };
         for (a, b) in std::mem::take(&mut self.rack.said) {
-            self.say(a, b);
+            self.say_for(a, b, secs);
         }
         if let Some(t) = self.rack.tip.take() {
             self.tip = Some(t);
@@ -466,7 +465,11 @@ impl PlayerView {
 
     pub fn board_update(&mut self, st: &mut AppState) {
         self.rack_sync();
+        let was = self.rack.board.rig_for.clone();
         self.rack.board_update(st);
+        if self.rack.board.rig_for != was {
+            self.rack.tone_in_step(st); // (another song or part: its own tone, or the one outside songs)
+        }
         self.rack_drain();
     }
 
@@ -491,9 +494,9 @@ impl PlayerView {
     }
 
     #[cfg(feature = "shots")]
-    pub(crate) fn board_sounds_shot(&mut self, st: &mut AppState, on: bool) {
+    pub(crate) fn board_sounds_shot(&mut self, st: &mut AppState, what: &str) {
         self.rack_sync();
-        self.rack.sounds_shot(st, on);
+        self.rack.sounds_shot(st, what);
         self.rack_drain();
     }
 
@@ -523,13 +526,6 @@ impl PlayerView {
         let h = self.rack.draw_board_tile(ui, st, x, y, w, lifting);
         self.rack_drain();
         h
-    }
-
-    pub(crate) fn draw_board_view(&mut self, ui: &Ui, st: &mut AppState, area: Rect) {
-        self.rack_sync();
-        self.rack.draw_board_view(ui, st, area);
-        self.rack.captures_ui(ui, st, area);
-        self.rack_drain();
     }
 }
 
@@ -591,61 +587,104 @@ fn pill_widths(needs: &[f32], room: f32) -> Vec<f32> {
     needs.iter().map(|w| w.min(cap)).collect()
 }
 
-/// A row of pills in a sunken track, the chosen one an ivory key. Returns each pill's rect.
-fn pills(p: &Painter, track: Rect, labels: &[String], sel: Option<usize>, size: f32) -> Vec<Rect> {
-    pills_tipped(p, track, labels, sel, size, 0)
-}
-
-/// `pills` whose first `tipped` labels are names with their whole name in the pill's tooltip: the only ones that may
-/// end in "…" (D541).
-fn pills_tipped(
+/// A row of pills in a sunken track: the pill family's choice pill (P57.13b: its quiet well and glass thumb, no
+/// longer the bright ivory key, D739), its labels in small caps, with the widths each option needs (`pill_widths`: the short ones whole, only the longest, the
+/// song's tone names with their whole name in the tooltip, may end in "…", D541), the last `fixed` wide if given
+/// (the FOLLOW lamp in the RIG tile's row). The caller takes the clicks on the returned rects. Hover and press floors from the pointer, as the caller's own keys take them.
+fn pills_with(
     p: &Painter,
     track: Rect,
     labels: &[String],
     sel: Option<usize>,
     size: f32,
+    fixed: Option<f32>,
     tipped: usize,
 ) -> Vec<Rect> {
-    let th = t();
     let ctx = p.ctx();
-    paint::inset(p, track, Some(10.0), 2.0, Fill::Base);
-    let inner = track.shrink(px(3.0));
-    let needs: Vec<f32> = labels
-        .iter()
-        .map(|l| text::width(ctx, l, Style::caps(size, th.caption)) + px(14.0))
-        .collect();
-    let widths = pill_widths(&needs, inner.width());
-    let mut x = inner.min.x;
-    let mut out = Vec::new();
-    for (i, (l, &w)) in labels.iter().zip(&widths).enumerate() {
-        let r = Rect::from_min_size(pos2(x, inner.min.y), vec2(w, inner.height()));
-        let ink = if Some(i) == sel {
-            keys::key_ink(false)
-        } else {
-            th.caption
-        };
-        let room = r.width() - px(4.0);
-        let shown = if i < tipped {
-            text::fit_tipped(ctx, l, Style::caps(size, ink), room)
-        } else {
-            l.clone()
-        };
-        if Some(i) == sel {
-            keys::key_face(p, r, Some(7.0), false, false);
+    let strs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let h = track.height();
+    let base = widgets::Segmented {
+        size,
+        pad: 3.0,
+        r: h / 2.0,
+        inner_r: ((h - 6.0) / 2.0).max(1.0),
+        caps: true,
+        ..widgets::Segmented::new(&strs, sel)
+    };
+    let inner_w = track.width() - 2.0 * px(3.0);
+    // (the options' margins come in before a name is cut: at 980 wide "ACOUSTIC" read "ACOU…" with room to spare
+    // in the others' margins, QA P57.28)
+    let words = |l: &str| text::width(ctx, l, base.label_style(800, t().caption));
+    let room = inner_w - fixed.unwrap_or(0.0);
+    let cut = if fixed.is_some() && !strs.is_empty() {
+        &strs[..strs.len() - 1]
+    } else {
+        &strs[..]
+    };
+    let natural: f32 = cut.iter().map(|l| words(l) + px(16.0)).sum();
+    let tight = natural > room;
+    let (margin, inset) = if tight {
+        (px(10.0), px(8.0))
+    } else {
+        (px(16.0), px(12.0))
+    };
+    // (and the caps' letter spacing goes, before a letter does)
+    let base = widgets::Segmented { caps: !tight, ..base };
+    let words = |l: &str| text::width(ctx, l, base.label_style(800, t().caption));
+    let need = |l: &str| words(l) + margin;
+    let widths = match fixed {
+        Some(fw) if !strs.is_empty() => {
+            let n = strs.len() - 1;
+            let mut w = pill_widths(
+                &strs[..n].iter().map(|l| need(l)).collect::<Vec<_>>(),
+                (inner_w - fw).max(0.0),
+            );
+            w.push(fw);
+            w
         }
-        text::caps(
-            p,
-            &shown,
-            r.center(),
-            size,
-            ink,
-            Align2::CENTER_CENTER,
-            Some(room),
-        );
-        out.push(r);
+        _ => pill_widths(&strs.iter().map(|l| need(l)).collect::<Vec<_>>(), inner_w),
+    };
+    // (a name cut to its option, its whole name in the caller's tooltip)
+    let shown: Vec<String> = strs
+        .iter()
+        .zip(&widths)
+        .enumerate()
+        .map(|(i, (l, w))| {
+            if i < tipped {
+                text::fit_tipped(ctx, l, base.label_style(800, t().caption), w - inset)
+            } else {
+                l.to_string()
+            }
+        })
+        .collect();
+    let shown: Vec<&str> = shown.iter().map(String::as_str).collect();
+    let seg = widgets::Segmented {
+        labels: &shown,
+        widths: Some(widths.clone()),
+        ..base
+    };
+    // (the option under the pointer, from the same rects the pill lays out)
+    let mut rects = Vec::with_capacity(widths.len());
+    let mut x = track.min.x + px(3.0);
+    for w in &widths {
+        rects.push(Rect::from_min_size(
+            pos2(x, track.min.y + px(3.0)),
+            vec2(*w, h - 2.0 * px(3.0)),
+        ));
         x += w;
     }
-    out
+    let (hover, press, down) = ctx.input(|i| {
+        (
+            i.pointer.hover_pos(),
+            i.pointer.press_origin(),
+            i.pointer.primary_down(),
+        )
+    });
+    let hover = hover.filter(|m| p.clip_rect().contains(*m));
+    let hot = hover.and_then(|m| rects.iter().position(|r| r.contains(m)));
+    let held = hot.filter(|&i| down && press.is_some_and(|o| rects[i].contains(o)));
+    let id = egui::Id::new(("board-pills", track.min.x.round() as i32, labels.len()));
+    widgets::pill_painted(p, track, id, &seg, hot, held)
 }
 
 /// A lamp key's label size (small caps, points).
@@ -669,6 +708,43 @@ fn follow_w(ctx: &egui::Context, row_w: f32) -> f32 {
     lamp_need(ctx, "FOLLOW").max(px(62.0)).min(row_w / 3.0)
 }
 
+/// A pill option's label style at `size` (small caps, tracked), as `pills_with` draws it.
+fn pill_style(size: f32) -> Style {
+    Style::new(size, 800, t().caption).tracked(text::CAPS_TRACK)
+}
+
+/// The label of the pill that's your own rig, after the song's `tones` with `room` for them all: "ALWAYS YOURS" when
+/// it's on for every song and that fits whole, else "YOURS" (the line under the row says it's on every song). After
+/// Sam Charchian's PR #33 (P62.22).
+fn yours_label(
+    ctx: &egui::Context,
+    tones: &[String],
+    room: f32,
+    size: f32,
+    margin: f32,
+    always: bool,
+) -> &'static str {
+    const WHOLE: &str = "ALWAYS YOURS";
+    let need = |l: &str| text::width(ctx, l, pill_style(size)) + margin;
+    if always && tones.iter().map(|l| need(l)).sum::<f32>() + need(WHOLE) <= room {
+        WHOLE
+    } else {
+        "YOURS"
+    }
+}
+
+/// The RIG tile's FOLLOW key's width beside `tones` (P57.31): `follow_w`, but never so wide the tones are cut while
+/// the lamp alone would leave them whole ("ACOUS..." at 980 with FOLLOW taking a third of the row); the lamp alone
+/// says FOLLOW in its tooltip.
+fn follow_fit(ctx: &egui::Context, row_w: f32, tones: &[String], size: f32) -> f32 {
+    let need: f32 = tones
+        .iter()
+        .map(|l| text::width(ctx, l, pill_style(size)) + px(16.0))
+        .sum();
+    let free = row_w - 2.0 * px(3.0) - need;
+    follow_w(ctx, row_w).min(free.max(px(26.0)))
+}
+
 /// A small toggle key with a light: (rect, on). Its label is the first of `labels` that fits inside the key.
 fn lamp_key(p: &Painter, r: Rect, labels: &[&str], on: bool, hot: bool) {
     let th = t();
@@ -677,22 +753,13 @@ fn lamp_key(p: &Painter, r: Rect, labels: &[&str], on: bool, hot: bool) {
     } else {
         paint::inset(p, r, Some(9.0), 2.0, Fill::Base);
     }
-    let lc = pos2(r.min.x + px(11.0), r.center().y);
-    if on {
-        paint::led(p, lc, 7.0, th.accent);
-    } else {
-        p.circle_filled(lc, 3.0, th.unlit);
-    }
-    if let Some(label) = lamp_label(p.ctx(), r.width(), labels) {
-        caps(
-            p,
-            label,
-            pos2(lc.x + px(8.0), r.center().y),
-            LAMP_CAPS,
-            if on { keys::key_ink(false) } else { th.caption },
-            Align2::LEFT_CENTER,
-        );
-    }
+    lamp_mark(
+        p,
+        r,
+        labels,
+        on,
+        if on { keys::key_ink(false) } else { th.caption },
+    );
     if hot {
         p.rect_stroke(
             r.expand(1.0),
@@ -703,15 +770,46 @@ fn lamp_key(p: &Painter, r: Rect, labels: &[&str], on: bool, hot: bool) {
     }
 }
 
+/// A lamp and then its label (lamp before label wherever a lamp is part of a key, ui-art #17): lit, the accent's
+/// light; off, a dark well with a hairline rim, not a tinted bead.
+fn lamp_mark(p: &Painter, r: Rect, labels: &[&str], on: bool, ink: egui::Color32) {
+    let th = t();
+    let lc = pos2(r.min.x + px(11.0), r.center().y);
+    if on {
+        paint::led(p, lc, 7.0, th.accent);
+    } else {
+        p.circle(lc, 3.0, th.base_lo, Stroke::new(1.0, th.line));
+    }
+    if let Some(label) = lamp_label(p.ctx(), r.width(), labels) {
+        caps(
+            p,
+            label,
+            pos2(lc.x + px(8.0), r.center().y),
+            LAMP_CAPS,
+            ink,
+            Align2::LEFT_CENTER,
+        );
+    }
+}
+
 /// A level meter: a groove, the target band, the level, and a dB readout (CLIP while the input clips). The label
 /// keeps clear of the readout at its widest: a device name after " · " that doesn't fit is cut to its first word
 /// ("IN · FOCUSRITE"), or left off if even that doesn't fit (the header names the device too).
 fn meter(p: &Painter, r: Rect, label: &str, peak: f32, target: bool, clip: bool) {
+    let _steady = qrs_ui::text::steady();
     let th = t();
     let db = 20.0 * peak.max(1e-6).log10();
     let ud = |d: f32| ((d + 60.0) / 60.0).clamp(0.0, 1.0);
     let ctx = p.ctx();
-    let read_w = text::width(ctx, "-100 dB", Style::new(9.0, 800, th.caption));
+    let mut read_w = text::width(ctx, "-100 dB", Style::new(9.0, 800, th.caption));
+    // (larger text in a narrow tile left "OUT" no room beside the widest reading: the one shown, then)
+    if text::width(ctx, label, Style::caps(9.0, th.caption)) > r.width() - read_w - px(8.0) {
+        read_w = text::width(
+            ctx,
+            &format!("{:.0} dB", db.max(-60.0)),
+            Style::new(9.0, 800, th.caption),
+        );
+    }
     let room = (r.width() - read_w - px(8.0)).max(px(12.0));
     let fits = |s: &str| text::width(ctx, s, Style::caps(9.0, th.caption)) <= room;
     let mut label = label.to_string();
@@ -731,8 +829,12 @@ fn meter(p: &Painter, r: Rect, label: &str, peak: f32, target: bool, clip: bool)
         Align2::LEFT_CENTER,
         Some(room),
     );
-    let color = if clip || db > -1.0 {
+    // (the one meter scale, D1053; a target meter is amber under its band too)
+    let hot = f64::from(db) >= qrs_ui::knobs::METER_AMBER_DB;
+    let color = if clip || f64::from(db) >= qrs_ui::knobs::METER_RED_DB {
         th.miss
+    } else if hot {
+        th.warn
     } else if target && db > -18.0 {
         th.hit
     } else if target {
@@ -769,6 +871,11 @@ fn meter(p: &Painter, r: Rect, label: &str, peak: f32, target: bool, clip: bool)
     p.rect_filled(fill, 3.0, color);
 }
 
+/// A kind's colour as words on the page, readable in every theme.
+pub(super) fn kind_ink(k: Kind) -> Color32 {
+    paint::ink_on(faces::kind_colour(k), t().screen)
+}
+
 /// A tone's label for a pill: its first word, at most six letters ("clean lead" → "CLEAN", "breakdown" → "BREAK").
 fn short_tone(label: &str) -> String {
     let w = label.split(' ').next().unwrap_or(label).to_uppercase();
@@ -793,6 +900,20 @@ fn short_device(n: &str) -> String {
     s.to_uppercase()
 }
 
+/// A cab's two mic knobs say the same: a named mic sets its type, and another type is that type's own mic again (the
+/// picture and the lit type said Condenser while a dynamic played).
+fn one_mic(b: &mut Block, turned: &str) {
+    let d = b.def();
+    let (Some(t), Some(m)) = (d.knob_index("mic_type"), d.knob_index("mic_model")) else {
+        return;
+    };
+    match turned {
+        "mic_type" => b.v[m] = 0.0,
+        "mic_model" => b.v[t] = crate::pedalfaces::mic_kind(b) as f32,
+        _ => {}
+    }
+}
+
 /// What changed between two boards, in a few words ("Treble 6.0 \u{2192} 6.5", "Added Mean Green").
 fn change_label(before: &Board, after: &Board) -> String {
     if before.blocks.len() < after.blocks.len()
@@ -804,6 +925,19 @@ fn change_label(before: &Board, after: &Board) -> String {
         && let Some(o) = before.blocks.iter().find(|b| after.index_of(b.uid).is_none())
     {
         return format!("Took off {}", o.def().name);
+    }
+    // (moved: the one without which both are in the same order, not the first of those it went past)
+    let order = |b: &Board, but: u32| {
+        b.blocks
+            .iter()
+            .map(|x| x.uid)
+            .filter(|u| *u != but)
+            .collect::<Vec<_>>()
+    };
+    if order(before, 0) != order(after, 0)
+        && let Some(m) = (after.blocks.iter()).find(|m| order(before, m.uid) == order(after, m.uid))
+    {
+        return format!("Moved {}", m.def().name);
     }
     for (i, a) in after.blocks.iter().enumerate() {
         let Some(j) = before.index_of(a.uid) else {
@@ -824,7 +958,11 @@ fn change_label(before: &Board, after: &Board) -> String {
             [] => {}
             [k] => {
                 let kd = def.knobs[*k];
-                return format!("{} {} \u{2192} {}", kd.label, kd.text(o.v[*k]), kd.text(a.v[*k]));
+                let text = |b: &Block| match def.file {
+                    true => crate::pedalfaces::knob_text(b, *k),
+                    false => kd.text(b.v[*k]),
+                };
+                return format!("{} {} \u{2192} {}", kd.label, text(o), text(a));
             }
             ks => return format!("{} knobs of {}", ks.len(), def.name),
         }
@@ -833,9 +971,19 @@ fn change_label(before: &Board, after: &Board) -> String {
         }
     }
     if (before.level_db - after.level_db).abs() > 1e-6 {
-        return "Board level".into();
+        return "Rig level".into();
     }
-    "The board".into()
+    "The rig".into()
+}
+
+/// The layout to draw `shown` with: `l` (made from `blk` at the frame's start) unless the model changed since, as when
+/// ‹ › swaps it mid-frame; drawing a 2-knob pedal with a 4-knob pedal's layout indexed past its knobs (crash 2026-12-17).
+fn shown_layout(blk: &Block, shown: &Block, l: faces::Layout, r: Rect, detail: Detail) -> faces::Layout {
+    if shown.def().id == blk.def().id {
+        l
+    } else {
+        faces::layout(shown, r, detail)
+    }
 }
 
 /// A block as a miniature of its face (the chain strips): selected, under the mouse, off.
@@ -845,7 +993,8 @@ fn mini(p: &Painter, r: Rect, b: &Block, sel: bool, hot: bool, dim: bool) {
     let l = faces::layout(b, r, Detail::Board);
     faces::miniature(p, r, b, px(90.0));
     if dim {
-        paint::wash(p, r, Color32::BLACK, 0.5);
+        // (about 45% of it left, into the strip's own colour: black on a dark face barely showed, R2 M6)
+        paint::wash(p, r, th.base, 0.55);
     }
     if sel {
         p.rect_stroke(
@@ -864,15 +1013,24 @@ fn mini(p: &Painter, r: Rect, b: &Block, sel: bool, hot: bool, dim: bool) {
     }
 }
 
+/// The Rig card's key to the amp room: whole, and beside a long name.
+const CHANGE: [&str; 2] = ["Change this sound", "Change"];
+
 impl Rack {
     // -- which board ------------------------------------------------------------------------------------------------
 
-    fn source(&self, st: &AppState) -> Source {
+    pub(crate) fn source(&self, st: &AppState) -> Source {
+        if let Some(x) = &self.board.trying {
+            return Source::Trying(x.no);
+        }
         let n = self.board.rig.as_ref().map(|r| r.tones.len()).unwrap_or(0);
         match self.board.pick {
             Some(Pick::Mine) => Source::Mine,
             Some(Pick::Tone(i)) if i < n => Source::Song(i),
-            _ if n > 0 && pb::follow(&st.config) => Source::Song(self.board.song_tone.min(n - 1)),
+            // (a song with no tones of its own that was put on a sound plays it, whatever FOLLOW says)
+            _ if n > 0 && (pb::follow(&st.config) || self.any_tone()) => {
+                Source::Song(self.board.song_tone.min(n - 1))
+            }
             _ => Source::Mine,
         }
     }
@@ -884,7 +1042,7 @@ impl Rack {
         self.board.mine.get_or_insert_with(Board::default)
     }
 
-    /// The board the tile shows (and the engine plays, when the tone is the pedalboard).
+    /// The board the tile shows and edits (and the engine plays, when the tone is the pedalboard: see `heard`).
     pub fn board_now(&mut self, st: &AppState) -> Board {
         match self.source(st) {
             Source::Song(i) => self
@@ -895,7 +1053,28 @@ impl Rack {
                 .map(|t| t.board.clone())
                 .unwrap_or_default(),
             Source::Mine => self.mine(st).clone(),
+            Source::Trying(_) => self
+                .board
+                .trying
+                .as_ref()
+                .map(|x| x.board.clone())
+                .unwrap_or_default(),
         }
+    }
+
+    /// The rig exactly as it is heard, for the stage to draw: `board_now`, or what it's compared with, with the piece held
+    /// out (`without`) off. It is what `board_send` gives the engine, and there is no other way to it.
+    pub(crate) fn heard(&mut self, st: &AppState) -> Board {
+        let mut b = match &self.board.audition {
+            Some(b) => b.clone(),
+            None => self.board_now(st),
+        };
+        for x in &mut b.blocks {
+            if self.board.dry || self.board.without == Some(x.uid) {
+                x.on = false;
+            }
+        }
+        b
     }
 
     /// What's playing, as words: "Be Yourself · wah solo" or "My board".
@@ -911,17 +1090,20 @@ impl Rack {
                     .unwrap_or_default();
                 format!("{} \u{b7} {label}", self.song.title)
             }
-            Source::Mine => self.title.clone().unwrap_or_else(|| "My board".into()),
+            Source::Mine => self.title.clone().unwrap_or_else(|| "Your sound".into()),
+            Source::Trying(_) => self
+                .board
+                .trying
+                .as_ref()
+                .map(|x| x.bench.name.clone())
+                .unwrap_or_default(),
         }
     }
 
     pub(crate) fn board_edit(&mut self, st: &mut AppState, f: impl FnOnce(&mut Board)) {
         // (an edit is heard: a board being auditioned, the room's A/B or a preview, steps aside, B8)
         if self.board.audition.take().is_some() {
-            self.say(
-                "Hearing your rig again",
-                "  \u{b7}  you changed it, so the comparison stopped",
-            );
+            self.say("Back to your sound", "  \u{b7}  comparison off");
         }
         match self.source(st) {
             Source::Song(i) => {
@@ -930,8 +1112,14 @@ impl Rack {
                 }
             }
             Source::Mine => f(self.mine(st)),
+            Source::Trying(_) => {
+                if let Some(x) = self.board.trying.as_mut() {
+                    f(&mut x.board);
+                }
+            }
         }
         self.board.dirty = true;
+        self.board.edited_at = Some(Instant::now());
         self.board_send(st);
     }
 
@@ -942,6 +1130,7 @@ impl Rack {
         }
         self.board.dirty = false;
         self.board.wheeled = None;
+        self.level_still_given(st);
         match self.source(st) {
             Source::Song(i) => {
                 if let Some(r) = self.board.rig.as_mut()
@@ -955,6 +1144,8 @@ impl Rack {
                 pb::set_my_board(&mut st.config, &b);
                 st.save_config();
             }
+            // (a trial is kept by whoever ends it)
+            Source::Trying(_) => {}
         }
         // the change goes on the board's history (to undo)
         let key = self.source_key(st);
@@ -964,7 +1155,7 @@ impl Rack {
                 && before != now
             {
                 let label = change_label(&before, &now);
-                self.board.hist.push((before, label, 0));
+                self.board.hist.push((before, label));
                 if self.board.hist.len() > 100 {
                     self.board.hist.remove(0);
                 }
@@ -972,6 +1163,7 @@ impl Rack {
             }
             self.board.kept = Some(now);
         }
+        self.offer_save(st);
     }
 
     /// Which board is shown, as a key (the edit history is per board).
@@ -984,7 +1176,22 @@ impl Rack {
             .is_some_and(|e| matches!(e.tone(), ToneSpec::Board { .. }))
     }
 
-    /// Give the engine the board the tile shows (only when it changed).
+    /// The one way a tone goes from here to the engine: built off this thread, in the order asked for.
+    fn send(&mut self, st: &AppState, tone: ToneSpec) {
+        let Some(e) = self.engine.clone() else { return };
+        let to = self.source(st);
+        let from = self.board.sent_for.replace(to);
+        // (a song going on to its next tone: no slower than it was)
+        let next_tone = matches!((from, to), (Some(Source::Song(a)), Source::Song(b)) if a != b);
+        let fade = match (&self.board.sent, tone.board()) {
+            (Some(was), Some(now)) if !next_tone => change::fade_for(was, now),
+            _ => ToneFade::Edit,
+        };
+        self.board.sent = tone.board().cloned();
+        e.set_tone_later(tone, fade);
+    }
+
+    /// Give the engine the board that's heard (only when it changed).
     pub(crate) fn board_send(&mut self, st: &AppState) {
         let Some(e) = self.engine().cloned() else {
             return;
@@ -993,32 +1200,63 @@ impl Rack {
             self.board.sent = None;
             return;
         }
-        let mut want = match &self.board.audition {
-            Some(b) => b.clone(),
-            None => self.board_now(st),
-        };
-        if self.board.dry {
-            for b in &mut want.blocks {
-                b.on = false;
-            }
-        }
+        let want = self.heard(st);
         if self.board.sent.as_ref() != Some(&want) {
-            e.set_tone(ToneSpec::Board { board: want.clone() });
-            self.board.sent = Some(want);
+            self.send(st, ToneSpec::Board { board: want });
         }
     }
 
     /// Switch the guitar's tone to the pedalboard.
     pub(crate) fn board_use(&mut self, st: &mut AppState) {
         let b = self.board_now(st);
-        let spec = ToneSpec::Board { board: b.clone() };
+        let spec = ToneSpec::Board { board: b };
         crate::tones::store(&mut st.config, &spec);
         st.save_config();
-        if let Some(e) = self.engine() {
-            e.set_tone(spec);
-        }
-        self.board.sent = Some(b);
+        self.send(st, spec);
         self.say("Tone: Rig", "");
+    }
+
+    /// The song plays a rig here, and not As is or one of the amp's tones.
+    pub(crate) fn rig_in_song(&self, st: &AppState) -> bool {
+        let own = self.board.rig.is_some() && crate::tones::songs_own(&st.config);
+        own || self.board.trying.is_some() || crate::tones::outside(&st.config) == "board"
+    }
+
+    /// The engine on what this song plays (D1112): the rig when its own tones are asked for, else the tone outside
+    /// songs. The player's only: the amp room always plays the rig.
+    pub(crate) fn tone_in_step(&mut self, st: &AppState) {
+        let Some(e) = self.engine().cloned() else {
+            return;
+        };
+        if self.rig_in_song(st) {
+            if !matches!(e.tone(), ToneSpec::Board { board: b } if Some(&b) == self.board.sent.as_ref()) {
+                let board = self.heard(st);
+                self.send(st, ToneSpec::Board { board });
+            }
+            self.board_send(st);
+        } else if self.board_mode() {
+            self.send(st, crate::tones::current(&st.config));
+            self.board.sent = None;
+        }
+    }
+
+    /// The song's own tones, or the tone outside songs, from now on (the Rig card's list, Settings › Tone; D1112).
+    pub(crate) fn songs_own(&mut self, st: &mut AppState, on: bool) {
+        self.board_commit(st);
+        crate::tones::set_songs_own(&mut st.config, on);
+        st.save_config();
+        self.tone_picked(st);
+    }
+
+    /// The tone was picked elsewhere (Settings): a tone held by hand on the card gives way to it.
+    pub(crate) fn tone_picked(&mut self, st: &mut AppState) {
+        self.trial_off(st);
+        self.board.pick = None;
+        self.board.sel = None;
+        self.board.naming = None;
+        let t = self.song.pos;
+        self.board.song_tone = self.board.rig.as_ref().map(|r| r.at(t)).unwrap_or(0);
+        self.tone_in_step(st);
     }
 
     #[cfg(feature = "shots")]
@@ -1045,7 +1283,7 @@ impl Rack {
             self.board.pick = Some(Pick::Mine);
             self.board.mine = Some(b.renewed());
         }
-        // (P31: the file blocks get the library's newest capture and IR; QUICKRS_BOARD_CAPTURES opens the dialog)
+        // (P31: the file blocks get the library's newest capture and IR)
         if crate::captures::ON {
             crate::captures::with(|l| {
                 if l.items.is_empty() {
@@ -1080,41 +1318,84 @@ impl Rack {
         if let Some(id) = sel {
             let b = self.board_now(st);
             self.board.sel = b.blocks.iter().find(|x| x.def().id == id).map(|x| x.uid);
-            // (QUICKRS_BOARD_BAR: the block's bar under the board, not its editor)
-            self.board.editing = self.board.sel.is_some() && std::env::var("QUICKRS_BOARD_BAR").is_err();
         }
-        // (QUICKRS_BOARD_NAM: press NAM on the shown board, as a click on the switch would)
-        if crate::captures::ON && std::env::var("QUICKRS_BOARD_NAM").is_ok() {
-            self.use_amp(st, true);
-            if let Some(id) = sel {
-                let b = self.board_now(st);
-                self.board.sel = b.blocks.iter().find(|x| x.def().id == id).map(|x| x.uid);
-            }
-        }
-        if crate::captures::ON
-            && let Ok(k) = std::env::var("QUICKRS_BOARD_CAPTURES")
-        {
-            let kind = match k.as_str() {
-                "ir" => crate::captures::Kind::Ir,
-                "pedal" => crate::captures::Kind::Pedal,
-                _ => crate::captures::Kind::Nam,
-            };
-            self.board.captures = Some(captures::Dialog::new(kind, self.board.sel));
-        }
-        self.board.shot_hover = std::env::var("QUICKRS_BOARD_HOVER").ok();
-        // QUICKRS_BOARD_TAB=back: the editor on the amp's back panel (a drive's insides)
-        self.board.back = std::env::var("QUICKRS_BOARD_TAB").is_ok_and(|t| t.eq_ignore_ascii_case("back"));
         self.board.sent = None;
         self.board_send(st);
     }
 
     /// Leaving the player: your own board goes back on (when the tone is the pedalboard).
     pub fn board_leave(&mut self, st: &mut AppState) {
+        self.trial_off(st);
         self.board_commit(st);
+        self.hand_learn(st);
+        // (the tone outside songs again: your own board, or the tone picked in Settings)
         if self.board_mode() {
-            let mine = pb::my_board(&st.config);
-            if let Some(e) = self.engine() {
-                e.set_tone(ToneSpec::Board { board: mine });
+            self.send(st, crate::tones::current(&st.config));
+        }
+    }
+
+    /// The song is left: how hard it was picked teaches the hand the next song's tones are levelled for (P61 round 3).
+    /// Never while its own tones play: they keep the levels they have until it's opened again.
+    fn hand_learn(&mut self, st: &mut AppState) {
+        let part = self.board.rig.as_ref().and_then(SongRig::picked_db);
+        crate::inputguard::learn_hand(st, part, self.board.hand_since);
+        self.board.hand_since = crate::inputguard::played();
+    }
+
+    /// The guitar is at rest: nothing rings that a change of level could be heard on. For half a second, or right
+    /// now when the song has just `jumped` (a loop coming round, a seek: what rang belongs to the place left).
+    fn resting(&mut self, st: &AppState, jumped: bool) -> bool {
+        let level = self.engine().map_or(0.0, |e| e.meters().level);
+        #[cfg(test)]
+        let level = self.board.test_input.unwrap_or(level);
+        // (as it came, before the boost: just over the input's noise, -50 dBFS where that isn't known)
+        let cal = crate::inputguard::input(st).map(|i| i.1);
+        let floor = cal.as_ref().and_then(|c| c.floor_db.or(c.heard_floor_db));
+        let line = floor.map_or(-50.0, |f| (f + 8.0).clamp(-70.0, -40.0));
+        if 20.0 * level.max(1e-9).log10() > line {
+            self.board.rest_from = None;
+            return false;
+        }
+        let from = *self.board.rest_from.get_or_insert_with(Instant::now);
+        jumped || from.elapsed() >= Duration::from_millis(500)
+    }
+
+    /// The song tone on the tile while one of the song's tones is being measured: its number, the level quickRS gave it
+    /// and its board, as they are before a level lands. None: nothing can land, or Undo's boards aren't this tone's.
+    fn tone_before(&self, st: &AppState) -> Option<(usize, f32, Board)> {
+        let r = self.board.rig.as_ref()?;
+        r.waiting.or(r.held)?;
+        let Source::Song(i) = self.source(st) else {
+            return None;
+        };
+        if self.board.kept_for != self.source_key(st) {
+            return None;
+        }
+        let t = r.tones.get(i)?;
+        Some((i, t.level_app?, t.board.clone()))
+    }
+
+    /// A tone's measured level landed (`was`: `tone_before`): the boards Undo keeps for it follow. One that was the tone
+    /// as it stood becomes the tone as it stands (its level, and the gate or make-up that came with it); another at
+    /// quickRS's stand-in level gets the level. (Round 3 M1: Undo put the stand-in back and kept it as the player's own.)
+    fn level_landed(&mut self, was: Option<(usize, f32, Board)>) {
+        let Some((i, a, before)) = was else { return };
+        let Some(t) = self.board.rig.as_ref().and_then(|r| r.tones.get(i)) else {
+            return;
+        };
+        let (Some(b), now) = (t.level_app, t.board.clone()) else {
+            return;
+        };
+        if at_level(&now, a) && crate::room::rigs::same_sound(&now, &before) {
+            return;
+        }
+        let b0 = &mut self.board;
+        let all = b0.kept.iter_mut().chain(b0.hist.iter_mut().map(|h| &mut h.0));
+        for x in all.chain(b0.redo.iter_mut().map(|h| &mut h.0)) {
+            if crate::room::rigs::same_sound(x, &before) {
+                *x = now.clone();
+            } else if at_level(x, a) {
+                x.level_db = b;
             }
         }
     }
@@ -1126,9 +1407,16 @@ impl Rack {
 
     /// Every frame: the song's rig, following its tone changes, the engine in step, the level check.
     pub fn board_update(&mut self, st: &mut AppState) {
+        // (how loud the sounds saved since are: measured off this thread, P56.3)
+        crate::soundlinks::settle(&mut st.userdata);
         let key = format!("{}|{}", self.song.sid, self.song.part_name);
         if self.board.rig_for != key {
+            // (a trial was over the song before)
+            self.trial_off(st);
             self.board_commit(st);
+            // (the song or part before this one teaches the hand this one's tones are levelled for; what was played
+            // before a song counts for none)
+            self.hand_learn(st);
             self.board.rig_for = key;
             self.board.rig = SongRig::new(&self.song.arr, &self.song.sid, &self.song.part_name, &st.userdata);
             self.sounds_forget();
@@ -1139,15 +1427,55 @@ impl Rack {
             let t = self.song.pos;
             self.board.song_tone = self.board.rig.as_ref().map(|r| r.at(t)).unwrap_or(0);
         }
+        // (a sound just put on one of its tones: evened once it's measured, D922; an edit under way comes first)
+        // (the tone being played on now waits: never a jump in the middle of it, P61)
+        let (t, busy) = (self.song.pos, self.board.holding);
+        // (a tone reached before it was measured gets its level in the first rest, or at a quiet jump: round 3, it
+        // stayed up to 4.6 dB too quiet for as long as a loop kept it sounding)
+        let jumped = t > self.board.pos_seen + 0.5 || t < self.board.pos_seen - 0.05;
+        self.board.pos_seen = t;
+        let measuring = self
+            .board
+            .rig
+            .as_ref()
+            .is_some_and(|r| r.waiting.or(r.held).is_some());
+        let free = measuring && self.resting(st, jumped);
+        let was = self.tone_before(st);
+        if !self.board.dirty
+            && let Some(r) = self.board.rig.as_mut()
+        {
+            let hearing =
+                (self.song.playing && !free).then(|| if busy { self.board.song_tone } else { r.at(t) });
+            if r.settle(&st.userdata, t, hearing) {
+                self.level_landed(was);
+            } else if r.waiting.is_some() || r.held.is_some() {
+                st.ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
+        self.board.holding = false;
         if self.board.pick.is_none() && pb::follow(&st.config) {
             let t = self.song.pos;
             if let Some(i) = self.board.rig.as_ref().map(|r| r.at(t))
                 && i != self.board.song_tone
             {
-                self.board_commit(st);
-                self.board.song_tone = i;
-                self.board.sel = None;
+                // (the tile is in use: the tone it shows stays till it isn't, P56.4, D722)
+                if self.tile_busy(&st.ctx) {
+                    self.board.holding = true;
+                    st.ctx.request_repaint_after(Duration::from_millis(250));
+                } else {
+                    self.board_commit(st);
+                    self.board.song_tone = i;
+                    if self.board.trying.is_none() {
+                        self.board.sel = None;
+                    }
+                }
             }
+        }
+        // (another board shown: its Save key is quiet)
+        let shown = self.source_key(st);
+        if self.board.offer.as_ref().is_some_and(|o| o.key != shown) {
+            self.board.offer = None;
+            self.board.naming = None;
         }
         // a drag or move whose face wasn't drawn to see the button come up: ended, its edit kept (B1). A move whose
         // strip drew it last pass is left to that strip, which drops it where it was let go (P38.1: ending it here,
@@ -1178,6 +1506,7 @@ impl Rack {
         }
         // a board shown for the first time: what it is now is where undo stops
         self.history_here(st);
+        self.even_piece(st);
         self.board_send(st);
         // the interface clipping while the board plays: CLIP held on the input meter, and said every 30 s at most
         if let Some(clips) = self.engine().map(|e| e.meters().clips) {
@@ -1191,39 +1520,11 @@ impl Rack {
                     self.board.clip_said = Some(Instant::now());
                     self.say(
                         "Your input is clipping",
-                        "  \u{b7}  turn the gain on your interface down a little",
+                        "  \u{b7}  turn the gain knob on your interface down a little",
                     );
                 }
             }
             self.board.clips_seen = Some(clips);
-        }
-        if let Some((until, peak)) = self.board.level {
-            let now = self.engine().map(|e| e.meters().peak).unwrap_or(0.0);
-            let peak = peak.max(now);
-            if Instant::now() >= until {
-                self.board.level = None;
-                let db = 20.0 * peak.max(1e-6).log10();
-                let note = if peak < 1e-4 {
-                    "Nothing heard: is your instrument plugged in, the INST button on?".to_string()
-                } else if db > -1.0 {
-                    format!(
-                        "Peaks at {db:.0} dB: clipping, turn the interface's gain down until its ring stays green"
-                    )
-                } else if db > -4.0 {
-                    format!(
-                        "Peaks at {db:.0} dB: a little hot, a touch less gain (amber only on your hardest notes)"
-                    )
-                } else if db < -22.0 {
-                    format!("Peaks at {db:.0} dB: quiet, turn the interface's gain up")
-                } else if db < -14.0 {
-                    format!("Peaks at {db:.0} dB: a little quiet, a touch more gain")
-                } else {
-                    format!("Peaks at {db:.0} dB: just right")
-                };
-                self.board.level_note = Some(note);
-            } else {
-                self.board.level = Some((until, peak));
-            }
         }
     }
 
@@ -1243,44 +1544,33 @@ impl Rack {
                     v
                 };
                 b.blocks[i].v[knob] = kd.clamp(v);
+                one_mic(&mut b.blocks[i], kd.key);
             }
         });
     }
 
     pub(crate) fn toggle_block(&mut self, st: &mut AppState, uid: u32) {
+        let before = self.board_now(st);
+        let mut pair = std::mem::take(&mut self.board.ir_pair);
         self.board_edit(st, |b| {
             if let Some(i) = b.index_of(uid) {
                 b.blocks[i].on = !b.blocks[i].on;
                 // (an amp or cab switched on takes over from the others: one amp plays, P31)
                 if crate::captures::ON {
-                    captures::engage(b, uid, captures::has_cab);
+                    captures::engage_keeping(b, uid, &mut pair);
                 }
             }
         });
+        self.board.ir_pair = pair;
         self.board_commit(st);
-    }
-
-    /// Swap a block's model for another (its knobs carried over by key). An amp for an amp keeps the sound's level
-    /// (P37.6c, D139): the board's level moves by the measured loudness of the old amp minus the new one at their
-    /// gains (`loudness::swap_trim`). Returns that move, dB.
-    pub(crate) fn change_model(&mut self, st: &mut AppState, uid: u32, model: usize) -> f32 {
-        let mut moved = 0.0;
-        self.board_edit(st, |b| {
-            if let Some(i) = b.index_of(uid) {
-                let old = b.blocks[i];
-                let new = old.changed_to(model);
-                let t = qrs_audio::board::loudness::swap_trim(&old, &new);
-                if t.abs() >= 0.25 {
-                    let to = ((b.level_db + t) * 2.0).round() / 2.0;
-                    let to = to.clamp(-24.0, 12.0);
-                    moved = to - b.level_db;
-                    b.level_db = to;
-                }
-                b.blocks[i] = new;
-            }
-        });
-        self.board_commit(st);
-        moved
+        // (two cab IRs together: said, or that switched-on cab would seem not to have taken over)
+        let b = self.board_now(st);
+        if captures::pair_of(&b, uid).is_some()
+            && let Some(w) = captures::cab_words(&before, &b, uid)
+            && let Some(n) = b.index_of(uid).and_then(|i| Self::file_name(&b.blocks[i]))
+        {
+            self.say(format!("Playing {n}"), format!("  \u{b7}  {w}"));
+        }
     }
 
     /// Step to the next (or previous) model of the block's kind.
@@ -1315,12 +1605,12 @@ impl Rack {
         let at = same.iter().position(|&j| j == b.blocks[i].model).unwrap_or(0) as i32;
         let n = same.len() as i32;
         let next = same[((at + dir).rem_euclid(n)) as usize];
-        let _ = self.change_model(st, uid, next);
+        self.change_piece(st, uid, change::To::Model(next));
     }
 
     pub(crate) fn add_block(&mut self, st: &mut AppState, at: usize, model: usize) {
         if self.board_now(st).blocks.len() >= MAX_BLOCKS {
-            self.say("The board is full", "  \u{b7}  12 blocks at most");
+            self.say("The rig is full", "  \u{b7}  12 blocks at most");
             return;
         }
         let mut blk = Block::new(model);
@@ -1357,12 +1647,13 @@ impl Rack {
             return;
         };
         if self.board_now(st).blocks.len() >= MAX_BLOCKS {
-            self.say("The board is full", "  \u{b7}  12 blocks at most");
+            self.say("The rig is full", "  \u{b7}  12 blocks at most");
             return;
         }
         blk.set_asset(asset);
         let uid = blk.uid;
         let ir = crate::captures::with(|l| l.get(asset).and_then(|i| i.ir));
+        let before = self.board_now(st);
         self.board_edit(st, |b| {
             let at = at.min(b.blocks.len());
             b.blocks.insert(at, blk);
@@ -1375,7 +1666,9 @@ impl Rack {
         self.board.sel = Some(uid);
         self.board.picker = None;
         if let Some(n) = crate::captures::name_of(asset) {
-            self.say(format!("Added {n}"), "");
+            let tail = captures::cab_words(&before, &self.board_now(st), uid)
+                .map_or(String::new(), |w| format!("  \u{b7}  {w}"));
+            self.say(format!("Added {n}"), tail);
         }
     }
 
@@ -1405,7 +1698,6 @@ impl Rack {
         });
     }
 
-    /// Put a whole board in (a starting board, a saved one); the one it replaces can be had back.
     /// A board shown for the first time (another source, another song): what it is now is where undo stops. Run
     /// every frame; the amp room runs it too before a step that changes the source (a sound put on over a song's
     /// tone), so that step is on the new board's history and can be undone.
@@ -1416,8 +1708,9 @@ impl Rack {
             self.board.kept = Some(self.board_now(st));
             self.board.hist.clear();
             self.board.redo.clear();
-            self.board.ab = None;
-            self.board.last_start = None;
+            self.board.evened.clear();
+            self.board.gave.clear();
+            self.board.hearing = None;
         }
     }
 
@@ -1426,19 +1719,11 @@ impl Rack {
         self.board.hist.len()
     }
 
-    /// The steps since `from` as one (the amp room's whole-rig load or scene switch): undo puts `before` back and
-    /// leaves `tag` in `stepped`, the caller's note of its own state to restore.
-    pub(crate) fn step_as_one(
-        &mut self,
-        st: &mut AppState,
-        from: usize,
-        before: Board,
-        label: String,
-        tag: u64,
-    ) {
+    /// The steps since `from` as one (a whole rig put on in the amp room): undo puts `before` back.
+    pub(crate) fn step_as_one(&mut self, st: &mut AppState, from: usize, before: Board, label: String) {
         self.board_commit(st);
         self.board.hist.truncate(from);
-        self.board.hist.push((before, label, tag));
+        self.board.hist.push((before, label));
         if self.board.hist.len() > 100 {
             self.board.hist.remove(0);
         }
@@ -1446,17 +1731,8 @@ impl Rack {
         self.board.kept = Some(self.board_now(st));
     }
 
-    pub(crate) fn load_board(&mut self, st: &mut AppState, name: &str, b: Board) {
-        let before = self.board_now(st);
-        self.board.undo = Some((before, self.board_title(st)));
-        let fresh = b.renewed();
-        self.board_edit(st, |cur| *cur = fresh);
-        self.board_commit(st);
-        self.board.sel = None;
-        self.say(format!("{name} board on"), "  \u{b7}  Undo in the big view");
-    }
-
-    fn pick_tone(&mut self, st: &mut AppState, pick: Pick) {
+    pub(crate) fn pick_tone(&mut self, st: &mut AppState, pick: Pick) {
+        self.trial_off(st);
         self.board_commit(st);
         if matches!(pick, Pick::Tone(_)) && pb::always_mine(&st.config) {
             pb::set_always_mine(&mut st.config, false);
@@ -1465,15 +1741,22 @@ impl Rack {
         self.board.pick = Some(pick);
         self.board.sel = None;
         self.board.picker = None;
+        self.board.naming = None;
     }
 
     pub(crate) fn set_follow(&mut self, st: &mut AppState, on: bool) {
+        // (over another tone than the rig, `follow` is what says songs play their own: yours for this song only)
+        if !on && crate::tones::outside(&st.config) != "board" {
+            return self.pick_tone(st, Pick::Mine);
+        }
+        self.trial_off(st);
         self.board_commit(st);
         pb::set_follow(&mut st.config, on);
         pb::set_always_mine(&mut st.config, false);
         st.save_config();
         self.board.pick = None;
         self.board.sel = None;
+        self.board.naming = None;
         if on {
             let t = self.song.pos;
             self.board.song_tone = self.board.rig.as_ref().map(|r| r.at(t)).unwrap_or(0);
@@ -1492,6 +1775,50 @@ impl Rack {
         self.board.sel = None;
         self.board.sent = None;
         self.board.kept_for = String::new();
+        self.sounds_forget();
+        self.as_heard(st);
+    }
+
+    /// What plays now is the rig the engine has: its pieces are the engine's own, so nothing is built or faded again
+    /// (P63.7: through the amp room's door the guitar never changes).
+    fn as_heard(&mut self, st: &AppState) {
+        let Some(ToneSpec::Board { board: heard }) = self.engine().map(|e| e.tone()) else {
+            return;
+        };
+        let now = self.board_now(st);
+        if !crate::room::rigs::same_but_level(&now, &heard) {
+            return;
+        }
+        let as_heard = |b: &mut Board| {
+            for (x, o) in b.blocks.iter_mut().zip(&heard.blocks) {
+                x.uid = o.uid;
+            }
+        };
+        match self.source(st) {
+            Source::Song(i) => {
+                if let Some(t) = self.board.rig.as_mut().and_then(|r| r.tones.get_mut(i)) {
+                    as_heard(&mut t.board);
+                }
+            }
+            Source::Mine => as_heard(self.mine(st)),
+            Source::Trying(_) => {}
+        }
+    }
+
+    /// The amp room is up: it plays the rig, whatever the song played (the tone outside songs, for one).
+    pub(crate) fn rig_plays(&mut self, st: &AppState) {
+        if self.board_mode() {
+            self.board_send(st);
+        } else {
+            let board = self.heard(st);
+            self.send(st, ToneSpec::Board { board });
+        }
+    }
+
+    /// The name of the rig that plays, as the Rig card has it.
+    pub(crate) fn rig_name(&mut self, st: &AppState) -> String {
+        let plays = self.plays(st);
+        self.plays_name(st, &plays)
     }
 
     /// The amp room in a song's context: the song's tones read for it, `pick` the tone playing in the player.
@@ -1518,7 +1845,7 @@ impl Rack {
 
     /// The wheel over a control turns it (true: the wheel was used here).
     pub fn board_wheel(&mut self, st: &mut AppState, pos: Pos2, notches: f32, shift: bool) -> bool {
-        if !self.board.open && self.sounds_wheel(pos, notches) {
+        if self.sounds_wheel(pos, notches) {
             return true;
         }
         let Some(spot) = self
@@ -1551,79 +1878,32 @@ impl Rack {
         true
     }
 
-    /// Typing a name for Save as (true: the event was used).
+    /// The keys of the name field and the sounds list, while one is open (true: the event was used).
     pub fn board_key(&mut self, st: &mut AppState, ev: &Event) -> bool {
-        let Some(name) = self.board.naming.as_mut() else {
-            // (the sounds list, while it's open and the big view isn't)
-            return !self.board.open && self.sounds_key(st, ev);
+        use savechip::Typed;
+        let Some(n) = self.board.naming.as_mut() else {
+            // (the sounds list, while it's open)
+            return self.sounds_key(st, ev);
         };
-        match ev {
-            Event::Text(s) => {
-                if name.chars().count() < 40 {
-                    name.push_str(s);
-                }
-                true
-            }
-            Event::Key {
-                key: Key::Backspace,
-                pressed: true,
-                ..
-            } => {
-                name.pop();
-                true
-            }
-            Event::Key {
-                key: Key::Escape,
-                pressed: true,
-                ..
-            } => {
-                self.board.naming = None;
-                true
-            }
-            Event::Key {
-                key: Key::Enter,
-                pressed: true,
-                ..
-            } => {
-                let n = name.trim().to_string();
-                self.board.naming = None;
-                if !n.is_empty() {
-                    let b = self.board_now(st);
-                    pb::save_as(&mut st.config, &n, &b);
-                    st.save_config();
-                    self.say(format!("Saved \u{201c}{n}\u{201d}"), "  \u{b7}  in Presets");
-                }
-                true
-            }
-            _ => false,
+        // (folded away with the field open: the keys are the song's again)
+        if self.board.tile_pass + 2 < st.ctx.cumulative_pass_nr() {
+            self.board.naming = None;
+            return false;
         }
+        match n.key(&st.ctx, ev) {
+            Typed::No => return false,
+            Typed::Yes => {}
+            Typed::Cancel => self.board.naming = None,
+            Typed::Enter => self.name_done(st),
+        }
+        true
     }
 
     // -- a block's face, played with the mouse ----------------------------------------------------------------------
 
-    /// A block's face anywhere (the room's open unit): played as on the tile, `tag` its own (B1). Returns the knob
-    /// under the mouse or being turned.
-    pub(crate) fn unit_face(
-        &mut self,
-        ui: &Ui,
-        st: &mut AppState,
-        blk: Block,
-        r: Rect,
-        tag: &'static str,
-    ) -> Option<usize> {
-        self.face_ui(ui, st, blk, r, Detail::Full, tag).map(|h| h.knob)
-    }
-
-    /// A block's face, played with the mouse. Returns the control under the mouse or being turned.
-    fn face_ui(
-        &mut self,
-        ui: &Ui,
-        st: &mut AppState,
-        blk: Block,
-        r: Rect,
-        detail: Detail,
-        tag: &'static str,
-    ) -> Option<HotCtl> {
+    /// A block's face, played with the mouse: on the tile and in the amp room, `tag` each one's own (B1).
+    pub(crate) fn unit_face(&mut self, ui: &Ui, st: &mut AppState, blk: Block, r: Rect, tag: &'static str) {
+        let detail = Detail::Full;
         let ctx = ui.ctx().clone();
         let def = blk.def();
         // (every control on a face is real: a capture's skin only where each of its controls maps to a real knob,
@@ -1633,24 +1913,25 @@ impl Rack {
         if self.board.inert {
             let now = self.board_now(st);
             let shown = now.index_of(blk.uid).map(|i| now.blocks[i]).unwrap_or(blk);
-            faces::draw(ui.painter(), r, &shown, &l, detail, Hot::default());
-            return None;
+            faces::draw(
+                ui.painter(),
+                r,
+                &shown,
+                &shown_layout(&blk, &shown, l, r, detail),
+                detail,
+                Hot::default(),
+            );
+            return;
         }
         let mut hot = Hot::default();
-        let mut shapes: Vec<(usize, Rect, Ctl)> = Vec::new();
-        for &(k, c, d) in l.knobs.iter().chain(&l.extra) {
-            shapes.push((k, Rect::from_center_size(c, Vec2::splat(d)), Ctl::Knob));
-        }
-        for &(k, tr) in &l.faders {
-            let across = def.face == Face::Cab;
-            shapes.push((k, tr, Ctl::Fader { across }));
-        }
         let shift = ctx.input(|i| i.modifiers.shift);
         let spots: Vec<(usize, Rect, bool, f32)> = l
             .knobs
             .iter()
-            .chain(&l.extra)
-            .map(|&(k, c, d)| (k, Rect::from_center_size(c, Vec2::splat(d + 10.0)), false, 160.0))
+            .map(|&k| (k, 10.0))
+            // (the added ones are small on their plate: more room round each to take hold of)
+            .chain(l.extra.iter().map(|&k| (k, 10.0 + k.2 * 0.4)))
+            .map(|((k, c, d), more)| (k, Rect::from_center_size(c, Vec2::splat(d + more)), false, 160.0))
             .chain(l.faders.iter().map(|&(k, tr)| {
                 let across = def.face == Face::Cab;
                 let hit = if across {
@@ -1661,9 +1942,6 @@ impl Rack {
                 (k, hit, across, if across { tr.width() } else { tr.height() })
             }))
             .collect();
-        for &(k, cr) in &l.choices {
-            shapes.push((k, cr, Ctl::Choice));
-        }
         for (k, hit, across, len) in spots {
             self.board.wheel.push(WheelSpot {
                 uid: blk.uid,
@@ -1683,6 +1961,18 @@ impl Rack {
             if resp.double_clicked() {
                 self.board.drag = None;
                 self.set_knob(st, blk.uid, k, kd.def);
+                self.board_commit(st);
+                continue;
+            }
+            // (the Needle Comp's ratio is drawn as its four keys over a hidden dial: a click on a key sets its ratio,
+            // P57.31; a drag or the wheel still turns it through the values between)
+            if resp.clicked()
+                && def.id == "studio_comp"
+                && kd.key == "ratio"
+                && let Some(at) = resp.interact_pointer_pos()
+            {
+                self.board.drag = None;
+                self.set_knob(st, blk.uid, k, ratio_key(hit.center(), at));
                 self.board_commit(st);
                 continue;
             }
@@ -1785,43 +2075,27 @@ impl Rack {
                 self.toggle_block(st, blk.uid);
             }
         }
-        // (screenshots: a knob shown as hovered in the editor)
-        if tag == "editor"
-            && hot.hover.is_none()
-            && hot.active.is_none()
-            && let Some(key) = self.board.shot_hover.as_deref()
-        {
-            hot.hover = def.knob_index(key).filter(|k| shapes.iter().any(|s| s.0 == *k));
-        }
         // the face drawn with the values as they now are
         let now = self.board_now(st);
         let shown = now.index_of(blk.uid).map(|i| now.blocks[i]).unwrap_or(blk);
+        if shown.def().id != blk.def().id {
+            // (‹ › swapped the model this frame: draw the new one with its own layout, nothing hot)
+            let l = faces::layout(&shown, r, detail);
+            faces::draw(ui.painter(), r, &shown, &l, detail, Hot::default());
+            return;
+        }
         faces::draw(ui.painter(), r, &shown, &l, detail, hot);
-        let k = hot.active.or(hot.hover)?;
-        let &(_, rect, ctl) = shapes.iter().find(|s| s.0 == k)?;
-        Some(HotCtl { knob: k, rect, ctl })
     }
 
     // -- the chain strip ------------------------------------------------------------------------------------------
 
-    /// The chain in `well`, each block a miniature of its face; with `names`, each named under it (the editor's
-    /// strip).
-    pub(crate) fn chain_ui(
-        &mut self,
-        ui: &Ui,
-        st: &mut AppState,
-        well: Rect,
-        tag: &'static str,
-        names: bool,
-    ) {
+    /// The chain in `well`, each block a miniature of its face, in the rows it needs so every unit is in view (P62.19).
+    pub(crate) fn chain_ui(&mut self, ui: &Ui, st: &mut AppState, well: Rect) {
         let p = ui.painter().clone();
         let th = t();
         let ctx = ui.ctx().clone();
         let b = self.board_now(st);
-        let name_h = if names { px(15.0) } else { 0.0 };
-        let h0 = (well.height() - px(14.0) - name_h).max(px(20.0));
-        let cy = well.min.y + px(7.0) + h0 / 2.0;
-        let jack = |x: f32, right: bool| {
+        let jack = |x: f32, cy: f32, right: bool| {
             let c = pos2(x, cy);
             p.rect_filled(
                 Rect::from_center_size(c, vec2(px(8.0), px(8.0))),
@@ -1839,69 +2113,36 @@ impl Rack {
                 Color32::from_rgb(154, 166, 178),
             );
         };
-        jack(well.min.x + px(12.0), true);
-        jack(well.max.x - px(12.0), false);
-        let gap = px(if names { 16.0 } else { 9.0 });
-        let add_w = px(26.0);
-        // (a capture unit with no file is a narrow dashed tile, a pedal wide, not a big grey slab: P54.24)
-        let widths: Vec<f32> = b
-            .blocks
-            .iter()
-            .map(|x| {
-                if faces::silver::missing(x) {
-                    return h0 * 0.62;
-                }
-                let s = faces::board_size(x);
-                h0 * s.x / s.y.max(1.0)
-            })
-            .collect();
-        let total: f32 = widths.iter().sum::<f32>() + gap * (b.blocks.len() as f32 + 1.0) + add_w;
-        let avail = well.width() - px(44.0);
-        let k = (avail / total).min(1.0);
-        let h = h0 * k;
-        // (room to spare: the blocks spread out, up to four times the gap)
-        let gk = if k >= 1.0 {
-            (gap + (avail - total) / (b.blocks.len() as f32 + 1.0)).min(gap * 4.0)
-        } else {
-            gap * k
-        };
-        let mut x = well.min.x + px(22.0);
-        let cable = |x0: f32, x1: f32| {
-            p.line_segment(
-                [pos2(x0, cy), pos2(x1, cy)],
-                Stroke::new(2.0, Color32::from_rgb(71, 89, 107)),
-            );
-        };
-        let mut chips: Vec<(u32, Rect)> = Vec::new();
-        cable(well.min.x + px(16.0), x);
-        for (blk, w) in b.blocks.iter().zip(&widths) {
-            x += gk;
-            let r = Rect::from_min_size(pos2(x, cy - h / 2.0), vec2(w * k, h));
-            cable(x - gk, x);
-            chips.push((blk.uid, r));
-            x += w * k;
+        let aspects: Vec<f32> = b.blocks.iter().map(rows::aspect).collect();
+        let l = rows::lay(&aspects, well, self.board.chain_rows);
+        rows::cables(&p, well, &l);
+        jack(well.min.x + px(12.0), l.ys[0], true);
+        jack(well.max.x - px(12.0), l.ys[l.ys.len() - 1], false);
+        let chips: Vec<(u32, Rect)> = b.blocks.iter().map(|x| x.uid).zip(l.units).collect();
+        let (add, gk) = (l.add, px(9.0));
+        let view = well.shrink2(vec2(px(6.0), 0.0));
+        #[cfg(test)]
+        {
+            self.board.chips.clone_from(&chips);
         }
-        self.board.chips = chips.clone();
-        // + adds after the shown block (or at the end)
-        x += gk;
-        cable(x - gk, x);
-        let add = Rect::from_center_size(pos2(x + add_w * 0.5, cy), Vec2::splat(add_w));
-        cable(add.max.x, well.max.x - px(16.0));
+        let p = p.with_clip_rect(view.intersect(p.clip_rect()));
         // the chip being dragged follows the mouse; where it would land shows as a gap in the order
         let moving = self.board.moving;
         let pointer = ctx.input(|i| i.pointer.hover_pos());
         let mut lifted: Option<(Rect, Block, bool)> = None;
         for (i, (uid, r)) in chips.iter().enumerate() {
             let blk = b.blocks[i];
-            // (owner, P37.6c: the remove key at the top right of the hovered unit, the "i" at its bottom right, apart;
-            // the key is answered before the unit, and a press on it never selects or drags the unit. Shown while
-            // the pointer is over the unit or the key itself, so reaching for it doesn't hide it.)
-            let (xr, _) = chip_keys(*r);
+            // (owner, P37.6c: the remove key at the top right of the hovered unit; it is answered before the unit, and
+            // a press on it never selects or drags the unit. Shown while the pointer is over the unit or the key
+            // itself, so reaching for it doesn't hide it.)
+            let xr = remove_key(*r);
+            // (whole: the strip's top edge cut it on a tall unit)
+            let xr = xr.translate(vec2(0.0, (view.min.y + px(1.0) - xr.min.y).max(0.0)));
             let near = pointer.is_some_and(|q| r.contains(q) || xr.contains(q));
             let on_x = pointer.is_some_and(|q| xr.contains(q));
-            let show_x = near && moving.is_none() && !self.board.inert && !b.blocks.is_empty();
+            let show_x = near && moving.is_none() && !self.board.inert;
             if show_x {
-                let xresp = interact(ui, xr, (tag, "remove", *uid), Sense::click());
+                let xresp = interact(ui, xr, ("tile", "remove", *uid), Sense::click());
                 if xresp.clicked() {
                     self.remove_block(st, *uid);
                     return;
@@ -1912,17 +2153,21 @@ impl Rack {
             } else {
                 Sense::click_and_drag()
             };
-            let resp = interact(ui, *r, (tag, "chip", *uid), sense);
+            let resp = interact(ui, *r, ("tile", "chip", *uid), sense);
             let sel = self.board.sel == Some(*uid);
             let hovered = resp.hovered();
             if hovered {
                 ctx.set_cursor_icon(CursorIcon::PointingHand);
                 self.tip = Some((
-                    format!("{} \u{b7} {}", blk.def().shown_name(), after_line(&blk)),
                     if blk.on {
-                        "click to show \u{b7} double-click: off \u{b7} drag: reorder".into()
+                        Tip::new(format!("{} \u{b7} {}", blk.def().name, after_line(&blk))).how(&[
+                            (Gesture::Click, "show"),
+                            (Gesture::DoubleClick, "turn off"),
+                            (Gesture::Drag, "reorder"),
+                        ])
                     } else {
-                        "off \u{b7} double-click: on".into()
+                        Tip::new(format!("{} (off) \u{b7} {}", blk.def().name, after_line(&blk)))
+                            .how(&[(Gesture::DoubleClick, "turn on"), (Gesture::Drag, "reorder")])
                     },
                     pos2(r.center().x, well.max.y + px(4.0)),
                     Align2::CENTER_TOP,
@@ -1934,32 +2179,34 @@ impl Rack {
                 self.board.sel = Some(*uid);
                 self.board.picker = None;
             }
+            // (held where it was pressed: the pointer has already moved by the time a press is a drag)
             if resp.drag_started()
-                && let Some(pos) = resp.interact_pointer_pos()
+                && let Some(pos) = ctx.input(|i| i.pointer.press_origin().or(i.pointer.interact_pos()))
             {
                 self.board.moving = Some(MoveDrag {
-                    tag,
                     uid: *uid,
                     grab: pos.x - r.min.x,
                     x: r.min.x,
+                    grab_y: pos.y - r.min.y,
+                    y: r.min.y,
                     moved: false,
                     pass: ctx.cumulative_pass_nr(),
                 });
             }
             if let Some(m) = self.board.moving.as_mut()
                 && m.uid == *uid
-                && m.tag == tag
             {
                 m.pass = ctx.cumulative_pass_nr();
                 if ctx.input(|i| i.pointer.any_down()) {
                     if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
                         m.x = pos.x - m.grab;
+                        m.y = pos.y - m.grab_y;
                         m.moved = m.moved || resp.dragged();
                     }
                 } else {
                     // let go: the chips whose centres are left of the dropped one's come before it
-                    let centre = m.x + r.width() / 2.0;
-                    let to = drop_index(&chips, *uid, centre);
+                    let centre = pos2(m.x, m.y) + r.size() / 2.0;
+                    let to = rows::drop_index(&chips, *uid, centre);
                     let moved = m.moved;
                     self.board.moving = None;
                     if moved && b.index_of(*uid) != Some(to) {
@@ -1969,38 +2216,23 @@ impl Rack {
                 }
             }
             match moving {
-                Some(m) if m.uid == *uid && m.moved && m.tag == tag => {
+                Some(m) if m.uid == *uid && m.moved => {
                     // (lifted: drawn last, over its neighbours, with where it lands marked; its place a hollow)
                     ctx.set_cursor_icon(CursorIcon::Grabbing);
-                    lifted = Some((
-                        Rect::from_min_size(pos2(m.x, r.min.y - px(4.0)), r.size()),
-                        blk,
-                        sel,
-                    ));
+                    lifted = Some((Rect::from_min_size(pos2(m.x, m.y - px(4.0)), r.size()), blk, sel));
                     paint::inset(&p, *r, Some(px(6.0)), 1.0, Fill::Base);
                 }
-                _ if faces::silver::missing(&blk) => empty_capture(&p, *r, &blk, sel, hovered),
-                _ => mini(&p, *r, &blk, sel, hovered, !blk.on || self.board.dry),
-            }
-            if names {
-                // (a capture by its own short name)
-                let name = match Rack::file_name(&blk) {
-                    Some(n) if blk.def().file => crate::room::rig::short_capture_name(&n),
-                    _ => blk.def().name.to_string(),
-                };
-                // (cut short in a crowded chain: the unit's tooltip names it whole, P54.35; each name keeps 4 short of
-                // the half-gap, so two neighbours' names are 8 apart: "Script Phase" ran into "Graphite Ec…" at 980,
-                // round 3 M6, D572)
-                let ns = Style::new(9.5, 800, if sel { th.accent_ink } else { th.caption });
-                let shown = text::fit_tipped(&ctx, &name, ns, r.width() + gk - px(8.0));
-                text::draw(
-                    &p,
-                    &shown,
-                    pos2(r.center().x, well.max.y - px(10.0)),
-                    Align2::CENTER_CENTER,
-                    ns,
-                    None,
-                );
+                _ => {
+                    // (each unit drawn in its own place: a NAM or IR stamp, a selection ring, never over the next
+                    // unit, P57.31; the ring's room kept round the selected one)
+                    let mx = if sel { px(6.0) } else { (gk * 0.5).max(px(1.0)) };
+                    let pm = p.with_clip_rect(r.expand2(vec2(mx, px(8.0))).intersect(p.clip_rect()));
+                    if faces::silver::missing(&blk) {
+                        empty_capture(&pm, *r, &blk, sel, hovered);
+                    } else {
+                        mini(&pm, *r, &blk, sel, hovered, !blk.on || self.board.dry);
+                    }
+                }
             }
             // the remove key (answered above, drawn over the unit)
             if show_x {
@@ -2023,34 +2255,29 @@ impl Rack {
                 if on_x {
                     ctx.set_cursor_icon(CursorIcon::PointingHand);
                     self.tip = Some((
-                        format!("Remove {}", blk.def().shown_name()),
-                        "Ctrl Z brings it back".into(),
+                        Tip::new(format!("Remove {}", blk.def().shown_name())).note("Ctrl Z brings it back"),
                         pos2(xr.center().x, xr.min.y - px(4.0)),
                         Align2::CENTER_BOTTOM,
                     ));
                 }
             }
-            let _ = sel;
         }
         if let Some((lr, blk, sel)) = lifted {
-            let y = (well.min.y + px(5.0), cy + h / 2.0 + px(3.0));
-            drop_marker(&p, &chips, blk.uid, lr.center().x, gk, y);
+            let at = lr.center() + vec2(0.0, px(4.0));
+            if let Some((x, y)) = rows::drop_gap(&chips, blk.uid, at, gk) {
+                drop_mark(&p, x, y);
+            }
             paint::floating(&p, lr, Some(px(6.0)));
             mini(&p, lr, &blk, sel, true, !blk.on || self.board.dry);
         }
-        self.board.add_rect = add;
-        let resp = interact(ui, add, (tag, "add"), Sense::click());
+        let resp = interact(ui, add, ("tile", "add"), Sense::click());
         let hot = resp.hovered();
-        let lit = self.board.slot_lit;
-        if lit {
-            paint::glow(&p, add, th.accent, 6.0, Some(0.5), Some(px(6.0)));
-        }
         p.rect_stroke(
             add,
             px(6.0),
             Stroke::new(
-                if lit { 2.0 } else { 1.5 },
-                if hot || lit {
+                1.5,
+                if hot {
                     th.accent
                 } else {
                     Color32::from_rgb(71, 89, 107)
@@ -2060,8 +2287,8 @@ impl Rack {
         );
         if hot {
             self.tip = Some((
-                "Add a unit: the browser opens on the gear".into(),
-                "click a unit to open it \u{b7} drag to reorder".into(),
+                Tip::new("Add a unit after the one shown")
+                    .note("Click a unit to show it, or drag one to reorder"),
                 pos2(add.center().x, well.max.y + px(4.0)),
                 Align2::CENTER_TOP,
             ));
@@ -2103,11 +2330,14 @@ impl Rack {
         lifting: bool,
     ) -> f32 {
         self.begin_frame(ui.ctx());
-        // (the big view over it: the tile is drawn only, B1)
-        let inert_was = self.board.inert;
-        self.board.inert = inert_was || self.board.open;
+        self.board.tile_pass = ui.ctx().cumulative_pass_nr();
         let h = self.tile_body(ui, st, x, y, w, lifting);
-        self.board.inert = inert_was;
+        self.spots_end();
+        // (a capture unit asks for its file: the amp room's gear has the captures)
+        if self.board.choose.take().is_some() {
+            self.board_commit(st);
+            self.reqs.push(super::PlayerReq::Room);
+        }
         h
     }
 
@@ -2116,25 +2346,49 @@ impl Rack {
         let th = t();
         let ctx = ui.ctx().clone();
         let (pad_x, pad_y) = (px(10.0), px(12.0));
-        let (head, tones_h, strip_h, title_h, face_h, foot_h) =
-            (px(24.0), px(30.0), px(74.0), px(22.0), px(178.0), px(32.0));
-        // (P41.3: the line that says where the sound comes from, and the rig in plain words)
-        let src_h = px(36.0);
+        let (head, tones_h, title_h, face_h, foot_h) = (px(24.0), px(30.0), px(22.0), px(178.0), px(32.0));
+        // (the chain in the rows it needs, the same for all of a song's tones, P62.19)
+        let now = self.board_now(st);
+        let tones = match (self.source(st), &self.board.rig) {
+            (Source::Song(_), Some(r)) => r.tones.as_slice(),
+            _ => &[],
+        };
+        let boards = tones.iter().map(|t| &t.board).chain([&now]);
+        let (rows, strip_h) = rows::shared(boards, w - 2.0 * pad_x);
+        self.board.chain_rows = rows;
+        // (P41.3: the line that says where the sound comes from, and the rig in plain words; P56.4: with its keys)
+        let src_h = px(48.0);
         let gap = px(10.0);
-        let height = pad_y
-            + head
-            + px(8.0)
-            + tones_h
-            + src_h
-            + gap
-            + strip_h
-            + gap
-            + title_h
-            + px(6.0)
-            + face_h
-            + gap
-            + foot_h
-            + pad_y;
+        let mode = self.board_mode();
+        // off (your tone isn't the rig): its header, a line and the key that turns it on, not a dimmed board under a
+        // card (P57.19's jank J4: 500 px of an off state, the amp's name reading through the wash)
+        let off_lines = if mode {
+            Vec::new()
+        } else {
+            self.off_words(st, w - 2.0 * px(16.0))
+        };
+        let lh = text::line_height(&ctx, Style::new(13.0, 700, th.text_2));
+        let two = !mode && self.sounds_open();
+        let height = if two {
+            pad_y + head + px(8.0) + self.two_tones_h(&ctx) + pad_y
+        } else if mode {
+            pad_y
+                + head
+                + px(8.0)
+                + tones_h
+                + src_h
+                + gap
+                + strip_h
+                + gap
+                + title_h
+                + px(6.0)
+                + face_h
+                + gap
+                + foot_h
+                + pad_y
+        } else {
+            pad_y + head + px(10.0) + off_lines.len() as f32 * lh + px(10.0) + px(34.0) + pad_y
+        };
         let card = Rect::from_min_size(pos2(x, y), vec2(w, height));
         self.board.tile_rect = card;
         super::tiles::tile_card(&p, card, lifting);
@@ -2150,104 +2404,130 @@ impl Rack {
             th.caption,
             Align2::LEFT_CENTER,
         );
-        let kd = px(26.0);
-        let key = Rect::from_min_size(
-            pos2(card.max.x - px(CLOSE_SLOT) - kd, hy - kd / 2.0),
-            vec2(kd, kd),
-        );
-        // your saved sounds (the amp room's), beside the expand key
-        let star = key.translate(vec2(-(kd + px(8.0)), 0.0));
-        let resp = widgets::round_button(
-            ui,
-            star,
-            "board-sounds",
-            Icon::Star,
-            12.0,
-            RoundKind::Ivory,
-            self.sounds_open(),
-        );
-        if resp.hovered() {
-            self.tip = Some((
-                "Your sounds".into(),
-                "Shift T".into(),
-                pos2(star.center().x, star.max.y + px(4.0)),
-                Align2::CENTER_TOP,
-            ));
-        }
-        if resp.clicked() {
-            self.sounds_toggle();
-        }
-        let mode = self.board_mode();
         // (not playing: everything under the wash is drawn only, B5)
         let inert_was = self.board.inert;
-        self.board.inert = inert_was || !mode;
-        let status = if mode {
-            self.board_title(st)
+        // the sound that's on, by name: the drop-down of your sounds (P56.4, D720)
+        let plays = self.plays(st);
+        let name = if mode {
+            self.plays_name(st, &plays)
         } else {
-            "not on: your tone is ".to_string()
-                + &crate::player::tone_label(&self.engine().map(|e| e.tone()).unwrap_or_default())
+            let tone = self.engine().map(|e| e.tone()).unwrap_or_default();
+            format!("Tone: {}", crate::player::tone_label(&tone))
         };
-        text::draw(
-            &p,
-            &status,
-            pos2(tt.max.x + px(10.0), hy),
-            Align2::LEFT_CENTER,
-            Style::new(13.0, 800, if mode { th.accent_ink } else { th.caption }),
-            Some(star.min.x - tt.max.x - px(18.0)),
+        // the way to the amp room, in words (P63.7); fewer when the rig's name needs the room
+        let kst = Style::new(12.0, 700, th.text_2);
+        let key_w = |s: &str| text::width(&ctx, s, kst) + px(14.0);
+        let name_w = text::width(&ctx, &name, Style::new(13.0, 800, th.text)) + px(46.0);
+        let right = card.max.x - px(CLOSE_SLOT);
+        let left = right - (tt.max.x + px(18.0)) - name_w;
+        let to_room = if key_w(CHANGE[0]) <= left {
+            CHANGE[0]
+        } else {
+            CHANGE[1]
+        };
+        let kd = px(26.0);
+        let key = Rect::from_min_size(
+            pos2(right - key_w(to_room), hy - kd / 2.0),
+            vec2(key_w(to_room), kd),
         );
-        // (the expand key opens the amp room in the song's context: one screen for the song's tone and yours, D102)
-        if widgets::round_button(
+        // (as tall as its words with larger text)
+        let words = text::line_height(&ctx, Style::new(12.0, 800, th.accent_ink));
+        let chip_half = px(11.0).max(words / 2.0 + px(1.5));
+        self.sound_chip(
             ui,
-            key,
-            "board-expand",
-            Icon::Expand,
-            12.0,
-            RoundKind::Ivory,
-            false,
-        )
-        .clicked()
-        {
+            Rect::from_min_max(
+                pos2(tt.max.x + px(10.0), hy - chip_half),
+                pos2(key.min.x - px(8.0), hy + chip_half),
+            ),
+            &name,
+            mode,
+            mode && plays.unsaved(),
+        );
+        self.board.inert = inert_was || !mode;
+        // (the amp room in the song's context: one screen for the song's tone and yours, D102)
+        let resp = interact(ui, key, "board-expand", Sense::click());
+        if resp.hovered() {
+            ctx.set_cursor_icon(CursorIcon::PointingHand);
+            p.rect_filled(key, px(8.0), th.base_hi.gamma_multiply(0.6));
+            self.tip = Some((
+                Tip::new("Opens the amp room. The song waits at this bar").keys("F3"),
+                pos2(key.max.x, key.max.y + px(4.0)),
+                Align2::RIGHT_TOP,
+            ));
+        }
+        let ink = if resp.hovered() { th.accent_ink } else { th.text_2 };
+        let kst = Style { color: ink, ..kst };
+        text::draw(&p, to_room, key.center(), Align2::CENTER_CENTER, kst, None);
+        self.spot(&p, "change", key);
+        if resp.clicked() {
             self.board_commit(st);
             self.reqs.push(super::PlayerReq::Room);
+        }
+        if !mode {
+            self.board.inert = inert_was;
+            if two {
+                let top = card.min.y + pad_y + head + px(8.0);
+                let area = Rect::from_min_max(pos2(inner_x0, top), pos2(inner_x1, card.max.y - pad_y));
+                self.two_tones(ui, st, area);
+                return card.max.y;
+            }
+            let mut ly = card.min.y + pad_y + head + px(10.0);
+            for l in &off_lines {
+                text::draw(
+                    &p,
+                    l,
+                    pos2(card.min.x + px(16.0), ly),
+                    Align2::LEFT_TOP,
+                    Style::new(13.0, 700, th.text_2),
+                    Some(w - 2.0 * px(16.0)),
+                );
+                ly += lh;
+            }
+            // (the way back to the song's own tone: a tone picked in Settings plays in songs too, D1112)
+            let song = self.board.rig.is_some();
+            let label = if song {
+                "Play the song's tone"
+            } else {
+                "Use your sound"
+            };
+            let bw = widgets::button_width(&ctx, label, "", 13.0, true).min(w - 2.0 * px(16.0));
+            let br = Rect::from_min_size(pos2(card.min.x + px(16.0), ly + px(10.0)), vec2(bw, px(34.0)));
+            if widgets::button(ui, br, "board-use", label, "", widgets::ButtonStyle::primary()).clicked() {
+                self.sounds_pick_row(st, sounds::Row::Own);
+            }
+            return card.max.y;
         }
         // the tones row
         let ty = card.min.y + pad_y + head + px(8.0);
         let song_w = follow_w(&ctx, inner_x1 - inner_x0);
-        let has_rig = self.board.rig.is_some();
+        // (a song with no tones of its own on a sound: nothing to follow)
+        let any = self.any_tone();
+        let has_rig = self.board.rig.is_some() && !any;
         let follow = pb::follow(&st.config);
         let src = self.source(st);
-        let track_r = Rect::from_min_max(
-            pos2(inner_x0, ty),
-            pos2(
-                if has_rig {
-                    inner_x1 - song_w - px(8.0)
-                } else {
-                    inner_x1
-                },
-                ty + tones_h,
-            ),
-        );
+        // (P57.13b: the tones, YOURS and FOLLOW one pill, FOLLOW its last option, a lamp and its word)
+        let track_r = Rect::from_min_max(pos2(inner_x0, ty), pos2(inner_x1, ty + tones_h));
         let (labels, sel): (Vec<String>, Option<usize>) = match &self.board.rig {
             Some(rig) => {
-                let mut l: Vec<String> = rig.tones.iter().map(|t| short_tone(&t.label)).collect();
-                // (P41.1: yours on every song says so)
-                l.push(
-                    if pb::always_mine(&st.config) {
-                        "ALWAYS YOURS"
-                    } else {
-                        "YOURS"
-                    }
-                    .into(),
-                );
+                let mut l: Vec<String> = if any {
+                    vec!["THIS SONG".into()]
+                } else {
+                    rig.tones.iter().map(|t| short_tone(&t.label)).collect()
+                };
+                // (P41.1: yours on every song says so, where there's room beside the lamp)
+                let room = inner_x1 - inner_x0 - px(6.0) - px(26.0);
+                let yours = yours_label(&ctx, &l, room, 9.0, px(16.0), pb::always_mine(&st.config));
+                l.push(yours.into());
                 let sel = match src {
                     Source::Song(i) => Some(i),
                     Source::Mine => Some(rig.tones.len()),
+                    Source::Trying(_) => None,
                 };
                 (l, sel)
             }
             None => {
-                // (a starting board put on from here is lit; MINE reads BACK until yours is put back, B6)
-                let loaded = self.board.tile_preset.filter(|_| self.board.undo.is_some());
+                // (a starting board put on from here is lit; YOURS reads BACK until yours is put back, B6)
+                let loaded = self.board.tile_preset.filter(|_| !self.board.steps.is_empty());
                 (
                     vec![
                         if loaded.is_some() { "BACK" } else { "YOURS" }.into(),
@@ -2262,20 +2542,49 @@ impl Rack {
             }
         };
         // (the song's tone names have their whole name in the tooltip below)
+        let mut labels = labels;
+        if has_rig {
+            labels.push(String::new());
+        }
         let named = self.board.rig.as_ref().map_or(0, |r| r.tones.len());
-        let rects = pills_tipped(&p, track_r, &labels, sel, 9.0, named);
+        let song_w = if has_rig {
+            follow_fit(&ctx, inner_x1 - inner_x0, &labels[..labels.len() - 1], 9.0)
+        } else {
+            song_w
+        };
+        let mut rects = pills_with(&p, track_r, &labels, sel, 9.0, has_rig.then_some(song_w), named);
+        let follow_r = if has_rig { rects.pop() } else { None };
+        let loaded_none = self.board.tile_preset.is_none();
         for (i, r) in rects.iter().enumerate() {
             let resp = interact(ui, *r, ("board-tone", i), Sense::click());
+            self.spot(&p, format!("tone-{i}"), *r);
+            // (a tone changed and not saved carries a dot)
+            let changed = match &self.board.rig {
+                Some(rg) if i < rg.tones.len() => rg.tones[i].edited,
+                Some(_) => matches!(src, Source::Mine) && plays.unsaved(),
+                None => i == 0 && loaded_none && plays.unsaved(),
+            };
+            // (in the option's corner, above its word's caps: against the word it read as part of a "…", QA P57.28)
+            if changed && mode {
+                // (after its word, not on it: on a cut name it sat on the "...", P57.31)
+                let lw = labels.get(i).map_or(0.0, |l| {
+                    let shown = text::fit(&ctx, l, pill_style(9.0), r.width() - px(12.0));
+                    text::width(&ctx, &shown, pill_style(9.0))
+                });
+                let dx = (r.center().x + lw / 2.0 + px(4.0)).min(r.max.x - px(3.5));
+                p.circle_filled(pos2(dx, r.center().y - px(4.0)), px(2.5), th.accent);
+            }
             if resp.hovered()
                 && let Some(t) = self.board.rig.as_ref().and_then(|rg| rg.tones.get(i))
             {
                 self.tip = Some((
-                    format!(
-                        "The song's {} tone{}",
-                        t.label,
-                        if t.edited { " (changed by you)" } else { "" }
-                    ),
-                    crate::room::plain::chain_words(&t.board),
+                    Tip::new(match (&t.sound, t.edited) {
+                        _ if any => format!("This song's sound: {}", t.sound.as_deref().unwrap_or("changed")),
+                        (Some(s), false) => format!("The song's {} tone: {s}", t.label),
+                        (Some(s), true) => format!("The song's {} tone: {s}, changed", t.label),
+                        (None, true) => format!("The song's {} tone, changed by you", t.label),
+                        (None, false) => format!("The song's {} tone", t.label),
+                    }),
                     pos2(r.center().x, r.max.y + px(4.0)),
                     Align2::CENTER_TOP,
                 ));
@@ -2287,13 +2596,14 @@ impl Rack {
                 let always = pb::always_mine(&st.config);
                 self.tip = Some((
                     if always {
-                        "Your sound, on every song: click to keep it for this song only".into()
+                        Tip::new("Your sound, on every song")
+                            .how(&[(Gesture::Click, "keep it for this song only")])
                     } else if matches!(src, Source::Mine) {
-                        "Your sound, for this song: click again to keep it on every song".into()
+                        Tip::new("Your sound, for this song")
+                            .how(&[(Gesture::Click, "keep it on every song")])
                     } else {
-                        "Your own sound instead of the song's".into()
+                        Tip::new("Your own sound instead of the song's").note("FOLLOW goes back")
                     },
-                    "FOLLOW goes back to the song's tones".into(),
                     pos2(r.center().x, r.max.y + px(4.0)),
                     Align2::CENTER_TOP,
                 ));
@@ -2317,18 +2627,18 @@ impl Rack {
                         } else {
                             "Your sound for this song"
                         },
-                        "  \u{b7}  FOLLOW goes back to the song's tones",
+                        if any {
+                            ""
+                        } else {
+                            "  \u{b7}  FOLLOW goes back to the song's tones"
+                        },
                     );
                 }
                 Some(_) => self.pick_tone(st, Pick::Mine),
                 None => match i {
                     0 => {
-                        if self.board.tile_preset.take().is_some()
-                            && let Some((b, label)) = self.board.undo.take()
-                        {
-                            self.board_edit(st, |cur| *cur = b);
-                            self.board_commit(st);
-                            self.say(format!("Back to {label}"), "");
+                        if self.board.tile_preset.is_some() {
+                            self.pick_undo(st);
                         }
                     }
                     5 => {
@@ -2336,35 +2646,43 @@ impl Rack {
                         self.reqs.push(super::PlayerReq::Room);
                     }
                     _ => {
-                        let name = ["Clean", "Crunch", "Lead", "Metal"][i - 1];
-                        if let Some((_, b)) = board::presets().into_iter().find(|(n, _)| *n == name) {
-                            // (the board before the first preset is what BACK puts back)
-                            let keep = self.board.tile_preset.and(self.board.undo.clone());
-                            self.load_board(st, name, b);
-                            if keep.is_some() {
-                                self.board.undo = keep;
-                            }
-                            self.board.tile_preset = Some(i);
-                            self.said.pop();
-                            self.say(
-                                format!("{name} is on your board"),
-                                "  \u{b7}  BACK puts yours back",
-                            );
+                        // (the board before the first preset is what BACK puts back)
+                        let again = self.board.tile_preset.is_some();
+                        self.put_starter(st, sounds::STARTERS[i - 1]);
+                        if again && self.board.steps.len() > 1 {
+                            self.board.steps.pop();
                         }
+                        self.board.tile_preset = Some(i);
+                        self.said.pop();
+                        self.say(
+                            format!("{} is your sound now", sounds::STARTERS[i - 1]),
+                            "  \u{b7}  BACK puts yours back",
+                        );
                     }
                 },
             }
         }
-        if has_rig {
-            let sr = Rect::from_min_max(pos2(inner_x1 - song_w, ty), pos2(inner_x1, ty + tones_h));
+        if let Some(sr) = follow_r {
             let resp = interact(ui, sr, "board-follow", Sense::click());
             let on = follow && self.board.pick.is_none();
-            lamp_key(&p, sr, &["FOLLOW"], on, resp.hovered());
+            let held = on && self.board.holding;
+            let word: &[&str] = if held { &["HOLDING", "HOLD"] } else { &["FOLLOW"] };
+            let ink = if on {
+                th.accent_ink
+            } else if resp.hovered() {
+                th.text
+            } else {
+                th.caption
+            };
+            lamp_mark(&p, sr, word, on, ink);
             if resp.hovered() {
                 ctx.set_cursor_icon(CursorIcon::PointingHand);
                 self.tip = Some((
-                    "Follow the song: its own tones change as the song does".into(),
-                    String::new(),
+                    Tip::new(if held {
+                        "Holding this tone while you change it: the song has moved on"
+                    } else {
+                        "Follow the song: its tones change as the song does"
+                    }),
                     pos2(sr.center().x, sr.max.y + px(4.0)),
                     Align2::CENTER_TOP,
                 ));
@@ -2373,91 +2691,20 @@ impl Rack {
                 self.set_follow(st, !on);
             }
         }
-        // where the sound comes from (P41.3): the song's own tone, or yours with the way back; the rig in words
-        let ly = ty + tones_h + px(10.0);
+        // where the sound comes from, the keys that save it, and the rig in words (P41.3, P56.4)
         if mode {
-            let b_now = self.board_now(st);
-            let (said, back) = match src {
-                Source::Song(i) => {
-                    let yours = self
-                        .board
-                        .rig
-                        .as_ref()
-                        .and_then(|r| r.tones.get(i))
-                        .is_some_and(|t| t.edited);
-                    (
-                        if yours {
-                            "The song's own tone (from RS), changed by you"
-                        } else {
-                            "You're hearing the song's own tone (from RS)"
-                        },
-                        false,
-                    )
-                }
-                Source::Mine => ("You're hearing your sound", has_rig),
-            };
-            let ss = Style::new(11.5, 700, th.text_2);
-            let link = "Back to the song's tone \u{203a}";
-            let ls = Style::new(11.5, 800, th.accent_ink);
-            let lw = if back {
-                text::width(&ctx, link, ls) + px(12.0)
-            } else {
-                0.0
-            };
-            let sr = text::draw(
-                &p,
-                said,
-                pos2(inner_x0 + px(4.0), ly),
-                Align2::LEFT_CENTER,
-                ss,
-                Some(inner_x1 - inner_x0 - px(8.0) - lw),
+            let lines = Rect::from_min_max(
+                pos2(inner_x0, ty + tones_h + px(8.0)),
+                pos2(inner_x1, ty + tones_h + src_h),
             );
-            if back {
-                let lr = Rect::from_min_size(
-                    pos2(sr.max.x + px(12.0), ly - px(9.0)),
-                    vec2(lw - px(12.0), px(18.0)),
-                );
-                let resp = interact(ui, lr, "board-back-song", Sense::click());
-                text::draw(&p, link, lr.left_center(), Align2::LEFT_CENTER, ls, None);
-                if resp.hovered() {
-                    ctx.set_cursor_icon(CursorIcon::PointingHand);
-                }
-                if resp.clicked() && !self.board.inert {
-                    self.set_follow(st, true);
-                }
-            }
-            // (playing on a NAM capture: its mark at the line's end, P54.16)
-            let on_nam = b_now
-                .blocks
-                .iter()
-                .any(|x| x.on && x.asset != 0 && matches!(x.def().id, "amp_nam" | "pedal_nam"));
-            let mw = if on_nam {
-                qrs_ui::capmark::badge(
-                    &p,
-                    pos2(inner_x1 - px(4.0), ly + px(17.0)),
-                    Align2::RIGHT_CENTER,
-                    14.0,
-                )
-                .width()
-                    + px(10.0)
-            } else {
-                0.0
-            };
-            text::draw(
-                &p,
-                &crate::room::plain::chain_words(&b_now),
-                pos2(inner_x0 + px(4.0), ly + px(17.0)),
-                Align2::LEFT_CENTER,
-                Style::new(10.5, 600, th.caption),
-                Some(inner_x1 - inner_x0 - px(8.0) - mw),
-            );
+            self.source_lines(ui, st, lines);
         }
         // the chain
         let sy = ty + tones_h + src_h + gap;
         let well = Rect::from_min_max(pos2(inner_x0, sy), pos2(inner_x1, sy + strip_h));
         paint::inset(&p, well, Some(12.0), 2.0, Fill::Base);
         let sel_before = self.board.sel;
-        self.chain_ui(ui, st, well, "tile", false);
+        self.chain_ui(ui, st, well);
         // (a block clicked on the chain, or + for the browser: the list makes way)
         if self.board.picker.is_some() || (self.board.sel != sel_before && sel_before.is_some()) {
             self.board.sounds = None;
@@ -2471,73 +2718,98 @@ impl Rack {
         if self.board.sounds.is_some() {
             self.sounds_ui(ui, st, area);
         } else if let Some(picker) = self.board.picker {
-            self.picker_ui(ui, st, area, picker, "tile");
+            self.picker_ui(ui, st, area, picker);
         } else {
             let b = self.board_now(st);
             match self.board.sel.and_then(|u| b.index_of(u)).map(|i| b.blocks[i]) {
                 Some(blk) => {
                     let def = blk.def();
                     let tr = Rect::from_min_size(area.min, vec2(area.width(), title_h));
-                    let ks = px(22.0);
-                    let lk = Rect::from_min_size(pos2(tr.min.x, tr.center().y - ks / 2.0), Vec2::splat(ks));
-                    let rk =
-                        Rect::from_min_size(pos2(tr.max.x - ks, tr.center().y - ks / 2.0), Vec2::splat(ks));
-                    if widgets::round_button(
-                        ui,
-                        lk,
-                        ("board-prev", blk.uid),
-                        Icon::Left,
-                        9.0,
-                        RoundKind::Ivory,
-                        false,
-                    )
-                    .clicked()
-                    {
-                        self.cycle_model(st, blk.uid, -1);
-                    }
-                    if widgets::round_button(
-                        ui,
-                        rk,
-                        ("board-next", blk.uid),
-                        Icon::Right,
-                        9.0,
-                        RoundKind::Ivory,
-                        false,
-                    )
-                    .clicked()
-                    {
-                        self.cycle_model(st, blk.uid, 1);
-                    }
+                    // ‹ KIND name › as one pill hugging the name (P57.13b, as the amp room's header): the chevrons
+                    // a key's bright strokes, not ghost discs at the row's ends; what it is in plain words after it
                     let kind = def.kind.label().to_uppercase();
-                    let kr = caps(
-                        &p,
-                        &kind,
-                        pos2(lk.max.x + px(8.0), tr.center().y),
-                        10.0,
-                        faces::kind_colour(def.kind),
-                        Align2::LEFT_CENTER,
-                    );
                     // (P41.3: a capture by its short name and the kind of amp it is, not "NAM capture after a
                     // Neural Amp Modeler..."; a model by its name and what it is in plain words)
                     let shown = match Rack::file_name(&blk) {
-                        Some(n) if def.file && blk.asset != 0 => crate::room::rig::short_capture_name(&n),
+                        Some(n) if def.file && blk.asset != 0 => crate::room::plain::short_capture_name(&n),
                         _ if def.file => def.name.to_string(),
                         _ => def.shown_name(),
                     };
+                    let name_st = Style::new(13.0, 800, th.text);
+                    let kind_w = text::width(&ctx, &kind, Style::caps(10.0, th.caption));
+                    let kw = px(26.0);
+                    let most = (tr.width() - 2.0 * kw - px(6.0)).max(px(40.0));
+                    let cell = (kind_w + px(8.0) + text::width(&ctx, &shown, name_st) + px(24.0)).min(most);
+                    let pr = Rect::from_min_size(tr.min, vec2(2.0 * kw + cell + px(6.0), tr.height()));
+                    let unit_labels = ["", "", ""];
+                    let unit_on = [true, false, true];
+                    let unit_seg = widgets::Segmented {
+                        widths: Some(vec![kw, cell, kw]),
+                        enabled: Some(&unit_on),
+                        // (the › is drawn here: the pill's icons go one per option, in order)
+                        icons: Some(&[Icon::Left]),
+                        ..widgets::Segmented::actions(&unit_labels, widgets::PillSize::Compact)
+                    };
+                    let up = widgets::pill(ui, pr, ("board-unit", blk.uid), &unit_seg);
+                    if let Some(r) = up.rects.get(2) {
+                        qrs_ui::icons::icon(
+                            &p,
+                            Icon::Right,
+                            r.center(),
+                            widgets::PillSize::Compact.text() + 2.0,
+                            th.text,
+                        );
+                    }
+                    let nc = up.rects.get(1).copied().unwrap_or(pr);
+                    let kr = caps(
+                        &p,
+                        &kind,
+                        pos2(nc.min.x + px(12.0), tr.center().y),
+                        10.0,
+                        kind_ink(def.kind),
+                        Align2::LEFT_CENTER,
+                    );
                     let nr = text::draw(
                         &p,
                         &shown,
                         pos2(kr.max.x + px(8.0), tr.center().y),
                         Align2::LEFT_CENTER,
-                        Style::new(13.0, 800, th.text),
-                        Some(rk.min.x - kr.max.x - px(16.0)),
+                        name_st,
+                        Some((nc.max.x - px(10.0) - kr.max.x - px(8.0)).max(0.0)),
                     );
+                    match up.hovered {
+                        Some(i @ (0 | 2)) => {
+                            let r = up.rects[i];
+                            self.tip = Some((
+                                Tip::new(if i == 0 {
+                                    "The previous model of this kind"
+                                } else {
+                                    "The next model of this kind"
+                                }),
+                                pos2(r.center().x, r.max.y + px(4.0)),
+                                Align2::CENTER_TOP,
+                            ));
+                        }
+                        Some(_) if nr.width() + px(1.0) < text::width(&ctx, &shown, name_st) => {
+                            self.tip = Some((
+                                Tip::new(shown.clone()),
+                                pos2(nc.center().x, nc.max.y + px(4.0)),
+                                Align2::CENTER_TOP,
+                            ));
+                        }
+                        _ => {}
+                    }
+                    match up.clicked {
+                        Some(0) => self.cycle_model(st, blk.uid, -1),
+                        Some(2) => self.cycle_model(st, blk.uid, 1),
+                        _ => {}
+                    }
                     // (what it is in plain words, losing whole words from its end, else left off: "Acoustic
                     // simulator", "Acoustic", P54.36)
                     let words_st = Style::new(11.0, 600, th.caption);
-                    let room = rk.min.x - nr.max.x - px(14.0);
+                    let room = tr.max.x - pr.max.x - px(10.0);
                     let words = crate::room::plain::unit_words(&blk);
-                    if rk.min.x - nr.max.x > px(70.0)
+                    if room > px(56.0)
                         && let Some(w) = word_prefixes(&words)
                             .into_iter()
                             .find(|w| text::width(&ctx, w, words_st) <= room + 1e-3)
@@ -2545,7 +2817,7 @@ impl Rack {
                         text::draw(
                             &p,
                             &w,
-                            pos2(nr.max.x + px(8.0), tr.center().y),
+                            pos2(pr.max.x + px(10.0), tr.center().y),
                             Align2::LEFT_CENTER,
                             words_st,
                             Some(room),
@@ -2553,7 +2825,16 @@ impl Rack {
                     }
                     let fr =
                         Rect::from_min_size(pos2(area.min.x, tr.max.y + px(6.0)), vec2(area.width(), face_h));
-                    self.face_ui(ui, st, blk, fr, Detail::Full, "tile");
+                    self.unit_face(ui, st, blk, fr, "tile");
+                    // (a dial with room to turn: not a switch, nor a capture's Gain, which steps through its captures)
+                    let dial = self.board.wheel.iter().rev().find(|w| {
+                        let k = blk.def().knobs.get(w.knob);
+                        w.uid == blk.uid
+                            && k.is_some_and(|k| k.hi - k.lo > 2.0 && !(blk.def().file && k.key == "gain"))
+                    });
+                    if let Some(w) = dial.copied() {
+                        self.spot(&p, "knob", w.rect);
+                    }
                 }
                 None => {
                     text::draw(
@@ -2564,56 +2845,6 @@ impl Rack {
                         Style::new(13.0, 600, th.caption),
                         Some(area.width()),
                     );
-                }
-            }
-            if !mode {
-                // not playing: say so over the face, with the way to turn it on
-                // (dark enough that the face's knobs and labels don't read through the words, P53.3)
-                paint::wash(&p, area, th.screen, 0.9);
-                // only an amp or modeller makes the sound itself; a microphone or a dry input is just heard as is
-                let modeller = crate::calibrate::current_input(st)
-                    .is_some_and(|(id, name)| crate::calibrate::is_modeller_input(&st.config, &id, &name));
-                let tone = self.engine().map(|e| e.tone()).unwrap_or_default();
-                let name = crate::player::tone_label(&tone);
-                let line = match (&tone, modeller) {
-                    (ToneSpec::AsIs, true) => {
-                        format!("Your tone is {name}: the amp modeller makes the sound.")
-                    }
-                    (ToneSpec::AsIs, false) => {
-                        format!("Your tone is {name}: your input is heard as it comes in.")
-                    }
-                    _ => format!("Your tone is {name}, not your rig."),
-                };
-                // (wrapped: on one line the tile's width cut the sentence off, P53.3)
-                let st_line = Style::new(13.0, 700, th.text_2);
-                let lines = text::wrap(ui.ctx(), &line, st_line, area.width() - px(24.0));
-                let lh = text::line_height(ui.ctx(), st_line);
-                let n = lines.len().min(3);
-                let y_last = area.center().y - px(20.0);
-                for (i, l) in lines.iter().take(n).enumerate() {
-                    text::draw(
-                        &p,
-                        l,
-                        pos2(area.center().x, y_last - (n - 1 - i) as f32 * lh),
-                        Align2::CENTER_CENTER,
-                        st_line,
-                        Some(area.width() - px(20.0)),
-                    );
-                }
-                let bw = px(190.0);
-                let br = Rect::from_center_size(area.center() + vec2(0.0, px(18.0)), vec2(bw, px(36.0)));
-                self.board.inert = inert_was;
-                if widgets::button(
-                    ui,
-                    br,
-                    "board-use",
-                    "Use your rig",
-                    "",
-                    widgets::ButtonStyle::primary(),
-                )
-                .clicked()
-                {
-                    self.board_use(st);
                 }
             }
         }
@@ -2653,6 +2884,17 @@ impl Rack {
             false,
             false,
         );
+        // (P56.5: what drive match is doing, in the input meter's tooltip)
+        let ir = Rect::from_min_size(pos2(inner_x0 + px(4.0), my), vec2(mw - px(4.0), foot_h - px(4.0)));
+        if interact(ui, ir, "board-in-meter", Sense::hover()).hovered()
+            && let Some(words) = crate::inputguard::tip(st)
+        {
+            self.tip = Some((
+                Tip::new(words).note("Scoring isn't touched. Settings \u{203a} Sound changes it"),
+                pos2(ir.min.x, ir.min.y - px(4.0)),
+                Align2::LEFT_BOTTOM,
+            ));
+        }
         let dr = Rect::from_min_size(
             pos2(inner_x1 - dry_w, my + px(2.0)),
             vec2(dry_w, foot_h - px(6.0)),
@@ -2662,8 +2904,7 @@ impl Rack {
         if resp.hovered() {
             ctx.set_cursor_icon(CursorIcon::PointingHand);
             self.tip = Some((
-                "Hear yourself dry (every block off) to compare".into(),
-                String::new(),
+                Tip::new("Hear yourself dry (every block off) to compare"),
                 pos2(dr.center().x, dr.max.y + px(4.0)),
                 Align2::RIGHT_TOP,
             ));
@@ -2675,9 +2916,28 @@ impl Rack {
         card.max.y
     }
 
+    /// What the Rig says while it's off, wrapped to `w`: the tone that plays instead (P53.3's words).
+    fn off_words(&self, st: &AppState, w: f32) -> Vec<String> {
+        let th = t();
+        // only an amp or modeller makes the sound itself; a microphone or a dry input is just heard as is
+        let modeller = crate::calibrate::current_input(st)
+            .is_some_and(|(id, name)| crate::calibrate::is_modeller_input(&st.config, &id, &name));
+        let tone = self.engine().map(|e| e.tone()).unwrap_or_default();
+        let name = crate::player::tone_label(&tone);
+        let line = match (&tone, modeller) {
+            (ToneSpec::AsIs, true) => "The amp modeller makes the sound.".to_string(),
+            (ToneSpec::AsIs, false) => "Your input is heard as it comes in.".to_string(),
+            _ if self.board.rig.is_some() => format!("{name} plays, not the song's own tone."),
+            _ => format!("{name} plays, not your sound."),
+        };
+        let mut lines = text::wrap(&st.ctx, &line, Style::new(13.0, 700, th.text_2), w);
+        lines.truncate(3);
+        lines
+    }
+
     // -- the browser ------------------------------------------------------------------------------------------------
 
-    fn picker_ui(&mut self, ui: &Ui, st: &mut AppState, area: Rect, picker: Picker, tag: &'static str) {
+    fn picker_ui(&mut self, ui: &Ui, st: &mut AppState, area: Rect, picker: Picker) {
         let p = ui.painter().clone();
         let th = t();
         let ctx = ui.ctx().clone();
@@ -2699,7 +2959,7 @@ impl Rack {
             pos2(inner.max.x - px(60.0), inner.min.y),
             vec2(px(60.0), px(16.0)),
         );
-        let cr = interact(ui, cancel, (tag, "pick-cancel"), Sense::click());
+        let cr = interact(ui, cancel, ("tile", "pick-cancel"), Sense::click());
         text::draw(
             &p,
             if matches!(picker, Picker::Models { .. }) {
@@ -2747,7 +3007,7 @@ impl Rack {
                         vec2(cw, rh),
                     )
                     .shrink(px(3.0));
-                    let resp = interact(ui, r, (tag, "kind", i), Sense::click());
+                    let resp = interact(ui, r, ("tile", "kind", i), Sense::click());
                     let col = kind.colour();
                     p.rect_filled(r.translate(vec2(0.0, 2.0)), 9.0, Color32::from_black_alpha(90));
                     p.rect_filled(r, 9.0, faces::rgb(col));
@@ -2804,13 +3064,12 @@ impl Rack {
                         vec2(cw, rh),
                     )
                     .shrink2(vec2(px(2.0), px(1.0)));
-                    let resp = interact(ui, r, (tag, "model", *i), Sense::click());
+                    let resp = interact(ui, r, ("tile", "model", *i), Sense::click());
                     if resp.hovered() {
                         p.rect_filled(r, 8.0, th.screen_hi);
                         ctx.set_cursor_icon(CursorIcon::PointingHand);
                         self.tip = Some((
-                            m.blurb.to_string(),
-                            String::new(),
+                            Tip::new(m.blurb.to_string()),
                             pos2(r.center().x, r.max.y + 2.0),
                             Align2::CENTER_TOP,
                         ));
@@ -2849,1160 +3108,8 @@ impl Rack {
             }
         }
     }
-
-    // -- the big view -----------------------------------------------------------------------------------------------
-
-    pub(crate) fn draw_board_view(&mut self, ui: &Ui, st: &mut AppState, area: Rect) {
-        let p = ui.painter().clone();
-        let th = t();
-        let ctx = ui.ctx().clone();
-        self.begin_frame(&ctx);
-        paint::dim(&p, area, Some(215));
-        // the editor needs the editing block (an add goes back to the board, where the browser is)
-        if self.board.picker.is_some() {
-            self.board.editing = false;
-        }
-        let editing = self.board.editing && {
-            let b = self.board_now(st);
-            self.board.sel.is_some_and(|u| b.index_of(u).is_some())
-        };
-        let (wmax, hmax) = if editing { (1320.0, 860.0) } else { (1260.0, 800.0) };
-        let w = (area.width() - px(60.0)).min(px(wmax));
-        let h = (area.height() - px(40.0)).min(px(hmax));
-        let panel = Rect::from_center_size(area.center(), vec2(w, h));
-        // a click outside closes it
-        let outside = interact(ui, area, "board-view-back", Sense::click());
-        if outside.clicked()
-            && let Some(pos) = outside.interact_pointer_pos()
-            && !panel.contains(pos)
-        {
-            self.board_commit(st);
-            self.board.open = false;
-            return;
-        }
-        paint::floating(&p, panel, Some(26.0));
-        let inner = panel.shrink(px(20.0));
-        let foot_h = px(40.0);
-        if editing {
-            self.editor_view(ui, st, inner, foot_h);
-            self.view_footer(ui, inner, foot_h);
-            return;
-        }
-        // header
-        let hdr = Rect::from_min_size(inner.min, vec2(inner.width(), px(52.0)));
-        let sub = match &self.board.rig {
-            Some(_) => format!(
-                "RIG \u{b7} {} \u{b7} {}",
-                self.song.title.to_uppercase(),
-                self.song.part_name.to_uppercase()
-            ),
-            None => "RIG".into(),
-        };
-        caps(
-            &p,
-            &sub,
-            pos2(hdr.min.x, hdr.min.y + px(9.0)),
-            11.0,
-            th.caption,
-            Align2::LEFT_CENTER,
-        );
-        let title = match &self.board.naming {
-            Some(n) => format!("Save as: {n}\u{2581}"),
-            None => self.board_title(st),
-        };
-        text::draw(
-            &p,
-            &title,
-            pos2(hdr.min.x, hdr.min.y + px(34.0)),
-            Align2::LEFT_CENTER,
-            Style::new(
-                22.0,
-                800,
-                if self.board.naming.is_some() {
-                    th.accent_ink
-                } else {
-                    th.text
-                },
-            ),
-            Some(px(420.0)),
-        );
-        // the tones, follow
-        let mut x = hdr.min.x + px(440.0);
-        if let Some(rig) = &self.board.rig {
-            let mut labels: Vec<String> = rig.tones.iter().map(|t| t.label.to_uppercase()).collect();
-            labels.push(
-                if pb::always_mine(&st.config) {
-                    "ALWAYS YOURS"
-                } else {
-                    "YOURS"
-                }
-                .into(),
-            );
-            let n = rig.tones.len();
-            let sel = match self.source(st) {
-                Source::Song(i) => i,
-                Source::Mine => n,
-            };
-            let tw = (labels
-                .iter()
-                .map(|l| text::width(&ctx, l, Style::caps(10.5, th.caption)) + px(18.0))
-                .sum::<f32>()
-                + px(6.0))
-            .min(px(470.0));
-            let tr = Rect::from_min_size(pos2(x, hdr.min.y + px(10.0)), vec2(tw, px(32.0)));
-            let rects = pills(&p, tr, &labels, Some(sel), 10.5);
-            for (i, r) in rects.iter().enumerate() {
-                let resp = interact(ui, *r, ("board-view-tone", i), Sense::click());
-                if resp.hovered() {
-                    ctx.set_cursor_icon(CursorIcon::PointingHand);
-                }
-                if resp.clicked() {
-                    self.pick_tone(st, if i < n { Pick::Tone(i) } else { Pick::Mine });
-                }
-            }
-            x = tr.max.x + px(10.0);
-            let fr = Rect::from_min_size(
-                pos2(x, hdr.min.y + px(10.0)),
-                vec2(lamp_need(&ctx, "FOLLOW SONG").max(px(122.0)), px(32.0)),
-            );
-            let on = pb::follow(&st.config) && self.board.pick.is_none();
-            let resp = interact(ui, fr, "board-view-follow", Sense::click());
-            lamp_key(&p, fr, &["FOLLOW SONG", "FOLLOW"], on, resp.hovered());
-            if resp.clicked() {
-                self.set_follow(st, !on);
-            }
-            x = fr.max.x + px(10.0);
-        }
-        let _ = x;
-        // the keys at the right: presets, save as, reset / undo, close
-        let mut kx = hdr.max.x;
-        let close = Rect::from_min_size(pos2(kx - px(34.0), hdr.min.y + px(9.0)), Vec2::splat(px(34.0)));
-        if widgets::round_button(
-            ui,
-            close,
-            "board-view-close",
-            Icon::XBold,
-            13.0,
-            RoundKind::Ivory,
-            false,
-        )
-        .clicked()
-        {
-            self.board_commit(st);
-            self.board.open = false;
-            self.board.naming = None;
-            return;
-        }
-        kx = close.min.x - px(10.0);
-        let key_btn = |ui: &Ui, kx: &mut f32, id: &str, label: &str, primary: bool| -> bool {
-            let bw = widgets::button_width(ui.ctx(), label, "", 13.0, false) + px(8.0);
-            let r = Rect::from_min_size(pos2(*kx - bw, hdr.min.y + px(9.0)), vec2(bw, px(34.0)));
-            *kx = r.min.x - px(8.0);
-            let st_ = if primary {
-                widgets::ButtonStyle::primary()
-            } else {
-                widgets::ButtonStyle::default()
-            };
-            widgets::button(ui, r, id, label, "", st_).clicked()
-        };
-        let edited_song = matches!(self.source(st), Source::Song(i) if self.board.rig.as_ref().is_some_and(|r| r.tones.get(i).is_some_and(|t| t.edited)));
-        if edited_song && key_btn(ui, &mut kx, "board-reset", "Reset to song", false) {
-            if let (Source::Song(i), Some(rig)) = (self.source(st), self.board.rig.as_mut()) {
-                rig.reset(i, &self.song.arr, &mut st.userdata);
-            }
-            self.board.sel = None;
-            self.say("Back to the song's own tone", "");
-        }
-        if self.board.undo.is_some()
-            && key_btn(ui, &mut kx, "board-undo", "Undo", false)
-            && let Some((b, label)) = self.board.undo.take()
-        {
-            self.board_edit(st, |cur| *cur = b);
-            self.board_commit(st);
-            self.say(format!("Back to {label}"), "");
-        }
-        // (P37.6c, D142: one editor. Saving a sound and picking a starting board happen in the amp room (its Sounds
-        // drawer and Save); this view sends you there instead of keeping a second Presets and Save as)
-        if key_btn(
-            ui,
-            &mut kx,
-            "board-room",
-            "Save & sounds: amp room \u{203a}",
-            true,
-        ) {
-            self.board_commit(st);
-            self.board.open = false;
-            self.board.naming = None;
-            self.board.menu = false;
-            self.reqs.push(super::PlayerReq::Room);
-            return;
-        }
-        let presets_anchor = pos2(kx + px(8.0), hdr.max.y + px(4.0));
-        // the board itself, and under it the shown block (or the browser, adding one)
-        let lower_h = px(150.0);
-        let board_r = Rect::from_min_max(
-            pos2(inner.min.x, hdr.max.y + px(10.0)),
-            pos2(inner.max.x, inner.max.y - foot_h - px(12.0) - lower_h - px(12.0)),
-        );
-        self.board_area(ui, st, board_r);
-        let lower = Rect::from_min_max(
-            pos2(inner.min.x, board_r.max.y + px(12.0)),
-            pos2(inner.max.x, inner.max.y - foot_h - px(12.0)),
-        );
-        let b = self.board_now(st);
-        let blk = self.board.sel.and_then(|u| b.index_of(u)).map(|i| b.blocks[i]);
-        match (self.board.picker, blk) {
-            (Some(picker), _) => self.picker_ui(ui, st, lower, picker, "view"),
-            (None, Some(blk)) => self.block_bar(ui, st, lower, blk),
-            (None, None) => {
-                paint::display(&p, lower, Some(18.0), 6.0);
-                text::draw(
-                    &p,
-                    "Click a block on the board to edit it, or + to add one.",
-                    lower.center(),
-                    Align2::CENTER_CENTER,
-                    Style::new(13.0, 600, th.caption),
-                    Some(lower.width() - px(20.0)),
-                );
-            }
-        }
-        self.view_footer(ui, inner, foot_h);
-        if self.board.menu {
-            self.presets_menu(ui, st, presets_anchor);
-        }
-    }
-
-    /// The big view's footer: the input level and its check, the output, the route.
-    fn view_footer(&mut self, ui: &Ui, inner: Rect, foot_h: f32) {
-        let p = ui.painter().clone();
-        let th = t();
-        let fy = inner.max.y - foot_h;
-        let (in_peak, out_peak, route) = match self.engine() {
-            Some(e) => {
-                let m = e.meters();
-                let s = e.status();
-                let name = s
-                    .input
-                    .as_ref()
-                    .map(|i| short_device(&i.device_name))
-                    .unwrap_or_else(|| "NO INPUT".into());
-                let route = match &s.input {
-                    Some(i) => format!(
-                        "{} \u{b7} {} \u{b7} {:.0} kHz \u{b7} {} samples{}",
-                        i.device_name,
-                        i.mode,
-                        i.rate as f64 / 1000.0,
-                        i.block,
-                        if s.duplex {
-                            " \u{b7} one device both ways"
-                        } else {
-                            ""
-                        }
-                    ),
-                    None => "no input".into(),
-                };
-                (m.peak, m.tone_peak, (name, route))
-            }
-            None => (0.0, 0.0, ("NO INPUT".into(), "audio off".into())),
-        };
-        meter(
-            &p,
-            Rect::from_min_size(pos2(inner.min.x, fy + px(4.0)), vec2(px(280.0), px(30.0))),
-            &format!("INPUT \u{b7} {}", route.0),
-            in_peak,
-            true,
-            self.clipping(),
-        );
-        let cr = Rect::from_min_size(
-            pos2(inner.min.x + px(292.0), fy + px(6.0)),
-            vec2(px(150.0), px(30.0)),
-        );
-        let checking = self.board.level.is_some();
-        if widgets::button(
-            ui,
-            cr,
-            "board-level",
-            if checking {
-                "Play hard\u{2026}"
-            } else {
-                "Check my level"
-            },
-            "",
-            widgets::ButtonStyle::active(checking),
-        )
-        .clicked()
-            && !checking
-        {
-            self.board.level = Some((Instant::now() + Duration::from_secs(5), 0.0));
-            self.board.level_note = None;
-        }
-        meter(
-            &p,
-            Rect::from_min_size(pos2(cr.max.x + px(16.0), fy + px(4.0)), vec2(px(200.0), px(30.0))),
-            "OUTPUT",
-            out_peak,
-            false,
-            false,
-        );
-        let note = self.board.level_note.clone().unwrap_or(route.1);
-        text::draw(
-            &p,
-            &note,
-            pos2(inner.max.x, fy + px(20.0)),
-            Align2::RIGHT_CENTER,
-            Style::new(
-                11.0,
-                600,
-                if self.board.level_note.is_some() {
-                    th.accent_ink
-                } else {
-                    th.caption
-                },
-            ),
-            Some(inner.max.x - cr.max.x - px(240.0)),
-        );
-    }
-
-    /// The board itself: every block standing on a pedalboard, cables between, + between them.
-    pub(crate) fn board_area(&mut self, ui: &Ui, st: &mut AppState, r: Rect) {
-        let p = ui.painter().clone();
-        let th = t();
-        let ctx = ui.ctx().clone();
-        // the board: dark aluminium with slats (the amp room draws its own stage under it)
-        if !self.board.stage {
-            p.rect_filled(r, 18.0, Color32::from_rgb(30, 34, 39));
-            let slat = r.height() / 7.0;
-            for i in 1..7 {
-                let y = r.min.y + slat * i as f32;
-                p.line_segment(
-                    [pos2(r.min.x + 10.0, y), pos2(r.max.x - 10.0, y)],
-                    Stroke::new(1.0, Color32::from_white_alpha(8)),
-                );
-            }
-            paint::inset(&p, r, Some(18.0), 3.0, Fill::Color(Color32::TRANSPARENT));
-        }
-        let b = self.board_now(st);
-        // (on the amp room's stage the units stand on the floor, their names under them, and an amp straight before
-        // a cab stands on it, the two the same width: `stack[i]`, block i is that amp)
-        let stage = self.board.stage;
-        let nb = b.blocks.len();
-        let stack: Vec<bool> = (0..nb)
-            .map(|i| {
-                stage
-                    && b.blocks[i].def().kind == Kind::Amp
-                    && faces::face_of(&b.blocks[i]) == Face::Amp
-                    && b.blocks
-                        .get(i + 1)
-                        .is_some_and(|c| c.def().kind == Kind::Cab && faces::face_of(c) == Face::Cab)
-            })
-            .collect();
-        let under = |i: usize| i > 0 && stack[i - 1];
-        let mut sizes: Vec<Vec2> = b.blocks.iter().map(faces::board_size).collect();
-        for i in 0..nb {
-            if stack[i] {
-                let (a, c) = (sizes[i], sizes[i + 1]);
-                let w = a.x.max(c.x);
-                sizes[i] = a * (w / a.x.max(1.0));
-                sizes[i + 1] = c * (w / c.x.max(1.0));
-            }
-        }
-        let gap = if stage { 28.0 } else { 40.0 };
-        let cols = (0..nb).filter(|&i| !under(i)).count();
-        let total: f32 =
-            (0..nb).filter(|&i| !under(i)).map(|i| sizes[i].x).sum::<f32>() + gap * (cols as f32 + 1.0);
-        let label_h = if stage { px(44.0) } else { 0.0 };
-        let tall = if stage {
-            (0..nb)
-                .map(|i| {
-                    if stack[i] {
-                        sizes[i].y + sizes[i + 1].y
-                    } else {
-                        sizes[i].y
-                    }
-                })
-                .fold(200.0f32, f32::max)
-        } else {
-            200.0
-        };
-        let k = ((r.width() - 60.0) / total)
-            .min((r.height() - 50.0 - label_h) / tall)
-            .min(1.7);
-        let mut x = r.min.x + 30.0 + gap * k;
-        if stage {
-            x += ((r.width() - 60.0) - total * k).max(0.0) / 2.0; // (centred on the stage)
-        }
-        let base = r.max.y - label_h;
-        let lows = (0..nb)
-            .filter(|&i| !stack[i] && !under(i))
-            .map(|i| sizes[i].y)
-            .fold(f32::MAX, f32::min);
-        let low = if lows == f32::MAX {
-            sizes.iter().map(|s| s.y).fold(f32::MAX, f32::min)
-        } else {
-            lows
-        };
-        let cy = if stage && !sizes.is_empty() {
-            base - low * k * 0.55
-        } else {
-            r.center().y
-        };
-        let mut rects: Vec<(u32, Rect)> = Vec::new();
-        for (i, (blk, s)) in b.blocks.iter().zip(&sizes).enumerate() {
-            let sz = *s * k;
-            if under(i) {
-                // the cab under the amp before it: the amp goes up onto it
-                let ar = rects[i - 1].1;
-                rects.push((blk.uid, Rect::from_min_size(pos2(ar.min.x, base - sz.y), sz)));
-                rects[i - 1].1 = Rect::from_min_size(pos2(ar.min.x, base - sz.y - ar.height()), ar.size());
-                continue;
-            }
-            let y = if stage { base - sz.y } else { cy - sz.y / 2.0 };
-            rects.push((blk.uid, Rect::from_min_size(pos2(x, y), sz)));
-            x += sz.x + gap * k;
-        }
-        if stage {
-            for (i, (_, rr)) in rects.iter().enumerate() {
-                if under(i) {
-                    continue;
-                }
-                let d = b.blocks[i].def();
-                let on = b.blocks[i].on;
-                // (a capture by its own name: "Hot Rod DeVille on Hot Rod Deluxe 1x12", P33)
-                let named = |x: &Block| Rack::file_name(x).unwrap_or_else(|| x.def().name.to_string());
-                let (num, name, after) = if stack[i] {
-                    let c = b.blocks[i + 1].def();
-                    let after = if d.file || c.file {
-                        "NAM capture \u{b7} TONE3000".to_string()
-                    } else {
-                        format!("after {} \u{b7} {}", d.after, c.after)
-                    };
-                    (
-                        format!("{} + {}  ", i + 1, i + 2),
-                        format!("{} on {}", named(&b.blocks[i]), named(&b.blocks[i + 1])),
-                        after,
-                    )
-                } else {
-                    (
-                        format!("{}  ", i + 1),
-                        named(&b.blocks[i]),
-                        if on {
-                            after_line(&b.blocks[i])
-                        } else {
-                            "off".into()
-                        },
-                    )
-                };
-                // (the stage is dark in every theme: its words are light)
-                let (lit, dim) = (
-                    Color32::from_rgb(0xe8, 0xea, 0xee),
-                    Color32::from_rgb(0x8a, 0x90, 0x99),
-                );
-                let room_w = rr.width() + gap * k - px(6.0);
-                let ns = Style::new(12.5, 800, if on { lit } else { dim });
-                let ctx = p.ctx();
-                if text::width(ctx, &num, ns) + text::width(ctx, &name, ns) <= room_w {
-                    text::draw_runs(
-                        &p,
-                        &[(&num, Style::new(12.5, 800, dim)), (&name, ns)],
-                        pos2(rr.center().x, base + px(16.0)),
-                        Align2::CENTER_CENTER,
-                    );
-                } else {
-                    // (too long: the name shortened, its number kept, B18)
-                    text::draw(
-                        &p,
-                        &format!("{num}{name}"),
-                        pos2(rr.center().x, base + px(16.0)),
-                        Align2::CENTER_CENTER,
-                        ns,
-                        Some(room_w),
-                    );
-                }
-                text::draw(
-                    &p,
-                    &after,
-                    pos2(rr.center().x, base + px(32.0)),
-                    Align2::CENTER_CENTER,
-                    Style::new(10.0, 500, dim),
-                    Some(room_w),
-                );
-            }
-        }
-        // cables first, under everything: coloured patch leads drooping between the jacks
-        let colours = [
-            Color32::from_rgb(210, 59, 59),
-            Color32::from_rgb(232, 185, 49),
-            Color32::from_rgb(47, 127, 209),
-            Color32::from_rgb(63, 179, 107),
-            Color32::from_rgb(200, 200, 200),
-            Color32::from_rgb(176, 79, 198),
-        ];
-        let mut prev = pos2(r.min.x + 8.0, cy);
-        let points: Vec<(Pos2, Pos2)> = rects
-            .iter()
-            .map(|(_, rr)| (pos2(rr.min.x, cy + 6.0), pos2(rr.max.x, cy + 6.0)))
-            .collect();
-        let n = points.len();
-        for i in 0..=n {
-            if i < n && under(i) {
-                // (an amp on its cab: no lead between them showing)
-                prev = points[i].1;
-                continue;
-            }
-            let to = if i < n {
-                points[i].0
-            } else {
-                pos2(r.max.x - 8.0, cy)
-            };
-            let sag = 28.0 + (to.x - prev.x).abs() * 0.08;
-            let c = CubicBezierShape::from_points_stroke(
-                [prev, prev + vec2(18.0, sag), to + vec2(-18.0, sag), to],
-                false,
-                Color32::TRANSPARENT,
-                Stroke::new(5.0, Color32::from_rgb(10, 12, 14)),
-            );
-            p.add(c);
-            let c2 = CubicBezierShape::from_points_stroke(
-                [prev, prev + vec2(18.0, sag), to + vec2(-18.0, sag), to],
-                false,
-                Color32::TRANSPARENT,
-                Stroke::new(3.2, colours[i % colours.len()]),
-            );
-            p.add(c2);
-            if i < n {
-                prev = points[i].1;
-            }
-        }
-        caps(
-            &p,
-            "IN",
-            pos2(r.min.x + 14.0, cy - 14.0),
-            9.0,
-            if self.board.stage {
-                Color32::from_rgb(0x8a, 0x90, 0x99)
-            } else {
-                th.caption
-            },
-            Align2::LEFT_CENTER,
-        );
-        caps(
-            &p,
-            "OUT",
-            pos2(r.max.x - 14.0, cy - 14.0),
-            9.0,
-            if self.board.stage {
-                Color32::from_rgb(0x8a, 0x90, 0x99)
-            } else {
-                th.caption
-            },
-            Align2::RIGHT_CENTER,
-        );
-        let moving = self.board.moving;
-        for (i, (uid, br)) in rects.iter().enumerate() {
-            let blk = b.blocks[i];
-            let sel = self.board.sel == Some(*uid);
-            // the block's body: click to select, drag to move
-            let body = interact(ui, *br, ("board-body", *uid), Sense::click_and_drag());
-            if body.hovered() {
-                self.tip = Some((
-                    format!("{} \u{b7} {}", blk.def().shown_name(), after_line(&blk)),
-                    "click: show \u{b7} double-click: edit \u{b7} drag: move".into(),
-                    pos2(br.center().x, r.max.y + px(4.0)),
-                    Align2::CENTER_TOP,
-                ));
-            }
-            if body.double_clicked() {
-                self.board.sel = Some(*uid);
-                self.board.picker = None;
-                self.board.editing = true;
-            } else if body.clicked() {
-                self.board.sel = Some(*uid);
-                self.board.picker = None;
-            }
-            if body.drag_started()
-                && let Some(pos) = body.interact_pointer_pos()
-            {
-                self.board.moving = Some(MoveDrag {
-                    tag: "board",
-                    uid: *uid,
-                    grab: pos.x - br.min.x,
-                    x: br.min.x,
-                    moved: false,
-                    pass: ctx.cumulative_pass_nr(),
-                });
-            }
-            let mut draw_r = *br;
-            if let Some(m) = self.board.moving.as_mut()
-                && m.uid == *uid
-                && m.tag == "board"
-            {
-                m.pass = ctx.cumulative_pass_nr();
-                if ctx.input(|i| i.pointer.any_down()) {
-                    if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
-                        m.x = pos.x - m.grab;
-                        m.moved = m.moved || body.dragged();
-                    }
-                    if m.moved {
-                        draw_r = Rect::from_min_size(pos2(m.x, br.min.y - 8.0), br.size());
-                        ctx.set_cursor_icon(CursorIcon::Grabbing);
-                        drop_marker(
-                            &p,
-                            &rects,
-                            *uid,
-                            draw_r.center().x,
-                            gap * k,
-                            (br.min.y - 4.0, br.max.y + 4.0),
-                        );
-                    }
-                } else {
-                    let centre = m.x + br.width() / 2.0;
-                    let to = drop_index(&rects, *uid, centre);
-                    let moved = m.moved;
-                    self.board.moving = None;
-                    if moved && b.index_of(*uid) != Some(to) {
-                        self.move_block(st, *uid, to);
-                        self.board_commit(st);
-                    }
-                }
-            }
-            let _ = moving;
-            if sel {
-                p.rect_stroke(
-                    draw_r.expand(6.0),
-                    14.0,
-                    Stroke::new(2.0, th.accent),
-                    egui::StrokeKind::Outside,
-                );
-            }
-            self.face_ui(ui, st, blk, draw_r, Detail::Board, "board");
-            if !blk.on {
-                paint::wash(&p, draw_r, Color32::BLACK, 0.35);
-            }
-        }
-        // + between the blocks and at the end
-        let mut plus_at: Vec<(usize, f32)> = (0..rects.len())
-            .filter(|&i| !under(i))
-            .map(|i| (i, rects[i].1.min.x - gap * k / 2.0))
-            .collect();
-        plus_at.push((
-            rects.len(),
-            rects
-                .last()
-                .map(|r| r.1.max.x + gap * k / 2.0)
-                .unwrap_or(r.center().x),
-        ));
-        for (at, px_) in plus_at {
-            let py = if stage && !sizes.is_empty() {
-                base - low * k - px(20.0)
-            } else {
-                r.max.y - 22.0
-            };
-            let pr = Rect::from_center_size(pos2(px_, py), Vec2::splat(22.0));
-            if widgets::round_button(
-                ui,
-                pr,
-                ("board-plus", at),
-                Icon::Plus,
-                9.0,
-                RoundKind::Ivory,
-                false,
-            )
-            .clicked()
-            {
-                self.board.picker = Some(Picker::Kinds { at });
-                self.board.browse = None;
-            }
-        }
-        if b.blocks.is_empty() {
-            text::draw(
-                &p,
-                "Nothing on the board yet: + adds a block",
-                r.center(),
-                Align2::CENTER_CENTER,
-                Style::new(14.0, 600, th.caption),
-                None,
-            );
-        }
-    }
-
-    /// What the block does, drawn.
-    fn picture_ui(&self, p: &Painter, r: Rect, blk: &Block) {
-        let th = t();
-        let (title, note) = picture::caption(blk);
-        caps(
-            p,
-            title,
-            pos2(r.min.x + px(14.0), r.min.y + px(16.0)),
-            11.0,
-            th.caption,
-            Align2::LEFT_CENTER,
-        );
-        text::draw(
-            p,
-            note,
-            pos2(r.max.x - px(14.0), r.min.y + px(16.0)),
-            Align2::RIGHT_CENTER,
-            Style::new(10.5, 600, th.caption),
-            Some(r.width() * 0.6),
-        );
-        let g = Rect::from_min_max(
-            pos2(r.min.x + px(40.0), r.min.y + px(34.0)),
-            pos2(r.max.x - px(16.0), r.max.y - px(26.0)),
-        );
-        let grid = Stroke::new(1.0, th.divider);
-        let line = Stroke::new(2.2, th.accent);
-        let label = |s: &str, pos: Pos2, a: Align2| {
-            text::draw(p, s, pos, a, Style::new(9.0, 700, th.caption), None);
-        };
-        let poly = |pts: Vec<Pos2>, fill: bool| {
-            if fill && pts.len() > 1 {
-                let mut area = pts.clone();
-                area.push(pos2(pts[pts.len() - 1].x, g.max.y));
-                area.push(pos2(pts[0].x, g.max.y));
-                p.add(egui::Shape::convex_polygon(
-                    area,
-                    Color32::TRANSPARENT,
-                    Stroke::NONE,
-                ));
-            }
-            p.add(egui::Shape::line(pts, line));
-        };
-        match picture::picture(blk) {
-            Picture::Response(pts) => {
-                let fx = |f: f32| g.min.x + (f / 20.0).log10() / 3.0 * g.width();
-                let (top, bot) = (12.0, -24.0);
-                let fy = |d: f32| g.min.y + (top - d.clamp(bot, top)) / (top - bot) * g.height();
-                for f in [100.0, 1000.0, 10000.0] {
-                    p.line_segment([pos2(fx(f), g.min.y), pos2(fx(f), g.max.y)], grid);
-                    label(
-                        if f >= 1000.0 {
-                            if f >= 10000.0 { "10k" } else { "1k" }
-                        } else {
-                            "100"
-                        },
-                        pos2(fx(f), g.max.y + px(10.0)),
-                        Align2::CENTER_CENTER,
-                    );
-                }
-                for d in [12.0, 0.0, -12.0, -24.0] {
-                    p.line_segment([pos2(g.min.x, fy(d)), pos2(g.max.x, fy(d))], grid);
-                    label(
-                        &format!("{d:+.0}"),
-                        pos2(g.min.x - px(6.0), fy(d)),
-                        Align2::RIGHT_CENTER,
-                    );
-                }
-                let pts: Vec<Pos2> = pts.iter().map(|&(f, d)| pos2(fx(f), fy(d))).collect();
-                poly(pts, false);
-            }
-            Picture::Transfer(pts) => {
-                for v in [-1.0, 0.0, 1.0] {
-                    let x = g.center().x + v * g.width() / 2.0;
-                    let y = g.center().y - v * g.height() / 2.0;
-                    p.line_segment([pos2(x, g.min.y), pos2(x, g.max.y)], grid);
-                    p.line_segment([pos2(g.min.x, y), pos2(g.max.x, y)], grid);
-                }
-                label(
-                    "in \u{2192}",
-                    pos2(g.max.x, g.max.y + px(10.0)),
-                    Align2::RIGHT_CENTER,
-                );
-                label("out", pos2(g.min.x - px(6.0), g.min.y), Align2::RIGHT_CENTER);
-                let pts: Vec<Pos2> = pts
-                    .iter()
-                    .map(|&(a, b)| {
-                        pos2(
-                            g.center().x + a * g.width() / 2.0,
-                            g.center().y - b * g.height() / 2.0,
-                        )
-                    })
-                    .collect();
-                poly(pts, false);
-            }
-            Picture::Dynamics(pts) => {
-                let fx = |d: f32| g.min.x + (d + 60.0) / 60.0 * g.width();
-                let fy = |d: f32| g.max.y - (d + 60.0) / 60.0 * g.height();
-                for d in [-60.0, -40.0, -20.0, 0.0] {
-                    p.line_segment([pos2(fx(d), g.min.y), pos2(fx(d), g.max.y)], grid);
-                    p.line_segment([pos2(g.min.x, fy(d)), pos2(g.max.x, fy(d))], grid);
-                    label(
-                        &format!("{d:.0}"),
-                        pos2(fx(d), g.max.y + px(10.0)),
-                        Align2::CENTER_CENTER,
-                    );
-                }
-                p.line_segment(
-                    [pos2(fx(-60.0), fy(-60.0)), pos2(fx(0.0), fy(0.0))],
-                    Stroke::new(1.0, th.tick),
-                );
-                let pts: Vec<Pos2> = pts.iter().map(|&(a, b)| pos2(fx(a), fy(b))).collect();
-                poly(pts, false);
-            }
-            Picture::Echoes(taps, span) => {
-                for s in 0..=(span.floor() as i32) {
-                    let x = g.min.x + s as f32 / span * g.width();
-                    p.line_segment([pos2(x, g.min.y), pos2(x, g.max.y)], grid);
-                    label(
-                        &format!("{s} s"),
-                        pos2(x, g.max.y + px(10.0)),
-                        Align2::CENTER_CENTER,
-                    );
-                }
-                for (i, (t_, lvl)) in taps.iter().enumerate() {
-                    let x = g.min.x + t_ / span * g.width();
-                    let y = g.max.y - lvl * g.height();
-                    let c = if i == 0 { th.text_2 } else { th.accent };
-                    p.line_segment(
-                        [pos2(x, g.max.y), pos2(x, y)],
-                        Stroke::new(if i == 0 { 3.0 } else { 2.4 }, c),
-                    );
-                    p.circle_filled(pos2(x, y), 3.0, c);
-                }
-            }
-            Picture::Decay(pts, span) => {
-                for s in 0..=(span.floor() as i32) {
-                    let x = g.min.x + s as f32 / span * g.width();
-                    p.line_segment([pos2(x, g.min.y), pos2(x, g.max.y)], grid);
-                    label(
-                        &format!("{s} s"),
-                        pos2(x, g.max.y + px(10.0)),
-                        Align2::CENTER_CENTER,
-                    );
-                }
-                let pts: Vec<Pos2> = pts
-                    .iter()
-                    .map(|&(t_, lvl)| pos2(g.min.x + t_ / span * g.width(), g.max.y - lvl * g.height()))
-                    .collect();
-                poly(pts, false);
-            }
-            Picture::Movement(pts) => {
-                for s in [0.5, 1.0, 1.5] {
-                    let x = g.min.x + s / 2.0 * g.width();
-                    p.line_segment([pos2(x, g.min.y), pos2(x, g.max.y)], grid);
-                    label(
-                        &format!("{s} s"),
-                        pos2(x, g.max.y + px(10.0)),
-                        Align2::CENTER_CENTER,
-                    );
-                }
-                let pts: Vec<Pos2> = pts
-                    .iter()
-                    .map(|&(t_, v)| pos2(g.min.x + t_ / 2.0 * g.width(), g.max.y - v * g.height()))
-                    .collect();
-                poly(pts, false);
-            }
-        }
-    }
-
-    /// The model browser: kind tabs, then the kind's models. With a block shown, a click changes it to that model;
-    /// with + pressed, it adds one there.
-    fn browser_ui(&mut self, ui: &Ui, st: &mut AppState, r: Rect, blk: Option<Block>) {
-        let p = ui.painter().clone();
-        let th = t();
-        let ctx = ui.ctx().clone();
-        let adding = match self.board.picker {
-            Some(Picker::Kinds { at }) | Some(Picker::Models { at, .. }) => Some(at),
-            None => None,
-        };
-        let kind = self
-            .board
-            .browse
-            .or(blk.map(|b| b.def().kind))
-            .unwrap_or(Kind::Drive);
-        caps(
-            &p,
-            if adding.is_some() {
-                "ADD A BLOCK HERE"
-            } else {
-                "CHANGE MODEL"
-            },
-            pos2(r.min.x + px(14.0), r.min.y + px(16.0)),
-            11.0,
-            if adding.is_some() {
-                th.accent_ink
-            } else {
-                th.caption
-            },
-            Align2::LEFT_CENTER,
-        );
-        if adding.is_some() {
-            let cr = Rect::from_min_size(
-                pos2(r.max.x - px(70.0), r.min.y + px(8.0)),
-                vec2(px(56.0), px(16.0)),
-            );
-            let resp = interact(ui, cr, "board-browse-cancel", Sense::click());
-            text::draw(
-                &p,
-                "Cancel",
-                cr.right_center(),
-                Align2::RIGHT_CENTER,
-                Style::new(11.0, 700, if resp.hovered() { th.accent_ink } else { th.caption }),
-                None,
-            );
-            if resp.clicked() {
-                self.board.picker = None;
-            }
-        }
-        // kind tabs, wrapping
-        let mut x = r.min.x + px(12.0);
-        let mut y = r.min.y + px(32.0);
-        for k in Kind::ALL {
-            let label = k.label();
-            let w = text::width(&ctx, label, Style::new(10.0, 800, th.text)) + px(26.0);
-            if x + w > r.max.x - px(12.0) {
-                x = r.min.x + px(12.0);
-                y += px(30.0);
-            }
-            let tr = Rect::from_min_size(pos2(x, y), vec2(w, px(24.0)));
-            let resp = interact(ui, tr, ("board-kind", label), Sense::click());
-            let on = k == kind;
-            if on {
-                keys::key_face(&p, tr, Some(8.0), false, false);
-            } else if resp.hovered() {
-                p.rect_filled(tr, 8.0, th.screen_hi);
-            }
-            p.rect_filled(
-                Rect::from_center_size(pos2(tr.min.x + px(11.0), tr.center().y), vec2(px(8.0), px(8.0))),
-                2.0,
-                faces::kind_colour(k),
-            );
-            text::draw(
-                &p,
-                label,
-                pos2(tr.min.x + px(19.0), tr.center().y),
-                Align2::LEFT_CENTER,
-                Style::new(10.0, 800, if on { keys::key_ink(false) } else { th.text_2 }),
-                None,
-            );
-            if resp.hovered() {
-                ctx.set_cursor_icon(CursorIcon::PointingHand);
-            }
-            if resp.clicked() {
-                self.board.browse = Some(k);
-            }
-            x = tr.max.x + px(6.0);
-        }
-        // the kind's models
-        let list = Rect::from_min_max(
-            pos2(r.min.x + px(8.0), y + px(34.0)),
-            pos2(r.max.x - px(8.0), r.max.y - px(8.0)),
-        );
-        let models = kind_models(kind);
-        let rh = (list.height() / models.len().max(1) as f32).min(px(40.0));
-        // (the name over its "after", where there's the height; else side by side)
-        let two_lines = rh >= px(30.0);
-        for (n, (i, m)) in models.iter().enumerate() {
-            let rr = Rect::from_min_size(
-                pos2(list.min.x, list.min.y + rh * n as f32),
-                vec2(list.width(), rh),
-            )
-            .shrink2(vec2(0.0, px(1.0)));
-            let resp = interact(ui, rr, ("board-model", *i), Sense::click());
-            let current = blk.is_some_and(|b| b.model == *i) && adding.is_none();
-            if current {
-                p.rect_filled(rr, 9.0, th.accent.gamma_multiply(0.14));
-            } else if resp.hovered() {
-                p.rect_filled(rr, 9.0, th.screen_hi);
-            }
-            let sh = (rr.height() - px(4.0)).clamp(px(8.0), px(22.0));
-            let sw = Rect::from_min_size(
-                pos2(rr.min.x + px(6.0), rr.center().y - sh / 2.0),
-                vec2(px(16.0), sh),
-            );
-            p.rect_filled(sw, 3.0, faces::rgb(m.colour));
-            p.rect_stroke(
-                sw,
-                3.0,
-                Stroke::new(1.0, Color32::from_black_alpha(120)),
-                egui::StrokeKind::Inside,
-            );
-            let name = Style::new(12.0, 800, if current { th.accent_ink } else { th.text });
-            let after = Style::new(10.0, 600, th.caption);
-            let tx = sw.max.x + px(10.0);
-            if two_lines {
-                text::draw(
-                    &p,
-                    m.name,
-                    pos2(tx, rr.center().y - px(7.0)),
-                    Align2::LEFT_CENTER,
-                    name,
-                    Some(rr.max.x - tx - px(4.0)),
-                );
-                text::draw(
-                    &p,
-                    &format!("after {}", m.after),
-                    pos2(tx, rr.center().y + px(8.0)),
-                    Align2::LEFT_CENTER,
-                    after,
-                    Some(rr.max.x - tx - px(4.0)),
-                );
-            } else {
-                let nr = text::draw(
-                    &p,
-                    m.name,
-                    pos2(tx, rr.center().y),
-                    Align2::LEFT_CENTER,
-                    name,
-                    Some(rr.max.x - tx - px(4.0)),
-                );
-                let ax = nr.max.x + px(8.0);
-                if rr.max.x - ax > px(40.0) {
-                    text::draw(
-                        &p,
-                        &format!("after {}", m.after),
-                        pos2(ax, rr.center().y + px(1.0)),
-                        Align2::LEFT_CENTER,
-                        after,
-                        Some(rr.max.x - ax - px(6.0)),
-                    );
-                }
-            }
-            if resp.hovered() {
-                ctx.set_cursor_icon(CursorIcon::PointingHand);
-                self.tip = Some((
-                    m.blurb.to_string(),
-                    String::new(),
-                    pos2(rr.min.x, rr.center().y),
-                    Align2::RIGHT_CENTER,
-                ));
-            }
-            if resp.clicked() {
-                match (adding, blk) {
-                    (Some(at), _) => self.add_block(st, at, *i),
-                    (None, Some(b)) => {
-                        self.change_model(st, b.uid, *i);
-                    }
-                    (None, None) => {
-                        let at = self.board_now(st).blocks.len();
-                        self.add_block(st, at, *i);
-                    }
-                }
-            }
-        }
-    }
-
-    /// The starting boards and yours, under the Presets key.
-    fn presets_menu(&mut self, ui: &Ui, st: &mut AppState, anchor: Pos2) {
-        let p = ui.painter().clone();
-        let th = t();
-        let ctx = ui.ctx().clone();
-        let starters = board::presets();
-        let saved = pb::saved(&st.config);
-        let row_h = px(28.0);
-        let n = starters.len() + saved.len() + 2;
-        let w = px(260.0);
-        let r = Rect::from_min_size(
-            pos2(anchor.x - w + px(120.0), anchor.y),
-            vec2(w, row_h * n as f32 + px(16.0)),
-        );
-        paint::floating(&p, r, Some(14.0));
-        let mut y = r.min.y + px(8.0);
-        caps(
-            &p,
-            "STARTING BOARDS",
-            pos2(r.min.x + px(14.0), y + row_h / 2.0),
-            10.0,
-            th.caption,
-            Align2::LEFT_CENTER,
-        );
-        y += row_h;
-        let mut chosen: Option<(String, Board)> = None;
-        for (name, b) in &starters {
-            let rr = Rect::from_min_size(pos2(r.min.x + px(6.0), y), vec2(w - px(12.0), row_h));
-            let resp = interact(ui, rr, ("board-preset", *name), Sense::click());
-            if resp.hovered() {
-                p.rect_filled(rr, 8.0, th.screen_hi);
-                ctx.set_cursor_icon(CursorIcon::PointingHand);
-            }
-            let ids: Vec<&str> = b.blocks.iter().map(|x| x.def().short).collect();
-            text::draw(
-                &p,
-                name,
-                pos2(rr.min.x + px(10.0), rr.center().y),
-                Align2::LEFT_CENTER,
-                Style::new(13.0, 700, th.text),
-                None,
-            );
-            text::draw(
-                &p,
-                &ids.join(" \u{203a} "),
-                pos2(rr.max.x - px(8.0), rr.center().y),
-                Align2::RIGHT_CENTER,
-                Style::new(9.5, 700, th.caption),
-                Some(w * 0.5),
-            );
-            if resp.clicked() {
-                chosen = Some((name.to_string(), b.clone()));
-            }
-            y += row_h;
-        }
-        caps(
-            &p,
-            "YOUR BOARDS",
-            pos2(r.min.x + px(14.0), y + row_h / 2.0),
-            10.0,
-            th.caption,
-            Align2::LEFT_CENTER,
-        );
-        if saved.is_empty() {
-            text::draw(
-                &p,
-                "none yet: Save as\u{2026}",
-                pos2(r.max.x - px(14.0), y + row_h / 2.0),
-                Align2::RIGHT_CENTER,
-                Style::new(10.0, 600, th.caption),
-                None,
-            );
-        }
-        y += row_h;
-        let mut delete: Option<String> = None;
-        for (name, b) in &saved {
-            let rr = Rect::from_min_size(pos2(r.min.x + px(6.0), y), vec2(w - px(12.0), row_h));
-            let xr = Rect::from_center_size(pos2(rr.max.x - px(14.0), rr.center().y), Vec2::splat(px(18.0)));
-            let resp = interact(ui, rr, ("board-saved", name.as_str()), Sense::click());
-            if resp.hovered() {
-                p.rect_filled(rr, 8.0, th.screen_hi);
-                ctx.set_cursor_icon(CursorIcon::PointingHand);
-            }
-            text::draw(
-                &p,
-                name,
-                pos2(rr.min.x + px(10.0), rr.center().y),
-                Align2::LEFT_CENTER,
-                Style::new(13.0, 700, th.text),
-                Some(w - px(60.0)),
-            );
-            if widgets::round_button(
-                ui,
-                xr,
-                ("board-saved-x", name.as_str()),
-                Icon::X,
-                8.0,
-                RoundKind::Ivory,
-                false,
-            )
-            .clicked()
-            {
-                delete = Some(name.clone());
-            } else if resp.clicked() {
-                chosen = Some((name.clone(), b.clone()));
-            }
-            y += row_h;
-        }
-        if let Some(n) = delete {
-            pb::delete_saved(&mut st.config, &n);
-            st.save_config();
-            self.say(format!("Deleted \u{201c}{n}\u{201d}"), "");
-        }
-        if let Some((name, b)) = chosen {
-            self.board.menu = false;
-            self.load_board(st, &name, b);
-        }
-    }
 }
 
-/// A chain unit's remove key (top right) and "i" dot (bottom right): apart, so neither covers the other (owner,
-/// P37.6c).
 /// A capture unit with no file on the chain (P54.24): a narrow dashed tile saying so, not a grey slab.
 fn empty_capture(p: &Painter, r: Rect, blk: &Block, sel: bool, hot: bool) {
     let th = t();
@@ -4033,22 +3140,23 @@ fn empty_capture(p: &Painter, r: Rect, blk: &Block, sel: bool, hot: bool) {
     let room = r.width() - px(4.0);
     let ctx = p.ctx();
     let top = Style::new(9.5, 800, col);
+    let under = Style::new(9.5, 600, th.caption);
+    let half = text::apart(ctx, top, under, px(14.0)) / 2.0;
     if let Some(word) = words.iter().find(|w| text::width(ctx, w, top) <= room) {
         text::draw(
             p,
             word,
-            pos2(r.center().x, r.center().y - px(7.0)),
+            pos2(r.center().x, r.center().y - half),
             Align2::CENTER_CENTER,
             top,
             None,
         );
     }
-    let under = Style::new(9.5, 600, th.caption);
     if text::width(ctx, "none", under) <= room {
         text::draw(
             p,
             "none",
-            pos2(r.center().x, r.center().y + px(7.0)),
+            pos2(r.center().x, r.center().y + half),
             Align2::CENTER_CENTER,
             under,
             None,
@@ -4056,30 +3164,15 @@ fn empty_capture(p: &Painter, r: Rect, blk: &Block, sel: bool, hot: bool) {
     }
 }
 
-pub fn chip_keys(r: Rect) -> (Rect, Rect) {
-    let d = px(18.0);
-    // (the remove key: small, and up above the unit's corner, so it doesn't hide the unit; the owner found the
-    // bigger one over the pedal too much)
-    let dx = px(13.0);
-    (
-        Rect::from_center_size(pos2(r.max.x - px(2.0), r.min.y - px(5.0)), Vec2::splat(dx)),
-        Rect::from_center_size(pos2(r.max.x - px(3.0), r.max.y - px(3.0)), Vec2::splat(d)),
-    )
+/// A chain unit's remove key: small, and up above the unit's corner, so it doesn't hide the unit (P37.6c; the owner
+/// found the bigger one over the pedal too much).
+fn remove_key(r: Rect) -> Rect {
+    Rect::from_center_size(pos2(r.max.x - px(2.0), r.min.y - px(5.0)), Vec2::splat(px(13.0)))
 }
 
 #[cfg(test)]
 mod drag_tests {
     use super::*;
-
-    #[test]
-    fn the_remove_key_and_the_info_dot_are_apart() {
-        for (w, h) in [(40.0, 40.0), (80.0, 60.0), (24.0, 30.0)] {
-            let r = Rect::from_min_size(pos2(100.0, 50.0), vec2(w, h));
-            let (x, i) = chip_keys(r);
-            assert!(!x.intersects(i), "{w}x{h}: {x:?} {i:?}");
-            assert!(x.center().y < i.center().y);
-        }
-    }
 
     #[test]
     fn a_click_on_the_remove_key_takes_the_unit_off() {
@@ -4111,13 +3204,13 @@ mod drag_tests {
                 .fixed_pos(Pos2::ZERO)
                 .show(&ctx, |ui| {
                     ui.set_min_size(vec2(800.0, 400.0));
-                    rack.chain_ui(ui, st, well, "test", true);
+                    rack.chain_ui(ui, st, well);
                 });
             ctx.end_pass().textures_delta.clear();
         };
         frame(&mut rack, &mut st, Vec::new());
         let r = rack.board.chips.iter().find(|c| c.0 == target).unwrap().1;
-        let x = chip_keys(r).0.center();
+        let x = remove_key(r).center();
         let press = |pressed| egui::Event::PointerButton {
             pos: x,
             button: egui::PointerButton::Primary,
@@ -4136,15 +3229,32 @@ mod drag_tests {
     }
 
     /// Drives a real egui drag on the chain strip: press on a unit, move past its neighbour, release (P38.1).
-    pub(crate) fn drag_on_chain(
-        tag: &'static str,
-        names: bool,
+    fn drag_on_chain(from: usize, past: usize) -> (Vec<u32>, Vec<u32>) {
+        let well = Rect::from_min_size(pos2(20.0, 20.0), vec2(600.0, 120.0));
+        drag_chain(&["green", "amp_crunch", "cab_4x12"], well, from, |r| {
+            let (a, b) = (r[from], r[past]);
+            pos2(
+                if past > from { b.max.x + 6.0 } else { b.min.x - 6.0 },
+                a.center().y,
+            )
+        })
+    }
+
+    /// The same with any chain in any well: unit `from` let go where `to` says, given every unit's place. Returns the
+    /// order before and after.
+    pub(crate) fn drag_chain(
+        ids: &[&str],
+        well: Rect,
         from: usize,
-        past: usize,
+        to: impl Fn(&[Rect]) -> Pos2,
     ) -> (Vec<u32>, Vec<u32>) {
         let ctx = egui::Context::default();
         qrs_ui::text::install(&ctx);
-        let dir = std::env::temp_dir().join(format!("qrs-chain-drag-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "qrs-chain-drag-{from}-{}-{}",
+            ids.len(),
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         let mut st = AppState::for_test(&ctx, dir.clone(), Default::default());
         let mut rack = Rack::new(None);
@@ -4152,15 +3262,9 @@ mod drag_tests {
         rack.board_update(&mut st);
         rack.board.pick = Some(Pick::Mine);
         rack.board_edit(&mut st, |b| {
-            *b = Board::new(
-                ["green", "amp_crunch", "cab_4x12"]
-                    .iter()
-                    .map(|id| Block::of(id).unwrap())
-                    .collect(),
-            );
+            *b = Board::new(ids.iter().map(|id| Block::of(id).unwrap()).collect());
         });
         let before: Vec<u32> = rack.board_now(&st).blocks.iter().map(|b| b.uid).collect();
-        let well = Rect::from_min_size(pos2(20.0, 20.0), vec2(600.0, 120.0));
         let mut time = 0.0;
         let mut frame = |rack: &mut Rack, st: &mut AppState, events: Vec<egui::Event>| {
             time += 1.0 / 60.0;
@@ -4176,15 +3280,14 @@ mod drag_tests {
                 .fixed_pos(Pos2::ZERO)
                 .show(&ctx, |ui| {
                     ui.set_min_size(vec2(800.0, 400.0));
-                    rack.chain_ui(ui, st, well, tag, names);
+                    rack.chain_ui(ui, st, well);
                 });
             ctx.end_pass().textures_delta.clear();
         };
         frame(&mut rack, &mut st, Vec::new());
-        let rect_of = |rack: &Rack, uid: u32| rack.board.chips.iter().find(|c| c.0 == uid).unwrap().1;
-        let a = rect_of(&rack, before[from]).center();
-        let b = rect_of(&rack, before[past]);
-        let to = pos2(if past > from { b.max.x + 6.0 } else { b.min.x - 6.0 }, a.y);
+        let places: Vec<Rect> = rack.board.chips.iter().map(|c| c.1).collect();
+        let a = places[from].center();
+        let to = to(&places);
         let button = |pos, pressed| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
@@ -4206,12 +3309,10 @@ mod drag_tests {
 
     #[test]
     fn dragging_a_unit_past_its_neighbour_reorders_the_chain() {
-        for (tag, names) in [("room-chain", true), ("tile", false)] {
-            let (b, a) = drag_on_chain(tag, names, 0, 1);
-            assert_eq!(a, vec![b[1], b[0], b[2]], "{tag}: the pedal moved after the amp");
-            let (b, a) = drag_on_chain(tag, names, 2, 0);
-            assert_eq!(a, vec![b[2], b[0], b[1]], "{tag}: the cab moved to the front");
-        }
+        let (b, a) = drag_on_chain(0, 1);
+        assert_eq!(a, vec![b[1], b[0], b[2]], "the pedal moved after the amp");
+        let (b, a) = drag_on_chain(2, 0);
+        assert_eq!(a, vec![b[2], b[0], b[1]], "the cab moved to the front");
     }
 
     fn held(tag: &'static str) -> KnobDrag {
@@ -4228,20 +3329,20 @@ mod drag_tests {
 
     #[test]
     fn a_second_face_with_another_tag_does_not_cancel_the_drag() {
-        // the editor holds the drag; the tile's copy of the same knob, drawn first, isn't pressed
-        let d = held("editor");
+        // the room holds the drag; the tile's copy of the same knob, drawn first, isn't pressed
+        let d = held("room");
         let tile = drag_step(Some(&d), "tile", 7, 0, false, Some(pos2(100.0, 60.0)), true);
         assert_eq!(tile, DragAct::Idle);
-        // the editor's own copy turns it by how far the pointer went up
-        let ed = drag_step(Some(&d), "editor", 7, 0, true, Some(pos2(100.0, 60.0)), true);
-        assert_eq!(ed, DragAct::Turn(40.0));
+        // the room's own copy turns it by how far the pointer went up
+        let own = drag_step(Some(&d), "room", 7, 0, true, Some(pos2(100.0, 60.0)), true);
+        assert_eq!(own, DragAct::Turn(40.0));
         // let go: only the owner ends it
         assert_eq!(
             drag_step(Some(&d), "tile", 7, 0, false, None, false),
             DragAct::Idle
         );
         assert_eq!(
-            drag_step(Some(&d), "editor", 7, 0, false, None, false),
+            drag_step(Some(&d), "room", 7, 0, false, None, false),
             DragAct::End
         );
     }
@@ -4268,17 +3369,65 @@ mod drag_tests {
         );
     }
 
+    /// P57.31: the Needle Comp's ratio keys are a hidden dial under the art; one click on a key sets its ratio.
     #[test]
-    fn the_drop_index_uses_only_the_dragging_strips_rects() {
-        let r = |x: f32| Rect::from_min_size(pos2(x, 0.0), vec2(40.0, 40.0));
-        // the view's strip: blocks 1, 2, 3 at x 100, 200, 300; block 1 dropped at x 260 (centre 280)
-        let view = [(1, r(100.0)), (2, r(200.0)), (3, r(300.0))];
-        assert_eq!(drop_index(&view, 1, 280.0), 1);
-        assert_eq!(drop_index(&view, 1, 400.0), 2);
-        assert_eq!(drop_index(&view, 3, 0.0), 0);
-        // (the tile's strip far to the right would have said 0 for the same drop: it isn't asked any more)
-        let tile = [(1, r(1100.0)), (2, r(1200.0)), (3, r(1300.0))];
-        assert_eq!(drop_index(&tile, 1, 280.0), 0);
+    fn a_click_on_a_needle_comp_ratio_key_sets_it() {
+        let ctx = egui::Context::default();
+        qrs_ui::text::install(&ctx);
+        let dir = std::env::temp_dir().join(format!("qrs-ratio-keys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut st = AppState::for_test(&ctx, dir.clone(), Default::default());
+        let mut rack = Rack::new(None);
+        rack.board.pick = Some(Pick::Mine);
+        rack.board_edit(&mut st, |b| {
+            *b = Board::new(vec![Block::of("studio_comp").unwrap()])
+        });
+        let uid = rack.board_now(&st).blocks[0].uid;
+        let r = Rect::from_min_size(pos2(20.0, 20.0), vec2(700.0, 200.0));
+        let blk = rack.board_now(&st).blocks[0];
+        let k = blk.def().knob_index("ratio").unwrap();
+        let l = faces::layout(&blk, r, Detail::Full);
+        let &(_, c, d) = l.knobs.iter().find(|x| x.0 == k).expect("the ratio's place");
+        let mut time = 0.0;
+        let mut frame = |rack: &mut Rack, st: &mut AppState, events: Vec<egui::Event>| {
+            time += 0.5;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 400.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            ctx.begin_pass(input);
+            rack.begin_frame(&ctx);
+            egui::Area::new(egui::Id::new("ratio-test"))
+                .fixed_pos(Pos2::ZERO)
+                .show(&ctx, |ui| {
+                    ui.set_min_size(vec2(800.0, 400.0));
+                    let b = rack.board_now(st).blocks[0];
+                    rack.unit_face(ui, st, b, r, "test");
+                });
+            ctx.end_pass().textures_delta.clear();
+        };
+        frame(&mut rack, &mut st, Vec::new());
+        let q = d * 0.25;
+        for (dx, dy, want) in [(-q, -q, 4.0), (q, -q, 8.0), (-q, q, 12.0), (q, q, 20.0)] {
+            let at = c + vec2(dx, dy);
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            frame(&mut rack, &mut st, vec![egui::Event::PointerMoved(at)]);
+            frame(&mut rack, &mut st, vec![button(true)]);
+            frame(&mut rack, &mut st, vec![button(false)]);
+            frame(&mut rack, &mut st, Vec::new());
+            let b = rack.board_now(&st);
+            let v = b.blocks[b.index_of(uid).unwrap()].v[k];
+            assert!((v - want).abs() < 1e-3, "the {want}:1 key set {v}");
+        }
+        assert_eq!(ratio_key(pos2(0.0, 0.0), pos2(-1.0, 1.0)), 12.0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4424,6 +3573,28 @@ mod pill_tests {
     }
 
     #[test]
+    fn yours_is_never_cut() {
+        let ctx = egui::Context::default();
+        text::install(&ctx);
+        ctx.begin_pass(Default::default());
+        let tones: Vec<String> = ["INTRO", "CLEAN", "MELODY", "LEAD"].map(String::from).into();
+        let m = px(16.0);
+        let whole: f32 = tones
+            .iter()
+            .map(String::as_str)
+            .chain(["ALWAYS YOURS"])
+            .map(|l| text::width(&ctx, l, pill_style(9.0)) + m)
+            .sum();
+        assert_eq!(
+            yours_label(&ctx, &tones, whole + 1.0, 9.0, m, true),
+            "ALWAYS YOURS"
+        );
+        assert_eq!(yours_label(&ctx, &tones, whole - 1.0, 9.0, m, true), "YOURS");
+        assert_eq!(yours_label(&ctx, &tones, whole + 1.0, 9.0, m, false), "YOURS");
+        ctx.end_pass().textures_delta.clear();
+    }
+
+    #[test]
     fn short_pills_keep_their_room_and_the_longest_give_it_up() {
         // room to spare: all grown alike
         assert_eq!(pill_widths(&[10.0, 30.0], 80.0), [20.0, 60.0]);
@@ -4435,5 +3606,44 @@ mod pill_tests {
         let w = pill_widths(&[60.0, 40.0, 42.0], 90.0);
         assert!(w.iter().all(|x| (x - 30.0).abs() < 1e-4));
         assert!((pill_widths(&[50.0, 50.0, 10.0], 70.0).iter().sum::<f32>() - 70.0).abs() < 1e-4);
+    }
+
+    /// ‹ › swaps a unit's model mid-frame, so the face is drawn as the board now is with a layout made from the block
+    /// at the frame's start: a 4-knob pedal's layout drawing a 2-knob one indexed past its knobs and crashed (owner,
+    /// 2026-12-17: the Xotic EP Booster, ‹ then ›). Every model drawn with the layout of every other of its kind.
+    #[test]
+    fn a_face_swapped_mid_frame_draws_with_its_own_layout() {
+        use qrs_audio::board::catalog::MODELS;
+        let ctx = egui::Context::default();
+        qrs_ui::text::install(&ctx);
+        let r = Rect::from_min_size(pos2(10.0, 10.0), vec2(380.0, 190.0));
+        let mut stale = 0;
+        for (i, a) in MODELS.iter().enumerate() {
+            let blk = Block::new(i);
+            let l = faces::layout(&blk, r, Detail::Full);
+            for (j, b) in MODELS.iter().enumerate() {
+                if j == i || b.kind != a.kind {
+                    continue;
+                }
+                let shown = Block::new(j);
+                let n = shown.def().knobs.len();
+                let idx = l.knobs.iter().map(|k| k.0).chain(l.extra.iter().map(|k| k.0));
+                let idx = idx
+                    .chain(l.faders.iter().map(|k| k.0))
+                    .chain(l.choices.iter().map(|k| k.0));
+                if idx.into_iter().any(|k| k >= n) {
+                    stale += 1;
+                }
+                let ls = shown_layout(&blk, &shown, l.clone(), r, Detail::Full);
+                ctx.begin_pass(Default::default());
+                let p = ctx.layer_painter(egui::LayerId::background());
+                faces::draw(&p, r, &shown, &ls, Detail::Full, Hot::default());
+                ctx.end_pass().textures_delta.clear();
+            }
+        }
+        assert!(
+            stale > 0,
+            "no pair of models would have drawn with knobs past the end"
+        );
     }
 }

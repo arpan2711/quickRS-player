@@ -81,6 +81,34 @@ pub fn set_unplugged(on: bool) {
     UNPLUGGED.store(on, Ordering::Release);
 }
 
+/// Test hook (P61): while set, running null devices (not plain `null`) stop calling without saying anything, as a
+/// hung driver does.
+static STALLED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_stalled(on: bool) {
+    STALLED.store(on, Ordering::Release);
+}
+
+/// Test hook (perfcheck's idle and paused figures): while set, nobody plays the stand-in guitar or the test signal.
+/// They ring all the time otherwise, and a tuner following a note draws, as it should.
+#[cfg(feature = "drive")]
+static HUSHED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "drive")]
+pub fn set_hushed(on: bool) {
+    HUSHED.store(on, Ordering::Release);
+}
+
+/// Drive mode's plucking guitar (P61.R3; feature `drive`, never in a shared build): the stand-in plucks its note
+/// this many times a minute instead of holding it, so a script's song has notes to hit. 0: held.
+#[cfg(feature = "drive")]
+static PLUCK_BPM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(feature = "drive")]
+pub fn set_pluck(bpm: u32) {
+    PLUCK_BPM.store(bpm, Ordering::Release);
+}
+
 /// Whether `id` counts as unplugged now (see `set_unplugged`).
 fn unplugged(id: &DeviceId) -> bool {
     id.id != "null" && UNPLUGGED.load(Ordering::Acquire)
@@ -129,8 +157,18 @@ impl StandIn {
     fn next(&mut self) -> f32 {
         let f0 = 440.0 * 2f64.powf((51.0 - 69.0) / 12.0) * 2f64.powf(3.0 / 1200.0);
         let w = std::f64::consts::TAU * f0 * self.n as f64 / self.rate;
+        #[allow(unused_mut)]
+        let mut level = 0.2;
+        #[cfg(feature = "drive")]
+        {
+            let bpm = PLUCK_BPM.load(Ordering::Acquire);
+            if bpm > 0 {
+                let t = self.n as f64 / self.rate % (60.0 / bpm as f64);
+                level *= (-6.0 * t).exp() * (t / 0.003).min(1.0) * 2.0;
+            }
+        }
         self.n += 1;
-        (0.2 * (0.6 * w.sin() + (2.0 * w).sin())) as f32
+        (level * (0.6 * w.sin() + (2.0 * w).sin())) as f32
     }
 }
 
@@ -198,6 +236,10 @@ fn spawn(
                     f.fail("device unplugged (test)");
                     return;
                 }
+                if unplug.is_some() && STALLED.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
                 let due = start + k as f64 * period;
                 let now = now_ns() as f64;
                 if now < due {
@@ -243,6 +285,10 @@ pub fn open_input(req: &InputRequest, make: MakeInput) -> Result<Box<dyn Stream>
             for f in buf.chunks_exact_mut(2) {
                 f[0] = guitar.next();
             }
+        }
+        #[cfg(feature = "drive")]
+        if HUSHED.load(Ordering::Acquire) {
+            buf.fill(0.0);
         }
         // the block was captured over the period that just ended
         side.process(&buf, 2, due.saturating_sub(period_ns));
@@ -315,6 +361,10 @@ pub fn open_duplex(
             for f in ibuf.chunks_exact_mut(2) {
                 f[0] = guitar.next();
             }
+        }
+        #[cfg(feature = "drive")]
+        if HUSHED.load(Ordering::Acquire) {
+            ibuf.fill(0.0);
         }
         d.process(&ibuf, 2, &mut obuf, 2, due.saturating_sub(period_ns), due);
     });

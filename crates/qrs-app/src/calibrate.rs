@@ -9,7 +9,7 @@
 //! both afterwards; the recommendation is kept so "Back to recommended" can restore it.
 //!
 //! config.json `input_cal` = {input id: {trim_db, onset, kind ("auto" | "dry" | "modeller" | "mic"), peak_db,
-//! floor_db, soft_db, rec_trim_db, rec_onset, instrument}}; the input id is the one `tone_by_input` uses
+//! floor_db, soft_db, rec_trim_db, rec_onset, instrument, drive_db, drive_trim_db, heard_floor_db}}; the input id is the one `tone_by_input` uses
 //! ("Asio:Focusrite USB ASIO").
 //!
 //! The instrument (P32.1, D89): "guitar" (the default, and what an input without the key is), "bass" or "bass5".
@@ -107,6 +107,15 @@ pub struct InputCal {
     /// that asked for another go was kept anyway ("Keep these settings anyway", P36.3).
     pub verdict: Option<String>,
     pub kept: bool,
+    /// Drive match (P56.5, `inputguard`): the gain in front of the pedalboard (dB), and the boost it counts from when
+    /// Calibrate recommended none. Calibrating again drops both.
+    pub drive_db: Option<f32>,
+    pub drive_trim_db: Option<f32>,
+    /// The noise floor heard between notes (before the boost), used when the measured one is missing or wrong.
+    pub heard_floor_db: Option<f32>,
+    /// The player's hand (P61 round 3, `inputguard::learn_hand`): how hard they pick against the strings tones are levelled
+    /// on (dB; None: not learnt, `level::HAND_DEFAULT_DB`). Calibrating again drops it.
+    pub hand_db: Option<f32>,
 }
 
 impl Default for InputCal {
@@ -123,6 +132,10 @@ impl Default for InputCal {
             instrument: Instrument::Guitar,
             verdict: None,
             kept: false,
+            drive_db: None,
+            drive_trim_db: None,
+            heard_floor_db: None,
+            hand_db: None,
         }
     }
 }
@@ -144,6 +157,16 @@ impl InputCal {
             Verdict::Hot => Some("a little hot"),
             _ => None,
         }
+    }
+
+    /// The noise floor the gates go by (after the boost): the measured one, or, when there is none or it is too loud to
+    /// be noise, the one heard between notes (P56.5).
+    pub fn gate_floor(&self) -> Option<f32> {
+        let after = |f: Option<f32>| f.map(|f| f + self.trim_db);
+        after(self.floor_db)
+            .filter(|f| qrs_audio::board::floor_plausible(*f))
+            .or(after(self.heard_floor_db))
+            .or(after(self.floor_db))
     }
 
     /// Whether there's a recommendation to go back to.
@@ -219,7 +242,43 @@ pub fn load(cfg: &Config, id: &str) -> InputCal {
         },
         verdict: m.get("verdict").and_then(Value::as_str).map(str::to_string),
         kept: m.get("kept").and_then(Value::as_bool).unwrap_or(false),
+        drive_db: f("drive_db"),
+        drive_trim_db: f("drive_trim_db"),
+        heard_floor_db: f("heard_floor_db"),
+        hand_db: f("hand_db"),
     }
+}
+
+/// Linux: 0.6.0 knew a card taken directly by its number, quickRS now by its name. What was saved for the input
+/// under `old` (its calibration and tone) is copied to `id`, unless `id` has its own. The old entry stays.
+pub fn carry_over(cfg: &mut Config, id: &str, old: &[String]) {
+    for key in ["input_cal", "tone_by_input"] {
+        let Some(mut all) = cfg.get(key).and_then(Value::as_object).cloned() else {
+            continue;
+        };
+        if all.contains_key(id) {
+            continue;
+        }
+        if let Some(v) = old.iter().find_map(|o| all.get(o)).cloned() {
+            all.insert(id.to_string(), v);
+            cfg.set(key, Value::Object(all));
+        }
+    }
+}
+
+/// The ids `carry_over` looks under for the input `id` called `name`: the saved choice's, when it's this device
+/// (right even if the cards were numbered differently since), then the card's number as it is now.
+pub fn old_ids(cfg: &Config, id: &str, name: &str) -> Vec<String> {
+    let Some(card) = id.strip_prefix("System:").filter(|c| c.starts_with("plughw:")) else {
+        return Vec::new();
+    };
+    let chosen = cfg.get("audio").and_then(|a| a.get("input"));
+    let field = |k: &str| chosen.and_then(|c| c.get(k)).and_then(Value::as_str);
+    let saved = field("id")
+        .filter(|_| field("name") == Some(format!("{name} (direct)").as_str()))
+        .map(|i| format!("System:{i}"));
+    let numbered = qrs_audio::backend::linux::numbered_card(card).map(|n| format!("System:{n}"));
+    saved.into_iter().chain(numbered).collect()
 }
 
 pub fn save(cfg: &mut Config, id: &str, c: &InputCal) {
@@ -241,6 +300,10 @@ pub fn save(cfg: &mut Config, id: &str, c: &InputCal) {
         ("floor_db", c.floor_db),
         ("soft_db", c.soft_db),
         ("rec_trim_db", c.rec_trim_db),
+        ("drive_db", c.drive_db),
+        ("drive_trim_db", c.drive_trim_db),
+        ("heard_floor_db", c.heard_floor_db),
+        ("hand_db", c.hand_db),
     ] {
         if let Some(x) = x {
             v[k] = json!(r1(x));
@@ -318,30 +381,34 @@ pub fn apply(st: &AppState) {
     a.engine.set_onset_floor(cal.onset_or_default(mic));
     a.engine.set_onset_bass(st.instrument().is_bass());
     // (P41.1, D163: the gates' threshold from this input's measured noise, after the input boost)
-    qrs_audio::board::set_noise_floor(cal.floor_db.map(|f| f + cal.trim_db));
+    qrs_audio::board::set_noise_floor(cal.gate_floor());
+    // (round 3: tones are levelled for how hard this input's player picks; a bass as it is)
+    qrs_audio::board::level::set_hand_db(cal.hand_db.filter(|_| !cal.instrument.is_bass()));
 }
 
-/// Learn the input's noise (P41.1, D163; the room's "Learn noise"): `levels` are the input's level (dBFS, after the
-/// input boost) over a couple of seconds with the hands off the strings. Its median, less the boost, is kept as the
-/// input's noise floor (`floor_db`, as Calibrate measures it), and the gates take their threshold from it. Returns the
-/// floor after the boost, or None when nothing was heard or the input isn't known.
+/// Learn the input's noise (P41.1, D163; Settings › Sound's "Learn noise"): `levels` are the input's level (dBFS,
+/// as it came: the engine's meter is before the boost) over a couple of seconds with the hands off the strings. Its
+/// median is kept as the input's noise floor (`floor_db`, as Calibrate measures it), and the gates take their threshold
+/// from it. Returns the floor after the boost, or None when nothing was heard or the input isn't known.
 pub fn learn_noise(st: &mut AppState, levels: &[f32]) -> Option<f32> {
+    let floor = median_level(levels)?;
+    let (id, _) = current_input(st)?;
+    let mut cal = load(&st.config, &id);
+    cal.floor_db = Some(floor);
+    save(&mut st.config, &id, &cal);
+    st.save_config();
+    apply(st);
+    Some(floor + cal.trim_db)
+}
+
+/// The median of the levels with sound in them, to a tenth of a dB (None: next to none).
+fn median_level(levels: &[f32]) -> Option<f32> {
     let mut v: Vec<f32> = levels
         .iter()
         .copied()
         .filter(|l| l.is_finite() && *l > -140.0)
         .collect();
-    if v.len() < 5 {
-        return None;
-    }
-    let (id, _) = current_input(st)?;
-    let median = percentile(&mut v, 50);
-    let mut cal = load(&st.config, &id);
-    cal.floor_db = Some(((median - cal.trim_db) * 10.0).round() / 10.0);
-    save(&mut st.config, &id, &cal);
-    st.save_config();
-    apply(st);
-    Some(median)
+    (v.len() >= 5).then(|| (percentile(&mut v, 50) * 10.0).round() / 10.0)
 }
 
 /// Whether the pedalboard tile belongs on screen: not on an amp modeller (the MG-300 has its own tone), unless you
@@ -406,7 +473,8 @@ impl Verdict {
     /// The headline.
     pub fn head(self) -> &'static str {
         match self {
-            Verdict::Nothing => "Nothing heard",
+            // (not "nothing heard": a hum can fill the meter and still not be strumming)
+            Verdict::Nothing => "No strumming heard",
             Verdict::Clipping => "Too loud: your interface clipped",
             Verdict::VeryQuiet => "Very quiet",
             Verdict::Hot => "Calibrated, a little hot",
@@ -483,6 +551,13 @@ pub struct Outcome {
     pub found: Found,
 }
 
+/// A hands-off level over this (dBFS) is playing, not a floor; measured again this often at most.
+const STRUMMED_DB: f32 = -30.0;
+const QUIET_AGAIN: u8 = 3;
+
+/// A noise floor over this with nothing strummed is a sound of its own, not an unplugged guitar.
+const STEADY_DB: f32 = -40.0;
+
 fn percentile(v: &mut [f32], q: usize) -> f32 {
     v.sort_by(f32::total_cmp);
     v[(v.len() * q / 100).min(v.len() - 1)]
@@ -523,6 +598,25 @@ pub fn recommend_device(m: &Measure, kind: Kind, inst: Instrument, device: Kind)
     let playing: Vec<usize> = (0..m.peaks.len()).filter(|&i| m.peaks[i] > gate).collect();
     let floor_db = db(floor);
     if playing.len() < 5 {
+        // (loud all along, the hands off too: a sound is there, but nothing strummed over it)
+        if floor_db > STEADY_DB {
+            let advice = format!(
+                "A steady sound is coming in with no strumming over it: a hum, a loop pedal, or strings left \
+                 ringing? Quiet the {w} and try again."
+            );
+            return Outcome {
+                cal: None,
+                verdict: Verdict::Nothing,
+                message: advice.clone(),
+                advice,
+                ok: false,
+                found: Found {
+                    floor_db,
+                    hum: m.hum,
+                    ..Default::default()
+                },
+            };
+        }
         return Outcome {
             cal: None,
             verdict: Verdict::Nothing,
@@ -582,6 +676,7 @@ pub fn recommend_device(m: &Measure, kind: Kind, inst: Instrument, device: Kind)
         instrument: inst,
         verdict: None,
         kept: false,
+        ..InputCal::default()
     };
     let n = playing.len();
     let clips = m.clip_windows.min(n);
@@ -760,6 +855,8 @@ pub struct Run {
     phase_at: f64,
     gate: f32,
     played: usize,
+    /// The hands-off part heard playing and was measured again, this many times.
+    again: u8,
     win_start: f64,
     win_peak: f32,
     win_level: f32,
@@ -790,6 +887,7 @@ impl Run {
             phase_at: 0.0,
             gate: 1e-3,
             played: 0,
+            again: 0,
             win_start: 0.0,
             win_peak: 0.0,
             win_level: 0.0,
@@ -846,7 +944,11 @@ impl Run {
             Phase::Quiet => Prompt {
                 phase,
                 head: "Hands off the strings",
-                sub: "Keep still for two seconds: quickRS listens to the quiet.",
+                sub: if self.again > 0 {
+                    "Still hearing playing: hands off the strings for a moment."
+                } else {
+                    "Keep still for two seconds: quickRS listens to the quiet."
+                },
                 count: None,
                 frac,
             },
@@ -894,7 +996,7 @@ impl Run {
 
     fn frac(&self, t: f64) -> f32 {
         match self.phase {
-            Phase::Quiet => (t / QUIET_S).min(1.0) as f32,
+            Phase::Quiet => ((t - self.phase_at) / QUIET_S).min(1.0) as f32,
             Phase::Count => ((t - self.phase_at) / COUNT_S).min(1.0) as f32,
             Phase::Strum => (self.played as f32 / STRUM_NEED as f32).min(1.0),
         }
@@ -915,16 +1017,23 @@ impl Run {
         self.last_t = t;
         match self.phase {
             Phase::Quiet => {
-                if t > QUIET_SKIP_S {
+                if t - self.phase_at > QUIET_SKIP_S {
                     self.m.quiet.push(level);
                 }
-                if t >= QUIET_S {
+                if t - self.phase_at >= QUIET_S {
                     let mut q = self.m.quiet.clone();
                     let floor = if q.is_empty() {
                         1e-5
                     } else {
                         percentile(&mut q, 50)
                     };
+                    // (strumming through the hands-off part set a floor no strum could clear: measured again)
+                    if db(floor) > STRUMMED_DB && self.again < QUIET_AGAIN {
+                        self.again += 1;
+                        self.m.quiet.clear();
+                        self.phase_at = t;
+                        return None;
+                    }
                     self.gate = (floor * 6.0).max(1e-3);
                     self.phase = Phase::Count;
                     self.phase_at = t;
@@ -972,6 +1081,53 @@ impl Run {
 mod tests {
     use super::*;
 
+    /// R4 Low 5: strumming through the hands-off part is measured again, not taken as the noise floor (after it no
+    /// strum counted, and it said nothing was heard with the meter near red).
+    #[test]
+    fn strumming_through_the_quiet_part_is_measured_again() {
+        let mut run = Run::new("x".into(), 0, Kind::Auto);
+        let mut t = 0.0;
+        while t < QUIET_S + 0.2 {
+            run.feed_at(t, 0.3, 0.8, 0);
+            t += 0.05;
+        }
+        assert_eq!(run.phase, Phase::Quiet);
+        assert!(run.prompt().sub.contains("hands off"), "{}", run.prompt().sub);
+        // hands off this time: on to the count, and the strums count
+        while run.phase != Phase::Strum {
+            run.feed_at(t, 1e-4, 3e-4, 0);
+            t += 0.05;
+        }
+        for _ in 0..40 {
+            run.feed_at(t, 0.2, 0.6, 0);
+            t += 0.05;
+        }
+        assert!(run.played > 0);
+    }
+
+    #[test]
+    fn a_cards_saved_settings_follow_it_to_its_name() {
+        let mut cfg = Config::default();
+        let (old, new) = ("System:plughw:CARD=2,DEV=0", "System:plughw:CARD=Adapter,DEV=0");
+        let name = "Rocksmith USB Guitar Adapter, USB Audio";
+        cfg.set(
+            "audio",
+            json!({"input": {"id": "plughw:CARD=2,DEV=0", "name": format!("{name} (direct)")}}),
+        );
+        cfg.set("tone_by_input", json!({old: "board"}));
+        cfg.set("input_cal", json!({old: {"trim_db": -2.5, "kind": "dry"}}));
+        let ids = old_ids(&cfg, new, name);
+        assert_eq!(ids.first().map(String::as_str), Some(old));
+        carry_over(&mut cfg, new, &ids);
+        assert_eq!(load(&cfg, new), load(&cfg, old));
+        assert_eq!(cfg.get("tone_by_input").unwrap()[new], "board");
+        // what the new id has of its own is left alone, and another device takes nothing
+        cfg.set("tone_by_input", json!({old: "board", new: "as is"}));
+        carry_over(&mut cfg, new, &ids);
+        assert_eq!(cfg.get("tone_by_input").unwrap()[new], "as is");
+        assert!(old_ids(&cfg, "System:default-in", name).is_empty());
+    }
+
     #[test]
     fn a_quiet_interface_is_trimmed_up_to_the_boards_level() {
         let quiet = vec![lin(-90.0); 20];
@@ -993,6 +1149,11 @@ mod tests {
         let o = outcome(&quiet, &loud, true, Kind::Dry);
         assert!(!o.ok && o.message.contains("clipped"));
         assert_eq!(o.cal.unwrap().kind, Kind::Dry);
+        // R2 low 2: a steady sound, hands off too (a hum, a loop pedal), isn't "nothing"
+        let hum = vec![lin(-20.0); 20];
+        let o = outcome(&hum, &[lin(-20.0); 40], false, Kind::Auto);
+        assert_eq!(o.verdict, Verdict::Nothing);
+        assert!(o.advice.contains("steady sound"), "{}", o.advice);
         let faint: Vec<f32> = vec![lin(-45.0); 40];
         let o = outcome(&quiet, &faint, false, Kind::Auto);
         assert!(!o.ok && o.message.contains("Very quiet"));
@@ -1004,6 +1165,20 @@ mod tests {
         let o = outcome(&noisy, &[lin(-10.0); 40], false, Kind::Auto);
         assert!(o.ok && o.message.contains("noisy"));
         assert!(o.cal.unwrap().onset.unwrap() > ONSET_MIC * 0.9);
+    }
+
+    /// Learn noise (P56.5): the meter is read before the boost, so the median is kept as it is (the boost was taken off it
+    /// a second time, and the gates stood that far off).
+    #[test]
+    fn learnt_noise_is_kept_as_it_came() {
+        let levels = [-62.0, -61.0, -63.0, -62.04, f32::NEG_INFINITY, -150.0, -20.0];
+        let cal = InputCal {
+            trim_db: 12.0,
+            floor_db: median_level(&levels),
+            ..InputCal::default()
+        };
+        assert_eq!((cal.floor_db, cal.gate_floor()), (Some(-62.0), Some(-50.0)));
+        assert_eq!(median_level(&[-62.0; 4]), None);
     }
 
     #[test]

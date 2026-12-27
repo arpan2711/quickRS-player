@@ -22,6 +22,7 @@ fn tone(desc: &[&str], volume_db: f32, gear: Vec<Gear>) -> RigTone {
         descriptors: desc.iter().map(|d| d.to_string()).collect(),
         volume_db,
         gear,
+        played: None,
     }
 }
 
@@ -247,10 +248,11 @@ fn the_threshold_comes_from_the_noise_floor() {
     assert_eq!(gate_threshold(false), -62.0);
     assert_eq!(gate_threshold(true), -54.0);
     set_noise_floor(Some(-58.0));
-    assert_eq!(gate_threshold(false), -50.0);
-    assert_eq!(new_gate(true).get("threshold"), Some(-50.0));
+    assert_eq!(gate_threshold(false), -52.0);
+    assert_eq!(new_gate(true).get("threshold"), Some(-52.0));
     set_noise_floor(Some(-20.0));
-    assert_eq!(gate_threshold(false), -30.0);
+    // (P56.1: a floor that can't be one: gates take -62)
+    assert_eq!(gate_threshold(false), -56.0);
     set_noise_floor(None);
 }
 
@@ -278,7 +280,12 @@ fn clean_tones_get_no_gate_and_rs_s_post_amp_booster_is_a_clean_boost() {
         ],
     );
     let b = rs_gear::board_for(&t);
-    assert_eq!(ids(&b), vec!["amp_clean", "boost", "cab_4x12"]);
+    // (no gate for being driven. On strings as a pickup hears them, round 3, this tone is levelled 3 dB higher and its
+    // noise asks for the shallow one a quiet clean gets, P56.1)
+    let gate = b.blocks.iter().find(|x| x.def().id == "gate");
+    assert!(gate.is_none_or(|g| g.get("range").unwrap() >= -20.0), "{gate:?}");
+    let ids: Vec<&str> = ids(&b).into_iter().filter(|i| *i != "gate").collect();
+    assert_eq!(ids, vec!["amp_clean", "boost", "cab_4x12"]);
     // in front of the amp it's still the treble booster
     let t = tone(
         &["LEAD"],

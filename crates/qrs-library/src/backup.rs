@@ -98,6 +98,7 @@ fn whole_object(bytes: &[u8]) -> bool {
 /// with nothing to copy is removed again.
 fn copy_into(root: &Path, dir: &Path, why: &Why, version: &str) -> std::io::Result<Vec<String>> {
     std::fs::create_dir_all(dir)?;
+    crate::saver::flush(std::time::Duration::from_secs(5)); // (what was just saved is in the copy)
     let mut copied = Vec::new();
     for f in FILES {
         let Ok(bytes) = std::fs::read(root.join(f)) else {

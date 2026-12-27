@@ -165,6 +165,26 @@ impl Part {
     }
 }
 
+/// A shadow master (premultiplied) made wholly clear well inside its square: the renders keep a few levels of alpha
+/// out to the edges (chrome's hover more), which Daylight's warm cast showed as a faint square round every knob (P61).
+fn clear_edges(im: &mut image::RgbaImage) {
+    let half = im.width() as f32 / 2.0;
+    let k = im.width() as f32 / MASTER_PX as f32;
+    // (clear from 8 master px inside the edge's middle, full 48 further in; the corners clear too)
+    let (out, soft) = (half - 8.0 * k, 48.0 * k);
+    for (x, y, px) in im.enumerate_pixels_mut() {
+        let d = ((x as f32 + 0.5 - half).powi(2) + (y as f32 + 0.5 - half).powi(2)).sqrt();
+        let t = ((out - d) / soft).clamp(0.0, 1.0);
+        let f = t * t * (3.0 - 2.0 * t);
+        let a = px[3] as f32;
+        let to = ((a - 3.0).max(0.0) * f).round();
+        let s = if a > 0.0 { to / a } else { 0.0 };
+        for c in px.0.iter_mut() {
+            *c = (*c as f32 * s).round() as u8;
+        }
+    }
+}
+
 /// A master decoded and premultiplied.
 fn decode(bytes: &[u8]) -> image::RgbaImage {
     let mut im = image::load_from_memory(bytes).expect("knob sprite").to_rgba8();
@@ -175,6 +195,98 @@ fn decode(bytes: &[u8]) -> image::RgbaImage {
         }
     }
     im
+}
+
+/// `part`'s master as it's resampled from.
+fn master_of(st: KnobStyle, part: Part) -> image::RgbaImage {
+    let mut im = decode(part.bytes(st));
+    if matches!(part, Part::Shadow(_)) {
+        clear_edges(&mut im);
+    }
+    im
+}
+
+type Warmed = Vec<((KnobStyle, Part), Arc<image::RgbaImage>)>;
+/// Masters decoded ahead (`warm`), until the first knob drawn from each takes it.
+static WARM: std::sync::Mutex<Warmed> = std::sync::Mutex::new(Vec::new());
+
+/// The masters of these knobs at rest (each its style and its turn, 0..1) decoded now, on a thread of the caller's:
+/// a page's first knobs waited for them, 5 ms or so each, on the window's own thread (P61.R3).
+pub fn warm(knobs: &[(KnobStyle, f32)]) {
+    for &(st, u) in knobs {
+        let (frame, _) = frame_of(-135.0 + 270.0 * u.clamp(0.0, 1.0) as f64);
+        for part in [Part::Body, Part::Shadow(State::Normal), Part::Frame(frame)] {
+            let have = |w: &Warmed| w.iter().any(|(k, _)| *k == (st, part));
+            if have(&WARM.lock().unwrap_or_else(|e| e.into_inner())) {
+                continue;
+            }
+            let m = Arc::new(master_of(st, part));
+            WARM.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(((st, part), m));
+        }
+    }
+}
+
+fn warmed(st: KnobStyle, part: Part) -> Option<Arc<image::RgbaImage>> {
+    let mut w = WARM.lock().unwrap_or_else(|e| e.into_inner());
+    let i = w.iter().position(|(k, _)| *k == (st, part))?;
+    Some(w.swap_remove(i).1)
+}
+
+/// Pictures made on other threads (`Wanted::make`), until they're drawn.
+static MADE: std::sync::Mutex<Vec<(TexKey, image::RgbaImage)>> = std::sync::Mutex::new(Vec::new());
+
+thread_local! {
+    /// While `gather` runs: the pictures the knobs drawn would have made.
+    static GATHERED: RefCell<Option<Vec<Wanted>>> = const { RefCell::new(None) };
+}
+
+/// A knob's picture at the sizes a page draws it, still to be made.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Wanted {
+    style: KnobStyle,
+    part: Part,
+    px: Vec<i32>,
+}
+
+/// Run `draw` for the knob pictures it would make: they come back to be made on another thread, and its knobs are
+/// left blank.
+pub fn gather(draw: impl FnOnce()) -> Vec<Wanted> {
+    GATHERED.set(Some(Vec::new()));
+    draw();
+    GATHERED.take().unwrap_or_default()
+}
+
+impl Wanted {
+    /// Made here and kept for the knob that wants them.
+    pub fn make(self) {
+        let m = warmed(self.style, self.part).unwrap_or_else(|| Arc::new(master_of(self.style, self.part)));
+        for n in self.px {
+            let im = sized(&m, n);
+            let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+            if made.len() >= BUDGET_COUNT {
+                made.remove(0); // (never drawn after all)
+            }
+            made.push(((self.style, self.part, n), im));
+        }
+    }
+}
+
+fn made(key: &TexKey) -> Option<image::RgbaImage> {
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    let i = made.iter().position(|(k, _)| k == key)?;
+    Some(made.swap_remove(i).1)
+}
+
+/// A master resampled to `n` pixels square.
+fn sized(m: &image::RgbaImage, n: i32) -> image::RgbaImage {
+    let n = n.max(1) as u32;
+    if m.width() == n {
+        m.clone()
+    } else {
+        glass::resample(m, n, n, false)
+    }
 }
 
 type TexKey = (KnobStyle, Part, i32);
@@ -203,7 +315,7 @@ impl Store {
             self.masters.push(hit);
             return m;
         }
-        let m = Arc::new(decode(part.bytes(st)));
+        let m = warmed(st, part).unwrap_or_else(|| Arc::new(master_of(st, part)));
         self.masters.push(((st, part), m.clone()));
         while self.masters.len() > MASTERS_KEPT {
             self.masters.remove(0);
@@ -218,13 +330,24 @@ impl Store {
             e.used = pass;
             return e.tex.id();
         }
-        let m = self.master(st, part);
+        let gathering = GATHERED.with_borrow_mut(|g| {
+            let Some(list) = g else { return false };
+            match list.iter_mut().find(|w| (w.style, w.part) == (st, part)) {
+                Some(w) if w.px.contains(&n) => {}
+                Some(w) => w.px.push(n),
+                None => list.push(Wanted {
+                    style: st,
+                    part,
+                    px: vec![n],
+                }),
+            }
+            true
+        });
+        if gathering {
+            return egui::TextureId::default();
+        }
+        let r = made(&key).unwrap_or_else(|| sized(&self.master(st, part), n));
         let n_u = n.max(1) as u32;
-        let r = if m.width() == n_u {
-            (*m).clone()
-        } else {
-            glass::resample(&m, n_u, n_u, false)
-        };
         let img = ColorImage::from_rgba_premultiplied([n_u as usize, n_u as usize], r.as_raw());
         let tex = ctx.load_texture(
             format!("knob-{}-{part:?}-{n}", st.key()),
@@ -520,6 +643,25 @@ pub fn stats() -> (u64, usize, usize) {
 mod tests {
     use super::*;
 
+    /// P61: no shadow reaches its sprite's edge (a faint square round each knob in Daylight).
+    #[test]
+    fn a_shadow_is_clear_before_its_edge() {
+        for pk in &PACKS {
+            for s in pk.shadow {
+                let mut m = decode(s);
+                clear_edges(&mut m);
+                let n = m.width();
+                let near = m
+                    .enumerate_pixels()
+                    .filter(|(x, y, _)| *x < 8 || *y < 8 || *x >= n - 8 || *y >= n - 8)
+                    .map(|p| p.2[3])
+                    .max();
+                assert_eq!(near, Some(0));
+                assert!(m.pixels().any(|p| p[3] > 40), "the shadow itself stays");
+            }
+        }
+    }
+
     #[test]
     fn the_nearest_frame_and_the_rest_cover_the_range() {
         assert_eq!(frame_of(-135.0), (0, 0.0));
@@ -650,6 +792,45 @@ mod tests {
             s.master(KnobStyle::Chrome, Part::Frame(k));
         }
         assert_eq!(s.masters.len(), MASTERS_KEPT);
+    }
+
+    /// The masters decoded ahead are the ones the first knob is made from.
+    #[test]
+    fn a_warmed_master_isnt_decoded_again() {
+        warm(&[(KnobStyle::Chrome, 0.5)]);
+        let ahead: Vec<_> = WARM.lock().unwrap().iter().map(|w| w.1.clone()).collect();
+        let mut s = Store::default();
+        let body = s.master(KnobStyle::Chrome, Part::Body);
+        assert!(ahead.iter().any(|m| Arc::ptr_eq(m, &body)));
+        assert_eq!(*body, decode(Part::Body.bytes(KnobStyle::Chrome)));
+        assert!(warmed(KnobStyle::Chrome, Part::Body).is_none(), "kept twice");
+    }
+
+    /// A page laid out unseen says which pictures its knobs lack; made elsewhere, they're the same ones.
+    #[test]
+    fn what_a_pages_knobs_lack_is_made_elsewhere() {
+        let ctx = Context::default();
+        let mut s = Store::default();
+        let part = Part::Frame(4);
+        let want = gather(|| {
+            for n in [41, 43, 41] {
+                assert_eq!(
+                    s.get(&ctx, KnobStyle::Pedal, part, n, 1),
+                    egui::TextureId::default()
+                );
+            }
+        });
+        assert_eq!(
+            (want.len(), want[0].px.as_slice(), s.made),
+            (1, [41, 43].as_slice(), 0)
+        );
+        let one = want[0].clone();
+        std::thread::spawn(move || one.make()).join().unwrap();
+        let m = decode(part.bytes(KnobStyle::Pedal));
+        assert_eq!(made(&(KnobStyle::Pedal, part, 43)), Some(sized(&m, 43)));
+        s.get(&ctx, KnobStyle::Pedal, part, 41, 2);
+        assert!(s.masters.is_empty(), "decoded again");
+        assert!(made(&(KnobStyle::Pedal, part, 41)).is_none());
     }
 
     #[test]
