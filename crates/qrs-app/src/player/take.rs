@@ -1,6 +1,7 @@
 //! Takes (new in quickRS, P17.10-P17.12 (Phase 18's P18.2 and P18.5), D29, D30; no Python source): record a
-//! stretch of the part (a count-in, then the stretch once at the speed you're at), analyse it in the background
-//! (qrs-analysis take.rs) and show what you played: a result card (the score, the timing, a strip of the bars, the
+//! stretch of the part (a count-in, then the stretch once at the speed you're at), judged by the live scorer as it
+//! is played (the highway's own verdicts: since 2026-12 there is no second, offline scorer), described from the
+//! recording in the background (qrs-analysis take.rs `report`) and shown: a result card (the score, the timing, a strip of the bars, the
 //! problems in words), "your tab" on the tab (the chart's notes coloured right / wrong / missed, the fret you played
 //! instead beside a wrong one, extra notes as ghosts), and the take to listen back to over the song.
 //! - Capture: every frame the dry guitar is copied off the capture ring into the take (here, on the UI thread: the
@@ -21,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
+use qrs_analysis::detect::{self, Live, Pluck};
 use qrs_analysis::take::{Status, TakeInput, TakeJob, TakeReport, TakeTiming, Tendency};
 use qrs_analysis::{Judgement, SampleSource};
 use qrs_audio::rt::Clip;
@@ -35,8 +37,15 @@ use super::{LOOP_LEAD_IN, PlayerView};
 use crate::library::{caps, txt};
 use crate::state::AppState;
 
-/// Seconds of guitar kept after the stretch's end (its last note rings, a late pluck still counts).
+/// Seconds of guitar kept after the stretch's end (its last note rings, a late pluck still counts); at least as
+/// long as the scorer needs to judge the stretch's last note (`tail_secs`).
 const TAIL: f32 = 0.45;
+
+/// How long the take goes on listening after the stretch's end (wall seconds) at `speed`: `TAIL`, or the scorer's
+/// late window and a pluck's sound coming in (chart seconds), whichever is longer.
+pub fn tail_secs(speed: f64) -> f32 {
+    TAIL.max(((detect::LATE + detect::IN_FLIGHT) / speed.max(0.1)) as f32)
+}
 /// Listen back: the song's level under the take.
 const SONG_UNDER: f32 = 0.55;
 /// A hit further off than this (ms) shows as early / late on the tab.
@@ -156,9 +165,10 @@ pub enum Phase {
     /// Counting in (the song from the stretch's lead-in).
     CountIn,
     Recording,
-    /// The stretch is over; the guitar is kept a moment longer (until then).
+    /// The stretch is over (the song paused at its end); the guitar is kept a moment longer (until then) and the
+    /// scorer still listens, so the stretch's last notes are judged.
     Tail(Instant),
-    /// The analysis being started (its input handed over on another thread).
+    /// The report being started (its input handed over on another thread).
     Starting(Receiver<TakeJob>),
     Analysing(Box<TakeJob>),
     Done,
@@ -184,10 +194,9 @@ pub struct Session {
     pub phase: Phase,
     cap: Option<Capture>,
     last_now: f64,
+    /// When the stretch ended (the tail's start).
+    tail_since: Option<Instant>,
     pub report: Option<Arc<TakeReport>>,
-    /// The guitar timing (`input_offset`, s) the report was made with: the card's delay offer is from there, so it
-    /// doesn't move on again once taken.
-    report_io: f64,
     /// What was analysed (the take, mono, and where it is): for saving and listening back.
     input: Option<Arc<TakeInput>>,
     /// "Your tab" over the chart: (scorer group, how it went).
@@ -219,11 +228,11 @@ impl Session {
             group_times: Vec::new(),
             label: String::new(),
             last_wall: Instant::now(),
-            report_io: 0.0,
             lesson,
             phase: Phase::CountIn,
             cap: None,
             last_now: f64::NEG_INFINITY,
+            tail_since: None,
             report: None,
             input: None,
             marks: Vec::new(),
@@ -440,10 +449,17 @@ impl PlayerView {
 
     /// Stop a take under way (nothing kept).
     pub(super) fn take_abort(&mut self, why: &str) {
-        if let Some(s) = self.take.take()
+        let s = self.take.take();
+        if let Some(s) = &s
             && let Phase::Analysing(job) = &s.phase
         {
             job.cancel();
+        }
+        // (stopped in the tail: the song, held at the stretch's end, goes back to its lead-in as at a take's end)
+        if let Some(s) = &s
+            && let Phase::Tail(_) = s.phase
+        {
+            self.seek_lead_in(s.a);
         }
         self.countdown_until = None;
         if self.transport.playing() {
@@ -524,17 +540,56 @@ impl PlayerView {
             }
         }
         if stop {
+            // (the song stays at the stretch's end until the tail is over: the seek back to its lead-in would
+            // forget what the scorer judged, `Scorer::reset_from`)
             if self.transport.playing() {
                 self.transport.pause();
             }
-            let a = self.take.as_ref().map(|s| s.a).unwrap_or(0.0);
-            self.seek_lead_in(a);
             if let Some(s) = self.take.as_mut() {
-                s.phase = Phase::Tail(Instant::now() + Duration::from_secs_f32(TAIL));
+                s.phase = Phase::Tail(Instant::now() + Duration::from_secs_f32(tail_secs(s.speed)));
+                s.tail_since = Some(Instant::now());
             }
         } else if let Some(why) = abort {
             self.take_abort(why);
         }
+        self.take_tail_score(e, onsets);
+    }
+
+    /// The tail: the song is paused at the stretch's end, so the frame's scoring doesn't run; the scorer is fed
+    /// the plucks still coming (placed in the chart by the take's own mapping, or by their song time in the frame
+    /// the song stopped) and moved on to where the stretch would be now, up to its late window, so a note at the
+    /// stretch's end is judged as it would have been with the song playing.
+    fn take_tail_score(&mut self, e: &qrs_audio::Engine, onsets: &[qrs_audio::rt::Onset]) {
+        let Some(s) = self.take.as_ref() else { return };
+        let (Phase::Tail(_), Some(since), Some(cap)) = (&s.phase, s.tail_since, s.cap.as_ref()) else {
+            return;
+        };
+        // (the song played again, or a note-by-note wait: those feed the scorer themselves, and a pluck fed twice
+        // would be placed twice)
+        if self.transport.playing() || self.waiting.is_some() {
+            return;
+        }
+        let timing = cap.timing(s.speed);
+        let start = cap.start;
+        let (b, speed) = (s.b, s.speed);
+        let (av, io) = (self.offset, self.input_offset);
+        self.scorer
+            .feed(onsets.iter().filter(|o| o.index >= start).map(|o| Pluck {
+                index: o.index,
+                song_time: match o.song_time {
+                    Some(st) => crate::timing_cal::chart_pluck(st, av, io),
+                    None => timing.chart_time((o.index - start) as f64),
+                },
+            }));
+        let latency = e.status().input.as_ref().map(|i| i.latency).unwrap_or(0.0) - io;
+        let live = Live {
+            source: e.capture(),
+            level: e.meters().level,
+            latency,
+        };
+        let now = (b + since.elapsed().as_secs_f64() * speed).min(b + detect::LATE);
+        self.scorer
+            .update(now, Some(&live), qrs_audio::clock::now_ns() as f64 / 1e9);
     }
 
     /// Every frame: a take's tail over, the analysis started; its report in, kept, saved and shown (a lesson's
@@ -549,6 +604,7 @@ impl PlayerView {
         self.take_listen_tick();
         let mut report_in: Option<TakeReport> = None;
         let mut failed: Option<&str> = None;
+        let mut seek_back: Option<f64> = None;
         {
             let artist = self.entry.artist.clone();
             let title = self.entry.display_title();
@@ -558,6 +614,12 @@ impl PlayerView {
             match &mut s.phase {
                 Phase::Tail(until) if Instant::now() >= *until => {
                     let cap = s.cap.take();
+                    seek_back = Some(s.a);
+                    // what the scorer judged in the stretch, before the seek back forgets it
+                    let live = cap
+                        .as_ref()
+                        .map(|c| self.scorer.outcome(s.a, s.b, c.start))
+                        .unwrap_or_default();
                     match cap {
                         Some(cap) if !cap.samples.is_empty() => {
                             let timing = cap.timing(s.speed);
@@ -587,7 +649,7 @@ impl PlayerView {
                                 std::thread::Builder::new()
                                     .name("take-start".into())
                                     .spawn(move || {
-                                        let _ = tx.send(TakeJob::start((*input).clone()));
+                                        let _ = tx.send(TakeJob::start((*input).clone(), live));
                                     });
                             s.phase = match started {
                                 Ok(_) => Phase::Starting(rx),
@@ -622,6 +684,9 @@ impl PlayerView {
                 _ => {}
             }
         }
+        if let Some(a) = seek_back {
+            self.seek_lead_in(a);
+        }
         #[cfg(feature = "lessons")]
         if let Some(c) = self.coach.as_mut()
             && self
@@ -645,6 +710,7 @@ impl PlayerView {
         }
         if let Some(r) = report_in {
             self.take_report(st, r);
+            self.keep_timing(st); // (the take's notes, as the scorer timed them live)
         }
         // "your tab" stays until the song plays again
         let playing = self.transport.playing() || self.countdown_until.is_some();
@@ -697,7 +763,6 @@ impl PlayerView {
             Some(format!("next: {}", lower_first(&next)))
         };
         s.report = Some(Arc::new(r));
-        s.report_io = self.input_offset;
         #[cfg(feature = "lessons")]
         if lesson && self.coach.is_some() {
             let pass = self.coach.as_ref().map(|c| c.riff.pass).unwrap_or(0.9);
@@ -1028,20 +1093,9 @@ impl PlayerView {
         let going = s.going();
         let done = s.report.is_some();
         let listening = s.listen.is_some();
-        // (a take is the best witness to the timing: 30+ notes of the song as played to what's heard; when they sat
-        // one way, offer the delay that centres them: `gtime_set`, as the results card's offer does)
-        // (only a take at full speed: below it the notes' offsets are in stretched time and don't map back; none once
-        // the delay it offers is set)
-        let offer = s
-            .report
-            .as_ref()
-            .filter(|r| !going && (r.speed - 1.0).abs() < 0.01)
-            .and_then(|r| {
-                crate::timing_cal::take_offer(r.timing.n, r.timing.median_ms, r.timing.spread_ms)
-                    .and_then(|d| crate::timing_cal::take_target(s.report_io, d))
-                    .map(|target| (target, r.timing.median_ms))
-            })
-            .filter(|&(target, _)| (target - self.input_offset).abs() > 0.0005);
+        // (the delay learned from playing, `timing_cal::learned_offer`: this take's notes, timed live, are one of the
+        // runs once it's done; offered with `gtime_set`, as the results card's offer is)
+        let offer = self.learned_now().filter(|_| done && !going).cloned();
         let r_offer = Rect::from_min_size(pos2(x, r_row1.min.y - bh - px(8.0)), vec2(w, bh));
         let room_end = if offer.is_some() {
             r_offer.min.y - px(26.0)
@@ -1072,14 +1126,11 @@ impl PlayerView {
         } else {
             ("Record again", !done)
         };
-        if let Some((target, median)) = offer {
+        if let Some(l) = offer {
+            let target = l.target;
             txt(
                 &p,
-                &format!(
-                    "Your notes ran {:.0} ms {} on average.",
-                    median.abs(),
-                    if median < 0.0 { "early" } else { "late" }
-                ),
+                &crate::timing_cal::learned_words(&l, self.input_offset),
                 pos2(x, r_offer.min.y - px(19.0)),
                 12.0,
                 th.caption,
@@ -1474,7 +1525,7 @@ impl PlayerView {
                 samples: Vec::new(),
                 timing: TakeTiming::linear(rate, a, 1.0),
             };
-            let job = TakeJob::start(input);
+            let job = TakeJob::start(input, Default::default());
             job.cancel();
             s.phase = Phase::Analysing(Box::new(job));
             s.shot_progress = Some(0.62);
@@ -1484,7 +1535,6 @@ impl PlayerView {
             s.overlay = true;
             s.phase = Phase::Done;
             s.report = Some(Arc::new(r));
-            s.report_io = self.input_offset;
         }
         if !lesson {
             self.loop_a = Some(a);

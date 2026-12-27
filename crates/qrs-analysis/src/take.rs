@@ -1,33 +1,27 @@
-//! Take analysis (new in quickRS, P18.3, D30): a recording of the guitar over a stretch of the chart, checked note
-//! by note against the chart, with what was played instead ("your tab"), bar by bar results, the timing tendency and
-//! the few problems most worth working on, in words. No AI: score-informed signal analysis.
+//! A take's report (new in quickRS, P18.3, D30; since 2026-12 from the live scorer): a recording of the guitar
+//! over a stretch of the chart, with how each note went, what was played instead ("your tab"), bar by bar results,
+//! the timing tendency and the few problems most worth working on, in words.
 //!
-//! How it works:
-//! 1. Plucks are found in the whole take (onsets.rs: spectral flux, timed by the energy rise).
-//! 2. Every chart event in the stretch (a note, double stop or chord, merged as the scorer merges them) gets the
-//!    plucks within EARLY / LATE of where it falls in the take (`TakeTiming`, wall-clock windows whatever the
-//!    speed) as candidates, each checked with the scorer's own test (detect.rs `group_matches`: the expected
-//!    pitches present and louder than before, no strong foreign peaks); a chord is also tried a little later
-//!    (a slow strum).
-//! 3. Events and plucks are aligned in order (each pluck plays at most one event): a right pluck is worth much
-//!    more than a wrong one, both a little less the further off time. A first pass gives the take's overall
-//!    offset; the second pass centres the windows on it (a take recorded 80 ms late still lines up), while the
-//!    offsets reported stay the raw ones.
-//! 4. A matched pluck that isn't right is transcribed: one expected note by the McLeod pitch method (a harmonic
-//!    product spectrum guess below clarity 0.8), two or more by the strongest harmonic series in the spectrum
-//!    (`pitches`), compared note by note with the chord. An event with no pluck is looked for in the sound at its
-//!    time (a hammer-on or pull-off makes no pluck; a soft pick may not either); not there, it's missed (a
-//!    legato note or a pinch harmonic we can't hear clearly is "not checked", never called wrong).
-//! 5. Bends: the pitch is followed through the note; short of the target by more than half a semitone is wrong,
-//!    untrackable is a note "bend not checked". Slides are checked where they start.
-//! 6. Plucks left over are extra notes (not the second half of a strum, not a bend's wobble), with their pitch.
-//! 7. Every pitch heard gets a string and fret: the chart note's string when the pitch is on it, else the
-//!    position nearest the hand (the chart's frets around it).
+//! One scoring system: the verdicts are the live scorer's (detect.rs `Scorer`), as it judged the take while it was
+//! played (`Scorer::outcome`; the app keeps scoring through the take's tail so the last notes are judged), so the
+//! card and the highway agree. Until 2026-12 the take had a scorer of its own (an offline pluck alignment,
+//! `analyse`), which could disagree with the highway; it was removed. The take's audio only describes the verdicts:
+//! 1. A wrong note (a pluck the scorer refused for it) is transcribed: one expected note by the McLeod pitch method,
+//!    two or more by the strongest harmonic series in the spectrum (`pitches`), compared note by note with the chord.
+//! 2. A right chord's strings that didn't sound (the scorer forgives up to half: `detect::enough`) are named.
+//! 3. A right note's bend is followed to its top and a slide to its end: advice ("bend reached +1.0 of +2"), never a
+//!    verdict (the scorer hears a bend anywhere on its way).
+//! 4. Plucks that played nothing are extra notes (not the second half of a strum, not a bend's wobble), with their
+//!    pitch.
+//! 5. Every pitch heard gets a string and fret: the chart note's string when the pitch is on it, else the position
+//!    nearest the hand (the chart's frets around it).
 //!
 //! Timing offsets are in wall-clock milliseconds (what the player feels; at half speed a 40 ms late note is 20 ms
-//! of chart time), positive = late. Accuracy = right / (right + wrong + missed); "not checked" doesn't count.
+//! of chart time), positive = late. Accuracy = right / (right + wrong + missed): a note right but early or late is
+//! right here (the timing is reported on its own), where the score counts it half.
+//! `qrs_audio::replay` plays a recorded take through the live scorer (the tests, `quickrs-cli take`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Instant;
@@ -36,16 +30,13 @@ use qrs_formats::model::{Arrangement, Note, Techs, note_name};
 use serde_json::{Value, json};
 
 use crate::detect::{
-    self, ATTACK_SKIP, NoteGroup, build_groups, group_matches_in, note_present_in, window_for,
+    self, ATTACK_SKIP, Judgement, LiveTake, NoteGroup, build_groups, note_present_in, window_for,
 };
-use crate::onsets::{self, TakeOnset};
+use crate::onsets;
 use crate::pitch::{hz_to_midi, midi_to_hz, mpm_pitch};
 use crate::similar::Bars;
 use crate::spectrum::{Spectra, median};
 
-/// Seconds (wall clock) a pluck may come before / after its note and still be taken for it.
-pub const EARLY: f64 = 0.2;
-pub const LATE: f64 = 0.35;
 /// Within this many ms (median) the take is "on time".
 pub const ON_TIME_MS: f64 = 20.0;
 const MAX_FRET: i32 = 24;
@@ -630,8 +621,6 @@ struct Ev {
     name: String,
     group: NoteGroup,
     kind: EventKind,
-    /// For a cluster (a grace note, a rake): each member's own group, any of which may be what's heard.
-    alts: Vec<NoteGroup>,
 }
 
 impl Ev {
@@ -696,7 +685,6 @@ fn chart_events(arr: &Arrangement) -> Vec<Ev> {
                 name: String::new(),
                 group,
                 kind: EventKind::Note,
-                alts: vec![],
             });
         }
         let e = evs.last_mut().unwrap();
@@ -750,52 +738,6 @@ fn kind_of(g: &NoteGroup) -> EventKind {
     }
 }
 
-/// Events close together (wall clock) are matched as one: a grace note hammered straight
-/// after its pick, a rake across the strings written note by note. Returns the units and each one's events.
-fn clusters(evs: &[Ev], speed: f64) -> (Vec<Ev>, Vec<Vec<usize>>) {
-    let gap = 0.05 * speed.max(0.1);
-    let gap35 = 0.035 * speed.max(0.1);
-    let mut units: Vec<Ev> = Vec::new();
-    let mut members: Vec<Vec<usize>> = Vec::new();
-    for (i, e) in evs.iter().enumerate() {
-        // (up to 65 ms for a hammered grace note or a note on another string; a picked note on the same
-        // string that soon is a fast run, kept apart down to 35 ms)
-        let join = members.last().is_some_and(|m| {
-            let last = &evs[m[m.len() - 1]];
-            let other_string = e.group.strings.iter().all(|s| !last.group.strings.contains(s));
-            let dt = e.t - last.t;
-            (dt < gap35 || (dt < gap * 1.3 && (e.legato() || other_string)))
-                && m.len() < 6
-                && !e.group.muted
-                && !last.group.muted
-        });
-        if !join {
-            units.push(e.clone());
-            members.push(vec![i]);
-            continue;
-        }
-        let u = units.last_mut().unwrap();
-        if u.alts.is_empty() {
-            u.alts.push(u.group.clone());
-        }
-        u.alts.push(e.group.clone());
-        u.notes.extend(e.notes.iter().cloned());
-        u.techs |= e.techs;
-        for &m in &e.group.midis {
-            if !u.group.midis.contains(&m) {
-                u.group.midis.push(m);
-            }
-        }
-        u.group.strings.extend(e.group.strings.iter().copied());
-        u.group.repeats.extend(e.group.repeats.iter().copied());
-        let own = u.group.midis.clone();
-        u.group.ringing.retain(|m| !own.contains(m));
-        u.kind = kind_of(&u.group);
-        members.last_mut().unwrap().push(i);
-    }
-    (units, members)
-}
-
 /// Spectra of take windows, kept for a while (neighbouring events check the same plucks).
 struct SpecCache {
     map: HashMap<(usize, usize), Arc<Vec<f64>>>,
@@ -841,219 +783,19 @@ impl Ctx<'_> {
     fn spec(&mut self, start: usize, n: usize) -> Option<Arc<Vec<f64>>> {
         self.cache.get(&mut self.sp, self.x, self.rate, start, n)
     }
-
-    /// The scorer's test of group `g` on the sound from `at` (with the sound before `before_at` as the "before").
-    fn matches(&mut self, g: &NoteGroup, at: usize, before_at: usize) -> bool {
-        if g.muted {
-            return true;
-        }
-        let n = window_for(g, self.rate);
-        let Some(mag) = self.spec(at, n) else { return false };
-        let prev = if before_at >= n {
-            self.spec(before_at - n, n)
-        } else {
-            None
-        };
-        let binhz = self.cache.binhz;
-        if group_matches_in(&mag, binhz, g, prev.as_deref().map(|v| &v[..])) {
-            return true;
-        }
-        // something else still ringing from before (an extra note, a let-ring) isn't foreign: judge the foreign
-        // peaks on what got louder at the pluck
-        let Some(prev) = prev else { return false };
-        if !detect::enough(g, &detect::group_present_in(&mag, binhz, g, Some(&prev))) {
-            return false;
-        }
-        let grown: Vec<f64> = mag
-            .iter()
-            .zip(prev.iter())
-            .map(|(a, b)| (a - b).max(0.0))
-            .collect();
-        detect::foreign_share_in(&grown, binhz, &g.midis, &g.ringing) <= detect::FOREIGN_MAX
-    }
-
-    /// Whether the pluck at sample `s` played event `e`.
-    fn check(&mut self, e: &Ev, s: usize) -> bool {
-        let skip = (ATTACK_SKIP * self.rate as f64) as usize;
-        if self.matches(&e.group, s + skip, s) {
-            return true;
-        }
-        if e.group.midis.len() >= 2 {
-            for later in [0.03, 0.06] {
-                if self.matches(&e.group, s + skip + (later * self.rate as f64) as usize, s) {
-                    return true; // a slow strum
-                }
-            }
-        }
-        // a cluster: any one of its notes heard as written (the grace note may be gone by the window)
-        for g in &e.alts {
-            if self.matches(g, s + skip, s) {
-                return true;
-            }
-        }
-        // a bent double stop: both bends anywhere on their way, together
-        if e.notes.len() >= 2 && e.notes.iter().any(|n| n.bend >= 0.5) {
-            let top = e.notes.iter().map(|n| n.bend.round() as i32).max().unwrap_or(0);
-            let mut g = e.group.clone();
-            for k in 1..=top {
-                g.midis = e
-                    .notes
-                    .iter()
-                    .filter(|n| !n.techs.has(Techs::FRET_HAND_MUTE))
-                    .map(|n| n.pos.midi + k.min(n.bend.round() as i32))
-                    .collect();
-                if self.matches(&g, s + skip, s) {
-                    return true;
-                }
-            }
-        }
-        // a shape sliding as one (a double stop slid up): the shape anywhere on its way
-        if e.notes.len() >= 2 && e.notes.iter().all(|n| n.bend < 0.5) {
-            let d: Vec<i32> = e
-                .notes
-                .iter()
-                .map(|n| {
-                    if n.slide_to >= 0 {
-                        n.slide_to - n.pos.fret
-                    } else {
-                        0
-                    }
-                })
-                .collect();
-            if d[0] != 0 && d.iter().all(|&x| x == d[0]) {
-                let mut g = e.group.clone();
-                for k in 1..=d[0].abs() {
-                    g.midis = e.group.midis.iter().map(|m| m + k * d[0].signum()).collect();
-                    if self.matches(&g, s + skip, s) {
-                        return true;
-                    }
-                }
-            }
-        }
-        // a bend or slide already on its way (or a pre-bend): any pitch it passes through
-        if let [n] = &e.notes[..]
-            && let Some((lo, hi)) = n.glide()
-        {
-            let mut g = e.group.clone();
-            for m in lo..=hi {
-                if m == n.pos.midi {
-                    continue;
-                }
-                g.midis = vec![m];
-                if self.matches(&g, s + skip, s) {
-                    return true;
-                }
-            }
-        }
-        false
-    }
 }
 
-/// A prefix-max Fenwick tree over pluck indices: (best total, entry) among chains ending before a pluck.
-struct Fenwick {
-    t: Vec<(f64, usize)>,
-}
-
-impl Fenwick {
-    fn new(n: usize) -> Fenwick {
-        Fenwick {
-            t: vec![(f64::NEG_INFINITY, usize::MAX); n + 1],
-        }
-    }
-    /// The best over plucks [0, i).
-    fn query(&self, i: usize) -> (f64, usize) {
-        let mut best = (f64::NEG_INFINITY, usize::MAX);
-        let mut k = i;
-        while k > 0 {
-            if self.t[k].0 > best.0 {
-                best = self.t[k];
-            }
-            k &= k - 1;
-        }
-        best
-    }
-    fn update(&mut self, i: usize, v: (f64, usize)) {
-        let mut k = i + 1;
-        while k < self.t.len() {
-            if v.0 > self.t[k].0 {
-                self.t[k] = v;
-            }
-            k += k & k.wrapping_neg();
-        }
-    }
-}
-
-/// Events matched to plucks in order (each pluck at most once): (pluck for each event, whether it was right).
-fn align(
-    evs: &[Ev],
-    exp: &[f64],
-    ons: &[TakeOnset],
-    shift: f64,
-    rate: u32,
-    ctx: &mut Ctx,
-    checked: &mut HashMap<(usize, usize), bool>,
-    cancel: &AtomicBool,
+/// A take's report from what the live scorer judged while it was played (`detect::Scorer::outcome`): one scoring
+/// system, so the card says what the highway said. Every verdict (right, wrong, missed, and the timing) is the
+/// scorer's own; the take's audio only describes them: what was played instead of a wrong note, a chord's strings
+/// that didn't sound, how far a bend went, and the extra notes (plucks that played nothing). `progress` gets
+/// 0..1; returns None when cancelled.
+pub fn report(
+    input: &TakeInput,
+    live: &LiveTake,
     progress: &dyn Fn(f32),
-    p0: f32,
-    p1: f32,
-) -> Option<Vec<Option<(usize, bool)>>> {
-    let (early, late) = (EARLY * rate as f64, LATE * rate as f64);
-    let samples: Vec<f64> = ons.iter().map(|o| o.sample as f64).collect();
-    struct Entry {
-        event: usize,
-        onset: usize,
-        ok: bool,
-        prev: usize,
-    }
-    let mut entries: Vec<Entry> = Vec::new();
-    let mut fw = Fenwick::new(ons.len());
-    for (i, e) in evs.iter().enumerate() {
-        if i % 16 == 0 {
-            if cancel.load(Ordering::Relaxed) {
-                return None;
-            }
-            progress(p0 + (p1 - p0) * i as f32 / evs.len().max(1) as f32);
-        }
-        let centre = exp[i] + shift;
-        let a = samples.partition_point(|&s| s < centre - early);
-        let b = samples.partition_point(|&s| s <= centre + late);
-        let mut new = Vec::new();
-        for j in a..b {
-            let ok = *checked
-                .entry((i, j))
-                .or_insert_with(|| ctx.check(e, ons[j].sample));
-            let d = samples[j] - centre;
-            let off = if d < 0.0 { -d / early } else { d / late };
-            // a muted strum takes any pluck, so it's worth less than a pitch heard right
-            let right = if e.group.muted { 1.2 } else { 2.0 };
-            // timing counts a lot: a repeated shape mustn't slide onto its neighbour's pluck to look right
-            let v = if ok { right - 1.6 * off } else { 0.9 - 1.8 * off };
-            let (pv, pid) = fw.query(j);
-            let (total, prev) = if pv > 0.0 { (pv + v, pid) } else { (v, usize::MAX) };
-            new.push((j, total, ok, prev));
-        }
-        for (j, total, ok, prev) in new {
-            entries.push(Entry {
-                event: i,
-                onset: j,
-                ok,
-                prev,
-            });
-            fw.update(j, (total, entries.len() - 1));
-        }
-    }
-    let mut out = vec![None; evs.len()];
-    let (_, mut id) = fw.query(ons.len());
-    while id != usize::MAX {
-        let en = &entries[id];
-        out[en.event] = Some((en.onset, en.ok));
-        id = en.prev;
-    }
-    Some(out)
-}
-
-/// Analyse a take. `progress` gets 0..1; returns None when cancelled.
-pub fn analyse(input: &TakeInput, progress: &dyn Fn(f32), cancel: &AtomicBool) -> Option<TakeReport> {
+    cancel: &AtomicBool,
+) -> Option<TakeReport> {
     let started = Instant::now();
     let arr = &input.arr;
     let timing = &input.timing;
@@ -1061,16 +803,10 @@ pub fn analyse(input: &TakeInput, progress: &dyn Fn(f32), cancel: &AtomicBool) -
     let x = &input.samples[..];
     let neck = Neck::new(arr);
     progress(0.0);
-    let ons = onsets::detect(x, rate);
-    progress(0.2);
-    if cancel.load(Ordering::Relaxed) {
-        return None;
-    }
-    let orig: Vec<Ev> = chart_events(arr)
+    let evs: Vec<Ev> = chart_events(arr)
         .into_iter()
         .filter(|e| e.t >= input.from - 1e-3 && e.t < input.to)
         .collect();
-    let (evs, members) = clusters(&orig, timing.speed);
     let exp: Vec<f64> = evs.iter().map(|e| timing.sample_at(e.t)).collect();
     let mut ctx = Ctx {
         x,
@@ -1082,79 +818,63 @@ pub fn analyse(input: &TakeInput, progress: &dyn Fn(f32), cancel: &AtomicBool) -
         },
         same_pitch: false,
     };
-    let mut checked = HashMap::new();
-    // pass 1, then centred on the take's own offset
-    let first = align(
-        &evs,
-        &exp,
-        &ons,
-        0.0,
-        rate,
-        &mut ctx,
-        &mut checked,
-        cancel,
-        progress,
-        0.2,
-        0.5,
-    )?;
-    let mut d: Vec<f64> = first
+    // a pluck refused by two notes is the wrong note of the one nearer it (the other wasn't played: missed)
+    let mut nearest: HashMap<usize, (usize, f64)> = HashMap::new();
+    for (k, g) in live.groups.iter().enumerate() {
+        if let Some(s) = g.refused_at {
+            let off = (timing.chart_time(s as f64) - g.t).abs();
+            let e = nearest.entry(s).or_insert((k, off));
+            if off < e.1 {
+                *e = (k, off);
+            }
+        }
+    }
+    let refused_at = |k: usize| {
+        live.groups[k]
+            .refused_at
+            .filter(|s| nearest.get(s).is_some_and(|n| n.0 == k))
+    };
+    // every pluck the scorer placed (or refused), in order: a note's sound is listened to until the next
+    let mut plucks: Vec<usize> = live
+        .groups
         .iter()
-        .enumerate()
-        .filter_map(|(i, m)| m.filter(|m| m.1).map(|m| ons[m.0].sample as f64 - exp[i]))
+        .flat_map(|g| [g.sample, g.refused_at])
+        .flatten()
+        .chain(live.strays.iter().copied())
         .collect();
-    let shift = if d.len() >= 4 {
-        d.sort_by(|a, b| a.total_cmp(b));
-        d[d.len() / 2].clamp(-0.25 * rate as f64, 0.25 * rate as f64)
-    } else {
-        0.0
+    plucks.sort_unstable();
+    plucks.dedup();
+    let next_after = |s: usize| {
+        let k = plucks.partition_point(|&p| p <= s);
+        plucks.get(k).copied().unwrap_or(x.len())
     };
-    let matched = if shift.abs() > 0.01 * rate as f64 {
-        let mut fresh = HashMap::new();
-        align(
-            &evs, &exp, &ons, shift, rate, &mut ctx, &mut fresh, cancel, progress, 0.5, 0.75,
-        )?
-    } else {
-        first
-    };
-    progress(0.75);
 
     // bars of the stretch
     let all_bars = Bars::new(arr);
     let span = all_bars.in_span(input.from, input.to);
+    let bar_result = |number: i32, index: usize, t0: f64, t1: f64, beats: Vec<f64>| BarResult {
+        number,
+        index,
+        t0,
+        t1,
+        beats,
+        hits: 0,
+        wrong: 0,
+        missed: 0,
+        not_checked: 0,
+        extras: 0,
+        mean_offset_ms: None,
+    };
     let mut bars: Vec<BarResult> = span
         .clone()
         .enumerate()
         .map(|(k, i)| {
             let b = &all_bars.bars[i];
-            BarResult {
-                number: b.number,
-                index: k + 1,
-                t0: b.t0,
-                t1: b.t1,
-                beats: b.beats.clone(),
-                hits: 0,
-                wrong: 0,
-                missed: 0,
-                not_checked: 0,
-                extras: 0,
-                mean_offset_ms: None,
-            }
+            bar_result(b.number, k + 1, b.t0, b.t1, b.beats.clone())
         })
         .collect();
     if bars.is_empty() {
-        bars.push(BarResult {
-            number: 1,
-            index: 1,
-            t0: input.from,
-            t1: input.to,
-            beats: Vec::new(),
-            hits: 0,
-            wrong: 0,
-            missed: 0,
-            not_checked: 0,
-            extras: 0,
-            mean_offset_ms: None,
-        });
+        bars.push(bar_result(1, 1, input.from, input.to, Vec::new()));
     }
     let bar_of = |t: f64| -> usize {
         match all_bars.at(t) {
@@ -1168,15 +888,14 @@ pub fn analyse(input: &TakeInput, progress: &dyn Fn(f32), cancel: &AtomicBool) -
     };
 
     let skip = (ATTACK_SKIP * rate as f64) as usize;
-    let mut used: HashSet<usize> = HashSet::new();
+    let wall_ms = |sample: usize, i: usize| (sample as f64 - exp[i]) / rate as f64 * 1000.0;
     let mut results: Vec<EventResult> = Vec::with_capacity(evs.len());
     for (i, e) in evs.iter().enumerate() {
-        ctx.same_pitch = false; // (set for one event's repeat below; never carried to the next)
         if i % 16 == 0 {
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
-            progress(0.75 + 0.2 * i as f32 / evs.len().max(1) as f32);
+            progress(0.8 * i as f32 / evs.len().max(1) as f32);
         }
         let expected = e.expected();
         let hand = e.hand().or_else(|| neighbour_hand(&evs, i)).unwrap_or(5.0);
@@ -1194,133 +913,96 @@ pub fn analyse(input: &TakeInput, progress: &dyn Fn(f32), cancel: &AtomicBool) -
             sample: None,
             note: None,
         };
-        // the next pluck after this event's (bounds the window for transcribing)
-        match matched[i] {
-            Some((j, ok)) => {
-                used.insert(j);
-                let s = ons[j].sample;
-                // a strum is timed by its first string: an unclaimed pluck just before it is its start
-                let mut first = j;
-                let claimed_before = i > 0 && matched[i - 1].is_some_and(|m| m.0 + 1 >= first);
-                if e.group.midis.len() >= 2 && !claimed_before {
-                    while first > 0
-                        && s - ons[first - 1].sample <= (0.06 * rate as f64) as usize
-                        && !(i > 0 && matched[i - 1].is_some_and(|m| m.0 == first - 1))
-                    {
-                        first -= 1;
-                        used.insert(first);
+        // (the scorer's group at this event's time: `chart_events` merges notes exactly as it does)
+        let g = live.groups.iter().position(|g| (g.t - e.t).abs() < 0.015);
+        match g.map(|k| (live.groups[k].state, live.groups[k].sample, refused_at(k))) {
+            Some((Judgement::Hit | Judgement::Late | Judgement::Early, at, _)) => {
+                r.status = Status::Hit;
+                r.played = expected.clone();
+                r.sample = at;
+                match at {
+                    Some(s) => {
+                        r.offset_ms = Some(wall_ms(s, i));
+                        let mut d = r.clone();
+                        if expected.len() >= 2 {
+                            // a chord's strings that didn't sound (by their fundamentals: the scorer also takes a
+                            // note's 2nd harmonic, so a power chord's fifth can pass on its root's 3rd), noted; a
+                            // wrong fret the description thinks it heard doesn't overturn the verdict
+                            chord_notes(&mut ctx, e, s + skip, &mut d);
+                            if !d.missing.is_empty() {
+                                r.played.retain(|p| !d.missing.contains(p));
+                                r.note = Some(format!(
+                                    "{} didn't sound",
+                                    d.missing.iter().map(Pos::name).collect::<Vec<_>>().join(", ")
+                                ));
+                                r.missing = d.missing;
+                            }
+                        } else {
+                            // how far a bend went, where a slide ended: advice, the verdict stays
+                            let until = next_after(s).min(x.len());
+                            follow_bend_and_slide(&mut ctx, e, &neck, s, until, timing.speed, &mut d);
+                            r.note = d.note;
+                        }
                     }
-                }
-                let s0 = ons[first].sample;
-                r.sample = Some(s0);
-                r.offset_ms = Some((s0 as f64 - exp[i]) / rate as f64 * 1000.0);
-                let next = ons.get(j + 1).map_or(x.len(), |o| o.sample);
-                // a single note repeating the one before passes the scorer's test on that note still ringing:
-                // listen to what got louder instead
-                let repeat = expected.len() == 1 && e.group.repeats.contains(&expected[0].midi);
-                ctx.same_pitch = repeat;
-                // and a single note confirmed by its own pitch: the scorer's test lets through a neighbouring
-                // semitone that was just played (it counts as "still ringing", and leaks into the expected bin)
-                let confirmed = !ok || expected.len() != 1 || {
-                    let want = expected[0].midi;
-                    let glide = e.notes.first().and_then(ENote::glide);
-                    hear(&mut ctx, s, s + skip, next, 1).first().is_none_or(|&m| {
-                        m == want
-                            || (m - want).abs() == 12
-                            || glide.is_some_and(|(lo, hi)| (lo..=hi).contains(&m))
-                    })
-                };
-                if ok && (repeat || !confirmed) {
-                    transcribe(&mut ctx, e, &neck, s + skip, next, hand, &mut r);
-                    if r.note.as_deref() == Some("right pitch, sound not clear") {
-                        r.note = None;
-                    }
-                    if r.status == Status::Wrong && r.played.is_empty() {
-                        // it passed the scorer's test and nothing else was heard clearly
-                        r.status = Status::Hit;
-                        r.played = expected.clone();
-                        r.note = None;
-                    }
-                } else if ok {
-                    r.status = Status::Hit;
-                    r.played = expected.clone();
-                    if expected.len() >= 2 {
-                        chord_notes(&mut ctx, e, s + skip, &mut r);
-                    }
-                } else {
-                    transcribe(&mut ctx, e, &neck, s + skip, next, hand, &mut r);
-                }
-                if r.status == Status::Hit {
-                    // the note rings until the next chart note's pluck (a bend's own wobble may look like plucks)
-                    let until = (i + 1..evs.len())
-                        .find_map(|k| matched[k].map(|m| ons[m.0].sample))
-                        .or_else(|| exp.get(i + 1).map(|&e| (e + shift).max(0.0) as usize))
-                        .unwrap_or(x.len());
-                    follow_bend_and_slide(&mut ctx, e, &neck, s, until, timing.speed, &mut r);
+                    None if e.legato() => r.note = Some("heard without a pluck (legato)".into()),
+                    None => r.note = Some("heard without a pluck of its own".into()),
                 }
             }
-            None => {
-                let at = (exp[i] + shift).max(0.0) as usize;
-                let probe = at + (0.02 * rate as f64) as usize;
-                let mut g = e.group.clone();
-                if !e.legato() {
-                    g.repeats.clear(); // a dropped repeat mustn't pass on the note before still ringing
-                }
-                // a soft pick with no pluck found still makes the sound louder; a legato note needn't
-                let n = (0.06 * rate as f64) as usize;
-                let rms = |a: usize| {
-                    let w = &x[a.min(x.len())..(a + n).min(x.len())];
-                    (w.iter().map(|v| v * v).sum::<f32>() / w.len().max(1) as f32).sqrt()
-                };
-                let louder = at >= n && rms(probe) > 1.3 * rms(at - n);
-                if !g.muted
-                    && (e.legato() || louder)
-                    && (ctx.matches(&g, probe, at) || (e.legato() && ctx.matches(&g, probe + skip * 3, at)))
-                {
-                    r.status = Status::Hit;
-                    r.played = expected.clone();
-                    r.note = Some(if e.legato() {
-                        "heard without a pluck (legato)".into()
-                    } else {
-                        "heard, but no clear pluck".into()
-                    });
-                } else if e.legato() || e.group.muted || e.techs.has(Techs::PINCH_HARMONIC) {
-                    r.status = Status::NotChecked;
-                    r.note = Some(if e.group.muted {
-                        "muted strum not heard (too quiet to tell)".into()
-                    } else if e.legato() {
-                        "hammer-on / pull-off / slide not clearly heard".into()
-                    } else {
-                        "pinch harmonic not clearly heard".into()
-                    });
+            Some((Judgement::Miss, _, Some(s))) => {
+                // a pluck that wasn't this note: what it was, when the sound says
+                r.status = Status::Wrong;
+                r.sample = Some(s);
+                r.offset_ms = Some(wall_ms(s, i));
+                ctx.same_pitch = expected.len() == 1 && e.group.repeats.contains(&expected[0].midi);
+                let mut d = r.clone();
+                transcribe(&mut ctx, e, &neck, s + skip, next_after(s), hand, &mut d);
+                ctx.same_pitch = false;
+                if d.status == Status::Wrong {
+                    (r.played, r.missing, r.note) = (d.played, d.missing, d.note);
                 }
             }
+            _ => {}
         }
         results.push(r);
     }
-    let results = expand(results, &members, &orig, &bar_of);
+    progress(0.8);
 
-    // extras: plucks that played nothing
-    let used_samples: Vec<usize> = {
-        let mut v: Vec<usize> = used.iter().map(|&j| ons[j].sample).collect();
+    // extras: plucks that played nothing (not a wrong note's own pluck, not within a strum of a note's)
+    let used: Vec<usize> = {
+        let mut v: Vec<usize> = results.iter().filter_map(|r| r.sample).collect();
         v.sort_unstable();
         v
     };
     let lo_s = timing.sample_at(input.from - 0.15);
     let hi_s = timing.sample_at(input.to);
+    let near = (0.06 * rate as f64) as usize;
+    // (how strong each stray pluck is, and whether it had an attack: the take's own flux near it; a stray the take
+    // shows nothing clear at is the live detector's, not a note)
+    let ons = if live.strays.is_empty() {
+        Vec::new()
+    } else {
+        onsets::detect(x, rate)
+    };
     let mut extras = Vec::new();
-    for (j, o) in ons.iter().enumerate() {
-        if used.contains(&j) || (o.sample as f64) < lo_s || (o.sample as f64) > hi_s {
+    for &s in &live.strays {
+        if (s as f64) < lo_s || (s as f64) > hi_s || used.binary_search(&s).is_ok() {
             continue;
         }
-        let s = o.sample;
-        let k = used_samples.partition_point(|&u| u <= s);
-        let after_used = k > 0 && s - used_samples[k - 1] <= (0.06 * rate as f64) as usize;
-        let before_used = k < used_samples.len() && used_samples[k] - s <= (0.06 * rate as f64) as usize;
-        if after_used || before_used || o.strength < 0.04 {
+        let k = used.partition_point(|&u| u <= s);
+        if (k > 0 && s - used[k - 1] <= near) || (k < used.len() && used[k] - s <= near) {
             continue;
         }
-        let next = ons.get(j + 1).map_or(x.len(), |o| o.sample);
+        let Some(o) = ons
+            .iter()
+            .filter(|o| o.sample.abs_diff(s) <= (0.03 * rate as f64) as usize)
+            .max_by(|a, b| a.strength.total_cmp(&b.strength))
+        else {
+            continue;
+        };
+        if o.strength < 0.04 {
+            continue;
+        }
+        let next = next_after(s);
         let heard = if o.attack {
             // one note first (an extra is most often a single note), then a chord's worth
             let one = hear(&mut ctx, s, s + skip, next, 1);
@@ -1339,7 +1021,6 @@ pub fn analyse(input: &TakeInput, progress: &dyn Fn(f32), cancel: &AtomicBool) -
                 let (hz, clarity) =
                     mpm_pitch(&mut ctx.sp, &x[s + skip..s + skip + n], rate, 60.0, 1400.0, 0.9);
                 if hz > 0.0 && clarity >= 0.9 {
-                    // the pitch itself from what got louder (a time-domain pitch of a mix slips octaves)
                     let one = hear(&mut ctx, s, s + skip, next, 1);
                     if one.is_empty() {
                         vec![hz_to_midi(hz).round() as i32]
@@ -1361,32 +1042,36 @@ pub fn analyse(input: &TakeInput, progress: &dyn Fn(f32), cancel: &AtomicBool) -
                 && r.sample.is_some_and(|rs| rs < s)
                 && (r.techniques & (Techs::BEND | Techs::VIBRATO | Techs::SLIDE | Techs::UNPITCHED_SLIDE))
                     != Techs::NONE
-                && t <= r.t + orig.iter().find(|e| e.t == r.t).map_or(0.0, Ev::sustain) + 0.1
+                && t <= r.t + evs.iter().find(|e| e.t == r.t).map_or(0.0, Ev::sustain) + 0.1
                 && heard
                     .iter()
                     .any(|&m| r.expected.iter().any(|p| (p.midi - m).abs() <= 3))
         });
-        if moving {
-            continue;
-        }
         // no attack and only notes already ringing: the sound changing (beats, a let-ring), not a note
-        if !o.attack
+        let ringing = !o.attack
             && heard.iter().all(|m| {
                 results
                     .iter()
                     .filter(|r| r.status == Status::Hit && r.t <= t && t - r.t < 3.0)
                     .any(|r| r.played.iter().any(|p| p.midi == *m))
-            })
-        {
+            });
+        // the notes of a right note right by it: that note's own pluck, the scorer having taken it at another (a
+        // low note's ring can trigger twice)
+        let own = results.iter().any(|r| {
+            r.status == Status::Hit
+                && (r.t - t).abs() < 0.1
+                && heard.iter().all(|&m| r.expected.iter().any(|p| p.midi == m))
+        });
+        if moving || ringing || own {
             continue;
         }
-        let near = nearest_event(&orig, t);
-        let prefer = near.and_then(|e| (e.notes.len() == 1).then(|| e.notes[0].pos.string));
-        let hand = near.and_then(Ev::hand).unwrap_or(5.0);
-        let played = heard
+        let close = nearest_event(&evs, t);
+        let prefer = close.and_then(|e| (e.notes.len() == 1).then(|| e.notes[0].pos.string));
+        let hand = close.and_then(Ev::hand).unwrap_or(5.0);
+        let played: Vec<Pos> = heard
             .iter()
             .filter_map(|&m| neck.place(m, prefer, hand))
-            .collect::<Vec<_>>();
+            .collect();
         if played.is_empty() {
             continue;
         }
@@ -1441,8 +1126,8 @@ pub fn analyse(input: &TakeInput, progress: &dyn Fn(f32), cancel: &AtomicBool) -
         bars,
         timing: timing_summary,
         problems: vec![],
-        shift_ms: shift / rate as f64 * 1000.0,
-        plucks_found: ons.len(),
+        shift_ms: 0.0,
+        plucks_found: plucks.len(),
         peak,
         analysis_ms: 0.0,
     };
@@ -1450,81 +1135,6 @@ pub fn analyse(input: &TakeInput, progress: &dyn Fn(f32), cancel: &AtomicBool) -
     report.analysis_ms = started.elapsed().as_secs_f64() * 1000.0;
     progress(1.0);
     Some(report)
-}
-
-/// Each cluster's result handed to its events: right if the cluster was, or (when wrong) if the event's own
-/// notes were heard; the first event carries the timing, the others are "with the note before".
-fn expand(
-    unit_results: Vec<EventResult>,
-    members: &[Vec<usize>],
-    orig: &[Ev],
-    bar_of: &dyn Fn(f64) -> usize,
-) -> Vec<EventResult> {
-    let mut out = Vec::with_capacity(orig.len());
-    for (r, mem) in unit_results.into_iter().zip(members) {
-        if mem.len() == 1 {
-            out.push(r);
-            continue;
-        }
-        for (k, &i) in mem.iter().enumerate() {
-            let e = &orig[i];
-            let expected = e.expected();
-            let mut er = EventResult {
-                t: e.t,
-                bar: bar_of(e.t),
-                kind: e.kind,
-                techniques: e.techs | e.notes.iter().fold(Techs::NONE, |a, n| a | n.techs),
-                chord_name: e.name.clone(),
-                expected: expected.clone(),
-                status: r.status,
-                played: vec![],
-                missing: vec![],
-                offset_ms: if k == 0 { r.offset_ms } else { None },
-                sample: r.sample,
-                note: if k == 0 {
-                    r.note.clone()
-                } else {
-                    Some("with the note before (a grace note or a rake)".into())
-                },
-            };
-            match r.status {
-                Status::Hit => er.played = expected.clone(),
-                Status::Wrong => {
-                    let missing: Vec<Pos> = expected
-                        .iter()
-                        .filter(|p| r.missing.contains(p) || !r.played.iter().any(|q| q.midi == p.midi))
-                        .copied()
-                        .collect();
-                    // a grace note hammered straight on (a later note of the cluster on its string): too short
-                    // to tell, given the benefit
-                    let grace = mem[k + 1..].iter().any(|&j| {
-                        orig[j].legato() && orig[j].group.strings.iter().any(|s| e.group.strings.contains(s))
-                    });
-                    if missing.is_empty() || grace {
-                        er.status = Status::Hit;
-                        er.played = expected.clone();
-                        if grace && !missing.is_empty() {
-                            er.note = Some("grace note, too short to hear clearly".into());
-                        }
-                    } else {
-                        er.played = r
-                            .played
-                            .iter()
-                            .filter(|q| expected.iter().any(|p| p.string == q.string))
-                            .copied()
-                            .collect();
-                        if er.played.is_empty() && k == 0 {
-                            er.played = r.played.clone();
-                        }
-                        er.missing = missing;
-                    }
-                }
-                _ => {}
-            }
-            out.push(er);
-        }
-    }
-    out
 }
 
 fn nearest_event(evs: &[Ev], t: f64) -> Option<&Ev> {
@@ -2931,7 +2541,7 @@ pub fn saved_takes(takes_root: &std::path::Path, artist: &str, title: &str) -> V
 
 // -- in the background ------------------------------------------------------------------------------------------
 
-/// A take being analysed on its own thread.
+/// A take's report being made on its own thread (`report`: the scorer's verdicts described from the take's audio).
 pub struct TakeJob {
     progress: Arc<AtomicU32>,
     cancel: Arc<AtomicBool>,
@@ -2940,7 +2550,7 @@ pub struct TakeJob {
 }
 
 impl TakeJob {
-    pub fn start(input: TakeInput) -> TakeJob {
+    pub fn start(input: TakeInput, live: LiveTake) -> TakeJob {
         let progress = Arc::new(AtomicU32::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2948,9 +2558,9 @@ impl TakeJob {
         let spawned = std::thread::Builder::new()
             .name("take-analysis".into())
             .spawn(move || {
-                // a panic in the analysis ends the job with no report (the app says it couldn't analyse it)
+                // a panic ends the job with no report (the app says it couldn't make one)
                 let report = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    analyse(&input, &|f| p.store(f.to_bits(), Ordering::Relaxed), &c)
+                    report(&input, &live, &|f| p.store(f.to_bits(), Ordering::Relaxed), &c)
                 }))
                 .unwrap_or(None);
                 let _ = tx.send(report);

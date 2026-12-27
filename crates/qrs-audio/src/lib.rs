@@ -10,6 +10,7 @@ pub mod devices;
 pub mod engine;
 pub mod jam;
 pub mod recorder;
+pub mod replay;
 pub mod rt;
 pub mod stems;
 pub mod stretch;

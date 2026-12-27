@@ -4,12 +4,14 @@
 //! Since P38.4 (D159) the step opens on the play-along (`play_along.rs`: a tiny tune on a tab, which sets the
 //! delay from the notes); what's below is its "Advanced: measure with clicks" (`TimingTool::advanced`).
 //!
-//!     1 YOUR TIMING     strum a muted chord (a bass: pluck the open E) on every click (100 bpm, 4 clicks in, then
-//!                       on until the estimate is precise enough: 16 strums at least, 42 clicks at most; what it says
-//!                       along the way is about how steady the strums are, never early or late, and the strip is
+//!     1 YOUR TIMING     eyes closed, counting along: strum a muted chord (a bass: pluck the open E) on every click
+//!                       (the lamp flashes as each is heard, the Screen offset allowed for; nothing leads up to it;
+//!                       100 bpm, 4 clicks in, then on until the estimate is precise enough: 16 strums at least,
+//!                       42 clicks at most; what it says along the way is about how steady the strums are, never early or late, and the strip is
 //!                       centred on your own middle): Guitar / Bass delay (`input_offset`, shown as the delay:
 //!                       -input_offset, D132)
-//!     2 SCREEN TIMING   no sound: strum the moment each dot fills the ring: Screen (`display_offset`)
+//!     2 SCREEN TIMING   no sound: strum the moment each dot fills the ring: Screen (`display_offset`), against
+//!                       the Guitar delay in use (`own_timing`; run 1 isn't needed)
 //!     FINE-TUNE         click and dots together, live; the delay and Screen in 5 ms steps (Shift: 1 ms), the last
 //!                       strums as they'd score
 //!
@@ -201,9 +203,8 @@ fn early_late(secs: f64) -> String {
 }
 
 /// What a screen run set, said so that it makes sense: `v` the new Screen setting, `was` the old one, `total` how
-/// far your strums landed from the dots and `own` how far they land from the clicks (both s, + late: `own` is the
-/// run 1 measurement, and is what your playing is like before any screen is in the way). What's left, `total - own`,
-/// is the screen: strumming later on the dots than on the sound means the picture shows each dot late, so Screen
+/// far your strums landed from the dots and `own` how far your notes land on the sound (both s, + late: `own` is
+/// -`input_offset`, before any screen is in the way: `own_timing`). What's left, `total - own`, is the screen: strumming later on the dots than on the sound means the picture shows each dot late, so Screen
 /// (`display_offset`, + draws the picture further on) draws it that much sooner. The run drew the dots with the old
 /// Screen in place, so what is left is on top of it ("still"). Two lines at most: it shows under the cards, where
 /// the room is short.
@@ -223,7 +224,7 @@ fn screen_note(_inst: Instrument, v: f64, was: f64, total: f64, own: f64) -> Str
         )
     };
     format!(
-        "Screen set to {} (was {}). To the dots you strummed {}, to the clicks alone {}: {verdict}",
+        "Screen set to {} (was {}). To the dots you strummed {}; your delay has you {} on the sound: {verdict}",
         ms_label(v),
         ms_label(was),
         early_late(total),
@@ -364,17 +365,11 @@ pub(super) fn summary(st: &AppState) -> Option<String> {
     Some(s)
 }
 
-/// The guitar's measured lateness to set Screen against: this visit's run, else the last one saved.
-fn guitar_m(tool: &TimingTool, st: &AppState) -> Option<f64> {
-    tool.guitar
-        .as_ref()
-        .filter(|r| r.ok())
-        .map(|r| r.fit.offset)
-        .or_else(|| {
-            Record::load(&st.config)
-                .and_then(|r| r.guitar_ms)
-                .map(|m| m / 1000.0)
-        })
+/// How late the player's notes land on the sound (s, + late), to set Screen against: the Guitar delay in use says
+/// it (`input_offset` = -that). Run 1, the clicks, isn't needed: players rush a bare click by 30-100 ms, while the
+/// delay is what songs (the learned delay), a run 1 that was set, or the player's own hand left it at.
+fn own_timing(st: &AppState) -> f64 {
+    -st.config.f64("input_offset", 0.0)
 }
 
 impl SettingsView {
@@ -387,7 +382,6 @@ impl SettingsView {
     pub(super) fn timing_act(&mut self, st: &mut AppState, arg: &str) {
         let engine = st.audio.as_ref().map(|a| a.engine.clone());
         let input = crate::calibrate::current_input(st).is_some();
-        let gm = self.setup.as_ref().and_then(|g| guitar_m(&g.timing, st));
         let staged = self.setup.as_ref().is_some_and(|g| g.staged);
         let io = st.config.f64("input_offset", 0.0);
         let disp = st.config.f64("display_offset", 0.0);
@@ -428,10 +422,6 @@ impl SettingsView {
             tool.note = Some("No input is listening: pick yours in Settings > Sound first.".into());
             return;
         }
-        if mode == Mode::Screen && gm.is_none() {
-            tool.note = Some("Run 1, Your timing, first: Screen timing is measured against it.".into());
-            return;
-        }
         tool.was.get_or_insert((io, disp));
         tool.live = None; // (a run before it puts the jam back first)
         tool.play.stop();
@@ -441,7 +431,7 @@ impl SettingsView {
 
     /// Once a frame on the timing step: the plucks in, and a run that has had its clicks finished.
     pub(super) fn timing_tick(&mut self, st: &mut AppState, ctx: &egui::Context) {
-        let gm = self.setup.as_ref().and_then(|g| guitar_m(&g.timing, st));
+        let gm = own_timing(st);
         let io = st.config.f64("input_offset", 0.0);
         let disp = st.config.f64("display_offset", 0.0);
         let rt = route(st);
@@ -512,7 +502,7 @@ impl SettingsView {
         };
         let mut run = tc::measure_for(&tc::clicks_to(tc::MAX_SCORED), &live.plucks, COUNT_IN, limit);
         run.clicks = over.clamp(tc::SCORED, tc::MAX_SCORED); // (the clicks it went on for, not all it could)
-        let screen_rest = run.fit.offset - gm.unwrap_or(0.0);
+        let screen_rest = run.fit.offset - gm;
         if screen_run && run.ok() && screen_rest.abs() > tc::SCREEN_SANE {
             run.problem = Some(tc::Problem::TooFar);
         }
@@ -525,7 +515,7 @@ impl SettingsView {
                     tool.note = Some(delay_note(inst, v, io));
                 }
                 Mode::Screen => {
-                    let v = tc::screen_offset(disp, run.fit.offset, gm.unwrap_or(0.0));
+                    let v = tc::screen_offset(disp, run.fit.offset, gm);
                     st.config.set("display_offset", v);
                     let mut rec = Record::load(&st.config).unwrap_or_default();
                     rec.screen_ms = Some(v * 1000.0);
@@ -536,7 +526,7 @@ impl SettingsView {
                         .unwrap_or(0.0);
                     rec.save(&mut st.config);
                     st.save_config();
-                    tool.note = Some(screen_note(inst, v, disp, run.fit.offset, gm.unwrap_or(0.0)));
+                    tool.note = Some(screen_note(inst, v, disp, run.fit.offset, gm));
                 }
                 Mode::Along => {}
             }
@@ -620,9 +610,9 @@ impl SettingsView {
         let live_mode = tool.live.as_ref().map(|l| l.mode);
         // 1 YOUR TIMING
         let words = if bass {
-            "Pluck the open E, short and muted, on every click."
+            "Eyes closed: pluck the open E on every click."
         } else {
-            "Strum a muted chord, short, on every click."
+            "Eyes closed: strum on every click."
         };
         self.run_card(
             ui,
@@ -643,12 +633,7 @@ impl SettingsView {
             disp,
         );
         // 2 SCREEN TIMING
-        let have_m = guitar_m(&tool, st).is_some();
-        let screen_words = inst.say(if have_m {
-            "Optional. Silent: strum as each dot fills the ring."
-        } else {
-            "After 1. Silent: strum as each dot fills the ring."
-        });
+        let screen_words = inst.say("Optional. Silent: strum as each dot fills the ring.");
         self.run_card(
             ui,
             inst,
@@ -866,7 +851,10 @@ impl SettingsView {
                         "The clicks stay silent: strum as each dot fills the ring, until it says it has enough."
                             .to_string()
                     }
-                    None => inst.say("4 clicks to count you in, then strum on each one until it says it has enough."),
+                    None => inst.say(
+                        "4 clicks count you in. Count 1-2-3-4 along; strum a muted chord, short, with each click \
+                         until it's done.",
+                    ),
                 };
                 // (as many lines as the lane holds, smaller and wider when 13 doesn't fit, cut with an ellipsis
                 // last: the lane can be one line high, and its words ran out over the bar, P53.5)
@@ -1103,6 +1091,9 @@ fn draw_lane(p: &egui::Painter, lane: Rect, l: &Live, disp: f64) {
         }
         return;
     }
+    // (the click's flash drawn `disp` ahead, as the dots are, so a screen that lags shows it as the click is heard: a
+    // late flash would pull the strums late; nothing leads up to it, so nothing pulls them early)
+    let beat = beat + disp / period;
     let frac = beat - beat.floor();
     if l.mode == Mode::Guitar {
         // (a short lane, as under the open fold: the lamp smaller and its count beside it, P38.4)

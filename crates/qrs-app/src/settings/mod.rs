@@ -52,6 +52,11 @@ mod widget;
 pub use setup::FirstSetup;
 pub use timing::{NUDGE_MS, delay_label};
 
+/// The route timing is measured and learned on ("input -> output (mode)"), "" with no devices.
+pub(crate) fn timing_route(st: &crate::state::AppState) -> String {
+    timing_tool::route(st)
+}
+
 use std::time::{Duration, Instant};
 
 use eframe::egui;

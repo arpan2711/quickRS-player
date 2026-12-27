@@ -46,8 +46,10 @@ pub const MAX_CI: f64 = 0.020;
 /// A measured offset beyond this (s) is not set by itself: no ordinary device delays a guitar's signal by that much
 /// after the engine has taken off what the driver reports, so it is more likely how the run was played (reading
 /// the tab ahead of the click, say) than the setup, and a song would score it wrongly (a take of 31 s was 150 ms
-/// late after a run of -116 ms set the delay).
-pub const SANE_OFFSET: f64 = 0.060;
+/// late after a run of -116 ms set the delay). Forty: players rush a bare click by 30-100 ms (the owner's runs, -60 to
+/// -100 ms, and another guitarist's -47 and -48, while their songs were on time), and an ordinary setup hides little
+/// past what its driver reports; at sixty a run 48 ms ahead was set, and songs then scored 48 ms late.
+pub const SANE_OFFSET: f64 = 0.040;
 /// A screen run's result beyond this (s: the screen's own share, what is left of the strums' offset on the dots after
 /// the player's own timing on the clicks is taken off) is not set by itself: a screen that lags this much is rare, and
 /// most often the dots were struck to the beat of the song's habit, or the guitar's own timing (run 1) is out.
@@ -211,12 +213,20 @@ pub enum Problem {
 /// What to say when a steady run is further off than the route's limit (`offset_limit`): `offset` is its median (s, + late).
 pub fn too_far_words(offset: f64) -> String {
     let ms = (offset * 1000.0).abs().round();
-    let dir = if offset >= 0.0 { "behind" } else { "ahead of" };
-    format!(
-        "You played about {ms:.0} ms {dir} the beat: more than a setup normally delays you, so your delay is left \
-         as it was. Try again, listening to the click and drums; if your setup really is that slow, set the delay \
-         by hand in Fine-tune."
-    )
+    if offset < 0.0 {
+        // (ahead: never a device, which can only make you late; players rush a bare click)
+        format!(
+            "You played about {ms:.0} ms ahead of the beat. Most players rush a bare click by 30-100 ms, so your \
+             delay is left as it was: quickRS learns your real timing from the songs you play and will offer the \
+             right delay."
+        )
+    } else {
+        format!(
+            "You played about {ms:.0} ms behind the beat: more than a setup normally delays you, so your delay is left \
+             as it was. quickRS learns your real timing from the songs you play and will offer the right delay. If \
+             your setup really is that slow (Bluetooth, a TV), set the delay by hand in Fine-tune."
+        )
+    }
 }
 
 /// A run's result.
@@ -461,7 +471,8 @@ pub fn guitar_offset(m: f64) -> f64 {
     ms_round((-m).clamp(GUITAR_RANGE.0, GUITAR_RANGE.1))
 }
 
-/// The screen's offset after a screen run (`m_screen`, drawn with `old` in place) and a guitar run (`m_guitar`).
+/// The screen's offset after a screen run (`m_screen`, drawn with `old` in place), against how the player's notes
+/// land on the sound (`m_guitar`: -`input_offset`, the Guitar delay in use).
 pub fn screen_offset(old: f64, m_screen: f64, m_guitar: f64) -> f64 {
     ms_round((old + m_screen - m_guitar).clamp(SCREEN_RANGE.0, SCREEN_RANGE.1))
 }
@@ -553,37 +564,231 @@ pub fn route_of(input: &str, output: &str, mode: &str) -> String {
     format!("{input} -> {output} ({mode})")
 }
 
-// -- the results card's offer (P2.4) -----------------------------------------------------------------------------
+// -- the delay learned from playing (the results card and the take card) ----------------------------------------
+//
+// Every note the live scorer credits while a song plays at 1.0x (a whole song, a stretch, a loop, a take) is timed:
+// pluck - note. A visit to a song's part is one `RunTiming`; config.json `timing_runs` keeps the last `RUNS_KEPT`
+// of them per route. A first song (or take) offers a delay at once, as 0.6.0's take card did; from then on runs from
+// two different songs must agree (a fan chart a few tens of ms out of sync makes one song look early for everyone),
+// so one rushed run, or one chart, can't keep the delay wrong.
+//
+// Single notes say the delay best: a strum's first string is what the pluck detector times, and players put the
+// middle of the strum on the beat, so chords read 12-42 ms earlier than single notes (the owner's takes, 2026-12-15
+// and 16). A run with enough single notes is judged by them; a chord-heavy run by its chords less the player's own
+// strum gap, learned from runs with plenty of both; until a gap is learned, a chord-heavy run isn't used.
 
-/// After a run of a song: when its hits (each pluck - its note, s) sit consistently one way, the Your hits that
-/// would centre them. At least 30 hits, the median over 20 ms off, their spread under 30 ms.
-pub fn offer(hit_dts: &[f64]) -> Option<f64> {
-    if hit_dts.len() < 30 {
+/// The timed notes a run needs to count.
+pub const RUN_MIN: usize = 30;
+/// A run's notes may spread this much (s, robust: 1.4826 x MAD) and still count. Real songs spread 30-60 ms.
+pub const RUN_SPREAD: f64 = 0.070;
+/// Single notes enough to judge a run by them alone.
+pub const SINGLES_MIN: usize = 20;
+/// Single notes and chords a run needs of each to say the player's strum gap.
+pub const GAP_EACH: usize = 10;
+/// The runs kept per route.
+pub const RUNS_KEPT: usize = 5;
+/// Runs agree when their delays are within this of the runs' median (s).
+pub const AGREE: f64 = 0.015;
+/// The least change worth offering (s): below it is the player's feel, inside the noise.
+pub const OFFER_MIN: f64 = 0.015;
+/// The most `input_offset` playing may offer (s): more is more likely a chart out of sync, or a bad pass, than the
+/// guitar; a slow output (`slow_output`) may go to `GUITAR_RANGE`.
+pub const TAKE_MAX: f64 = 0.120;
+pub const RUNS_KEY: &str = "timing_runs";
+
+/// The notes timed while a song's part plays: each pluck - its note (s, + late).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Sample {
+    pub notes: Vec<f64>,
+    pub chords: Vec<f64>,
+}
+
+impl Sample {
+    pub fn push(&mut self, dt: f64, chord: bool) {
+        if dt.is_finite() {
+            if chord { &mut self.chords } else { &mut self.notes }.push(dt);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.notes.len() + self.chords.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// One run's timing, as kept: the song it was, the `input_offset` it was played with (s), and its single notes' and
+/// chords' counts and medians (s, + late).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RunTiming {
+    pub song: String,
+    pub io: f64,
+    pub notes: usize,
+    pub note_med: f64,
+    pub chords: usize,
+    pub chord_med: f64,
+}
+
+/// A run's timing from its sample, None when it can't say: too few notes, or too scattered.
+pub fn run_timing(s: &Sample, song: &str, io: f64) -> Option<RunTiming> {
+    if s.len() < RUN_MIN {
         return None;
     }
-    let m = median(hit_dts);
-    let s = spread(hit_dts, m);
-    (m.abs() > 0.020 && s < 0.030).then(|| ms_round(-m))
+    let all: Vec<f64> = s.notes.iter().chain(&s.chords).copied().collect();
+    if spread(&all, median(&all)) > RUN_SPREAD {
+        return None;
+    }
+    Some(RunTiming {
+        song: song.to_string(),
+        io,
+        notes: s.notes.len(),
+        note_med: median(&s.notes),
+        chords: s.chords.len(),
+        chord_med: median(&s.chords),
+    })
 }
 
-/// After a take (the song's notes, played to what you hear): when the timed notes sit one way, the amount to add to
-/// `input_offset` (s) to centre them. At least 30 timed notes, the
-/// median 15 ms or more off (below that it is the player's feel, and inside the noise), the spread (standard
-/// deviation, as the report gives it) under 70 ms. A take is a better witness than the calibrator: 30-60 notes of
-/// the actual song, played as you play it.
-pub fn take_offer(n: usize, median_ms: f64, spread_ms: f64) -> Option<f64> {
-    (n >= 30 && median_ms.abs() >= 15.0 && spread_ms < 70.0).then(|| ms_round(-median_ms / 1000.0))
+/// The player's strum gap (s, chords less single notes; + chords later), from the runs with `GAP_EACH` of each.
+pub fn strum_gap(runs: &[RunTiming]) -> Option<f64> {
+    let gaps: Vec<f64> = runs
+        .iter()
+        .filter(|r| r.notes >= GAP_EACH && r.chords >= GAP_EACH)
+        .map(|r| r.chord_med - r.note_med)
+        .collect();
+    (!gaps.is_empty()).then(|| median(&gaps))
 }
 
-/// The most `input_offset` a take may offer (s, `SCREEN_SANE`'s size): a take that says more is more likely off for
-/// a chart's sync (Settings' song sync) or a bad pass than the guitar; the click tool covers a slow output's larger.
-pub const TAKE_MAX: f64 = 0.120;
+/// The `input_offset` that centres a run (s): by its single notes when it has `SINGLES_MIN`, else by its chords less
+/// the strum gap; None for a chord-heavy run while no gap is known.
+pub fn run_target(r: &RunTiming, gap: Option<f64>) -> Option<f64> {
+    if r.notes >= SINGLES_MIN {
+        Some(r.io - r.note_med)
+    } else if r.chords >= SINGLES_MIN {
+        gap.map(|g| r.io - (r.chord_med - g))
+    } else {
+        None
+    }
+}
 
-/// The `input_offset` a take offer sets, from the one the take was made with (`io`, s) and `take_offer`'s `d`;
-/// None past `TAKE_MAX`.
-pub fn take_target(io: f64, d: f64) -> Option<f64> {
-    let t = ms_round(io + d);
-    (t.abs() <= TAKE_MAX).then_some(t)
+/// What playing says the delay should be.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Learned {
+    /// The `input_offset` to set (s).
+    pub target: f64,
+    /// The runs that agree on it, and the songs they were.
+    pub runs: usize,
+    pub songs: usize,
+}
+
+/// The delay playing says to set, offered when it differs from `io` (the one in use) by `OFFER_MIN` or more and is
+/// within `limit` (`TAKE_MAX`, or `GUITAR_RANGE` on a slow output). While the kept runs are all of one song (a first
+/// song or take, as 0.6.0's take card offered at once): that song's runs, the newest within `AGREE` of their median.
+/// Once two songs or more are kept: the median of the runs' targets, with runs of two songs or more within `AGREE` of
+/// it and the newest among them (an offer says how you play now). So a song charted out of sync can move the delay
+/// once, and the next songs, which won't agree with it, offer it back.
+pub fn learned_offer(runs: &[RunTiming], io: f64, limit: f64) -> Option<Learned> {
+    let gap = strum_gap(runs);
+    let targets: Vec<(usize, f64)> = runs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| run_target(r, gap).map(|t| (i, t)))
+        .collect();
+    let newest = runs.len().checked_sub(1)?;
+    if targets.last().map(|t| t.0) != Some(newest) {
+        return None;
+    }
+    let one_song = targets.iter().all(|t| runs[t.0].song == runs[newest].song);
+    let m = median(&targets.iter().map(|t| t.1).collect::<Vec<_>>());
+    let agree: Vec<usize> = targets
+        .iter()
+        .filter(|t| (t.1 - m).abs() <= AGREE)
+        .map(|t| t.0)
+        .collect();
+    if !agree.contains(&newest) {
+        return None;
+    }
+    let mut songs: Vec<&str> = agree.iter().map(|&i| runs[i].song.as_str()).collect();
+    songs.sort_unstable();
+    songs.dedup();
+    if !one_song && (agree.len() < 2 || songs.len() < 2) {
+        return None;
+    }
+    let target = ms_round(m);
+    ((target - io).abs() >= OFFER_MIN && target.abs() <= limit).then_some(Learned {
+        target,
+        runs: agree.len(),
+        songs: songs.len(),
+    })
+}
+
+/// The most a learned delay may be on this route (s).
+pub fn learned_limit(route: &str) -> f64 {
+    if slow_output(route) {
+        GUITAR_RANGE.1
+    } else {
+        TAKE_MAX
+    }
+}
+
+/// The offer in words, for the results card and the take card: how the runs sat (`io` in use, `l` the offer).
+pub fn learned_words(l: &Learned, io: f64) -> String {
+    let d = l.target - io; // + : count plucks later: they came early
+    let (ms, way) = ((d * 1000.0).abs(), if d > 0.0 { "early" } else { "late" });
+    if l.songs < 2 {
+        format!("In this song your notes came about {ms:.0} ms {way}.")
+    } else {
+        format!(
+            "Over your last {} songs, your notes came about {ms:.0} ms {way}.",
+            l.songs
+        )
+    }
+}
+
+/// config.json `timing_runs`: the route they were played on and the runs, oldest first. Another route starts afresh.
+pub fn load_runs(cfg: &qrs_library::Config, route: &str) -> Vec<RunTiming> {
+    let Some(v) = cfg.get(RUNS_KEY) else {
+        return Vec::new();
+    };
+    if v.get("route").and_then(Value::as_str).unwrap_or("") != route {
+        return Vec::new();
+    }
+    let ms = |r: &Value, k: &str| r.get(k).and_then(Value::as_f64).unwrap_or(0.0) / 1000.0;
+    let n = |r: &Value, k: &str| r.get(k).and_then(Value::as_u64).unwrap_or(0) as usize;
+    v.get("runs")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .map(|r| RunTiming {
+                    song: r.get("song").and_then(Value::as_str).unwrap_or("").to_string(),
+                    io: ms(r, "io_ms"),
+                    notes: n(r, "notes"),
+                    note_med: ms(r, "note_ms"),
+                    chords: n(r, "chords"),
+                    chord_med: ms(r, "chord_ms"),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Add a run to the route's kept runs (the oldest dropped past `RUNS_KEPT`) and save them; returns them, oldest first.
+pub fn add_run(cfg: &mut qrs_library::Config, route: &str, run: RunTiming) -> Vec<RunTiming> {
+    let mut runs = load_runs(cfg, route);
+    runs.push(run);
+    let cut = runs.len().saturating_sub(RUNS_KEPT);
+    runs.drain(..cut);
+    let r1 = |s: f64| (s * 10_000.0).round() / 10.0;
+    let a: Vec<Value> = runs
+        .iter()
+        .map(|r| {
+            json!({"song": r.song, "io_ms": r1(r.io), "notes": r.notes, "note_ms": r1(r.note_med),
+                   "chords": r.chords, "chord_ms": r1(r.chord_med)})
+        })
+        .collect();
+    cfg.set(RUNS_KEY, json!({"route": route, "runs": a}));
+    runs
 }
 
 // -- the note check's diagnosis (P1.3) ---------------------------------------------------------------------------
@@ -788,9 +993,23 @@ mod tests {
             "{w}"
         );
         assert!(w.contains("left as it was"), "{w}");
-        // just inside the limit is set
-        assert!(measure(&clicks(), &plucks(0.055, 0.008, 3), COUNT_IN).ok());
-        assert!(measure(&clicks(), &plucks(-0.055, 0.008, 3), COUNT_IN).ok());
+        assert!(
+            w.contains("rush a bare click") && w.contains("learns your real timing"),
+            "{w}"
+        );
+        // just inside the limit is set; a run 48 ms ahead (another guitarist's, twice) is the player, not set
+        assert!(measure(&clicks(), &plucks(0.035, 0.008, 3), COUNT_IN).ok());
+        assert!(measure(&clicks(), &plucks(-0.035, 0.008, 3), COUNT_IN).ok());
+        assert_eq!(
+            measure(&clicks(), &plucks(-0.048, 0.008, 3), COUNT_IN).problem,
+            Some(Problem::TooFar)
+        );
+        // behind: a slow setup could be why, so the words say what to do then
+        let late = measure(&clicks(), &plucks(0.090, 0.008, 3), COUNT_IN).words();
+        assert!(
+            late.contains("behind the beat") && late.contains("Fine-tune"),
+            "{late}"
+        );
         // a slow output (Bluetooth) is allowed its real delay
         let slow = offset_limit("Guitar -> Headphones (WH-1000XM4 Hands-Free AG Audio) (WASAPI shared)");
         assert!(measure_for(&clicks(), &plucks(0.150, 0.008, 3), COUNT_IN, slow).ok());
@@ -957,22 +1176,6 @@ mod tests {
     }
 
     #[test]
-    fn a_take_offers_the_delay_that_centres_it() {
-        // 31 s of takes: 56-66 timed notes, 140-190 ms late, as the owner's first take was: 150 ms earlier
-        assert_eq!(take_offer(56, 153.0, 33.5), Some(-0.153));
-        // early plucks: count them later (+)
-        assert_eq!(take_offer(66, -30.0, 43.0), Some(0.030));
-        // already centred (a median of -11 ms is feel, not a setup), too few notes, too scattered: no offer
-        assert_eq!(take_offer(66, -11.2, 43.0), None);
-        assert_eq!(take_offer(20, 80.0, 30.0), None);
-        assert_eq!(take_offer(60, 80.0, 90.0), None);
-        // from the delay the take was made with: a bad calibration (+116 ms) and a take 153 ms late come back near 0;
-        // a take that would set more than TAKE_MAX offers nothing
-        assert_eq!(take_target(0.116, -0.153), Some(-0.037));
-        assert_eq!(take_target(-0.05, -0.153), None);
-    }
-
-    #[test]
     fn misses_doubles_and_strays_leave_the_estimate_alone() {
         let mut p = plucks(0.023, 0.004, 3);
         // 3 missed (scored clicks 5, 9, 13), 2 doubles 40 ms after their first, 1 stray 250 ms off a click
@@ -1065,17 +1268,146 @@ mod tests {
         assert!(!slow_output("Speakers (Realtek(R) Audio)"));
     }
 
+    fn sample(notes: &[(usize, f64)], chords: &[(usize, f64)], sd: f64, seed: u64) -> Sample {
+        let mut r = Rng(seed);
+        let mut s = Sample::default();
+        for &(n, m) in notes {
+            (0..n).for_each(|_| s.push(m + r.normal(sd), false));
+        }
+        for &(n, m) in chords {
+            (0..n).for_each(|_| s.push(m + r.normal(sd), true));
+        }
+        s
+    }
+
+    fn run(song: &str, io: f64, notes: usize, note_med: f64, chords: usize, chord_med: f64) -> RunTiming {
+        RunTiming {
+            song: song.into(),
+            io,
+            notes,
+            note_med,
+            chords,
+            chord_med,
+        }
+    }
+
     #[test]
-    fn the_results_card_offers_only_a_steady_offset() {
-        let mut r = Rng(9);
-        let steady: Vec<f64> = (0..40).map(|_| 0.032 + r.normal(0.010)).collect();
-        let o = offer(&steady).unwrap();
-        assert!((o + 0.032).abs() < 0.006, "{o}");
-        assert_eq!(offer(&steady[..20]), None); // too few
-        let wide: Vec<f64> = (0..40).map(|_| 0.032 + r.normal(0.060)).collect();
-        assert_eq!(offer(&wide), None);
-        let centred: Vec<f64> = (0..40).map(|_| r.normal(0.010)).collect();
-        assert_eq!(offer(&centred), None);
+    fn a_run_needs_enough_steady_notes() {
+        // the owner's dry take, 2026-12-16: single notes on time, chords 41 ms early, about 34 ms of spread
+        let s = sample(&[(58, 0.001)], &[(100, -0.041)], 0.025, 3);
+        let r = run_timing(&s, "bib", 0.004).unwrap();
+        assert_eq!((r.notes, r.chords), (58, 100));
+        assert!(
+            (r.note_med - 0.001).abs() < 0.008 && (r.chord_med + 0.041).abs() < 0.008,
+            "{r:?}"
+        );
+        // too few notes, or scattered past `RUN_SPREAD`: says nothing
+        assert_eq!(run_timing(&sample(&[(29, 0.0)], &[], 0.01, 4), "x", 0.0), None);
+        assert_eq!(run_timing(&sample(&[(60, 0.0)], &[], 0.12, 5), "x", 0.0), None);
+    }
+
+    #[test]
+    fn single_notes_set_the_delay_and_chord_heavy_runs_wait_for_the_strum_gap() {
+        // 26 ms early on single notes with the delay at +4 ms (input_offset -0.004): count plucks 26 ms later
+        let notes = run("a", -0.004, 40, -0.026, 60, -0.060);
+        assert!((run_target(&notes, None).unwrap() - 0.022).abs() < 1e-9);
+        // a song of chords: no target until the player's strum gap is known, then its chords less the gap
+        let chords = run("b", 0.0, 5, 0.0, 80, -0.060);
+        assert_eq!(run_target(&chords, None), None);
+        let gap = strum_gap(&[notes.clone(), run("c", 0.0, 15, -0.010, 15, -0.045)]).unwrap();
+        assert!((gap + 0.0345).abs() < 1e-9, "{gap}"); // (the median of -34 and -35 ms)
+        assert!((run_target(&chords, Some(gap)).unwrap() - 0.0255).abs() < 1e-9);
+        // a run with too few of either says nothing either way
+        assert_eq!(run_target(&run("d", 0.0, 12, 0.0, 12, 0.0), Some(gap)), None);
+    }
+
+    #[test]
+    fn playing_offers_a_delay_after_one_song_then_when_songs_agree() {
+        // a first song (or take): offered at once, as 0.6.0's take card did, and said to be this song's
+        let mut runs = vec![run("bib", 0.0, 40, -0.030, 0, 0.0)];
+        let l = learned_offer(&runs, 0.0, TAKE_MAX).unwrap();
+        assert_eq!((l.target, l.runs, l.songs), (0.030, 1, 1));
+        assert!(learned_words(&l, 0.0).starts_with("In this song your notes came about 30 ms early"));
+        runs.push(run("bib", 0.0, 40, -0.032, 0, 0.0));
+        assert_eq!(
+            learned_offer(&runs, 0.0, TAKE_MAX).map(|l| (l.runs, l.songs)),
+            Some((2, 1))
+        );
+        // a second song agrees: offered, from the runs' median
+        runs.push(run("tnt", 0.0, 40, -0.028, 0, 0.0));
+        let l = learned_offer(&runs, 0.0, TAKE_MAX).unwrap();
+        assert_eq!((l.target, l.runs, l.songs), (0.030, 3, 2));
+        assert!(learned_words(&l, 0.0).contains("30 ms early"));
+        // already set (within `OFFER_MIN`): nothing to offer
+        assert_eq!(learned_offer(&runs, 0.025, TAKE_MAX), None);
+        // the newest run disagrees: how you play now isn't settled, so no offer
+        runs.push(run("fly", 0.0, 40, 0.020, 0, 0.0));
+        assert_eq!(learned_offer(&runs, 0.0, TAKE_MAX), None);
+        // a first song charted 40 ms out of sync set the delay; the next song, on time, doesn't agree with it, and
+        // once a third agrees with that one, the delay is offered back
+        let mut sync = vec![
+            run("off", 0.0, 40, -0.040, 0, 0.0),
+            run("ok1", 0.040, 40, 0.040, 0, 0.0),
+        ];
+        assert_eq!(learned_offer(&sync, 0.040, TAKE_MAX), None);
+        sync.push(run("ok2", 0.040, 40, 0.039, 0, 0.0));
+        assert_eq!(
+            learned_offer(&sync, 0.040, TAKE_MAX).map(|l| l.target),
+            Some(0.001)
+        );
+        // runs taken at another delay count from where they were played: +30 ms set, notes now on time
+        let after = vec![
+            run("bib", 0.0, 40, -0.030, 0, 0.0),
+            run("tnt", 0.030, 40, 0.0, 0, 0.0),
+        ];
+        assert_eq!(
+            learned_offer(&after, 0.0, TAKE_MAX).map(|l| l.target),
+            Some(0.030)
+        );
+        // past the limit only on a slow output
+        let far = vec![run("a", 0.0, 40, -0.2, 0, 0.0), run("b", 0.0, 40, -0.2, 0, 0.0)];
+        assert_eq!(
+            learned_offer(&far, 0.0, learned_limit("Cable -> Speakers (WASAPI)")),
+            None
+        );
+        assert!(
+            learned_offer(
+                &far,
+                0.0,
+                learned_limit("Cable -> TV (NVIDIA High Definition) (WASAPI)")
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn runs_are_kept_per_route_the_last_five() {
+        let mut cfg = qrs_library::Config::default();
+        let route = route_of("KATANA", "Speakers", "System");
+        for i in 0..7 {
+            add_run(
+                &mut cfg,
+                &route,
+                run(&format!("s{i}"), -0.022, 40, -0.0031, 60, -0.0409),
+            );
+        }
+        let runs = load_runs(&cfg, &route);
+        assert_eq!(runs.len(), RUNS_KEPT);
+        assert_eq!(runs[0].song, "s2");
+        let r = &runs[4];
+        assert_eq!((r.song.as_str(), r.notes, r.chords), ("s6", 40, 60));
+        // (kept to 0.1 ms)
+        assert!(
+            (r.io + 0.022).abs() < 1e-9
+                && (r.note_med + 0.0031).abs() < 1e-9
+                && (r.chord_med + 0.0409).abs() < 1e-9
+        );
+        // another route starts afresh
+        assert!(load_runs(&cfg, &route_of("Cable", "Speakers", "System")).is_empty());
+        assert_eq!(
+            add_run(&mut cfg, "other", run("x", 0.0, 40, 0.0, 0, 0.0)).len(),
+            1
+        );
     }
 
     fn note(expected: i32, dt: Option<f64>) -> NoteResult {
