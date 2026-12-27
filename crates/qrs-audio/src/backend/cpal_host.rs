@@ -296,14 +296,7 @@ fn sample_cap(cfg: &cpal::StreamConfig) -> usize {
     block_guess(cfg).max(8192) * cfg.channels.max(1) as usize
 }
 
-fn info_of(
-    backend: Backend,
-    id: &str,
-    name: &str,
-    cfg: &cpal::StreamConfig,
-    fmt: SampleFormat,
-    mode: &str,
-) -> StreamInfo {
+fn info_of(backend: Backend, id: &str, name: &str, cfg: &cpal::StreamConfig, mode: &str) -> StreamInfo {
     let block = block_guess(cfg);
     StreamInfo {
         device: DeviceId {
@@ -316,7 +309,8 @@ fn info_of(
         block,
         max_block: block.max(8192),
         latency: 0.0,
-        mode: format!("{mode} ({} Hz, {} ch, {fmt:?})", cfg.sample_rate, cfg.channels),
+        // (the name alone, "ASIO": the app compares it, and says the rate and channels beside it)
+        mode: mode.to_string(),
     }
 }
 
@@ -442,10 +436,10 @@ pub fn open(
             };
             let ii = inc
                 .as_ref()
-                .map(|(c, f)| info_of(o.backend, &o.id, &name, c, *f, o.mode));
+                .map(|(c, _)| info_of(o.backend, &o.id, &name, c, o.mode));
             let oi = outc
                 .as_ref()
-                .map(|(c, f)| info_of(o.backend, &o.id, &name, c, *f, o.mode));
+                .map(|(c, _)| info_of(o.backend, &o.id, &name, c, o.mode));
             let _ = info_tx.send(Ok((ii, oi)));
             let Ok(side) = side_rx.recv() else { return };
             let f_in = fail2.clone();
@@ -613,6 +607,19 @@ pub fn open(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The mode is the name alone on a real device too, as the null stand-in says it: the guitar setup asks "is it
+    /// ASIO?" by it (P64: with the rate in it, Turbo was offered on an ASIO output).
+    #[test]
+    fn a_streams_mode_is_its_name_alone() {
+        let cfg = cpal::StreamConfig {
+            channels: 2,
+            sample_rate: 48000,
+            buffer_size: cpal::BufferSize::Fixed(128),
+        };
+        let i = info_of(Backend::Asio, "id", "Interface", &cfg, "ASIO");
+        assert_eq!((i.mode.as_str(), i.rate, i.channels), ("ASIO", 48000, 2));
+    }
 
     /// A device buffer larger than ours gets silence past what was rendered, not the stale samples it held.
     #[test]

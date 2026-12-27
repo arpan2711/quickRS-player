@@ -12,9 +12,12 @@ click.
 | [macOS](#macos) | macOS 11 or later, Apple silicon or Intel | `-macos-universal.dmg` |
 | [Linux](#linux) | 64-bit, Ubuntu 22.04+, Debian 12+, Fedora 36+ or newer (glibc 2.35) | `-linux-x86_64.AppImage` |
 
-All of them are on the
+The Windows version is on the
 [latest release](https://github.com/arpan2711/quickRS-player/releases/latest)
-page, under *Assets*. You also need your guitar or bass and a way to plug it
+page, under *Assets*. **0.7.0 is on Windows first: the Mac and Linux versions
+are still 0.6.0**, on
+[the 0.6.0 release page](https://github.com/arpan2711/quickRS-player/releases/tag/v0.6.0).
+You also need your guitar or bass and a way to plug it
 in (RS's Real Tone Cable, an audio interface or a microphone), and RS 2014
 songs of your own: quickRS comes with no songs and no keys.
 
@@ -107,8 +110,9 @@ report what goes wrong.
 On a Mac, the app's key hints show ⌘, and the keys written Ctrl in these docs are Cmd (a take is
 `Cmd+R`).
 
-1. Open the [latest release](https://github.com/arpan2711/quickRS-player/releases/latest)
-   and download the file ending in `-macos-universal.dmg`. (The one ending in
+1. Open the [0.6.0 release](https://github.com/arpan2711/quickRS-player/releases/tag/v0.6.0)
+   (the newest for the Mac) and download the file ending in
+   `-macos-universal.dmg`. (The one ending in
    `-macos-universal.zip` holds the same app.)
 2. Open the .dmg and drag quickRS to Applications.
 3. Open quickRS from Applications. macOS refuses the first time: see below.
@@ -169,8 +173,9 @@ You need a 64-bit PC with a distribution from 2022 or later (glibc 2.35 or
 newer): Ubuntu 22.04+, Linux Mint 21+, Debian 12+, Fedora 36+, current Arch
 and their relatives. Any usual desktop with PipeWire or PulseAudio works.
 
-1. Open the [latest release](https://github.com/arpan2711/quickRS-player/releases/latest)
-   and download the file ending in `-linux-x86_64.AppImage`.
+1. Open the [0.6.0 release](https://github.com/arpan2711/quickRS-player/releases/tag/v0.6.0)
+   (the newest for Linux) and download the file ending in
+   `-linux-x86_64.AppImage`.
 2. Make it executable and run it:
 
    ```
@@ -245,13 +250,17 @@ it is, and you can close it any time.
    where your guitar comes in, where you hear it, a level check, calibration
    and the open strings. About two minutes; have the guitar plugged in and
    tuned. With a Real Tone Cable it says *Found your Real Tone Cable* and skips
-   the steps it doesn't need. See [AUDIO-SETUP](AUDIO-SETUP.md#the-guided-setup).
-3. **Done.** A summary of what's set. Its *EXTRAS* card has the optional
-   things, each one click: the look (Midnight, Graphite or Daylight), Turbo
-   (Windows: low-latency output, so what you play comes back sooner), the note
-   widget (a small always-on-top window with the note you play) and NAM
-   captures (recordings of real amps and pedals to play through; the first
-   download needs a free TONE3000 account).
+   the steps it doesn't need. On Windows there may be one more box, **Turbo**:
+   what you play comes back sooner, but your other apps go silent. It shows the
+   delay each way; *Standard* is picked. See
+   [AUDIO-SETUP](AUDIO-SETUP.md#the-guided-setup).
+3. **Play.** A summary of what's set, and a key that starts an easy song. Its
+   *EXTRAS* card has the optional things, each one click: the look (Midnight,
+   Graphite, Black or Daylight), the note widget (a small always-on-top window
+   with the note you play) and NAM captures (recordings of real amps and pedals
+   to play through; the first download needs a free TONE3000 account).
+
+(The Mac and Linux versions, still 0.6.0, call the last page *Done*.)
 
 ![The first-time setup: Your songs](../screenshots/setup.png)
 
@@ -276,15 +285,15 @@ updater) keeps them.
 | Portable | the program's own folder, or a `quickRS Data` folder next to it (on a Mac, next to quickRS.app), if it has a `config.json` or `userdata.json` |
 
 In it: `config.json` (settings and song folders), `userdata.json` (scores,
-favourites, playlists, saved licks, the amp room's saved sounds, each song's
+favourites, playlists, saved licks, the amp room's saved rigs, each song's
 pitch and stem mix), `progress.json` (your bests at every speed, and each
-song's levels), `reviews.json` (the last runs' reviews), `keys.json` if you
+song's practised spots and levels), `reviews.json` (the last runs' reviews), `keys.json` if you
 saved keys in Settings, `takes` (your recorded takes), `captures` (your NAM
 captures), `backups` (see below) and `.quickrs-cache` (the library index,
 covers and `quickrs.log`; safe to delete).
 
 Recordings (`R`) go elsewhere: a `quickRS Recordings` folder in your Music
-folder, named after the song. Settings > *Library* > *RECORDINGS*
+folder, named after the song. Settings > *Library* > *Recordings folders*
 changes where recordings and takes go. See
 [PLAYING](PLAYING.md#recording).
 

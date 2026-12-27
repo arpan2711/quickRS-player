@@ -77,7 +77,7 @@ playlists and scores.
 The sidebar sorts your songs for you:
 
 * *All songs*, *Favourites*, *Recently played*, and your own playlists.
-* *PROGRESS*: *Played*, *Not played yet*, *Due again* (songs you've played
+* *PROGRESS*: *Finished*, *Not played yet*, *Due again* (songs you've played
   but not for two weeks, and haven't got to 90% on yet, the longest-waiting
   first), and *65%*, *80%* and *90% and up*.
 * *DIFFICULTY*: easy, medium and hard songs for the instrument you play.
@@ -87,8 +87,8 @@ The sidebar sorts your songs for you:
 
 In the list, *PARTS* shows which parts a song has (a legend at the foot says
 what the letters mean), *LEVEL* its difficulty, and *BEST* your best run: a
-slow or simplified best shows with its speed or level ("88% at 75%") until
-you have one at full speed. Home adds *Good to start with*, a shelf of easy
+slow best shows with its speed ("88% at 75%") until you have one at full
+speed. Home adds *Good to start with*, a shelf of easy
 songs, while you're new.
 
 
@@ -100,7 +100,7 @@ If you have feedpaks, put them in a folder and add that folder (see
 You can make feedpaks from your own psarcs with [the converter](#the-converter).
 
 A feedpak split into stems (separate guitar, bass, drums, vocals tracks) plays
-them all together, and *Controls* > *PITCH & STEMS* sets each one's level. See
+them all together, and *Controls* > *Sound* > *STEMS* sets each one's level. See
 [PLAYING](PLAYING.md#pitch-and-stems).
 
 
@@ -151,7 +151,8 @@ copy those: feedpaks need no keys.
 
 #### Paste them in Settings
 
-1. Press `F2` (Settings) and open *Library*. Scroll down to *RS KEYS*. (In
+1. Press `F2` (Settings) and open *Library*. Scroll down to *RS KEYS* (once
+   keys are found it's folded: click it). (In
    the first-time setup: *Type them in...*.)
 2. Paste the PSARC key into *PSARC key*, and the SNG key into *SNG key*. Each
    box checks the key as you type. If you have a whole `keys.json` text,
@@ -221,8 +222,9 @@ same keys, so once your keys work they play like any other song:
   add in Settings > *Library* > *SONG FOLDERS*. Then press `F5` in the library.
 * A file whose name ends in `_p.psarc` is for PC, `_m.psarc` for Mac (that one
   needs the Mac SNG key, see above). quickRS plays both.
-* They are made by fans, so some differ from RS's own charts (fewer difficulty
-  levels, techniques written another way). If one looks wrong in quickRS but
+* They are made by fans, so some differ from RS's own charts (techniques
+  written another way, say). If one is out of step with its own music, `,` and
+  `.` move its notes, for that song only. If one looks wrong in quickRS but
   right in RS, please [report it](TROUBLESHOOTING.md#reporting-a-bug).
 
 

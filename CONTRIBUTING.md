@@ -59,7 +59,8 @@ $env:QUICKRS_DATA = "C:\scratch\quickRS-dev"
 ```
 
 `quickrs --screenshots OUT --size 1440x900` renders every screen to PNG files (with `QUICKRS_DATA` set to a
-scratch folder), which is handy for checking a change to the look.
+scratch folder), which is handy for checking a change to the look. It needs a build with the `shots` feature:
+`cargo build --release -p qrs-app --features shots`.
 
 Building on Mac or Linux
 ------------------------

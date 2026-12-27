@@ -6,9 +6,15 @@ licks and saved sounds live in the
 Updating replaces the program and leaves them alone, and quickRS makes a
 [backup](INSTALL.md#backups) of them before each update.
 
+**0.7.0 is on Windows first.** The Mac and Linux versions are still
+[0.6.0](https://github.com/arpan2711/quickRS-player/releases/tag/v0.6.0):
+see [On a Mac or Linux with 0.6.0](#on-a-mac-or-linux-with-060).
+
 * [The updater (Windows and Mac)](#the-updater-windows-and-mac)
 * [Linux](#linux)
-* [After updating to 0.6.0](#after-updating-to-060)
+* [On a Mac or Linux with 0.6.0](#on-a-mac-or-linux-with-060)
+* [After updating to 0.7.0](#after-updating-to-070)
+* [Coming from 0.5 or older](#coming-from-05-or-older)
 * [By hand](#by-hand)
 * [From 0.1.0](#from-010)
 
@@ -93,38 +99,67 @@ Your settings and scores are in `~/.local/share/quickrs`, so the new version
 finds them.
 
 
-### After updating to 0.6.0
+### On a Mac or Linux with 0.6.0
+
+quickRS may tell you about 0.7.0, but there's no Mac or Linux version of it to
+install yet. Stay on 0.6.0 and press *Skip this version*: you'll still be told
+about the next one. If you press *Update now* anyway, nothing is changed:
+
+* **On a Mac** it says "This release has no download for Mac yet. Try again
+  later, or download it from the website." Press *Close*. The website doesn't
+  have one either.
+* **On Linux** it opens the release page and says to download the new AppImage
+  there. There isn't one, so just close the page.
+
+To install quickRS again meanwhile, use the
+[0.6.0 release page](https://github.com/arpan2711/quickRS-player/releases/tag/v0.6.0).
+
+
+### After updating to 0.7.0
 
 Your settings, scores, favourites, playlists and saved sounds carry over.
 A few things work differently:
 
-* **Each phrase can have its own level.** Songs still open with every note,
-  and the new Teacher tile starts at *By hand*, so nothing changes by itself.
-  Turn on *Auto* there and a phrase you struggle with (under 60% twice in a
-  row) eases off a little and steps up as you play it clean, with the
-  left-out notes shown faded. *Auto* also makes a clean loop speed up (the
-  0.5 *Step up after clean loops*). To start new songs easier: Controls > *Practise* > *NEW SONGS
-  START AT* > *Auto*, *Easy* or *Medium*. See
-  [Levels and the Teacher](PLAYING.md#levels-and-the-teacher).
-* **The player's layout.** The song's title, part, tuning and speed are on a
-  card at the top of the right-hand column, and the tab is about a third
-  taller. The row of lamps is gone: a chip shows only while a mode is on,
-  beside the *note by note*, *rec* and *review* keys. Zoom, bar width and
-  string spacing are under *Tab size* on the tab's toolbar; the highway's
-  note speed, note size and camera under *Highway size*. The count-in switch
-  is in Controls > *Practise* (`Shift+C`).
+* **`-` slows the song down** and `=` speeds it up. Back 5 seconds is now
+  `Shift+-`.
+* **The amp room is new.** Pick one of 30 ready-made rigs and play, or change
+  it piece by piece. The tutorial, the scenes and the favourite slots are gone.
+  Your saved sounds are in *Mine*, and your scenes are there too, as rigs of
+  their own. See [the amp room](AUDIO-SETUP.md#the-amp-room).
+* **Difficulty levels and the Teacher are off.** Every song shows every note.
+  To have them back: Settings (`F2`) > *Experimental*. Your levels are kept.
+* **The player.** *Tiles* is now *Live*, a column of cards, with your input, rig
+  and output among them. Your order and what you had folded stay as they were.
+  Lyrics are under the tab and over the highway instead of on a tile (`Y`).
+* **Timing.** *Calibrate timing...* is gone: quickRS can learn your guitar's
+  delay from the songs you play. If you had set it yourself, your setting is
+  kept and learning is off; turn on *Auto calibrate from my playing* in
+  Settings > *Timing* to let it learn. `,` and `.` now move one song's notes, not
+  every song's, so an old sync for all songs is no longer used. See
+  [Timing](AUDIO-SETUP.md#timing).
+* **Loudness.** Songs and tones are evened out, so some will sound louder or
+  quieter than before. There's a master volume too (`Shift+9` `Shift+0`). See
+  [How loud everything is](AUDIO-SETUP.md#how-loud-everything-is).
+* **Songs in another tuning ask once** whether you've retuned, or want the
+  song's pitch shifted to your guitar.
+* **Settings has eight pages**: *Sound, Timing, Tone, Display, Widget, Library,
+  About, Experimental*. *Check level* is called *Calibrate*.
+
+
+### Coming from 0.5 or older
+
+The above, and from 0.6.0:
+
 * **Drag to loop.** A plain drag across the tab selects bars and loops them
   (it was `Ctrl+drag`); right-click a bar for the rest.
-* **Settings has six pages**: *Sound, Timing, Tone, Display, Library, About*.
-  NAM captures are in *Tone*, the note widget in *Display*.
+* **The player's layout.** The song's title, part, tuning and speed are on a
+  card at the top of the right-hand column. Zoom, bar width and string spacing
+  are under *Tab size* on the tab's toolbar; the highway's note speed, note size
+  and camera under *Highway size*.
 * **The converter is inside quickRS**: Settings > *Library* > *Convert songs
   to feedpaks*. An older version's `quickRS Converter.exe` and `Convert
   songs.bat` in your quickRS folder can be deleted.
-* **Low-latency output is called Turbo** for short (Settings > *Timing*).
-* **The amp room is rearranged** around one browser; its *Tutorial* key
-  shows you round. Your saved sounds are all still there.
-* **New files in the data folder**: `progress.json` (bests at every speed,
-  and each song's levels), a `backups` folder, and a practice log.
+* **Low-latency output is called Turbo** (Settings > *Timing*).
 
 The [release notes](https://github.com/arpan2711/quickRS-player/releases)
 have the whole list.
@@ -136,7 +171,7 @@ Windows: close quickRS, extract the new zip, and copy the new files over the
 old ones in the quickRS folder (or use the new folder and copy `keys.json`
 across, if you kept it there).
 
-macOS: download the new `.dmg` and drag quickRS to Applications again,
+macOS: when there's a new version for the Mac, download its `.dmg` and drag quickRS to Applications again,
 replacing the old one. macOS may ask you to allow it again (see
 [INSTALL](INSTALL.md#macos)).
 

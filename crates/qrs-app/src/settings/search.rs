@@ -53,6 +53,14 @@ impl Entry {
         self.why = w;
         self
     }
+    /// This build has it at all: NAM's row only with NAM, Turbo only on Windows (`fastout::Shown::switch`).
+    pub(super) fn here(&self) -> bool {
+        match self.key {
+            "fold:nam" => crate::captures::ON,
+            "exclusive" => cfg!(windows),
+            _ => true,
+        }
+    }
 }
 
 const WIDGET: &str = "Turn on quickRS Widget first";
@@ -745,8 +753,7 @@ pub(super) fn find(query: &str) -> Vec<usize> {
     let mut hits: Vec<(u32, usize)> = ENTRIES
         .iter()
         .enumerate()
-        // (NAM's row only in a build that has it)
-        .filter(|(_, e)| e.key != "fold:nam" || crate::captures::ON)
+        .filter(|(_, e)| e.here())
         .map(|(i, e)| (score(e, &q), i))
         .filter(|h| h.0 > 0)
         .collect();

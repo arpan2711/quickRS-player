@@ -376,7 +376,7 @@ fn walk_page(page: &str) {
         assert!(seen.contains(k), "{page}: {k} never reached");
     }
     for e in search::ENTRIES.iter().filter(|e| e.page == page) {
-        if NOT_HERE.iter().any(|n| n.0 == e.key) || (e.key == "fold:nam" && !crate::captures::ON) {
+        if NOT_HERE.iter().any(|n| n.0 == e.key) || !e.here() {
             continue;
         }
         assert!(
@@ -562,7 +562,7 @@ fn a_card_moves_with_left_and_right() {
 #[test]
 fn every_setting_is_found_by_its_name() {
     for (i, e) in search::ENTRIES.iter().enumerate() {
-        if e.key == "fold:nam" && !crate::captures::ON {
+        if !e.here() {
             continue;
         }
         let hits = search::find(e.name);
@@ -626,7 +626,7 @@ fn every_result_rings_its_own_row_or_none() {
     // (the plain first start: no widget, nothing to reset; then the widget on and something off its default)
     for some in [false, true] {
         for (i, e) in search::ENTRIES.iter().enumerate() {
-            if e.page.is_empty() || (e.key == "fold:nam" && !crate::captures::ON) {
+            if e.page.is_empty() || !e.here() {
                 continue;
             }
             let mut h = H::new("sound");
@@ -680,7 +680,7 @@ fn every_label_finds_its_own_setting_first() {
         }
     };
     for e in search::ENTRIES {
-        if e.key != "fold:nam" || crate::captures::ON {
+        if e.here() {
             check(e.name, e.name);
         }
     }

@@ -1,14 +1,14 @@
 quickRS
 -------
 
-[**⬇ Download**](https://github.com/arpan2711/quickRS-player/releases/latest) for [Windows](docs/INSTALL.md#windows), [Mac](docs/INSTALL.md#macos) and [Linux](docs/INSTALL.md#linux) · [Help](docs/TROUBLESHOOTING.md) · [Report a bug](https://github.com/arpan2711/quickRS-player/issues) · [**☕ Support it**](https://ko-fi.com/arpanmitra)
+[**⬇ Download**](https://github.com/arpan2711/quickRS-player/releases/latest) for [Windows](docs/INSTALL.md#windows) · [0.6.0 for Mac and Linux](https://github.com/arpan2711/quickRS-player/releases/tag/v0.6.0) · [Help](docs/TROUBLESHOOTING.md) · [Report a bug](https://github.com/arpan2711/quickRS-player/issues) · [**☕ Support it**](https://ko-fi.com/arpanmitra)
 
 quickRS is a free practice player for the RS 2014 songs you already own. You
 play along with your real guitar or bass, and it shows the song as scrolling
-tab or as a 3D note highway and listens to what you play. Turn on the Teacher
-and each phrase adapts to how you play it. You can loop a hard bit, slow it down,
-make the song wait for each note, record a take and see what you got wrong.
-It runs on Windows, Mac and Linux, and it doesn't change your RS install.
+tab or as a 3D note highway and listens to what you play. You can loop a hard
+bit, slow it down, make the song wait for each note, record a take and see what
+you got wrong. It has an amp room to play in, with 30 ready-made rigs. It runs
+on Windows, Mac and Linux, and it doesn't change your RS install.
 
 ![The player](screenshots/player.png)
 
@@ -31,8 +31,8 @@ It runs on Windows, Mac and Linux, and it doesn't change your RS install.
    because anything is wrong with it. Windows remembers your choice.
 3. **Follow the setup.** It has three pages: **Your songs** (quickRS finds your
    RS songs in Steam by itself; press *Find my keys* if it asks), **Your
-   guitar** (plug in, play a little; about two minutes) and **Done**. Then pick
-   a song, press `Space` and play.
+   guitar** (plug in, play a little; about two minutes) and **Play**, which
+   offers you an easy song to start with. `Space` plays and pauses.
 
 You need Windows 10 or 11 (64-bit), RS 2014 songs of your own, and a way to
 plug your guitar in: RS's Real Tone Cable, an audio interface, or a
@@ -44,7 +44,10 @@ kept, backups) and [Troubleshooting](docs/TROUBLESHOOTING.md).
 
 ### On a Mac or Linux
 
-The same app, from the same release page.
+0.7.0 is on Windows first. The Mac and Linux versions are still 0.6.0, on the
+[0.6.0 release page](https://github.com/arpan2711/quickRS-player/releases/tag/v0.6.0).
+They don't have the new amp room yet, and a few of the keys below differ (`F1`
+shows yours).
 
 * **Mac** (macOS 11 or later, Apple silicon and Intel): download the file
   ending **`-macos-universal.dmg`**, open it and drag quickRS to Applications.
@@ -112,44 +115,38 @@ AI model, no upload, and the same take always gets the same answer. See
 
 * **Tab or highway.** The part as pages of tab with rhythm notation, standard
   notation if you like (`S`), or RS's 3D note highway (`V`). Lead, rhythm and
-  bass are a key apart. Full screen (`F`) is all tab or all highway.
-* **A teacher in every song.** Each phrase has its own level, taken from the
-  song's own difficulty levels. Songs open with every note; turn on *Auto* in
-  the *Teacher* tile and a phrase you struggle with eases off, then adds notes
-  back as you play it clean. The tile shows the whole song phrase by phrase.
-* **Shapes.** A tile with the chord shape to hold now and the next ones, as
-  chord boxes with fingers.
+  bass are a key apart. Full screen (`F`) is all tab or all highway. 7- and
+  8-string songs show every string.
 * **Loops and slowing down.** Drag across bars on the tab to loop them
-  (right-click a bar for more), `L` loops the section, and the speed goes from
-  25% to 150% without changing the pitch. A loop you play cleanly speeds up by
-  itself.
+  (right-click a bar for more), `L` loops the section, and `-` and `=` take the
+  speed from 25% to 150% without changing the pitch. Hard spots are remembered:
+  come back to one and it carries on at the speed you'd got to.
 * **Note by note** (`W`): the song waits at each note until you play it.
   **Ear mode** (`H`): the notes stay hidden until you've played them.
-* **Scores that count at every speed.** Your best run is kept for each speed
-  and level, not only at full speed. After a song, *Review* (`E`) lists the
-  bits that cost you the most; click one to loop it.
-* **A click** on the song's beats (`Shift+M`), a count-in (`Shift+C`), a tuner on
-  the song's own tuning, and chord names worked out from the notes.
-* **Lyrics** under the tab and over the highway. **Export the tab as a PDF**
-  (Controls > *View*).
-* **Capo songs** play with the capo the chart asks for ("Put a capo on fret
-  2" before the song starts), or without one: Controls > *View* > *CAPO*.
-* **Sound.** Hear your guitar through pedals and amps built from each song's
-  own tone, or build your own sound in the amp room (`A` on Home), which has
-  a tutorial for your first one. NAM captures (recordings of real amps and
-  pedals) are optional: Settings > *Tone* > *NAM captures*; downloading them
-  needs a free TONE3000 account.
-* **Record** what you hear (`R`) to a WAV file named after the song.
-* **Easy to read.** Three looks (Midnight, Graphite, Daylight), three text
-  sizes (Settings > *Display* > *Text size*), nine highway backgrounds
-  including a light one, and right, late and missed notes told apart by shape
-  as well as colour.
+* **Scores that count at every speed.** Your best run is kept for each speed.
+  After a song, *Review* (`E`) lists the bits that cost you the most; click one
+  to loop it. If quickRS can't hear your guitar it says so, and doesn't mark you
+  wrong.
+* **An amp room** (`F3`). 30 ready-made rigs for guitar and bass, every amp,
+  pedal and cab to try, a looper for the riff you just played, and takes. In a
+  song you play through pedals and amps built from the song's own tone. NAM
+  captures (recordings of real amps and pedals) are optional: Settings > *Tone*
+  > *NAM captures*; downloading them needs a free TONE3000 account.
+* **Your tuning.** A song in another tuning asks once: retune, or have its pitch
+  shifted to your guitar. The tuner is on the song's own tuning. **Capo songs**
+  say where it goes, or play without one.
+* **Chord shapes, lyrics, a click** (`Shift+M`) and a count-in (`Shift+C`).
+  **Export the tab as a PDF** (Controls > *View*). **Record** what you hear
+  (`R`) to a WAV file.
+* **Easy to read.** Four looks (Midnight, Graphite, Black, Daylight), three text
+  sizes, nine highway backgrounds including a light one, and right, late and
+  missed notes told apart by shape as well as colour.
 * **Your data is looked after.** Scores and settings are backed up every day
   and before each update; Settings > *About* can restore a copy.
+* **To try:** RS's difficulty levels, phrase by phrase. They're off until you
+  turn them on in Settings > *Experimental*.
 
 ![The highway, labelled](screenshots/highway-labelled.png)
-
-![The Teacher tile: every phrase at its own level; the notes it leaves out are faded on the tab](screenshots/teacher.png)
 
 ![The amp room](screenshots/amp-room.png)
 
@@ -166,11 +163,11 @@ More, with pictures: [Playing](docs/PLAYING.md) and [Audio setup](docs/AUDIO-SET
 * [Audio setup](docs/AUDIO-SETUP.md): the guided guitar setup, Real Tone
   Cable, interfaces, Turbo, calibrating your input, the amp room and NAM
   captures.
-* [Playing](docs/PLAYING.md): tab, highway, levels and the Teacher, shapes,
-  loops, slow-down, note by note, ear mode, takes, capo songs, PDF export,
-  recording, scoring, pitch and stems.
+* [Playing](docs/PLAYING.md): tab, highway, shapes, loops, slow-down, note by
+  note, ear mode, scoring, takes, capo songs, PDF export, recording, pitch and
+  stems.
 * [Updating](docs/UPDATING.md): quickRS updates itself, after asking, and
-  what's different after updating to 0.6.0.
+  what's different after updating to 0.7.0.
 * [Troubleshooting](docs/TROUBLESHOOTING.md), and how to report a bug.
 
 What's new in each version is in its
@@ -188,40 +185,37 @@ In a song:
 | --- | --- |
 | `Space` | Play / pause |
 | `←` `→` | Back / forward (held: further; with `Shift`: one second) |
-| `-` / `Home` | Back 5 seconds / restart |
+| `-` / `=` | Slower / faster (pitch kept) |
+| `Shift+-` / `Home` | Back 5 seconds / restart |
 | `PgUp` / `PgDn` | Previous / next section |
-| `=` / `Ctrl+=` | Faster / slower (pitch kept) |
-| `Ctrl+↑` / `Ctrl+↓` | Harder / easier: every phrase a step |
-| `Ctrl+Shift+↑` / `Ctrl+Shift+↓` | This phrase harder / easier |
-| `Z` | Replay this bar |
 | `L` / `Shift+L` | Loop this section / this phrase |
-| `[` `]` | Loop start / end |
-| `\` | Clear the loop |
+| `[` `]` / `\` | Loop start, end / clear the loop |
 | drag across the tab | Select bars (they loop); `Ctrl+click` selects one bar; right-click for what it can do |
 | `P` / `S` | Hear the selection alone / slowly |
 | `Ctrl+S` | Save the loop as a lick |
+| `Z` | Replay this bar |
 | `W` / `Enter` | Note by note / skip the note it waits for |
 | `H` | Ear mode |
 | `Ctrl+R` / `B` | Record a take of the loop and check it / listen back |
 | `E` | Review the run |
 | `O` | Continuous loop: every pass scored |
-| `Shift+C` | Count-in on / off |
-| `Shift+M` | Click on the song's beats |
+| `Shift+C` / `Shift+M` | Count-in / click on the song's beats |
 | `M` | Hear your guitar on / off |
 | `G` | Synth or real guitar in the song |
-| `T` / `Shift+T` | Next tone / your saved sounds |
-| `7` `8` / `9` `0` | Your guitar / the song quieter, louder |
+| `T` / `Shift+T` | Next tone / every sound you can pick |
+| `U` | Open the tuner |
+| `7` `8` / `9` `0` / `Shift+9` `Shift+0` | Your guitar / the song / the master volume, down and up |
 | `Shift+↑` / `Shift+↓` | Transpose the song |
-| `,` `.` / `Ctrl+,` `Ctrl+.` | Sync / your guitar's delay |
+| `,` `.` / `Ctrl+,` `Ctrl+.` | This song's chart sync / your guitar's latency |
 | `R` / `Shift+R` | Record what you hear (again: pause) / stop and save |
 | `A` / `Shift+A`, `1`-`6` | Next / previous part, a part |
-| `V` | Tab or highway |
+| `V` / `F` | Tab or highway / full screen |
 | `S` | Tab, tab and notation, notation |
-| `F` | Full screen: all tab, or all highway |
-| `↑` `↓` | Zoom the tab |
+| `↑` `↓` | Zoom the tab, or the highway's note size |
 | `C` / `N` / `K` | Compact rows / rhythm notation / chord names as charted or in the key |
-| `Y` / `Shift+Y` | Lyrics tile / lyrics over the highway |
+| `Y` | Lyrics on / off |
 | `I` / `D` | Highway: low E at the bottom / the next background |
+| `F3` | The amp room, on this song's rig |
 | `F1` or `?` | Every key |
 | `Esc` | Back to the library |
 

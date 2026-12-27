@@ -1,31 +1,39 @@
 Playing
 -------
+**On a Mac or Linux?** This page describes quickRS 0.7.0, which is on Windows
+first. The Mac and Linux versions are still 0.6.0, where a few things look and
+work differently: read
+[this page as it was for 0.6.0](https://github.com/arpan2711/quickRS-player/blob/v0.6.0/docs/PLAYING.md).
+
 Pick a song in the library and press `Enter` (or `Shift+Enter` to pick the
 part). `Space` plays and pauses. `Esc` goes back to the library. Every button
-shows its key (on a Mac, Ctrl is Cmd); `F1` (or `?`) shows every key on one sheet, and the
+shows its key; `F1` (or `?`) shows every key on one sheet, and the
 [README](../README.md#keyboard-shortcuts) has the full list.
 
 ![The player, labelled](../screenshots/player-labelled.png)
 
 The screen has three parts. The **tab** (or the highway) takes the left and
-most of the room. The column on the right starts with a **song card**: the
-song, the part and its tuning, the speed, a key for each part, and your guitar
-input with its meter. Under it are the **tiles**, what you glance at while you
-play: your rig, the note you're playing, the Teacher, chord shapes, lyrics,
-score and a tuner. The *Tiles | Controls* switch at the foot of the column
-swaps them for the **controls**: three pages, *Practise*, *Sound* and *View*.
-Along the bottom are the transport and the seek bar, with the *note by note*,
-*rec* and *review* keys over it.
+most of the room. The column on the right starts with the **song card**: the
+song, the part and its tuning, the speed, and a key for each part. Under it are
+the **cards**, what you glance at while you play: your score, your rig, the
+note you're playing, chord shapes, a tuner. *Score* and *Rig* are open to begin
+with and the rest are folded to slim strips; click one to open it. The *Live |
+Controls* switch at the foot of the column swaps the cards for the
+**controls**: three pages, *Practice*, *Sound* and *View*. Along the bottom are
+the transport, the seek bar with the *note by note*, *rec* and *review* keys
+over it, and three knobs: your guitar, the song and the master volume.
 
+* [Before the song starts](#before-the-song-starts)
 * [The tab](#the-tab)
 * [The highway](#the-highway)
-* [Levels and the Teacher](#levels-and-the-teacher)
+* [Lyrics](#lyrics)
 * [Shapes](#shapes)
 * [Loops and slowing down](#loops-and-slowing-down)
 * [Selections and licks](#selections-and-licks)
 * [Note by note](#note-by-note)
 * [Ear mode](#ear-mode)
 * [Reviewing a run](#reviewing-a-run)
+* [Continuous mode](#continuous-mode)
 * [Scoring](#scoring)
 * [Takes](#takes)
 * [Capo songs](#capo-songs)
@@ -34,7 +42,23 @@ Along the bottom are the transport and the seek bar, with the *note by note*,
 * [Synth or real guitar](#synth-or-real-guitar)
 * [Pitch and stems](#pitch-and-stems)
 * [What's switched on](#whats-switched-on)
-* [Tiles](#tiles)
+* [The cards](#the-cards)
+* [Levels and the Teacher](#levels-and-the-teacher) (experimental)
+
+
+### Before the song starts
+
+A count-in plays first (`Shift+C` turns it off). If the song needs something
+from you, the count-in card says so: a capo, say.
+
+**A song in another tuning** asks once: "This song is in Eb Standard. Tuned
+down to it?" Press `Enter` to play it in the tuning you're in, and quickRS
+shifts the song's pitch to match your guitar. Or retune and say *Yes, I'm
+tuned*. It remembers your answer for that song. If the song is tuned higher
+than your guitar, it says not to tune up, and offers the same shift.
+
+**7- and 8-string songs** show every string, on the tab, the highway and the
+tuner.
 
 
 ### The tab
@@ -55,8 +79,6 @@ after a few seconds of playing. Click anywhere to jump there.
   alone, then back to tab. Guitar is written on a treble clef an octave up, as
   guitar music is; bass on a bass clef.
 * `A` / `Shift+A` next or previous part; `1`-`6` pick one.
-* `Ctrl+↑` / `Ctrl+↓` harder or easier (see
-  [Levels and the Teacher](#levels-and-the-teacher)).
 
 A small toolbar floats at the tab's top right: the *Tab | Highway* switch
 (`V`), *Tab size* and full screen. *Tab size* opens a card with zoom, bar
@@ -68,26 +90,24 @@ Everything else about how the tab is drawn is in Controls > *View* > *ON THE
 TAB*:
 
 * *Written as*: tab, both, or notation (`S`).
-* *Lyrics under the notes*: the song's words on a line under each row, each
-  syllable under its note.
+* *Lyrics under the notes* (`Y`): see [Lyrics](#lyrics).
 * *Rhythm notation* (`N`), *Chord names* as charted or in the key (`K`),
   *Compact rows* (`C`), *Full screen* (`F`).
 * *Bars the same width*: every bar of a row the same width, like a printed
   songbook, instead of wide bars for busy ones.
-* *Notes the level leaves out, faded*: see
-  [Levels and the Teacher](#levels-and-the-teacher).
+* *Mark misses and timing*: whether played notes are marked on the tab.
 * *Export ... as PDF...*: see [The tab as a PDF](#the-tab-as-a-pdf).
 
 Point at a marked note (a bend, a slide, a palm mute, a harmonic) and a tip
 says what the mark means and how to play it.
 
-**Full screen.** In the full-screen tab your score, the Teacher and the
-Shapes panel float over the tab as see-through cards, folded to small pills
-to begin with ("SCORE 3,100 · 15%"). Click a pill to open its card. They stay
-clear of the row you're reading and the next one, and move to another corner
-when the rows come down to them.
+**Full screen.** In the full-screen tab your score and the Shapes panel float
+over the tab as see-through cards, folded to small pills to begin with ("SCORE
+3,100 · 15%"). Click a pill to open its card. They stay clear of the row you're
+reading and the next one, and move to another corner when the rows come down
+to them.
 
-![The full-screen tab, with the Teacher, Shapes and score floating at the foot](../screenshots/tab-full.png)
+![The full-screen tab, with Shapes and the score floating at the foot](../screenshots/tab-full.png)
 
 
 ### The highway
@@ -107,15 +127,12 @@ On the highway's own toolbar:
   turning it up spreads them out but never makes them show up later), *Note
   size* (bigger or smaller; the camera moves closer or further) and *Camera*
   (livelier, as RS's, or steadier, holding a view as long as it can).
-* *Lyrics* (`Shift+Y`), on songs with lyrics: the line being sung on a plate
-  at the top of the highway, the syllables lighting as they're sung, with the
-  next line dim under it.
 * Full screen (`F`): the highway fills the whole window, with your score and
-  the Teacher and Shapes panels floating along the top, clear of the notes.
+  the Shapes panel floating along the top, clear of the notes.
 
-And from the keyboard: `I` puts low E at the bottom instead of the top, `K`
-shows chord names as charted or as numbers in the song's key, and `D` steps
-through the backgrounds.
+And from the keyboard: `↑` `↓` make the notes bigger or smaller, `I` puts low E
+at the bottom instead of the top, `K` shows chord names as charted or as
+numbers in the song's key, and `D` steps through the backgrounds.
 
 Technique marks ride on the notes: hammer-ons and pull-offs (also to open
 strings), palm mutes, harmonics, taps, slides, bend arrows with their amount,
@@ -127,13 +144,14 @@ marks on screen.
 
 ![The highway with the strings inverted](../screenshots/highway-inverted.png)
 
-**How it looks.** Settings (`F2`) > *Display* has the rest:
+**How it looks.** Controls > *View* has it all while you play, and so does
+Settings (`F2`) > *Display* > *SONG SCREEN*:
 
-* *HIGHWAY BACKGROUND*: nine of them, each with a preview. *Live* is the
+* *Highway background*: nine of them, each with a preview. *Live* is the
   moving stage; *Blue, White, Amber, Red, Fire* and *Night* are stage pictures
   held still; *Plain* is dark and empty; *Light* is a real light highway with
   dark notes, for a bright room or the Daylight look.
-* *HIGHWAY LOOK*: *Notes and strings* bright, standard or soft; *Shade*, the
+* *Highway look*: *Notes and strings* bright, standard or soft; *Shade*, the
   background darker or lighter in five steps; *Glow* off, low or full.
 * *From the song's file*: five switches, all off until you turn them on, that
   put what RS's own song files know on the stage. *Light show* (the song's
@@ -147,58 +165,17 @@ marks on screen.
 ![The Light background](../screenshots/highway-light.png)
 
 
-### Levels and the Teacher
+### Lyrics
 
-RS's songs come with difficulty levels: the same phrase written with a few
-notes, then more, up to everything that's on the record. quickRS uses them so
-a song can grow with you, phrase by phrase.
-
-* **Every phrase has its own level.** With *Auto* on (it's off until you
-  turn it on), play a phrase through and get 90% or more of it, and it steps up (further if every note was on time). Get less
-  than 60% twice in a row and it eases off a little. In between, it stays.
-  Phrases that are the same riff move together.
-* **Slow practice doesn't add notes.** Passes count only at 85% speed or
-  more, so slowing right down to learn the moves never makes a phrase harder.
-* **A change waits its turn.** A step that happens while you play shows up a
-  couple of seconds ahead, never under your fingers.
-* **Where a song starts.** Every song starts with every note (*Full*), and
-  the Teacher tile starts at *By hand*: nothing moves until you turn on
-  *Auto* or press its − / + keys. Controls > *Practise* > *NEW SONGS
-  START AT* changes the start: *Easy* or *Medium* (RS's own levels), or *Auto*
-  (full for a song you've scored at full difficulty, else about where you've
-  got to in your other songs).
-* **What you see.** On the tab, the notes a level leaves out are drawn faded,
-  and a small "lvl 41%" by the bar number marks where a simplified phrase
-  starts. (Controls > *View* > *Notes the level leaves out, faded* turns the
-  faded notes off.)
-
-The **Teacher** tile is where you see and steer all this:
-
-* The song's level, with `−` and `+` (`Ctrl+↓` / `Ctrl+↑`): every phrase a
-  step easier or harder. The *DIFFICULTY* slider in Controls > *Practise*
-  sets it too.
-* A bar for the whole song: a column for each phrase, as wide as the phrase
-  is long and filled to its level. Mastered phrases are green. Click a column
-  to go there.
-* *THIS PHRASE*: its level ("Level 12 of 29"), `−` and `+` for this phrase
-  alone (`Ctrl+Shift+↓` / `Ctrl+Shift+↑`) and a lock that keeps it where it
-  is.
-* *Replay bar* (`Z`) and *Loop phrase* (`Shift+L`), and the speed.
-* *AUTO | BY HAND*. On *By hand* nothing moves unless you move it. The same
-  switch is *Auto: adapt as I play* in Controls > *Practise*.
-
-A song with a single level (many custom songs) says "Every note shows", and
-the practice keys still work. Your levels are remembered for each song and
-part. A run at less than the full level is kept as a run at that level
-("88% lvl 60%" in the library), so it never counts as a full-difficulty
-score.
-
-![The Teacher tile: the song's level, a column for every phrase, and this phrase's level and lock. On the tab, the notes the level leaves out are faded](../screenshots/teacher.png)
+Songs with lyrics show them from the start: on a line under each row of tab,
+each syllable under its note, and over the highway, the syllables lighting up
+as they're sung, with the next line dim below. `Y` turns them off or on for the
+view you're in.
 
 
 ### Shapes
 
-The **Shapes** tile shows how to hold what's coming:
+The **Shapes** card shows how to hold what's coming:
 
 * The shape to hold now as a large chord box: fingers in the dots, a barre as
   one bar, `x` and `o` over muted and open strings, with its name and a bar
@@ -213,7 +190,7 @@ Under a capo, shapes are drawn and named as you hold them ("A7sus4 · sounds
 B7sus4"). In the full-screen tab and highway the same thing is a floating
 panel.
 
-![The Shapes tile: the shape to hold now, and the next three](../screenshots/shapes.png)
+![The Shapes card: the shape to hold now, and the next three](../screenshots/shapes.png)
 
 
 ### Loops and slowing down
@@ -225,23 +202,27 @@ panel.
   by the seek bar for a list. Sections say *Riff*, *Chords* or *Solo* where
   the song's file does, and a thin strip under the seek bar shows where they
   are.
-* `=` and `Ctrl+=` speed up and slow down, 25% to 150%. The pitch stays the
-  same.
+* `-` slows the song down and `=` speeds it up, 25% to 150%. The pitch stays
+  the same.
+* `←` goes back a little, `Shift+-` five seconds, `Shift+←` one.
 
-*Controls* > *Practise* has all of it: the speed with 50 / 70 / 100 keys, the
-difficulty, the loop keys, and *PRACTISE IT* with note by note, continuous,
-ear mode, the count-in (`Shift+C`), the click (`Shift+M`), takes and the
-review.
+*Controls* > *Practice* has all of it: the speed with 50 / 70 / 100 keys, the
+loop keys, and *PRACTISE IT* with note by note, continuous, ear mode, the
+count-in (`Shift+C`), the click (`Shift+M`), takes and the review.
 
 **The click** plays on the song's beats, the first of each bar a little
 louder, at whatever speed the song is playing.
 
-**Loops that climb.** With *Auto* on, two clean passes of a loop (90% or
-better) take its speed up 5%. At full speed, two clean passes add notes (the
-loop's phrases go up a level) and the speed drops back to 85% to climb again.
-Two rough passes take the last step back. The loop's chip counts ("1 of 2
-clean"), and the next time you set the same loop it starts where you left
-off.
+**Loops that climb.** Turn on *Step up after clean loops* in Controls >
+*Practice* and two clean passes of a loop in a row (90% or better) take its
+speed up 5%. Rough passes take the last step back. The loop's chip counts ("1
+of 2 clean"), and when you leave the loop the song goes back to the speed it
+had.
+
+**Hard spots are remembered.** quickRS keeps what you practised in each song,
+how clean it got and at what speed. Set the same loop again and it carries on
+from there ("Last time here: 80%"). Home offers your last loop again, and lists what
+to work on from your last review.
 
 ![The practice controls, labelled](../screenshots/controls-labelled.png)
 
@@ -252,13 +233,16 @@ off.
 
 Drag across bars on the tab to select them (a plain click still jumps there);
 `Ctrl+click` selects one whole bar, and dragging an edge of the selection
-moves it. The selection is the loop. For your first songs a small note says so.
+moves it. The selection is the loop: press `Space` and the song goes round it.
+A small bar beside it plays it on its own (`P`), slows it down (`S`, 70%),
+saves it as a lick (`Ctrl+S`) or clears it (the red x, or `Esc`). *Repeat*
+there makes `P` play it over and over.
 
 Right-click a bar, or the selection, for what it can do, each with its key:
-loop it, hear it on the synth guitar or from the song (`P`), hear it slowly
-(`S`, 70%), save it as a lick (`Ctrl+S`), *Practise it* (from 70%, faster as
-it gets clean), *Play it once and get feedback* (a [take](#takes)), loop the
-whole section, or clear the loop (`\`; `Esc` clears a selection).
+loop it, hear it on the synth guitar or from the song, hear it slowly, save it
+as a lick, *Practise it* (from 70%, faster as it gets clean), *Play it once and
+get feedback* (a [take](#takes)), loop the whole section, or clear the loop
+(`\`).
 
 Right-click the seek bar to loop the section there. Where the song's file
 marks them, it offers *Loop the solo* or *Loop this riff* instead.
@@ -273,7 +257,7 @@ page, in the sidebar under Home, lists them with song, part, section and bars.
 ### Note by note
 
 `W`, the *note by note* key over the seek bar, or *Note by note* in
-*Controls* > *Practise*. The song stops at each note or chord and waits until
+*Controls* > *Practice*. The song stops at each note or chord and waits until
 you play it, then goes on. Practise at your own speed, with the band.
 
 While it waits, the key's name says "your note · Enter skips", or "not that
@@ -284,7 +268,7 @@ wrong note rings red.
 * `Space` pauses for real.
 * Seeking carries on from the new place.
 
-Note by note isn't scored, and levels and loops don't step up while it's on.
+Note by note isn't scored, and loops don't step up while it's on.
 It turns itself off if the guitar input goes away.
 
 ![Note by note, labelled](../screenshots/note-by-note-labelled.png)
@@ -341,22 +325,30 @@ clearing the loop, stops it.
 As you play, each note is judged, and marked by shape as well as colour so
 they're easy to tell apart: a hit is green, an early or late note is blue
 with a short bar under it (to the left for early, to the right for late), and
-a miss is red and struck through. At the end a card gives accuracy, score,
-hits, early and late notes, misses, your best runs for that part, and one
-thing to do next ("Loop Riff A at 70%"). Its close key (or `Esc`) hides the
-card and leaves you on the song, to play it again; `Backspace` goes to the
-library.
+a miss is red and struck through. The *Score* card glows hotter as your streak
+grows. At the end a card gives accuracy, score, hits, early and late notes,
+misses, your best runs for that part, and one thing to do next ("Loop Riff A
+at 70%"): `Enter` does it. *Review* shows where the notes went, `Space` plays
+the song again, *Close* (or `Esc`) leaves you on the song, and *Library* (or
+`Backspace`) goes back to the list.
+
+**Not heard isn't wrong.** If nothing comes in from your guitar for a while,
+quickRS says so ("No sound from your guitar · check the volume knob and the
+cable") and stops judging: the notes stay unmarked, and a run it didn't hear
+isn't saved as a 0%.
+
+**On time** means within a tenth of a second of the note, at every speed.
 
 **Bests at every speed.** A whole run, start to end, is kept as your best
-for the speed and level you played it at. Finish a song at 75% and the card
+for the speed you played it at. Finish a song at 75% and the card
 says "New best at 75% speed", with your bests at other speeds beside it; the
 library's *BEST* column and Home show a slow best as "88% at 75%" until you
-have a full-speed one. Your full-speed, full-difficulty high score is still
-kept apart.
+have a full-speed one. Your full-speed high score is still kept apart.
 
 A chord is one hit or one miss, as in RS. It counts when at least half
 its notes sound (both notes of a double stop), so up-strums and loose
-down-strums count, while a wrong shape doesn't. If quickRS hears that your
+down-strums count, while a wrong shape doesn't, and nor does the root on its
+own. If quickRS hears that your
 guitar has drifted out of tune, it tells you once in the song ("Your guitar
 sounds 32¢ flat · tune up a little") rather than quietly marking you down.
 
@@ -385,7 +377,8 @@ of the doubt.
 
 Takes are saved as WAV files in the takes folder, the last 10 per passage
 (and no more than 500 MB in all: the oldest go first). It's the data folder's
-`takes` folder unless you pick another in Settings > *Library* > *RECORDINGS*.
+`takes` folder unless you pick another in Settings > *Library* > *Recordings
+folders*.
 
 ![A take, labelled](../screenshots/take-labelled.png)
 
@@ -416,16 +409,15 @@ the rows you want, first.
 
 The PDF is A4, black on white whichever look you use, with the title, artist,
 part, tuning, capo and tempo at the top and page numbers at the foot. It
-prints every note of the part; turn on *PDF as I play it now* to print the
-level you're playing instead (the page says which). When it's saved, a notice
-offers *Open*.
+prints every note of the part. When it's saved, a notice offers *Open*.
 
 
 ### Recording
 
 `R` records what you hear: the song (or the synth) and your
-guitar through the rig, the whole mix, to a WAV file. It works in a song and
-in the [amp room](AUDIO-SETUP.md#the-amp-room).
+guitar through the rig, the whole mix, to a WAV file. The
+[amp room](AUDIO-SETUP.md#the-amp-room) records too, with a list of its takes;
+there `R` starts and stops.
 
 * `R` starts. While it runs, the rec key glows red and the time and the keys show.
 * `R` again pauses, and `R` once more carries on in the same file.
@@ -448,9 +440,10 @@ it in the folder with *(recovered)* in its name.
 A recording from a song is named after the song, then the date and time:
 `Reptilia - quickRS 2026-10-29 14-03-22.wav`, so a folder sorted by name keeps
 a song's recordings together. From the amp room it's
-`quickRS <date> <time> <rig>.wav`. They go to a `quickRS Recordings` folder in
-your Music folder (or Documents, if there is no Music folder). Settings >
-*Library* > *RECORDINGS* has *Change...*, *Open* and *Default* for it.
+`quickRS <date> <time> <rig>.wav`, with a second file ending *(dry)*: your
+guitar as it went in, so the take can be played through another rig later.
+They go to a `quickRS Recordings` folder in your Music folder (or Documents, if
+there is no Music folder). Settings > *Library* > *Recordings folders* has *Change...*, *Open* and *Default* for it.
 
 A recording isn't scored or checked; for that, use a [take](#takes).
 
@@ -465,8 +458,8 @@ For a feedpak with stems, the part's own stem is left out and the synth takes
 its place. For a song without stems (every psarc), the song is turned down and
 the synth plays over it, since the recording's guitar can't be taken out.
 
-Speed, loops, seeking and pitch shift work as usual. After a change of part,
-level or sync the synth is made again, which takes a moment; the old one
+Speed, loops, seeking and pitch shift work as usual. After a change of part
+or sync the synth is made again, which takes a moment; the old one
 plays until then.
 
 
@@ -480,8 +473,8 @@ them.
 (The picture is from a small example pack with guitar, drums, vocals and click
 stems.)
 
-**Pitch.** `Shift+↑` and `Shift+↓` (or the `−` and `+` of *TRANSPOSE* on the
-song card, beside the tuning) move the song up or down a semitone at a time,
+**Pitch.** `Shift+↑` and `Shift+↓` (or the `♭` and `♯` on the song card,
+beside the tuning) move the song up or down a semitone at a time,
 from 12 down to 12 up. *Original pitch* puts it back. The tab stays as
 written: the frets don't change, only what you hear. Scoring, the tuner's
 *this song* tuning, the synth guitar and takes all expect the shifted pitch,
@@ -489,7 +482,7 @@ so you can play a song in E standard along with a record tuned down a half
 step. Pitch shift works together with slow-down. A change takes a moment: the
 old version plays until the new one is ready.
 
-![TRANSPOSE on the song card: as written, and two semitones up](../screenshots/transpose.png)
+![The pitch on the song card: as written, and two semitones up](../screenshots/transpose.png)
 
 **Stems.** A feedpak can carry the song as separate stems: guitar, bass,
 drums, vocals and so on. quickRS plays all of them together. For each stem
@@ -507,9 +500,8 @@ The pitch and the mix are remembered per song.
 
 The player shows what you've changed. Red means something is taken away: with
 your guitar muted (`M`) the GUITAR knob reads MUTED. Amber means something is
-changed from normal: the speed knob off 100%, a pitch shift (*TRANSPOSE*
-shows the amount and what to tune to), a loop, a tone picked with `T`, a sync
-or guitar timing change.
+changed from normal: the speed knob off 100%, a pitch shift, a loop, a tone
+picked with `T`.
 
 While a mode is on (a loop, ear mode, a take, the synth guitar), a chip
 beside the *note by note*, *rec* and *review* keys says so; click it, or its
@@ -517,35 +509,72 @@ beside the *note by note*, *rec* and *review* keys says so; click it, or its
 something shows its keycap and what it did at the tab's foot.
 
 
-### Tiles
+### The cards
 
-The column at the right has tiles, in this order to begin with: *Rig* (your
-pedalboard; `Shift+T` lists your saved sounds there), *Note & chord* (on a
-piano or the guitar neck), *Teacher*, *Shapes*, *Lyrics* (`Y`), *Score* and
-*Tuner*. Drag a tile by its top edge to move it. Hover a tile and the key at
-its top folds it to a slim strip; click the strip to open it again. Settings >
-*Display* > *SONG SCREEN* sets the order too. The *Tiles | Controls* switch
-at the foot of the column swaps the tiles for the
-[controls](#loops-and-slowing-down), and the keyboard key beside it opens the
-sheet of every key (`F1`).
+*Live* shows the cards. From the top, to begin with:
+
+* **Note & chord**: what you're playing, on the guitar neck or a piano.
+* **Shapes**: see [above](#shapes).
+* **Score**: your score, accuracy and streak.
+* **Tuner**: see below.
+* **Input**: your guitar input and its meter, with *Calibrate*.
+* **Rig**: what your guitar plays through. See
+  [the rig in a song](AUDIO-SETUP.md#the-rig-in-a-song).
+* **Output**: where you hear it, the delay, and Turbo.
+
+Click a strip to open its card; the key at a card's top folds it again. Drag a
+card by its top edge to move it (Settings > *Display* > *Card order* does the
+same). A "!" on a card means it needs setting up. `U` opens the tuner. The
+keyboard key at the foot of the column opens the sheet of every key (`F1`), and
+the gear opens Settings.
 
 **The tuner** opens on the song's own tuning (what it sounds like, with a pitch
 shift) and works out by itself whether you're on guitar or bass: a bass part
-gets a bass tuner, with five strings if Settings has a 5-string bass. The dots
-beside *TUNER* pick its face: rack lamps, a needle meter, a strobe, a pedal, or
-the digital one. Click a string to tune that one
-alone, however far off it is; click it again to go back. The sliders key opens
-the string editor: up and down keys set any string to any note (a dropped
-string for a song the chart has in standard, say), and the round arrow goes
-back to the song's tuning.
+gets a bass tuner, with five strings if Settings has a 5-string bass. Click a
+string to tune that one alone, however far off it is; click it again to go
+back. The sliders key opens the string editor: up and down keys set any string
+to any note (a dropped string for a song the chart has in standard, say), and
+the round arrow goes back to the song's tuning. Settings > *Display* > *Tuner
+face* has five faces: digital, a needle meter, a strobe, pedal LEDs or rack
+lamps.
 
-**The note widget** is a small window that stays on top of everything, for
+**The quickRS Widget** is a small window that stays on top of everything, for
 when quickRS is behind another program: the note you're playing, the key
-quickRS thinks you're in, and that key's scale on the neck. Its three views
-are *NOTE* (just the note), *NECK* and *ALL*, which adds strips you can fold:
-*SCALE*, *CHORD*, *HOLD* (how to hold what the open song plays now, with
-fingers) and *HEAT* (where you've been playing). It follows the look you
-picked. Right-click it for its menu: the views, size, opacity, a lock that
-lets clicks through, and *Close*. It's off to begin
-with: turn it on in the first-time setup's *EXTRAS*, or in Settings >
-*Display* > *NOTE WIDGET*.
+quickRS thinks you're in, and that key's scale on the neck. Its views are
+*NOTE* (just the note), *NECK* and *ALL*, which adds strips you can fold: the
+scale, the chord you strum, how to hold what the open song plays now, and
+where you've been playing. Drag it to move it, double-click its top to switch
+views, right-click for its menu. *Locked* (`Ctrl+Shift+W`) lets clicks through
+it. It's off to begin with: turn it on in Settings > *Widget*, or in the
+first-time setup's *EXTRAS*.
+
+
+### Levels and the Teacher
+
+This is **experimental**, and off until you turn it on in Settings (`F2`) >
+*Experimental*. Without it every song shows every note.
+
+RS's songs come with difficulty levels: the same phrase written with a few
+notes, then more, up to everything that's on the record. *Difficulty levels*
+lets you start with fewer notes and add them as you get better, phrase by
+phrase. *Teacher card* adds the card that shows and steers it.
+
+* **Easier or harder.** `Ctrl+↓` and `Ctrl+↑` move the whole song a step,
+  `Ctrl+Shift+↓` and `Ctrl+Shift+↑` just this phrase. Controls > *Practice* has
+  a *DIFFICULTY* slider too. The notes a level leaves out are drawn faded on
+  the tab.
+* **By itself.** With *Auto* on, a phrase you get 90% of steps up, and one you
+  get less than 60% of twice in a row eases off. Only passes at 85% speed or
+  more count. A change shows a couple of seconds ahead, never under your
+  fingers.
+* **Where new songs start.** *NEW SONGS START AT*, on the same page: *Full*
+  (every note, how it begins), *Easy*, *Medium* or *Auto*.
+* **The Teacher card** has the song's level, a column for every phrase (click
+  one to go there), this phrase's level with a lock, *Replay bar* (`Z`), *Loop
+  phrase* (`Shift+L`) and the *AUTO | BY HAND* switch.
+
+Levels are remembered for each song and part. A run at less than the full
+level is kept as a run at that level, so it never counts as a full score. A
+song with a single level (many custom songs) always shows every note.
+
+![The Teacher card: the song's level, a column for every phrase, and this phrase's level and lock. On the tab, the notes the level leaves out are faded](../screenshots/teacher.png)

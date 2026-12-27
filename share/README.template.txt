@@ -2,14 +2,14 @@ quickRS {{VERSION}}
 {{RULE}}
 
 A practice player for your own RS 2014 songs, played with your real guitar or bass: scrolling tab or a 3D
-highway, a teacher that can adapt each phrase to your playing, loops, slow-down, note by note, takes that show
-what you got wrong, and an amp room to build your own sound.
+highway, loops, slow-down, note by note, takes that show what you got wrong, and an amp room with ready-made rigs
+to play through and change.
 
 You need: Windows 10 or 11 (64-bit), your guitar (a Real Tone Cable, an audio interface, or a mic), and your own
 RS 2014 songs. quickRS comes with no songs and no keys.
 
 The full guide, with pictures: https://github.com/arpan2711/quickRS-player (the docs folder there). This zip is
-the Windows version; the Mac and Linux downloads are on the same release page.
+the Windows version; new versions come to Windows first, and that page links the newest one for Mac and Linux.
 
 
 Start in 3 steps
@@ -23,10 +23,11 @@ Start in 3 steps
        - Your songs: the folders quickRS reads (RS's dlc folder in Steam is usually found already) and RS's keys
          (press "Find my keys" if songs need them). You can also convert the songs to feedpaks there later: that
          needs the keys once, then they play without them.
-       - Your guitar: plug in, play a little; about two minutes.
-       - Done: what's set, and EXTRAS you can add any time (the look, Turbo low latency, the note widget, NAM
-         captures).
-     Then pick a song, press Space and play. Settings (F2) > About runs the setup again.
+       - Your guitar: plug in, play a little; about two minutes. Turbo (a shorter delay, but other apps go silent)
+         is a box there; leave it on Standard if you're not sure.
+       - Play: what's set, an easy song to start with, and EXTRAS you can add any time (the look, the note widget,
+         NAM captures).
+     Space plays and pauses. Settings (F2) > About runs the setup again.
 
 For a Desktop shortcut: in quickRS, Settings (F2) > About > "Create desktop shortcut" (or right-click
 make_shortcut.ps1 and choose "Run with PowerShell").
@@ -65,19 +66,24 @@ Plug in your guitar
 -------------------
 The Real Tone Cable works as it does in RS: plug it in and quickRS picks it. Audio interfaces (ASIO or Windows
 shared), amp modellers and microphones work too. Settings (F2) > Sound shows what's picked; "Set up my guitar again"
-walks you through it. If it feels late: Settings (F2) > Timing > "Calibrate timing...".
+walks you through it. quickRS learns your guitar's delay from the songs you play; if right notes are still marked
+late or early, or what you play comes back too late, see Settings (F2) > Timing.
 
 
 Playing
 -------
-Songs open with every note, and nothing changes the level by itself. Turn on Auto in the Teacher tile and each
-phrase adapts as you play: one you struggle with eases off a little (its left-out notes drawn faded) and steps up
-as you play it cleanly. To start new songs easier: Controls > Practise > "NEW SONGS START AT".
+Drag across bars on the tab to loop them; right-click a bar for more. The - and = keys slow the song down and speed
+it up. A song in another tuning asks once: retune, or have the song's pitch shifted to your guitar.
 
-Drag across bars on the tab to loop them; right-click a bar for more. The Tiles | Controls switch at the bottom
-right has the speed, the loop, the click, note by note and the rest (Practise), your sound (Sound) and how the tab
-and highway look (View, where "Export ... as PDF" is too). On Home, A opens the amp room; its Tutorial key builds
-your first sound with you.
+The column at the right has cards for your score, your rig, the note you play and more: click a folded one to open
+it. The Live | Controls switch under it has the speed, the loop, the click, note by note and the rest (Practice),
+your sound (Sound) and how the tab and highway look (View, where "Export ... as PDF" is too).
+
+The amp room (A on Home, F3 in a song) has 30 ready-made rigs: pick one and play. Click a piece of gear for its
+knobs, or use the easy knobs for the whole rig. Nothing you change is lost; it waits in Mine.
+
+RS's difficulty levels, and the Teacher that adapts them to your playing, are in Settings (F2) > Experimental, off
+until you turn them on.
 
 NAM captures (recordings of real amps and pedals) are optional: Settings (F2) > Tone > NAM captures. Downloading
 them needs a free TONE3000 account; your own .nam files need nothing.
@@ -114,8 +120,8 @@ Keyboard
 --------
 Every button shows its key; in a song, F1 (or ?) shows them all. F2 settings, F11 full screen, Space play / pause,
 Esc back. Drag across bars to loop them (right-click for more), Ctrl+R records a take of the loop and checks it,
-R records what you hear, V shows the RS Highway, F full screen, W note by note, E reviews the run, Shift+M the click,
-Ctrl+Up / Ctrl+Down harder / easier.
+R records what you hear, V shows the highway, F full screen, W note by note, E reviews the run, Shift+M the click,
+F3 the amp room, 7 8 your guitar's volume, 9 0 the song's, Shift+9 Shift+0 both.
 
 
 Command-line tools: quickrs-cli.exe --help. quickrs.exe --silent starts without any sound device.

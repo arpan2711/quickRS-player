@@ -683,14 +683,16 @@ fn tight_under<'a>(
     let step = (b.base - a.base) * ppp;
     let alike = (a.px - b.px).abs() < 0.6;
     let need = (a.px + b.px) / 2.0 * if alike { 1.25 } else { 1.15 };
-    // (a fill painted between them, a card's edge or a key, makes them two things, not two lines)
+    // (a fill painted between them, a card's edge or a key, makes them two things, not two lines; so does an open menu
+    // that `a` is on, painted over part of the page's `b`)
     let apart = sc.fills.iter().any(|f| {
         f.layer == a.layer
-            && f.seq > a.seq
-            && f.seq < b.seq
             && f.hides
-            && f.rect.contains(vb.center())
-            && !f.rect.contains(va.center())
+            && (f.seq > a.seq
+                && f.seq < b.seq
+                && f.rect.contains(vb.center())
+                && !f.rect.contains(va.center())
+                || f.seq > b.seq && f.seq < a.seq && f.rect.contains(va.center()))
     });
     (step < need - 0.6 && !apart).then_some((b, need))
 }
@@ -1168,6 +1170,19 @@ mod tests {
             color: Color32::BLACK,
         });
         assert!(kinds(&card).is_empty(), "the next thing, not the next line");
+        // a menu open over part of the page: its line and the one behind it
+        let mut menu = two(14.0, 10.0);
+        menu.texts[0].seq = 5;
+        menu.texts[1].seq = 1;
+        menu.fills.push(Fill {
+            layer: 0,
+            seq: 3,
+            rect: r(0.0, 0.0, 60.0, 60.0),
+            hides: true,
+            boxy: true,
+            color: Color32::BLACK,
+        });
+        assert!(!kinds(&menu).contains(&"tight".to_string()), "{:?}", kinds(&menu));
     }
 
     fn kinds(sc: &Scene) -> Vec<String> {

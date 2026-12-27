@@ -92,14 +92,14 @@ def check_sums(dist, names):
             bad.append(f"{name}: listed, no file")
         elif sha(f) != lines[name]:
             bad.append(f"{name}: sum differs")
-    say("sums", "FAIL" if bad else "PASS", "; ".join(bad) or f"{len(names)} downloads, every line matches")
+    say("sums", "FAIL" if bad else "PASS", "; ".join(bad) or f"{len(names)} download(s), every line matches")
 
 
 def check_names(dist, names):
     missing = [n for n in names.values() if not os.path.isfile(os.path.join(dist, n))]
     extra = [f for f in os.listdir(dist) if f.startswith("quickRS-") and f not in names.values()]
     detail = "; ".join([f"missing {m}" for m in missing] + [f"unexpected {e}" for e in extra])
-    say("names", "FAIL" if missing or extra else "PASS", detail or "all five, named as the updater and docs expect")
+    say("names", "FAIL" if missing or extra else "PASS", detail or f"{len(names)}, named as the updater and docs expect")
 
 
 MAC_JUNK = re.compile(r"(^|/)__MACOSX(/|$)|(^|/)\._")
@@ -304,6 +304,7 @@ def main():
     default_songs = os.path.join(os.path.dirname(ROOT), "quickRS-testlib", "songs")
     ap.add_argument("--songs", default=default_songs if os.path.isdir(default_songs) else None)
     ap.add_argument("--no-linux", action="store_true")
+    ap.add_argument("--windows-only", action="store_true", help="a release with the Windows zip and its sum alone")
     ap.add_argument("--updater-old")
     ap.add_argument("--updater-cli")
     ap.add_argument("--updater-click")
@@ -315,14 +316,18 @@ def main():
     if not args.version:
         raise SystemExit("no quickRS-<ver>-windows-x64.zip in DIST: give --version")
     names = names_for(args.version)
+    ship = {"win": names["win"]} if args.windows_only else names
     print(f"release check: quickRS {args.version} in {dist}", flush=True)
-    check_names(dist, names)
-    check_sums(dist, names)
+    check_names(dist, ship)
+    check_sums(dist, ship)
     check_zip_layout(os.path.join(dist, names["win"]), ["quickrs.exe", "quickrs-cli.exe", "README.txt",
                      "keys.example.json", "make_shortcut.ps1", "licences"], "windows zip")
-    check_zip_layout(os.path.join(dist, names["maczip"]), ["quickRS.app"], "mac zip")
-    check_tar_layout(os.path.join(dist, names["tar"]), args.version)
+    if not args.windows_only:
+        check_zip_layout(os.path.join(dist, names["maczip"]), ["quickRS.app"], "mac zip")
+        check_tar_layout(os.path.join(dist, names["tar"]), args.version)
     for key, what in [("win", "windows zip"), ("maczip", "mac zip"), ("tar", "linux tar.gz")]:
+        if key not in ship:
+            continue
         check_licences(os.path.join(dist, names[key]), what)
         check_user_paths(os.path.join(dist, names[key]), what)
     work = tempfile.mkdtemp(prefix="quickrs-release-check-")
@@ -340,8 +345,8 @@ def main():
         else:
             say("selftest windows", "SKIP", "not on Windows (or no Windows zip)")
         appimage = os.path.join(dist, names["appimage"])
-        if args.no_linux:
-            say("selftest linux", "SKIP", "--no-linux")
+        if args.no_linux or args.windows_only:
+            say("selftest linux", "SKIP", "not in this release" if args.windows_only else "--no-linux")
         elif os.path.isfile(appimage):
             check_selftest_linux(appimage, args.songs, work)
         say("selftest mac", "SKIP", "run it on a Mac: quickRS.app/Contents/MacOS/quickrs --selftest --screen 1366x768")

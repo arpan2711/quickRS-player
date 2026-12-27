@@ -13,6 +13,7 @@ If your problem isn't here, please [report it](#reporting-a-bug).
 * [A song opens with notes missing](#a-song-opens-with-notes-missing)
 * [A feedpak plays only one instrument](#a-feedpak-plays-only-one-instrument)
 * [Notes don't count](#notes-dont-count)
+* [It says there's no sound from my guitar](#it-says-theres-no-sound-from-my-guitar)
 * [Chords or strums don't count](#chords-or-strums-dont-count)
 * [Everything is late or early](#everything-is-late-or-early)
 * [Clicks or crackles](#clicks-or-crackles)
@@ -161,18 +162,14 @@ quickRS treats them as different songs.
 
 ### A song opens with notes missing
 
-That's the song's level, not a fault. Songs start with every note, but with
-*Auto* on in the Teacher tile a phrase you struggled with (under 60% twice in
-a row) eases off and adds notes back as you play it cleanly; if NEW SONGS
-START AT is *Auto*, *Easy* or *Medium*, new songs start simplified too.
-The notes a level leaves out are drawn faded on the tab. See
-[Levels and the Teacher](PLAYING.md#levels-and-the-teacher).
+Songs show every note unless you turned on *Difficulty levels* in Settings
+(`F2`) > *Experimental*. With it on, a song may start simpler, or ease off a
+phrase you struggled with; the notes left out are drawn faded on the tab. Turn
+it off there to see every note of every song, or press `Ctrl+↑` until this one is
+at 100%. See [Levels and the Teacher](PLAYING.md#levels-and-the-teacher).
 
-* To see every note of this song now: `Ctrl+↑` until the Teacher tile says
-  100%, or drag *DIFFICULTY* to 100% in Controls > *Practise*.
-* To always start new songs with every note: Controls > *Practise* > *NEW
-  SONGS START AT* > *Full*.
-* To stop levels changing by themselves: *BY HAND* on the Teacher tile.
+(On a Mac or Linux, with 0.6.0, levels are on the *Teacher* tile and in Controls
+> *Practise*.)
 
 
 ### A feedpak plays only one instrument
@@ -190,22 +187,34 @@ the pack sets them* puts the mix back.
 * Or check the input by hand: the meter by the guitar input in Settings >
   *Sound* should move when you play.
 * Calibrate it: Settings > *Sound* > *INPUT LEVEL* >
-  *Check level*. See [AUDIO-SETUP](AUDIO-SETUP.md#calibrating-your-input).
+  *Calibrate*. See [AUDIO-SETUP](AUDIO-SETUP.md#calibrating-your-input).
 * On an interface, check the channel in Settings > *Sound* (each has a
   meter), or let quickRS find it by playing a few clear notes.
-* Tune up. The tuner tile uses the song's tuning, and follows a pitch shift.
+* Tune up. The tuner (`U`) uses the song's tuning, and follows a pitch shift.
   If quickRS tells you during a song that your guitar sounds flat or sharp,
   believe it: a guitar that has drifted loses notes.
 * A capo song: put the capo where the count-in says ("Put a capo on fret 2"),
   or turn on Controls > *View* > *CAPO* > *Play without a capo*.
 * If you shifted the pitch, quickRS expects the shifted notes. *Original
   pitch* in *Controls* > *Sound* > *PITCH* puts it back.
+* All your hits are marked late or early: see
+  [below](#everything-is-late-or-early).
+
+
+### It says there's no sound from my guitar
+
+quickRS stops judging when nothing comes in from your guitar, and doesn't save
+the run, so your scores aren't spoilt. Check the guitar's volume knob, the
+cable, and that it's in the channel quickRS listens to: the *Input* card in the
+song shows the meter, and Settings (`F2`) > *Sound* the channels. On Windows,
+check that microphone access is on for desktop apps (Windows' *Settings* >
+*Privacy & security* > *Microphone*).
 
 
 ### Chords or strums don't count
 
-A chord counts when at least half its notes sound, as in RS. If rhythm parts
-still score low:
+A chord counts when at least half its notes sound, as in RS; the root on its
+own isn't enough. If rhythm parts still score low:
 
 * Turn the gain on your interface down until its light stays off on your
   hardest strum, and calibrate again.
@@ -218,13 +227,19 @@ still score low:
 
 ### Everything is late or early
 
-The easiest fix is Settings (`F2`) > *Timing* > *Calibrate timing...*: play a
-few bars along with a tab and quickRS sets your delay.
+quickRS learns your guitar's delay from the songs you play at full speed, so play
+two or three first. Check that *Auto calibrate from my playing* is on in
+Settings (`F2`) > *Timing*. Still off?
 
-By hand: if your hits show as late or early (blue, with a short bar under the
-note), move your guitar's delay with `Ctrl+,` and `Ctrl+.` until they turn
-green. If the tab is out of step with the music, move the sync with `,` and
-`.`. Both are in Settings > *Timing* too.
+* **Your right notes are marked late or early** (blue, with a short bar under the
+  note): `Ctrl+.` if they're late, `Ctrl+,` if they're early, until they turn
+  green.
+* **Only one song is off**: it's charted out of step with its music. `,` moves its
+  notes earlier and `.` later, for that song only.
+* **The picture is ahead of or behind the sound**: Settings > *Timing* > *Screen*.
+
+More in [AUDIO-SETUP](AUDIO-SETUP.md#timing). (On a Mac or Linux, with 0.6.0, use
+Settings > *Timing* > *Calibrate timing...* instead.)
 
 If what you play comes back to your ears too late to play along with, see
 *Turbo* in [AUDIO-SETUP](AUDIO-SETUP.md#asio-wasapi-and-turbo) (Windows).
@@ -237,10 +252,11 @@ you can tell whether a change helped.
 
 * Make the buffer bigger: Settings > *Timing* > *REDUCE DELAY* > *Buffer*.
 * On Windows, if your interface has an ASIO driver (listed as *ASIO: lowest
-  delay* in Settings > *Sound*), try it. If Turbo (*Low-latency output*) is
-  on, try turning it off in the same card.
-* With NAM captures in the chain: each one takes a good share of a processor
-  core. Switch an amp back to *MODELLED*, or use fewer at once.
+  delay* in Settings > *Sound*), try it. If Turbo is on, try turning it off:
+  it's in *REDUCE DELAY* too.
+* With NAM captures in the chain: each one takes about a fifth of a processor
+  core. Use fewer at once, or have songs play on quickRS's own models: Settings
+  > *Tone* > *NAM captures* > *Use them for songs*.
 
 
 ### No sound, or no guitar, on Linux
@@ -290,7 +306,7 @@ mid-recording, the next start puts what was recorded in the folder, marked
 
 Recordings from a song start with the song's name
 (`<song> - quickRS <date> <time>.wav`). Settings > *Library* >
-*RECORDINGS* says where they go and has *Open*. See
+*Recordings folders* says where they go and has *Open*. See
 [PLAYING](PLAYING.md#recording).
 
 (`R` records what you hear. A take, the loop checked against the chart, is
@@ -320,6 +336,9 @@ See [INSTALL](INSTALL.md#backups).
 
 When an update can't be installed, quickRS says why, and nothing is changed:
 
+* *"This release has no download for Mac yet"*, or a release page with no Linux
+  file on it: 0.7.0 is on Windows first, and the Mac and Linux versions are still
+  0.6.0. See [UPDATING](UPDATING.md#on-a-mac-or-linux-with-060).
 * *"Couldn't reach GitHub"*, *"The download was incomplete"*: try again in a
   while, or download the new version from the release page.
 * *"The update didn't match its checksum"*: the download was damaged on the
@@ -361,6 +380,6 @@ settings and [tell us](#reporting-a-bug) which desktop it is.
 
 ### The text is too small
 
-Settings (`F2`) > *Display* > *TEXT SIZE*: *Standard*, *Large* or *Larger*.
+Settings (`F2`) > *Display* > *Text size*: *Standard*, *Large* or *Larger*.
 quickRS also grows with its window, so a bigger window makes everything
 bigger.
