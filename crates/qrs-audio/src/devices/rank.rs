@@ -14,7 +14,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::rs_setup::RsSetup;
-use crate::backend::{Backend, Bus, DeviceInfo};
+use crate::backend::{Backend, Bus, DeviceInfo, Port};
 
 pub const RTC_VID_PID: (u16, u16) = (0x12BA, 0x00FF);
 
@@ -190,7 +190,15 @@ pub fn rank_inputs(devices: &[DeviceInfo], rs: Option<&RsSetup>) -> Vec<RankedIn
                         || t.contains("guitar")
                         || t.contains(" inst");
                     let brand = has_any(&t, &INTERFACE_BRANDS);
-                    let mic = has_any(&t, &MIC_WORDS) || (t.starts_with("microphone") && !brand);
+                    // (Android calls many USB audio interfaces a "USB headset": on USB that word isn't a mic)
+                    let words = if d.hardware.bus == Bus::Usb {
+                        t.replace("(headset)", "")
+                    } else {
+                        t.clone()
+                    };
+                    let mic = has_any(&words, &MIC_WORDS)
+                        || (words.contains("microphone") && !brand)
+                        || (d.hardware.port == Port::Microphone && d.hardware.bus != Bus::Usb);
                     let has_asio_twin = asio_names.iter().any(|n| !n.is_empty() && t.contains(n.as_str()));
                     match (d.hardware.bus, desc_line || brand, mic) {
                         (_, true, _) if has_asio_twin => (
@@ -206,16 +214,29 @@ pub fn rank_inputs(devices: &[DeviceInfo], rs: Option<&RsSetup>) -> Vec<RankedIn
                             InputKind::Microphone,
                             "microphone (for an acoustic guitar)".into(),
                         ),
-                        (Bus::Usb, _, _) => (400, InputKind::Other, "USB audio input".into()),
+                        // a USB input that isn't a mic or a webcam: a guitar interface or an amp modeller that
+                        // doesn't say so in its name (heard through the speakers, waited for when unplugged)
+                        (Bus::Usb, _, _) => (400, InputKind::Interface, "USB audio input".into()),
                         (Bus::Pci, _, _) => (200, InputKind::Microphone, "built-in input".into()),
                         _ => (250, InputKind::Other, "audio input".into()),
                     }
                 }
             };
-            // Linux (P28.3): a card taken directly is busy whenever the desktop's sound server is using it (for
+            // Android: the tablet's or phone's own input (the system default or a generic one, not USB) is its
+            // built-in microphone, so it isn't monitored through the speakers (they'd feed back)
+            #[cfg(target_os = "android")]
+            let (kind, reason) = if matches!(kind, InputKind::SystemDefault | InputKind::Other)
+                && d.hardware.bus != Bus::Usb
+                && !t.contains("usb")
+            {
+                (InputKind::Microphone, "built-in microphone".to_string())
+            } else {
+                (kind, reason)
+            };
+            // Linux (P28.3): a card taken directly (ALSA's `plughw:`, not a PipeWire / PulseAudio device) is busy whenever the desktop's sound server is using it (for
             // the song's sound, say), so the system default comes first and the cards after it, in their order
             let score =
-                if cfg!(target_os = "linux") && d.id.backend == Backend::System && d.id.id != "default-in" {
+                if cfg!(target_os = "linux") && d.id.backend == Backend::System && d.id.id.starts_with("plughw:") {
                     score.min(1000) / 20
                 } else {
                     score
@@ -282,6 +303,7 @@ mod tests {
                 instance_paths: vec![path.into()],
                 adapter_name: adapter.into(),
                 bus,
+                ..Default::default()
             },
         }
     }

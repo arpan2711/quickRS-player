@@ -3,6 +3,8 @@ quickRS
 
 [**⬇ Download**](https://github.com/arpan2711/quickRS-player/releases/latest) for [Windows](docs/INSTALL.md#windows), [Mac](docs/INSTALL.md#macos) and [Linux](docs/INSTALL.md#linux) · [Help](docs/TROUBLESHOOTING.md) · [Report a bug](https://github.com/arpan2711/quickRS-player/issues) · [**☕ Support it**](https://ko-fi.com/arpanmitra)
 
+[**⬇ Download for Linux**](https://github.com/VinceCurran/quickRS-player/releases/download/v0.3.0-fork.3/quickRS-0.3.0-fork.3-linux-x64.tar.gz) · [**⬇ Download for Android**](https://github.com/VinceCurran/quickRS-player/releases/download/v0.3.0-fork.3/quickRS-0.3.0-fork.3-android-arm64.apk) (unofficial 0.3.0 builds from this fork, without the changes in 0.6.0; [details](#linux-and-android-this-fork))
+
 quickRS is a free practice player for the RS 2014 songs you already own. You
 play along with your real guitar or bass, and it shows the song as scrolling
 tab or as a 3D note highway and listens to what you play. Turn on the Teacher
@@ -154,6 +156,143 @@ AI model, no upload, and the same take always gets the same answer. See
 ![The amp room](screenshots/amp-room.png)
 
 More, with pictures: [Playing](docs/PLAYING.md) and [Audio setup](docs/AUDIO-SETUP.md).
+
+
+### Linux and Android (this fork)
+
+Upstream quickRS ships for Windows, macOS and Linux. This fork adds an Android
+build, three practice pages and a Linux build of its own. All of it is on the
+[`android` branch](https://github.com/VinceCurran/quickRS-player/tree/android),
+which has upstream's 0.6.0 merged in. `main` follows upstream and doesn't
+contain this code. The builds to download are older, made from 0.3.0. Download a build from the
+[0.3.0-fork.3 pre-release](https://github.com/VinceCurran/quickRS-player/releases/tag/v0.3.0-fork.3), or build it yourself as
+described below. These builds don't come from upstream, so please don't report
+their bugs there.
+
+**New practice pages** (in the sidebar, on both Linux and Android)
+
+* **Scales:** a scale's boxes on the neck, in any key and tuning. quickRS listens
+  and marks the notes you play, in *Free* or *Up & down* mode.
+* **Licks** (a mode of Scales): 20 original blues licks in boxes 1 and 2, in any
+  key and tuning. It plays each lick, then you play it back, with bends checked
+  and tempo steps.
+* **Strumming:** 32 strumming patterns, on one chord or through a progression
+  (I IV V, I V vi IV, vi IV I V, I vi IV V, ii V I, 12-bar blues, i VI III VII,
+  i iv v). It shows the chord boxes, a moving line with room to see beat 1 coming,
+  a pin where each strum was heard (green on time, amber late, blue early), how
+  many milliseconds off it was, and clean bars. Click and chord backing are optional. It can't
+  hear whether a strum went up or down, so the arrows are only a guide, and only
+  the chords of down strums are checked.
+
+**A guitar through a USB audio interface** (Linux and Android)
+
+Plug the guitar into a USB audio interface or amp modeller (any class-compliant
+one; on Android through a USB-C OTG adapter) and plug that into the computer or
+tablet. With the input and output on *Automatic*:
+
+* The interface is picked as the guitar input, even when its name doesn't say
+  it's an interface.
+* You hear the guitar and the song through the device's own speakers, or
+  headphones in its jack, even when the system has made the interface its
+  output. PipeWire does that when an interface is plugged in, and so does
+  Android. To hear it from the interface instead, choose it as the output in
+  *Settings > Audio*.
+* The device's own microphone is still treated as a microphone, so it isn't
+  played back through the speakers.
+
+**Linux**
+
+On Linux, quickRS uses PipeWire or PulseAudio, so every input and output is
+listed once by its own name and shared with other programs. It falls back to
+plain ALSA when neither is running. The file dialogs are GNOME's or KDE's,
+through the desktop portal.
+
+The [Linux download](https://github.com/VinceCurran/quickRS-player/releases/download/v0.3.0-fork.3/quickRS-0.3.0-fork.3-linux-x64.tar.gz) needs glibc 2.43 or newer, which rules out most
+distributions for now. To build it yourself, you need Rust, the ALSA headers and libclang. On Fedora those come from
+`alsa-lib-devel`, `clang-libs` and `clang-resource-filesystem`. Then:
+
+```
+git clone -b android https://github.com/VinceCurran/quickRS-player.git
+cd quickRS-player
+cargo build --profile fast
+```
+
+The programs are in `target/fast`: `quickrs` and `quickrs-cli`. Keys go in `~/.local/share/quickrs/keys.json`.
+
+**Android**
+
+Built for 64-bit ARM (Android 8 or later, landscape) and run on a Redmi Pad 2
+Pro with Android 16. What's different from the desktop version:
+
+* It's a native app packaged with `cargo-apk`, and asks for the microphone at
+  first start.
+* The built-in mic is treated as a microphone, so it isn't played back through
+  the speakers. That avoids feedback.
+* There are no file dialogs and no floating note widget. Songs are read from the
+  app's own folder.
+* The update notice is hidden, because the desktop updates can't update an APK.
+  Don't use *Settings > Updates* here either.
+
+The [Android download](https://github.com/VinceCurran/quickRS-player/releases/download/v0.3.0-fork.3/quickRS-0.3.0-fork.3-android-arm64.apk) installs with `adb install` or from a file on the
+tablet. To build it yourself, install Rust, `cargo-apk`, and the Android SDK platform tools,
+platform 35 and NDK 29:
+
+```
+rustup target add aarch64-linux-android
+cargo install cargo-apk
+sdkmanager "platform-tools" "platforms;android-35" "ndk;29.0.14206865"
+```
+
+Release builds need your own signing key (make one with `keytool -genkeypair`).
+Keep it safe, because updates must be signed with the same key. Then set up the
+environment and build, on Linux, with the ANDROID_HOME path adjusted to yours:
+
+```
+export ANDROID_HOME=$HOME/Android/Sdk
+export ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/29.0.14206865
+TC=$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin
+export PATH=$TC:$ANDROID_HOME/platform-tools:$PATH
+export CC_aarch64_linux_android=$TC/aarch64-linux-android26-clang
+export CXX_aarch64_linux_android=$TC/aarch64-linux-android26-clang++
+export AR_aarch64_linux_android=$TC/llvm-ar
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$TC/aarch64-linux-android26-clang
+export CARGO_APK_RELEASE_KEYSTORE=/path/to/your.keystore
+export CARGO_APK_RELEASE_KEYSTORE_PASS=your-password
+
+cargo apk build -p qrs-app --lib --release
+adb install -r target/release/apk/quickRS.apk
+```
+
+Xiaomi tablets also need *Install via USB* turned on in Developer options. Start
+the app once so its folder exists, then copy your keys and songs over (no keys or
+songs are included):
+
+```
+adb push keys.json /sdcard/Android/data/io.github.quickrs.player/files/keys.json
+adb push "My Song.psarc" /sdcard/Android/data/io.github.quickrs.player/files/songs/
+```
+
+**What has and hasn't been tested**
+
+* On the tablet, the Strumming page's layout, click and timing were checked using
+  the app's own click heard through the mic. Scales and Licks have been opened and
+  run there too.
+* Not yet tried with a real guitar: Strumming's timing and chord check, and
+  listening on Scales and Licks. The chord check may be too lenient: in tests it
+  sometimes passed a plain click, so treat it as a rough guide. Timing against a real guitar may need the ‹ › adjustment on
+  the Strumming page.
+* USB interfaces: on Linux (Fedora 44, PipeWire) with an Ember Nanocore, the
+  automatic choice was checked (the Nanocore as the input, the laptop's speakers
+  as the output) and the streams ran with no dropouts, but no guitar has been
+  heard through it yet. On Android the same choice is covered by unit tests
+  only: it hasn't been run with a USB interface on the tablet.
+* On Android, only the built-in mic has been used as an input so far. Its
+  feedback fix hasn't been confirmed by ear, and the mic may stop responding after
+  the tablet sleeps (restarting the app fixes it). Speaker sound and room noise
+  register as extra strums, and Backing through the speakers causes a lot of them,
+  so use headphones or turn Backing and Click off.
+* The Linux build starts on Fedora 44. The new pages compile and pass their unit
+  tests on Linux, but haven't been used there on desktop.
 
 
 ### Documentation

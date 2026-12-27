@@ -223,6 +223,8 @@ pub struct QuickRs {
     pub state: AppState,
     pub lib: LibView,
     pub home: HomeView,
+    pub scales: crate::scales::ScalesView,
+    pub strum: crate::strum::StrumView,
     pub loading: Option<Loading>,
     pub player: Option<PlayerView>,
     /// The settings panel, floating over the page it was opened from.
@@ -394,6 +396,8 @@ impl QuickRs {
             state,
             lib: LibView::default(),
             home: HomeView::default(),
+            scales: Default::default(),
+            strum: Default::default(),
             loading: None,
             player: None,
             settings: None,
@@ -1107,11 +1111,32 @@ impl QuickRs {
                 && self.lib.picker.is_none()
                 && self.lib.menu.is_none()
                 && self.lib.text_box.is_none();
+            let at_scales = self.lib.view == View::Scales && !self.lib.has_dialog();
             if at_home {
                 self.home.handle(&mut self.lib, &mut self.state, ev);
+            } else if at_scales {
+                self.scales.handle(&mut self.lib, &mut self.state, ev);
+            } else if self.lib.view == View::Strum && !self.lib.has_dialog() {
+                self.strum.handle(&mut self.lib, &mut self.state, ev);
             } else {
                 self.lib.handle(&mut self.state, area, ev);
             }
+        }
+        if self.lib.view == View::Strum && !self.lib.has_dialog() {
+            self.strum.ui(ui, &mut self.lib, &mut self.state, area);
+            if self.lib.view != View::Strum {
+                ctx.request_repaint(); // the sidebar went somewhere else: draw it next frame
+            }
+            self.requests(&ctx);
+            return;
+        }
+        if self.lib.view == View::Scales && !self.lib.has_dialog() {
+            self.scales.ui(ui, &mut self.lib, &mut self.state, area);
+            if self.lib.view != View::Scales {
+                ctx.request_repaint(); // the sidebar went somewhere else: draw it next frame
+            }
+            self.requests(&ctx);
+            return;
         }
         // Home with a song's picker (or a name box) open over it (owner request, 2026-11-02: a click on a song
         // there opens its picker where you are)
@@ -1220,6 +1245,12 @@ impl eframe::App for QuickRs {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        #[cfg(target_os = "android")]
+        if crate::android::mic_just_granted() {
+            if let Some(a) = self.state.audio.as_ref() {
+                a.reopen();
+            }
+        }
         let _timer = FrameTimer::new(&ctx);
         crate::repaint::begin_frame(&ctx);
         // a board set before the captures library opened gets its NAM blocks once it has (P37.2, AUDIT B11)

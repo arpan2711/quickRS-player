@@ -729,6 +729,10 @@ impl NoteWidget {
         song: Option<(&Arrangement, f64, bool)>,
         key: Option<Key>,
     ) {
+        // Android has one window: a second viewport would be drawn over the app, so there's no floating widget
+        if cfg!(target_os = "android") {
+            return;
+        }
         let arr = song.map(|s| s.0);
         let on = enabled(&st.config);
         if on && !self.was_on {
