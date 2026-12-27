@@ -97,7 +97,7 @@ impl Args {
                 "--resume" => a.resume = it.next().map(PathBuf::from),
                 "-h" | "--help" => {
                     println!(
-                        "quickrs [--silent] [--play TITLE] [--gallery] [--screenshots DIR [--size WxH]] [--theme midnight|graphite|daylight] [--version]
+                        "quickrs [--silent] [--play TITLE] [--gallery] [--screenshots DIR [--size WxH]] [--theme midnight|graphite|black|daylight] [--version]
         [--selftest [--screen WxH] [--songs DIR]]   a first start on a fresh data folder, checked; exit 0 = passed
         [--screen WxH]                             a screen of WxH pixels, simulated: the first window fits to it"
                     );

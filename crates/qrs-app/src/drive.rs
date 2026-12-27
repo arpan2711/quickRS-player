@@ -23,7 +23,7 @@
 //!   pluck BPM        the stand-in guitar plucks its note BPM times a minute (0: holds it)
 //!   quit             close the window as its close button does (the exit saves run)
 //!   size W H         resize the window to W x H points (P54.41's churn)
-//!   theme NAME       midnight | graphite | daylight, for this run (not saved)
+//!   theme NAME       midnight | graphite | black | daylight, for this run (not saved)
 //!   textsize N       the text size in percent, for this run (not saved)
 //!
 //! File dialogs don't open: the next line of `DIR/pick.txt` is taken as the picked path (none: cancelled), and a

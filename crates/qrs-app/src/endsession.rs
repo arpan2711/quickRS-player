@@ -69,6 +69,7 @@ pub fn log_off() {
 
 /// Windows waits about 5 s for each answer before it ends the app anyway: everything an answer waits for shares this
 /// (they were 3, 4 and 2 s one after the other, R3 L3).
+#[cfg_attr(not(windows), allow(dead_code))] // (only Windows asks)
 const LIMIT: Duration = Duration::from_millis(4500);
 
 /// Run `steps` one after the other in `limit` altogether: each may take its share (the first of the pair) of what is

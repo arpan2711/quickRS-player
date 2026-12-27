@@ -52,6 +52,7 @@ try {
     Copy-Item assets\fonts\OFL.txt (Join-Path $out 'licences\Manrope-OFL.txt')
     Copy-Item assets\fonts\Bravura-OFL.txt (Join-Path $out 'licences\Bravura-OFL.txt')
     Copy-Item assets\fonts\pedal-fonts-OFL.txt (Join-Path $out 'licences\pedal-fonts-OFL.txt')
+    Copy-Item assets\fonts\room-fonts-OFL.txt (Join-Path $out 'licences\room-fonts-OFL.txt')
     Copy-Item assets\wem\LICENSE-ww2ogg.txt (Join-Path $out 'licences\ww2ogg.txt')
     # the Rust crates' licences (both programs, this build's features; quickRS-rust D906)
     python tools\third_party.py --target x86_64-pc-windows-msvc --features qrs-app/nam --out (Join-Path $out 'licences\THIRD-PARTY-NOTICES.txt')

@@ -1,8 +1,10 @@
 # Building quickRS on a Mac
 
 quickRS is open source (MIT). The source is at <https://github.com/arpan2711/quickRS-player>; each release page
-also has it as *Source code (zip / tar.gz)*. This builds the same app as the release: a universal `quickRS.app`
-for Apple silicon and Intel, macOS 11 or later.
+also has it as *Source code (zip / tar.gz)*. This builds a universal `quickRS.app` for Apple silicon and Intel, macOS
+11 or later, the way the releases are built. The newest Mac release is
+[0.6.0](https://github.com/arpan2711/quickRS-player/releases/tag/v0.6.0); `main` is ahead of it, and what's new there has had little
+testing on a Mac yet.
 
 ## What you need (once)
 
@@ -28,7 +30,7 @@ cd quickRS-player
 export LIBCLANG_PATH="$(xcode-select -p)/usr/lib"    # bindgen (the time stretcher's C++ binding) needs libclang
 # with full Xcode it's in the toolchain instead:
 #   export LIBCLANG_PATH="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
-cargo test --workspace                                # about 1,200 tests; a few minutes the first time
+cargo test --workspace                                # all the tests; a few minutes the first time
 cargo run --release -p qrs-app                        # starts quickRS
 ```
 
@@ -72,13 +74,13 @@ new app to macOS's privacy settings; if a rebuilt app hears nothing, reset its p
 tccutil reset Microphone io.github.arpan2711.quickrs
 ```
 
-Settings and keys are in `~/Library/Application Support/quickRS/`. Rename that folder to see the first-start
-welcome and guitar setup again.
+Settings and keys are in `~/Library/Application Support/quickRS/`. Rename that folder to start as new, with the
+first-time setup.
 
 ## Automatic builds
 
-`.github/workflows/release-mac.yml` does the same on GitHub's macOS runner: for a pushed `v*` tag it runs the
-tests, `tools/mac/bundle.sh`, and attaches the zip and dmg to that tag's release, adding their lines to the
+`.github/workflows/release-mac.yml` does the same on GitHub's macOS runner, started by hand: it runs the tests and
+`tools/mac/bundle.sh`, and given a tag, attaches the zip and dmg to that tag's release and adds their lines to the
 release's `SHA256SUMS.txt`.
 
 ## Troubleshooting

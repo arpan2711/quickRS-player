@@ -21,6 +21,7 @@ fn now_ms() -> u64 {
     (crate::applog::since_start_ms() as u64).max(1)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))] // (only Windows says so, and drive mode)
 fn repaint() {
     if let Some(c) = CTX.get() {
         c.request_repaint();
@@ -28,6 +29,7 @@ fn repaint() {
 }
 
 /// The PC is going to sleep (Windows, or drive mode's `sleep`).
+#[cfg_attr(not(windows), allow(dead_code))] // (only Windows says so, and drive mode)
 pub fn suspend() {
     PAUSED.store(false, SeqCst);
     SUSPEND.store(true, SeqCst);
@@ -35,6 +37,7 @@ pub fn suspend() {
 }
 
 /// It woke (Windows, or drive mode's `wake`).
+#[cfg_attr(not(windows), allow(dead_code))] // (only Windows says so, and drive mode)
 pub fn resume() {
     WOKE.store(now_ms(), SeqCst);
     repaint();

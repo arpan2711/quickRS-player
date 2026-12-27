@@ -37,21 +37,18 @@ pub const STARTS: u64 = 2;
 /// left out from the end, so the lines a player cares about most go first.
 pub const NOTES: &[(&str, &[&str])] = &[
     (
-        "0.6.1",
+        "0.7.0",
         &[
-            "Live | Controls: the tuner, rig and output cards on Live (U)",
-            "A master volume beside the guitar and song volumes (Shift 9 / Shift 0)",
-            "Transpose is always shown, and a transposed song sounds natural",
-            "A Black theme, for a dark room (Settings \u{203a} Display, or the pick)",
-            "Guitar delay learnt from songs you play (thanks Sam, PR #29)",
-            "An easier-to-read highway (thanks Knaifhogg, PR #27)",
-            "Songs no longer clip when they're decoded",
-            "The amp room's Compare plays both sounds at one loudness",
-            "New studio rack faces, and one quiet style for related buttons and hints",
-            "Linux: a cable plugged in later is found; Automatic picks a Real Tone Cable",
-            "Linux: a laptop mic isn't played through the speakers (M turns it on)",
-            "Linux: a hidden note widget no longer slows quickRS to a crawl",
-            "Settings \u{203a} Sound names the input in use, and says if yours isn't connected",
+            "The amp room, rebuilt: 30 ready-made rigs, every piece of gear, takes, compare",
+            "It hears you better, and never marks you wrong when it can't hear you",
+            "Song tones and songs play at an even loudness, and nothing clips",
+            "7- and 8-string guitars, and slides and bends drawn right on the highway",
+            "- is slower now (Shift - goes back 5 seconds)",
+            "Guitar latency is learnt as you play; Chart sync is kept per song (thanks Sam)",
+            "Your captures on one page, and two cab IRs at once (thanks Sam)",
+            "Your hard spots are remembered, with the speed you reached",
+            "A Black theme, a master volume, and a new look for the player",
+            "The Teacher and its levels moved to Settings \u{203a} Experimental, off to start",
         ],
     ),
     (
@@ -104,10 +101,16 @@ pub const NOTES: &[(&str, &[&str])] = &[
 
 /// A version's headline: one sentence in the card's left column, under "quickRS X is here" (only the running
 /// version's shows, and only where the card has the room; a version without one shows none).
-pub const HEADLINES: &[(&str, &str)] = &[(
-    "0.6.0",
-    "The biggest update so far: songs that teach you phrase by phrase, a rebuilt amp room, and a Linux version beside Windows and Mac.",
-)];
+pub const HEADLINES: &[(&str, &str)] = &[
+    (
+        "0.7.0",
+        "A new amp room to tinker in, better hearing, and song tones that all play at the same loudness.",
+    ),
+    (
+        "0.6.0",
+        "The biggest update so far: songs that teach you phrase by phrase, a rebuilt amp room, and a Linux version beside Windows and Mac.",
+    ),
+];
 
 /// `now`'s headline, if it has one.
 pub fn headline(now: &Version) -> Option<&'static str> {
