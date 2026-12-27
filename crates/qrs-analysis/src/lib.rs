@@ -4,7 +4,6 @@
 pub mod chordname;
 pub mod detect;
 pub mod dyndiff;
-pub mod ear;
 pub mod hold;
 pub mod hwcamera;
 pub mod instrument;

@@ -7,6 +7,9 @@
 
 use egui::{Align2, Color32, CursorIcon, Id, Painter, Pos2, Rect, Response, Sense, Ui, Vec2};
 
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::anim;
 use crate::glass;
 use crate::icons::{self, Icon};
@@ -23,6 +26,20 @@ pub fn interact(ui: &Ui, rect: Rect, id: impl egui::AsId, sense: Sense) -> Respo
     let mut sense = sense;
     sense.remove(Sense::FOCUSABLE);
     ui.interact(rect, Id::new(id), sense)
+}
+
+/// The keyboard cursor's ring (P61.19): 2 points of the accent, 2 points clear of the control (the text ink in
+/// Daylight, where amber on the pale glass doesn't carry).
+pub fn focus_ring(p: &Painter, rect: Rect, r: f32) {
+    let th = t();
+    let col = if th.dark { th.accent } else { th.text };
+    let gap = crate::units::px(2.0);
+    p.rect_stroke(
+        rect.expand(gap),
+        r + gap,
+        egui::Stroke::new(gap, col),
+        egui::StrokeKind::Outside,
+    );
 }
 
 /// A text's width in whole pixels (pygame's).
@@ -71,8 +88,10 @@ pub struct ButtonStyle {
     pub icon_size: f32,
     /// A grey well instead of a raised key: it sinks further while pressed (like the tab toolbar's keys).
     pub sunk: bool,
-    /// A text key: its label and icon on the panel, a faint glass plate while hovered (P34.5's keep-or-drop: keys
-    /// used rarely, or beside the one main action).
+    /// A sunk key's floor in a colour of its own, on a tinted plate (`theme::sel_bar`); `color` is then its ink.
+    pub floor: Option<Color32>,
+    /// A key used rarely, or beside the one main action (P34.5's keep-or-drop): with a label, the quiet key's well
+    /// (R2 M5); an icon alone stays on the panel, a faint glass plate while hovered.
     pub plain: bool,
     /// On the dark themes, the page's main action that isn't `primary`: it keeps the glass key where every other key
     /// is quiet (P37.3, D110).
@@ -136,6 +155,7 @@ impl Default for ButtonStyle {
             seed: 0,
             icon_size: 16.0,
             sunk: false,
+            floor: None,
             plain: false,
             main: false,
         }
@@ -196,8 +216,35 @@ pub fn button_width(ctx: &egui::Context, label: &str, key: &str, size: f32, icon
     w as f32 / ppp
 }
 
+/// The keys (`button`'s labels) drawn in this pass, kept for the layout checker: a key that's there at 100% text and
+/// missing at 125% dropped out (D1053). Nothing is kept until `keep_keys`.
+static KEYS: Mutex<(u64, Vec<String>)> = Mutex::new((0, Vec::new()));
+static KEEP_KEYS: AtomicBool = AtomicBool::new(false);
+
+pub fn keep_keys() {
+    KEEP_KEYS.store(true, Ordering::Relaxed);
+}
+
+/// The keys drawn in pass `pass`.
+pub fn keys_drawn(pass: u64) -> Vec<String> {
+    let k = KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    if k.0 == pass { k.1.clone() } else { Vec::new() }
+}
+
+fn key_drawn(ctx: &egui::Context, label: &str) {
+    if KEEP_KEYS.load(Ordering::Relaxed) {
+        let pass = ctx.cumulative_pass_nr();
+        let mut k = KEYS.lock().unwrap_or_else(|e| e.into_inner());
+        if k.0 != pass {
+            *k = (pass, Vec::new());
+        }
+        k.1.push(label.to_string());
+    }
+}
+
 /// A push button: a solid ivory key with its label, an optional icon before it and key cap after it.
 pub fn button(ui: &Ui, rect: Rect, id: impl egui::AsId, label: &str, key: &str, st: ButtonStyle) -> Response {
+    key_drawn(ui.ctx(), label);
     let resp = interact(
         ui,
         rect,
@@ -260,8 +307,15 @@ pub fn draw_button(
         col = th.caption;
         weight = 700;
     } else if lk == Look::Sunk {
-        paint::inset_px(p, r, Some(rad), if down { 4.5 } else { 3.0 }, Fill::Base);
-        col = if st.accent || st.primary {
+        match st.floor {
+            // (a little lighter under the pointer: a tinted well's label has less room to brighten)
+            Some(f) if hot => paint::inset_floor_px(p, r, Some(rad), crate::raster::mix(f, th.hilite, 0.08)),
+            Some(f) => paint::inset_floor_px(p, r, Some(rad), f),
+            None => paint::inset_px(p, r, Some(rad), if down { 4.5 } else { 3.0 }, Fill::Base),
+        }
+        col = if let (Some(_), Some(ink)) = (st.floor, st.color) {
+            ink
+        } else if st.accent || st.primary {
             th.accent_ink
         } else if hot {
             th.text
@@ -276,7 +330,18 @@ pub fn draw_button(
         if down {
             lift = -one;
         }
+    } else if lk == Look::Plain && !label.is_empty() {
+        // a text key with a face (R2 M5: with none it read as stray words, hung in from the text edge): the one
+        // quiet key, a well a step below its card
+        let qs = quiet::State::of(hot, down);
+        quiet::key_px(p, r, Some(rad), qs);
+        col = quiet::ink(qs, st.accent, st.danger, st.active);
+        weight = 700;
+        if down {
+            lift = -one;
+        }
     } else if lk == Look::Plain {
+        // (an icon alone: the panel, a faint glass plate while hovered)
         if hot {
             glass::plate(p, r.to_rect(ppp), glass::State::of(true, down), 0.45);
         }
@@ -553,7 +618,45 @@ pub fn draw_round_button(
     }
 }
 
-/// Options for a segmented control.
+/// A segmented control's mode (P57.9, D739): one of N, or a row of momentary actions (Undo | Redo, ‹ name ›, a
+/// stepper's − value +).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SegMode {
+    #[default]
+    Choice,
+    Actions,
+}
+
+/// The pill family's three heights (D739): Large 36 (page tabs), Regular 30 (cards, the amp room's header), Compact
+/// 24 (tiles, the header's line, popovers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PillSize {
+    Large,
+    Regular,
+    Compact,
+}
+
+impl PillSize {
+    /// The track's height (points).
+    pub fn h(self) -> f32 {
+        match self {
+            PillSize::Large => 36.0,
+            PillSize::Regular => 30.0,
+            PillSize::Compact => 24.0,
+        }
+    }
+
+    /// The labels' size.
+    pub fn text(self) -> f32 {
+        match self {
+            PillSize::Large => 15.0,
+            PillSize::Regular => 12.5,
+            PillSize::Compact => 11.5,
+        }
+    }
+}
+
+/// Options for a segmented control (a "pill": one well, its options side by side with hairline dividers).
 #[derive(Clone, Debug)]
 pub struct Segmented<'a> {
     pub labels: &'a [&'a str],
@@ -575,6 +678,27 @@ pub struct Segmented<'a> {
     pub plain: bool,
     /// An icon before each label (the player's Tiles | Controls switch).
     pub icons: Option<&'a [Icon]>,
+    /// One of N, or momentary actions (no thumb, nothing kept; P57.9).
+    pub mode: SegMode,
+    /// Which options can be used (default: all). A disabled one is drawn faint, takes no click, still says its tip.
+    pub enabled: Option<&'a [bool]>,
+    /// Each option's ink in place of the usual (a stepper's amber value, a danger action); None: the usual.
+    pub inks: Option<&'a [Option<Color32>]>,
+    /// Hairline dividers between the options (hidden beside the chosen and the hovered one).
+    pub dividers: bool,
+    /// An amber ring round the whole track: a value off its default (a stepper, P57.11).
+    pub lit: bool,
+    /// The labels in small caps' spacing (a tile's words: LEAD | YOURS, PIANO | NECK; P57.13b).
+    pub caps: bool,
+}
+
+/// A pill's answer: each option's rect, the one clicked this frame (enabled ones only) and the one under the pointer
+/// (enabled or not, for its tip).
+#[derive(Clone, Debug, Default)]
+pub struct SegResp {
+    pub rects: Vec<Rect>,
+    pub clicked: Option<usize>,
+    pub hovered: Option<usize>,
 }
 
 /// How fast a segmented control's chosen key slides to a new choice (the time constant: about 95 % of the way in
@@ -589,7 +713,8 @@ impl<'a> Segmented<'a> {
             size: 15.0,
             widths: None,
             pad: 6.0,
-            gap: 4.0,
+            // (P57.9: no gap, the options one piece with dividers between)
+            gap: 0.0,
             r: 18.0,
             inner_r: 13.0,
             keys: None,
@@ -597,7 +722,47 @@ impl<'a> Segmented<'a> {
             extra: false,
             plain: false,
             icons: None,
+            mode: SegMode::Choice,
+            enabled: None,
+            inks: None,
+            dividers: true,
+            lit: false,
+            caps: false,
         }
+    }
+
+    /// A pill of `size`: a full round track 3 pt in from its options, the labels in the size's type.
+    pub fn pill(labels: &'a [&'a str], sel: Option<usize>, size: PillSize) -> Segmented<'a> {
+        let h = size.h();
+        Segmented {
+            size: size.text(),
+            pad: 3.0,
+            r: h / 2.0,
+            inner_r: (h - 6.0) / 2.0,
+            ..Segmented::new(labels, sel)
+        }
+    }
+
+    /// A pill of momentary actions (Undo | Redo).
+    pub fn actions(labels: &'a [&'a str], size: PillSize) -> Segmented<'a> {
+        Segmented {
+            mode: SegMode::Actions,
+            ..Segmented::pill(labels, None, size)
+        }
+    }
+
+    /// A label's style at `weight` (small caps' spacing with `caps`).
+    pub fn label_style(&self, weight: u16, col: Color32) -> Style {
+        let st = Style::new(self.size, weight, col);
+        if self.caps {
+            st.tracked(crate::text::CAPS_TRACK)
+        } else {
+            st
+        }
+    }
+
+    fn on(&self, i: usize) -> bool {
+        self.enabled.and_then(|e| e.get(i).copied()).unwrap_or(true)
     }
 }
 
@@ -609,6 +774,34 @@ pub fn segment_widths(ctx: &egui::Context, labels: &[&str], size: f32, pad: f32)
         .iter()
         .map(|l| {
             (tw(ctx, l, Style::new(size, 800, Color32::WHITE)) + 2 * pxr(pad, s) + pxr(15.0, s)) as f32 / ppp
+        })
+        .collect()
+}
+
+/// A pill's natural width (points): each option its label (and icon), 12 pt each side of it, at least a square; the
+/// track's pad round them.
+pub fn pill_width(ctx: &egui::Context, o: &Segmented) -> f32 {
+    pill_widths(ctx, o).iter().sum::<f32>() + 2.0 * crate::units::px(o.pad)
+}
+
+/// Each option's natural width in a pill (points).
+pub fn pill_widths(ctx: &egui::Context, o: &Segmented) -> Vec<f32> {
+    let px = crate::units::px;
+    let h = 2.0 * o.inner_r;
+    o.labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let icon = o.icons.and_then(|ic| ic.get(i)).is_some();
+            let mut w = if l.is_empty() {
+                0.0
+            } else {
+                crate::text::width(ctx, l, o.label_style(800, Color32::WHITE))
+            };
+            if icon {
+                w += px(o.size + 2.0) + if l.is_empty() { 0.0 } else { px(6.0) };
+            }
+            (w + px(24.0)).max(px(h + 6.0)).ceil()
         })
         .collect()
 }
@@ -657,24 +850,80 @@ pub fn fit_segmented<'a>(
 }
 
 /// A sunken track of options; the chosen one is a key with a small accent light (a liquid-glass thumb, P54.17) that
-/// slides across when the choice changes, the others flat. Returns the
-/// options' rects and the one clicked.
+/// slides across when the choice changes, the others flat. Returns the options' rects and the one clicked.
 pub fn segmented(
     ui: &Ui,
     rect: Rect,
     id: impl egui::AsId + Copy,
     o: &Segmented,
 ) -> (Vec<Rect>, Option<usize>) {
-    let p = ui.painter();
+    let r = pill(ui, rect, id, o);
+    (r.rects, r.clicked)
+}
+
+/// The pill family's one drawing (P57.9, D739; `segmented` is this): a quiet well, the options in it with hairline
+/// dividers; Choice: the chosen one a graphite pad under a liquid-glass plate that slides, its label in the accent's
+/// ink; Actions: no pad, each option momentary. An option under the pointer gets a floor a step lighter (darker
+/// while pressed, its label a pixel down); a disabled one is faint and takes no click; `lit` rings the track amber.
+pub fn pill(ui: &Ui, rect: Rect, id: impl egui::AsId + Copy, o: &Segmented) -> SegResp {
+    pill_on(ui, ui.painter(), rect, id, o)
+}
+
+/// `pill` drawn with `p` (a popover's own layer, over the page) while `ui` takes the clicks (P57.13b: the size
+/// popover's steppers).
+pub fn pill_on(ui: &Ui, p: &Painter, rect: Rect, id: impl egui::AsId + Copy, o: &Segmented) -> SegResp {
     let ctx = ui.ctx();
-    let th = t();
     let ppp = p.pixels_per_point();
-    let s = sc(ppp);
     let r = PxRect::of(rect, ppp);
-    // the quiet look (P37.3): the track a dark well, the chosen option a low pad standing in it, accent ink
-    let quiet_sel = o.mat.is_none() && !o.plain;
-    quiet::key_px(p, r, Some(o.r as f64), quiet::State::Normal);
-    let plain_sel = o.plain;
+    let rects = pill_px_rects(p.ctx(), o, r, ppp);
+    // what the pointer does to each option, first: the floors and dividers go under the labels
+    let resps: Vec<Response> = rects
+        .iter()
+        .enumerate()
+        .map(|(i, rr)| {
+            let sense = if o.on(i) { Sense::click() } else { Sense::hover() };
+            interact(ui, rr.to_rect(ppp), (Id::new(id), i), sense)
+        })
+        .collect();
+    let hot_i = resps.iter().position(|r| r.hovered());
+    let down_i = resps.iter().position(|r| r.is_pointer_button_down_on());
+    let sel = if o.mode == SegMode::Choice { o.sel } else { None };
+    let mut clicked = None;
+    for (i, resp) in resps.iter().enumerate() {
+        if resp.hovered() && o.on(i) && sel != Some(i) {
+            ctx.set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if resp.clicked() && o.on(i) {
+            clicked = Some(i);
+        }
+    }
+    let out = pill_draw(p, r, &rects, id, o, hot_i, down_i);
+    SegResp {
+        rects: out,
+        clicked,
+        hovered: hot_i,
+    }
+}
+
+/// The pill's look alone, for a caller that takes the clicks itself (the board's tone rows, P57.13b): the option
+/// under the pointer (`hot`) and the one held down (`down`) come from the caller; returns the options' rects.
+pub fn pill_painted(
+    p: &Painter,
+    rect: Rect,
+    id: impl egui::AsId + Copy,
+    o: &Segmented,
+    hot: Option<usize>,
+    down: Option<usize>,
+) -> Vec<Rect> {
+    let ppp = p.pixels_per_point();
+    let r = PxRect::of(rect, ppp);
+    let rects = pill_px_rects(p.ctx(), o, r, ppp);
+    pill_draw(p, r, &rects, id, o, hot, down)
+}
+
+/// The options' rects in a pill's track `r` (pixels).
+fn pill_px_rects(ctx: &egui::Context, o: &Segmented, r: PxRect, ppp: f32) -> Vec<PxRect> {
+    let s = sc(ppp);
     let (pd, g) = (pxr(o.pad, s), pxr(o.gap, s));
     let inner = PxRect {
         x: r.x + pd,
@@ -696,7 +945,7 @@ pub fn segmented(
                 }
             })
             .collect(),
-        None => vec![(inner.w - g * (n as i32 - 1)) as f64 / n as f64; n],
+        None => shares(ctx, o, (inner.w - g * (n as i32 - 1)) as f64, s),
     };
     let mut rects = Vec::with_capacity(n);
     let mut x = inner.x as f64;
@@ -710,7 +959,50 @@ pub fn segmented(
         });
         x += wd + g as f64;
     }
-    if let Some(sel) = o.sel
+    rects
+}
+
+/// Equal shares of `room` pixels; where a label is wider than its share and all of them fit, each as wide as its
+/// label and the slack shared (larger text cut "5-string bass" in a third, with room to spare in the others).
+fn shares(ctx: &egui::Context, o: &Segmented, room: f64, s: f64) -> Vec<f64> {
+    let n = o.labels.len().max(1);
+    let equal = vec![room / n as f64; n];
+    if o.keys.is_some() || o.icons.is_some() {
+        return equal;
+    }
+    let need: Vec<f64> = o
+        .labels
+        .iter()
+        .map(|l| (tw(ctx, l, o.label_style(800, Color32::WHITE)) + pxr(8.0, s)) as f64)
+        .collect();
+    let sum: f64 = need.iter().sum();
+    if need.iter().all(|w| *w <= room / n as f64) || sum > room {
+        return equal;
+    }
+    need.iter().map(|w| w + (room - sum) / n as f64).collect()
+}
+
+fn pill_draw(
+    p: &Painter,
+    r: PxRect,
+    rects: &[PxRect],
+    id: impl egui::AsId + Copy,
+    o: &Segmented,
+    hot_i: Option<usize>,
+    down_i: Option<usize>,
+) -> Vec<Rect> {
+    let ctx = p.ctx();
+    let th = t();
+    let ppp = p.pixels_per_point();
+    let s = sc(ppp);
+    let g = pxr(o.gap, s);
+    let n = rects.len();
+    // the quiet look (P37.3): the track a dark well, the chosen option a low pad standing in it, accent ink
+    let quiet_sel = o.mat.is_none() && !o.plain;
+    quiet::key_px(p, r, Some(o.r as f64), quiet::State::Normal);
+    let plain_sel = o.plain;
+    let sel = if o.mode == SegMode::Choice { o.sel } else { None };
+    if let Some(sel) = sel
         && sel < rects.len()
     {
         let tgt = rects[sel];
@@ -739,22 +1031,65 @@ pub fn segmented(
             None => keys::key_face_px(p, kr, Some(o.inner_r as f64), false, false),
         }
     }
+    // a hover (or press) floor under an option that isn't the chosen one
+    if let Some(h) = hot_i
+        && Some(h) != sel
+        && o.on(h)
+    {
+        let st = if down_i == Some(h) {
+            quiet::State::Pressed
+        } else {
+            quiet::State::Hover
+        };
+        let fr = rects[h].to_rect(ppp);
+        p.rect_filled(
+            fr,
+            crate::units::px(o.inner_r).min(fr.height() / 2.0),
+            quiet::floor(st),
+        );
+    }
+    // hairlines between options, inset 28 % of the track's height; none beside the chosen or the hovered one
+    if o.dividers && g == 0 {
+        let inset = (r.h as f32 * 0.28).round() as i32;
+        let lit_by = |i: usize| Some(i) == sel || (Some(i) == hot_i && o.on(i));
+        for i in 1..rects.len() {
+            if lit_by(i - 1) || lit_by(i) {
+                continue;
+            }
+            let x = rects[i].x;
+            p.rect_filled(
+                PxRect {
+                    x,
+                    y: r.y + inset,
+                    w: 1,
+                    h: (r.h - 2 * inset).max(1),
+                }
+                .to_rect(ppp),
+                0.0,
+                th.divider,
+            );
+        }
+    }
+    if o.lit {
+        paint::ring_px(p, r, Some(o.r as f64), 1.5, th.accent, false);
+    }
     let m = o.mat.map(|m| m.get());
-    let mut clicked = None;
     let mut out = Vec::with_capacity(n);
-    for (i, (label, rr)) in o.labels.iter().zip(&rects).enumerate() {
+    // (the light on the chosen option only on a big track: it crowded a small one's label, "● Recorded", D739)
+    let led_ok = r.h as f32 / ppp >= crate::units::px(34.0);
+    for (i, (label, rr)) in o.labels.iter().zip(rects).enumerate() {
         let rr_pt = rr.to_rect(ppp);
         out.push(rr_pt);
-        let resp = interact(ui, rr_pt, (Id::new(id), i), Sense::click());
-        let chosen = o.sel == Some(i);
-        let hot = resp.hovered() && !chosen;
-        if resp.hovered() {
-            ctx.set_cursor_icon(CursorIcon::PointingHand);
-        }
-        if resp.clicked() {
-            clicked = Some(i);
-        }
-        let col = if chosen {
+        let chosen = sel == Some(i);
+        let enabled = o.on(i);
+        let hot = hot_i == Some(i) && !chosen && enabled;
+        let over = o.inks.and_then(|k| k.get(i).copied()).flatten();
+        let col = if let Some(c) = over {
+            // (an ink given is the word's own: a stepper's value at its default reads, it isn't a dead key, R2 M1)
+            c
+        } else if !enabled {
+            th.text_3.gamma_multiply(if th.dark { 0.45 } else { 0.38 })
+        } else if chosen {
             m.map(|m| m.ink).unwrap_or(if plain_sel {
                 th.text
             } else if quiet_sel {
@@ -765,25 +1100,37 @@ pub fn segmented(
         } else if hot {
             th.text
         } else {
-            th.text_3
+            th.text_2
         };
-        let weight = if chosen { 800 } else { 600 };
-        let st = Style::new(o.size, weight, col);
+        let weight = if chosen { 800 } else { 700 };
+        let st = o.label_style(weight, col);
+        // (a stepper's ♭ and ♯ are small glyphs in the font: at the value's size they read as specks beside it, QA
+        // P57.28)
+        let st = if matches!(*label, "\u{266d}" | "\u{266f}") {
+            Style {
+                size: st.size * 1.4,
+                ..st
+            }
+        } else {
+            st
+        };
+        let pressed = down_i == Some(i) && enabled && !chosen;
+        let dy = if pressed { pxr(1.0, s).max(1) } else { 0 };
         // (with something drawn under the labels, they sit at 0.38 of the option's height: int() where used)
         let cy = if o.extra {
             (rr.y as f64 + rr.h as f64 * 0.38) as i32
         } else {
             rr.y + rr.h / 2
-        };
+        } + dy;
         let k = o.keys.and_then(|k| k.get(i).copied()).unwrap_or("");
         let icon = o.icons.and_then(|ic| ic.get(i).copied());
         let icon_w = if icon.is_some() {
-            pxr(o.size + 2.0, s) + pxr(7.0, s)
+            pxr(o.size + 2.0, s) + if label.is_empty() { 0 } else { pxr(7.0, s) }
         } else {
             0
         };
         let lw = tw(ctx, label, st) + icon_w;
-        let led_w = if chosen && rr.w > lw + pxr(24.0, s) {
+        let led_w = if chosen && led_ok && rr.w > lw + pxr(24.0, s) {
             pxr(7.0, s) + pxr(7.0, s)
         } else {
             0
@@ -801,8 +1148,17 @@ pub fn segmented(
         }
         if let Some(ic) = icon {
             let isz = o.size + 2.0;
+            // (an icon alone is a few thin strokes: it takes the bright ink to read as strongly as a word)
+            let col = if label.is_empty() && enabled && !chosen {
+                th.text
+            } else {
+                col
+            };
             icons::icon(p, ic, ptp(x0 + pxr(isz, s) / 2, cy, ppp), isz, col);
             x0 += icon_w;
+        }
+        if label.is_empty() {
+            continue;
         }
         let shadow = if chosen {
             m.map(|m| m.shadow).unwrap_or(0.0)
@@ -834,7 +1190,109 @@ pub fn segmented(
             );
         }
     }
-    (out, clicked)
+    out
+}
+
+/// A stepper (P57.11, D733): an action pill "− value +" whose middle shows the value; lit (off its default) the
+/// track is ringed amber and the value amber, and a click on the value puts it back.
+#[derive(Clone, Debug)]
+pub struct Stepper<'a> {
+    pub value: &'a str,
+    /// The value cell's width (points), kept whatever the value is so nothing beside it moves.
+    pub value_w: f32,
+    /// The keys' labels: "−" "+", or "♭" "♯" for a pitch.
+    pub down: &'a str,
+    pub up: &'a str,
+    pub lit: bool,
+    pub can_down: bool,
+    pub can_up: bool,
+    pub size: PillSize,
+}
+
+/// Which part of a stepper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepPart {
+    Down,
+    Value,
+    Up,
+}
+
+/// A stepper's answer.
+#[derive(Clone, Debug, Default)]
+pub struct StepResp {
+    pub down: bool,
+    pub up: bool,
+    /// The value was clicked while lit (back to the default).
+    pub reset: bool,
+    pub hovered: Option<StepPart>,
+    pub rects: Vec<Rect>,
+}
+
+/// A stepper's keys' width (points): square to the track.
+fn step_key_w(size: PillSize) -> f32 {
+    crate::units::px(size.h())
+}
+
+/// A stepper's whole width for a value cell `value_w` wide.
+pub fn stepper_width(size: PillSize, value_w: f32) -> f32 {
+    2.0 * step_key_w(size) + value_w + 2.0 * crate::units::px(3.0)
+}
+
+/// ♭ / ♯ when the fonts have them, else − / + (D733).
+pub fn flat_sharp() -> (&'static str, &'static str) {
+    if text::can_draw('\u{266d}') && text::can_draw('\u{266f}') {
+        ("\u{266d}", "\u{266f}")
+    } else {
+        ("\u{2212}", "+")
+    }
+}
+
+/// Draw a stepper in `rect` (its height the size's, its width [`stepper_width`]).
+pub fn stepper(ui: &Ui, rect: Rect, id: impl egui::AsId + Copy, o: &Stepper) -> StepResp {
+    stepper_on(ui, ui.painter(), rect, id, o)
+}
+
+/// `stepper` drawn with `p` while `ui` takes the clicks (see `pill_on`).
+pub fn stepper_on(ui: &Ui, p: &Painter, rect: Rect, id: impl egui::AsId + Copy, o: &Stepper) -> StepResp {
+    let th = t();
+    let kw = step_key_w(o.size);
+    let labels = [o.down, o.value, o.up];
+    let enabled = [o.can_down, o.lit, o.can_up];
+    let value_ink = if o.lit { th.accent_ink } else { th.text_2 };
+    let inks = [None, Some(value_ink), None];
+    // (a value wider than its cell, as with larger text, takes some of the keys' width: "100…" said nothing)
+    let vw =
+        text::width(ui.ctx(), o.value, Style::new(o.size.text(), 800, value_ink)) + crate::units::px(8.0);
+    let give = if o.value.is_empty() {
+        0.0
+    } else {
+        ((vw - o.value_w) / 2.0).clamp(0.0, kw * 0.3)
+    };
+    let seg = Segmented {
+        widths: Some(vec![kw - give, o.value_w + 2.0 * give, kw - give]),
+        enabled: Some(&enabled),
+        inks: Some(&inks),
+        lit: o.lit,
+        ..Segmented::actions(&labels, o.size)
+    };
+    let seg = Segmented {
+        // (the keys' signs a little bigger than the value, as a keyboard's)
+        size: o.size.text(),
+        ..seg
+    };
+    let r = pill_on(ui, p, rect, id, &seg);
+    let part = |i: usize| match i {
+        0 => StepPart::Down,
+        1 => StepPart::Value,
+        _ => StepPart::Up,
+    };
+    StepResp {
+        down: r.clicked == Some(0),
+        up: r.clicked == Some(2),
+        reset: r.clicked == Some(1),
+        hovered: r.hovered.map(part),
+        rects: r.rects,
+    }
 }
 
 /// (width, height) of the switch sizes.
@@ -884,8 +1342,20 @@ pub fn draw_switch(p: &Painter, rect: Rect, id: Id, on: bool) {
     off_edge(p, rect, on);
 }
 
-/// An off switch's track edged in the caption's ink (P54.13, D426: the track against its card was 1.2-1.5:1 in
-/// every theme, under WCAG's 3:1 for a control's edge; the thumb's place still says which way it is).
+/// The off switch's edge (D933): on the dark themes about the dimmest grey that keeps 3:1 on a card (the caption ink
+/// outshone the on switches beside it): the empty star's, a step up on Graphite whose cards are lighter (its star grey
+/// is 2.6:1 there). Daylight keeps the caption ink (D426).
+fn edge_off() -> Color32 {
+    let th = t();
+    match th.name {
+        crate::theme::ThemeName::Graphite => Color32::from_rgb(124, 130, 139),
+        crate::theme::ThemeName::Daylight => th.caption.gamma_multiply(0.85),
+        _ => th.star_off,
+    }
+}
+
+/// An off switch's track edged (P54.13, D426: the track against its card was 1.2-1.5:1 in every theme, under WCAG's
+/// 3:1 for a control's edge; the thumb's place still says which way it is).
 fn off_edge(p: &Painter, rect: Rect, on: bool) {
     if on {
         return;
@@ -894,7 +1364,7 @@ fn off_edge(p: &Painter, rect: Rect, on: bool) {
     p.rect_stroke(
         rect,
         rect.height() / 2.0,
-        egui::Stroke::new(w, t().caption.gamma_multiply(0.85)),
+        egui::Stroke::new(w, edge_off()),
         egui::StrokeKind::Inside,
     );
 }
@@ -920,7 +1390,12 @@ fn draw_switch_quiet(p: &Painter, r: PxRect, id: Id, on: bool) {
             p,
             (cx, cy),
             (pxr(led, s) / 2).max(1),
-            quiet::floor(quiet::State::Pressed),
+            // (Daylight's floor is nearly the page: an unlit lamp didn't show)
+            if th.dark {
+                quiet::floor(quiet::State::Pressed)
+            } else {
+                Color32::from_rgb(150, 143, 135)
+            },
         );
     }
 }
@@ -1130,6 +1605,13 @@ pub fn radio_rows(
             paint::led_px(p, cx, cy, 9.0, th.accent);
         } else {
             paint::dot_px(p, (cx, cy), pxr(4.5, s), th.track);
+            // (a ring round it: the socket alone was 1.2:1 on the well, D1089)
+            let line = (1.2 * s).max(1.0) as f32 / ppp;
+            p.circle_stroke(
+                ptp(cx, cy, ppp) + Vec2::splat(0.5 / ppp),
+                pxr(4.5, s) as f32 / ppp,
+                egui::Stroke::new(line, th.caption.gamma_multiply(0.75)),
+            );
         }
         let hot = resp.hovered() && !on;
         let col = if on || hot { th.text } else { th.text_2 };
@@ -1203,20 +1685,22 @@ pub fn fold_row(ui: &Ui, rect: Rect, id: impl egui::AsId, title: &str, hint: &st
             Some(w),
         );
     } else {
+        let (tst, hst) = (Style::new(15.0, 700, th.text), Style::new(12.0, 500, th.caption));
+        let step = text::apart(p.ctx(), tst, hst, px(20.0));
         text::draw(
             p,
             title,
-            Pos2::new(x, cy - px(9.0)),
+            Pos2::new(x, cy - step * 0.45),
             Align2::LEFT_CENTER,
-            Style::new(15.0, 700, th.text),
+            tst,
             Some(w),
         );
         text::draw(
             p,
             hint,
-            Pos2::new(x, cy + px(11.0)),
+            Pos2::new(x, cy + step * 0.55),
             Align2::LEFT_CENTER,
-            Style::new(12.0, 500, th.caption),
+            hst,
             Some(w),
         );
     }
@@ -1329,6 +1813,22 @@ pub fn toast(p: &Painter, msg: &str, center: Pos2, tail: &str) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The off switch's edge stays 3:1 or more on the page and on a raised card in the dark themes (D933).
+    #[test]
+    fn the_off_switch_edge_reads() {
+        use crate::theme::{self, ThemeName};
+        let _lock = crate::raster::THEME_LOCK.lock();
+        for n in [ThemeName::Midnight, ThemeName::Graphite, ThemeName::Black] {
+            theme::set_theme(n);
+            let th = t();
+            for bg in [th.base, crate::raster::mix(th.base, th.hilite, 0.05)] {
+                let c = crate::theme::contrast(edge_off(), bg);
+                assert!(c >= 3.0, "{n:?} {c:.2}");
+            }
+        }
+        theme::set_theme(ThemeName::Midnight);
+    }
     use crate::theme::{self, ThemeName};
 
     /// In every theme (one set of art, P54.17) only the main action is glass; the rest are quiet (materials, plain,
@@ -1448,5 +1948,252 @@ mod tests {
         let target = (rects[1].min.x - rect.min.x) * ppp;
         assert!(x0 < x1 && x1 < target - 1.0, "{x0} -> {x1} (target {target})");
         theme::set_theme(ThemeName::Midnight);
+    }
+
+    /// A pill's harness: one frame with these events; the pill's answer.
+    fn pill_frame(ctx: &egui::Context, frame: &mut u32, o: &Segmented, evs: Vec<egui::Event>) -> SegResp {
+        *frame += 1;
+        let input = egui::RawInput {
+            events: evs,
+            time: Some(*frame as f64 * 0.02),
+            predicted_dt: 0.02,
+            ..Default::default()
+        };
+        let rect = Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(200.0, 30.0));
+        let mut got = SegResp::default();
+        let mut out = ctx.run_ui(input, |ui| {
+            got = pill(ui, rect, "test-pill", o);
+        });
+        out.textures_delta.clear();
+        got
+    }
+
+    fn click_at(at: egui::Pos2) -> Vec<Vec<egui::Event>> {
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        vec![
+            vec![egui::Event::PointerMoved(at)],
+            vec![press(true)],
+            vec![press(false)],
+            vec![],
+        ]
+    }
+
+    /// P57.9: an action fires once per click and keeps nothing (no thumb, no choice); a disabled one doesn't fire
+    /// but still says it's hovered (its tip says why).
+    #[test]
+    fn an_action_fires_once_and_a_disabled_one_only_hints() {
+        let _lock = crate::raster::THEME_LOCK.lock();
+        theme::set_theme(ThemeName::Midnight);
+        let ctx = egui::Context::default();
+        crate::text::install(&ctx);
+        let mut frame = 0;
+        let labels = ["Undo", "Redo"];
+        let enabled = [true, false];
+        let o = Segmented {
+            enabled: Some(&enabled),
+            ..Segmented::actions(&labels, PillSize::Regular)
+        };
+        let first = pill_frame(&ctx, &mut frame, &o, vec![]);
+        assert_eq!(first.rects.len(), 2);
+        let mut fired = Vec::new();
+        for evs in click_at(first.rects[0].center()) {
+            fired.extend(pill_frame(&ctx, &mut frame, &o, evs).clicked);
+        }
+        assert_eq!(fired, [0], "Undo fires once");
+        let mut fired = Vec::new();
+        let mut hovered = Vec::new();
+        for evs in click_at(first.rects[1].center()) {
+            let r = pill_frame(&ctx, &mut frame, &o, evs);
+            fired.extend(r.clicked);
+            hovered.extend(r.hovered);
+        }
+        assert!(fired.is_empty(), "a disabled Redo doesn't fire");
+        assert!(hovered.contains(&1), "but it is hovered, for its tip");
+        // nothing kept: the actions' thumb never slid anywhere
+        let peek = anim::smooth(&ctx, (Id::new("test-pill"), "x"), -7.0, 1e9, None);
+        assert_eq!(peek, -7.0);
+    }
+
+    /// P57.11: a stepper's keys step, its value resets only while lit, and its width doesn't depend on its value.
+    #[test]
+    fn a_stepper_resets_only_when_lit_and_keeps_its_width() {
+        let _lock = crate::raster::THEME_LOCK.lock();
+        theme::set_theme(ThemeName::Midnight);
+        assert_eq!(
+            stepper_width(PillSize::Compact, 34.0),
+            stepper_width(PillSize::Compact, 34.0)
+        );
+        let ctx = egui::Context::default();
+        crate::text::install(&ctx);
+        let mut frame = 0u32;
+        for (lit, want_reset) in [(false, false), (true, true)] {
+            let o = Stepper {
+                value: if lit { "+2" } else { "0" },
+                value_w: 34.0,
+                down: "-",
+                up: "+",
+                lit,
+                can_down: true,
+                can_up: true,
+                size: PillSize::Compact,
+            };
+            let rect = Rect::from_min_size(
+                egui::pos2(10.0, 10.0),
+                egui::vec2(stepper_width(o.size, 34.0), 24.0),
+            );
+            let mut run = |evs: Vec<egui::Event>| {
+                frame += 1;
+                let input = egui::RawInput {
+                    events: evs,
+                    time: Some(frame as f64 * 0.02),
+                    ..Default::default()
+                };
+                let mut got = StepResp::default();
+                let mut out = ctx.run_ui(input, |ui| got = stepper(ui, rect, ("test-step", lit), &o));
+                out.textures_delta.clear();
+                got
+            };
+            let rects = run(vec![]).rects;
+            let mut reset = false;
+            for evs in click_at(rects[1].center()) {
+                reset |= run(evs).reset;
+            }
+            assert_eq!(reset, want_reset, "lit {lit}");
+            let mut up = 0;
+            for evs in click_at(rects[2].center()) {
+                up += run(evs).up as i32;
+            }
+            assert_eq!(up, 1);
+        }
+    }
+
+    /// D1053 (R3 M2): a word wider than its equal share of a pill gets its width from the shorter ones, and a
+    /// stepper's value from its keys; the readable floor's larger letters take a larger step from line to line.
+    #[test]
+    fn long_words_get_their_width() {
+        let _lock = crate::raster::THEME_LOCK.lock();
+        theme::set_theme(ThemeName::Midnight);
+        let ctx = egui::Context::default();
+        crate::text::install(&ctx);
+        let labels = ["Guitar", "Bass", "5-string bass"];
+        let o = Segmented::new(&labels, Some(0));
+        let long = |ctx: &egui::Context| text::width(ctx, labels[2], o.label_style(800, Color32::WHITE));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            // room for the three words and a little, but not for three of the longest
+            let w = long(ui.ctx()) * 2.4;
+            let rect = Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(w, 30.0));
+            let rects = pill_painted(ui.painter(), rect, "test-shares", &o, None, None);
+            assert!(rects[2].width() >= long(ui.ctx()), "{rects:?}");
+            let step = Stepper {
+                down: "-",
+                value: "100%",
+                up: "+",
+                value_w: 12.0,
+                lit: false,
+                can_down: true,
+                can_up: true,
+                size: PillSize::Compact,
+            };
+            let rect = Rect::from_min_size(
+                egui::pos2(10.0, 60.0),
+                egui::vec2(
+                    stepper_width(step.size, step.value_w),
+                    crate::units::px(step.size.h()),
+                ),
+            );
+            let r = stepper(ui, rect, "test-step", &step);
+            assert!(r.rects[1].width() > step.value_w + 1.0, "{:?}", r.rects);
+            let st = Style::new(5.0, 500, Color32::WHITE);
+            assert!(text::line_step(ui.ctx(), st, 1.0) >= 5.0 * 1.25);
+        });
+        out.textures_delta.clear();
+    }
+
+    /// P57.13b: the look alone (`pill_painted`, for a caller that takes the clicks) lays its options out as `pill`
+    /// does; small caps measure wider; a stepper with no value cell is − | + (the Teacher's).
+    #[test]
+    fn the_painted_pill_lays_out_as_the_pill_and_caps_measure_wider() {
+        let _lock = crate::raster::THEME_LOCK.lock();
+        theme::set_theme(ThemeName::Midnight);
+        let ctx = egui::Context::default();
+        crate::text::install(&ctx);
+        let labels = ["LEAD", "YOURS", ""];
+        let o = Segmented {
+            widths: Some(vec![60.0, 70.0, 64.0]),
+            caps: true,
+            ..Segmented::pill(&labels, Some(1), PillSize::Compact)
+        };
+        let plain = Segmented {
+            caps: false,
+            ..o.clone()
+        };
+        let mut frame = 0u32;
+        let live = pill_frame(&ctx, &mut frame, &o, vec![]).rects;
+        let rect = Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(200.0, 30.0));
+        let mut painted = Vec::new();
+        let mut caps_w = (0.0, 0.0);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            painted = pill_painted(ui.painter(), rect, "test-pill", &o, Some(0), None);
+            caps_w = (
+                pill_width(
+                    ui.ctx(),
+                    &Segmented {
+                        widths: None,
+                        ..o.clone()
+                    },
+                ),
+                pill_width(
+                    ui.ctx(),
+                    &Segmented {
+                        widths: None,
+                        ..plain.clone()
+                    },
+                ),
+            );
+        });
+        out.textures_delta.clear();
+        assert_eq!(live, painted);
+        assert!(caps_w.0 > caps_w.1, "{caps_w:?}");
+        // − | + with no value: two keys, the middle empty and never clicked
+        let mut downs = 0;
+        let o = Stepper {
+            value: "",
+            value_w: 0.0,
+            down: "-",
+            up: "+",
+            lit: false,
+            can_down: true,
+            can_up: true,
+            size: PillSize::Compact,
+        };
+        let rect = Rect::from_min_size(
+            egui::pos2(10.0, 10.0),
+            egui::vec2(stepper_width(o.size, 0.0), 24.0),
+        );
+        let mut run = |evs: Vec<egui::Event>| {
+            frame += 1;
+            let input = egui::RawInput {
+                events: evs,
+                time: Some(frame as f64 * 0.02),
+                ..Default::default()
+            };
+            let mut got = StepResp::default();
+            let mut out = ctx.run_ui(input, |ui| got = stepper(ui, rect, "test-step0", &o));
+            out.textures_delta.clear();
+            got
+        };
+        let rects = run(vec![]).rects;
+        assert!(rects[1].width() < 1.0 && rects[0].width() > 20.0, "{rects:?}");
+        for evs in click_at(rects[0].center()) {
+            let r = run(evs);
+            downs += r.down as i32;
+            assert!(!r.reset && !r.up);
+        }
+        assert_eq!(downs, 1);
     }
 }

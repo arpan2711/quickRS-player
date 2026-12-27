@@ -65,6 +65,16 @@ fn route(i: usize) -> Route {
     }
 }
 
+fn count(e: &Engine, lost: &mut u32, back: &mut u32) {
+    for ev in e.events() {
+        match ev {
+            Event::InputLost(_) | Event::OutputLost(_) => *lost += 1,
+            Event::InputBack(_) | Event::OutputBack(_) => *back += 1,
+            Event::Changed => {}
+        }
+    }
+}
+
 #[test]
 fn unplugging_and_switching_devices_never_loses_the_song() {
     let e = Engine::new();
@@ -78,7 +88,7 @@ fn unplugging_and_switching_devices_never_loses_the_song() {
     let duration = e.duration();
 
     // 1. unplug / replug 40 times, at random-ish intervals
-    let (mut lost, mut back) = (0, 0);
+    let (mut lost, mut back) = (0u32, 0u32);
     let mut last = e.position();
     for k in 0..40u64 {
         set_unplugged(true);
@@ -105,18 +115,17 @@ fn unplugging_and_switching_devices_never_loses_the_song() {
             "replug #{k} came back: {:?}",
             e.status()
         );
-        for ev in e.events() {
-            match ev {
-                Event::InputLost(_) | Event::OutputLost(_) => lost += 1,
-                Event::InputBack(_) | Event::OutputBack(_) => back += 1,
-                Event::Changed => {}
-            }
-        }
+        count(&e, &mut lost, &mut back);
         last = e.position();
         sleep((k * 53) % 200);
     }
     assert!(e.playing(), "still playing after the unplugging");
     // every loss said is answered (a duplex device said its input came back too: it was said lost with it)
+    // (the engine shows a device as running just before it says it's back: the last word may still be on its way)
+    wait_until(5, || {
+        count(&e, &mut lost, &mut back);
+        back >= lost
+    });
     assert!(lost > 0 && back == lost, "losses {lost}, comebacks {back}");
 
     // 2. switch the route 200 times, most without waiting for the last switch to land

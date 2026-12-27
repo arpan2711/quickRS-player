@@ -2,7 +2,7 @@
 //! was started (Settings › Tone › NAM captures, the first-time setup's NAM page, the board's captures dialog), so
 //! it outlives the page that started it; a card over every page says where each is: waiting for the browser (with
 //! Cancel and the time left), signing in, the file coming in (a bar, bytes of the size), measuring, Downloaded with
-//! Open in the amp room, or why it didn't (Retry). Over a song and in the amp room the card folds to a small badge.
+//! Open the amp room, or why it didn't (Retry). Over a song and in the amp room the card folds to a small badge.
 //!
 //! Owner, 2026-11-05: "When I click download ... it just takes me to a web page ... in the software itself there's no
 //! progress bar or any confirmation or completion, nothing."
@@ -119,7 +119,7 @@ impl View {
             Phase::Reading => "Reading the tone's files\u{2026}".into(),
             Phase::Downloading { .. } => self.progress.words(),
             Phase::Measuring(_) => "In your captures; matching its level to quickRS's models\u{2026}".into(),
-            Phase::Done(_) => "In your captures, and the room's catalogue.".into(),
+            Phase::Done(_) => "In your captures, and the amp room's gear.".into(),
             Phase::Failed(why, e) => match why {
                 Why::Network => format!("No connection to TONE3000 ({e})"),
                 Why::TimedOut => format!("{e}."),
@@ -333,7 +333,11 @@ pub fn stage_shot(name: &str) {
         push(String::new(), kind, unit, Pick::staged(phase, title, progress));
     }
     // (the room's shot with the badge opened into the card)
-    OPEN.store(what.starts_with("room_open"), Ordering::Relaxed);
+    // (and Settings' failed and progress shots with it open from the nav's foot, where it docks there)
+    OPEN.store(
+        what.starts_with("room_open") || what == "failed" || what == "progress",
+        Ordering::Relaxed,
+    );
 }
 
 pub fn cancel(id: u64) {
@@ -362,6 +366,11 @@ pub fn dismiss(id: u64) {
 }
 
 /// Every download (finished ones until they've been seen long enough), oldest first.
+/// There's something to show: the page keeps a place for it.
+pub fn any() -> bool {
+    !views().is_empty()
+}
+
 pub fn views() -> Vec<View> {
     let now = Instant::now();
     let mut js = jobs();
@@ -403,7 +412,7 @@ fn busy() -> bool {
 /// What the card asks the app to do.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
-    /// Open in the amp room: the room's catalogue, found by its name.
+    /// Open the amp room: its gear, found by its name.
     OpenRoom(Box<Item>),
 }
 
@@ -447,16 +456,17 @@ fn stage_colour(v: &View) -> Color32 {
 }
 
 /// The downloads over the page, at its bottom left: the card (or, `compact`, a badge that opens into it). `can_open`:
-/// Open in the amp room is offered. `gap`: room left under it (the page's own bottom strip). `badge_at`: the badge's
-/// left centre instead, where the page has a free place for it (the amp room's drawer header).
-pub fn ui(
-    ui: &Ui,
-    area: Rect,
-    compact: bool,
-    can_open: bool,
-    gap: f32,
-    badge_at: Option<Pos2>,
-) -> Option<Act> {
+/// Open the amp room is offered. `gap`: room left under it (the page's own bottom strip).
+/// Where the downloads go on the page (see `ui`).
+pub struct Place {
+    pub gap: f32,
+    /// Docked in a column (Settings' nav): its bottom-left and width. The badge keeps inside it; the card opens
+    /// from the same corner.
+    pub dock: Option<(Pos2, f32)>,
+}
+
+pub fn ui(ui: &Ui, area: Rect, compact: bool, can_open: bool, place: Place) -> Option<Act> {
+    let Place { gap, dock } = place;
     if HIDE.swap(false, Ordering::Relaxed) {
         return None;
     }
@@ -471,20 +481,20 @@ pub fn ui(
     } else {
         500
     }));
-    let left = area.min.x + px(28.0);
-    let bottom = area.max.y - px(gap);
+    let (left, bottom) = match dock {
+        Some((at, _)) => (at.x, at.y),
+        None => (area.min.x + px(28.0), area.max.y - px(gap)),
+    };
     if compact && !OPEN.load(Ordering::Relaxed) {
-        match badge_at {
-            Some(at) => badge(ui, &list, at.x, at.y + px(18.0)),
-            None => badge(ui, &list, left, bottom),
-        }
+        let max_w = dock.map(|d| d.1);
+        badge(ui, &list, left, bottom, max_w);
         return None;
     }
     card(ui, &list, left, bottom, area.width(), compact, can_open)
 }
 
 /// The folded badge: a dot and "TONE3000 · 42%"; a click opens the card.
-fn badge(ui: &Ui, list: &[View], left: f32, bottom: f32) {
+fn badge(ui: &Ui, list: &[View], left: f32, bottom: f32, max_w: Option<f32>) {
     let th = t();
     let p = ui.painter().clone();
     let ctx = ui.ctx().clone();
@@ -492,6 +502,7 @@ fn badge(ui: &Ui, list: &[View], left: f32, bottom: f32) {
         .iter()
         .rev()
         .find(|v| v.busy())
+        .or_else(|| list.iter().rev().find(|v| matches!(v.phase, Phase::Failed(..))))
         .unwrap_or(&list[list.len() - 1]);
     let more = list.len().saturating_sub(1);
     let words = format!(
@@ -507,6 +518,8 @@ fn badge(ui: &Ui, list: &[View], left: f32, bottom: f32) {
     let cap = "TONE3000";
     let cw = text::width(&ctx, cap, Style::caps(10.5, th.caption));
     let w = px(18.0) + px(10.0) + cw + px(10.0) + text::width(&ctx, &words, st) + px(18.0);
+    // (docked: no wider than its column, the words cut with "…")
+    let w = max_w.map_or(w, |m| w.min(m));
     let h = px(36.0);
     let r = Rect::from_min_size(pos2(left, bottom - h), vec2(w, h));
     let resp = interact(ui, r, "t3k-badge", Sense::click());
@@ -529,7 +542,7 @@ fn badge(ui: &Ui, list: &[View], left: f32, bottom: f32) {
         pos2(cr.max.x + px(10.0), cy),
         Align2::LEFT_CENTER,
         st,
-        None,
+        Some((r.max.x - px(14.0) - cr.max.x - px(10.0)).max(px(20.0))),
     );
     if let Some(f) = v.bar() {
         let br = Rect::from_min_max(
@@ -561,7 +574,15 @@ fn card(
     let time = ctx.input(|i| i.time);
     let pad = px(20.0);
     let w = px(500.0).min(area_w - px(56.0));
-    let row_h = px(82.0);
+    // (a failed one's line gets two lines: why it failed was cut, 0.6.1 QA)
+    let row_h = |v: &View| {
+        px(82.0)
+            + if matches!(v.phase, Phase::Failed(..)) {
+                text::line_height(&ctx, Style::new(12.0, 500, Color32::WHITE))
+            } else {
+                0.0
+            }
+    };
     let shown: Vec<&View> = list
         .iter()
         .rev()
@@ -572,10 +593,19 @@ fn card(
         .collect();
     let more = list.len() - shown.len();
     let head_h = px(24.0);
-    let h = pad + head_h + shown.len() as f32 * row_h + if more > 0 { px(20.0) } else { 0.0 } + pad - px(8.0);
+    let h = pad
+        + head_h
+        + shown.iter().map(|v| row_h(v)).sum::<f32>()
+        + if more > 0 { px(20.0) } else { 0.0 }
+        + pad
+        - px(8.0);
     let card = Rect::from_min_size(pos2(left, bottom - h), vec2(w, h));
     // (clicks on the card don't reach the page under it)
     let _ = interact(ui, card, "t3k-card", Sense::click());
+    // (opened from its badge, it's over the page on purpose: what it covers isn't a layout problem)
+    if compact {
+        crate::layoutcheck::popover(&ctx, card, "TONE3000 downloads");
+    }
     paint::floating_opaque(&p, card, Some(22.0));
     let x = card.min.x + pad;
     let busy = list.iter().filter(|v| v.busy()).count();
@@ -618,14 +648,14 @@ fn card(
     }
     let mut y = card.min.y + pad + head_h;
     for (n, v) in shown.iter().enumerate() {
-        let r = Rect::from_min_size(pos2(x, y), vec2(w - 2.0 * pad, row_h));
+        let r = Rect::from_min_size(pos2(x, y), vec2(w - 2.0 * pad, row_h(v)));
         if n > 0 {
             p.hline(r.min.x..=r.max.x, r.min.y, (1.0, th.divider));
         }
         if let Some(a) = row(ui, r, v, can_open, time) {
             act = Some(a);
         }
-        y += row_h;
+        y += r.height();
     }
     if more > 0 {
         text::draw(
@@ -650,7 +680,7 @@ fn row(ui: &Ui, r: Rect, v: &View, can_open: bool, time: f64) -> Option<Act> {
     match &v.phase {
         Phase::Done(_) => {
             if can_open {
-                keys.push(("Open in the amp room", "open", true));
+                keys.push(("Open the amp room", "open", true));
             }
             keys.push(("\u{d7}", "dismiss", false));
         }
@@ -749,22 +779,14 @@ fn row(ui: &Ui, r: Rect, v: &View, can_open: bool, time: f64) -> Option<Act> {
             );
         }
         None => {
-            text::draw(
-                &p,
-                &v.line(),
-                pos2(r.min.x, ly),
-                Align2::LEFT_TOP,
-                Style::new(
-                    12.0,
-                    500,
-                    if matches!(v.phase, Phase::Failed(..)) {
-                        th.text
-                    } else {
-                        th.caption
-                    },
-                ),
-                Some(tw),
-            );
+            let failed = matches!(v.phase, Phase::Failed(..));
+            let ls = Style::new(12.0, 500, if failed { th.text } else { th.caption });
+            let mut y = ly;
+            for l in text::wrap_max(&ctx, &v.line(), ls, tw, if failed { 2 } else { 1 }) {
+                y = text::draw(&p, &l, pos2(r.min.x, y), Align2::LEFT_TOP, ls, None)
+                    .max
+                    .y;
+            }
         }
     }
     match clicked {
@@ -855,6 +877,12 @@ pub fn suggestion_tail(
         Some(v) if v.busy() => ("Measuring\u{2026}", RowAct::Cancel(v.id)),
         Some(v) if v.can_retry() => ("Retry", RowAct::Retry(v.id)),
         _ => ("Find on TONE3000", RowAct::Find),
+    };
+    // (the page's heading says whose: a key too narrow for the whole words says "Find", not "Find on TONE3…")
+    let label = if act == RowAct::Find && widgets::button_width(&ctx, label, "", 12.0, false) > br.width() {
+        "Find"
+    } else {
+        label
     };
     let measuring = label.starts_with("Measuring");
     let r = widgets::button(
@@ -963,7 +991,7 @@ mod tests {
         )]);
         assert_eq!(views()[0].bar(), Some(None));
         assert_eq!(views()[0].short(), "640 KB");
-        // done: the row says so; Open in the amp room
+        // done: the row says so; Open the amp room
         let mut it = crate::captures::blank(Kind::Nam);
         it.name = "Plexi Crunch".into();
         stage(vec![(

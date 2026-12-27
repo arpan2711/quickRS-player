@@ -33,7 +33,7 @@ const YAW: f32 = 11.2;
 const PITCH: f32 = 4.7;
 /// Where the high e (the bottom string) at the camera's fret sits: the screen's centre column, 0.91 H down in
 /// spec 01's fits (Panic / Otherside side-by-sides want ≈0.925, Infected ≈0.88: the middle keeps the numbers in view).
-const ANCHOR_Y: f32 = 0.91;
+pub(super) const ANCHOR_Y: f32 = 0.91;
 /// The camera's fret sits this many frets right of the screen middle: RsCamera's pan target was fitted in the old
 /// 2D layout; the side-by-sides put the window 1.2-1.4 frets further right (Panic, Otherside; Cowboys 0.6).
 const CENTRE: f32 = -1.3;
@@ -298,6 +298,16 @@ impl View {
         r as f32 * 5.0 / (n - 1) as f32
     }
 
+    /// How much smaller a note box of size `gem` is drawn so it stays off the next string's (P62.18): as it is up to
+    /// six strings; an 8-string's rows are 0.71 apart, a box 0.8 tall.
+    pub fn row_fit(&self, gem: f32) -> f32 {
+        if self.n_str <= 6 {
+            return 1.0;
+        }
+        let gap = 5.0 / (self.n_str - 1) as f32;
+        (0.96 * gap / (super::notes::GEM_H * gem)).min(1.0)
+    }
+
     /// The bottom and top strings' heights.
     pub fn sy_bottom(&self) -> f32 {
         0.0
@@ -366,6 +376,28 @@ mod tests {
         assert_eq!(ys[6], 0.0);
         v.invert = true;
         assert_eq!(v.sy(6), 5.0);
+    }
+
+    /// P62.18: an 8-string chart's eight rows, none on another (public issue #31: the top string sat on the 7th), its
+    /// note boxes small enough to stay apart at every size; six strings and fewer as they were.
+    #[test]
+    fn eight_strings_get_eight_rows() {
+        let mut v = view();
+        assert_eq!(super::super::MAX_STRINGS, 8);
+        for gem in super::super::skin::GEM_SIZES {
+            v.n_str = 6;
+            assert_eq!(v.row_fit(gem), 1.0);
+            for n in [7, 8] {
+                v.n_str = n;
+                let ys: Vec<f32> = (0..n as i32).map(|s| v.sy(s)).collect();
+                let tall = super::super::notes::GEM_H * gem * v.row_fit(gem);
+                assert!(
+                    ys.windows(2).all(|w| w[0] - w[1] > tall),
+                    "{n} at {gem}: {ys:?} {tall}"
+                );
+            }
+        }
+        assert_eq!((v.sy(0), v.sy(7)), (5.0, 0.0));
     }
 
     #[test]

@@ -12,7 +12,6 @@ use qrs_library::Config;
 use serde_json::{Value, json};
 
 use crate::player::highway_size::size_from;
-use crate::player::tiles::TILES;
 use crate::player::tuner_face::Face;
 use crate::player::{Backdrop, LOOK_STEPS, NoteColours, gem_from};
 use crate::update;
@@ -20,19 +19,42 @@ use crate::update;
 /// The config.json keys a page owns (what its reset removes).
 pub fn keys(page: &str) -> &'static [&'static str] {
     match page {
-        "sound" | "audio" => &["volume", "guitar_volume", "monitor", "monitor_mic"],
-        // display_offset: the Screen timing, once the timing tool brings it (removing a missing key does nothing)
-        "timing" | "practice" => &["input_offset", "av_offset", "display_offset", "countdown"],
-        "tone" => &["tone_v2", "tone_custom", "tone_preset"],
+        "sound" | "audio" => &[
+            "volume",
+            "guitar_volume",
+            "monitor",
+            "monitor_mic",
+            crate::state::MONITOR_BY_INPUT,
+            "board_drive_match",
+            // the footer's master volume, and the even song levels (P61.12, D937)
+            crate::volume::MASTER_KEY,
+            crate::songlevel::EVEN_KEY,
+            crate::songlevel::TARGET_KEY,
+        ],
+        // display_offset: the Screen timing (removing a missing key does nothing)
+        // (timing_auto: Auto calibrate, back on)
+        "timing" | "practice" => &[
+            "input_offset",
+            crate::timing_cal::BY_HAND_KEY,
+            "av_offset",
+            "display_offset",
+            "countdown",
+            crate::timing_cal::AUTO_KEY,
+            crate::timing_cal::WAIT_KEY,
+            // (or old runs would set the latency again after the next song)
+            crate::timing_cal::RUNS_KEY,
+        ],
+        "tone" => &["tone_v2", crate::tones::SONGS_OWN, "tone_custom", "tone_preset"],
         "display" => &[
-            "knobs",
             "string_colors",
             crate::player::hints::FINGERS_KEY,
             "text_size",
+            crate::motion::KEY,
             "note_view",
             "notation",
             "tiles",
-            "lyrics_next",
+            "tiles_collapsed",
+            crate::player::setup_page::SETUP_FOLDED,
             "tuner_face",
             // the highway's background, note size, note colours and box size (P53.5: the confirm said "the highway")
             "hw_backdrop",
@@ -49,7 +71,10 @@ pub fn keys(page: &str) -> &'static [&'static str] {
             "hw_rs_tones",
             "hw_rs_sections",
             "hw_rs_beats",
+            // the floor's fret numbers (P57.2)
+            "hw_fret_numbers",
         ],
+        "experimental" => &[crate::experimental::LEVELS, crate::experimental::TEACHER],
         // (the note widget's place and size are kept: they're where you put it, not settings)
         "widget" => &[
             "note_widget",
@@ -71,12 +96,21 @@ pub fn keys(page: &str) -> &'static [&'static str] {
 }
 
 /// The pages Reset all resets (all but Tone: your tone is kept).
-pub const ALL: [&str; 7] = ["sound", "timing", "display", "widget", "library", "about", "nam"];
+pub const ALL: [&str; 8] = [
+    "sound",
+    "timing",
+    "display",
+    "widget",
+    "library",
+    "about",
+    "experimental",
+    "nam",
+];
 
-/// Never touched by a reset: folders, keys, scores, tones, calibration, the theme, the first-time setup's record.
-/// (Listed for the tests: no page owns one of them.)
+/// Never touched by a reset: folders, keys, scores, tones, calibration, the theme, the first-time setup's record,
+/// and what was asked or told once. (Listed for the tests: no page owns one of them.)
 #[cfg(test)]
-pub const KEPT: [&str; 15] = [
+pub const KEPT: [&str; 22] = [
     "nam_setup",
     "nam_songs",
     "nam_page",
@@ -86,12 +120,20 @@ pub const KEPT: [&str; 15] = [
     qrs_library::config::SEARCH_RS_DLC,
     "tone_presets",
     "tone_by_input",
+    "tone_by_hand",
     "input_cal",
     "theme",
     "dark_theme",
     "guitar_setup",
     "first_setup",
     "update_last_check",
+    // (what's plugged in; the rig following song tones; the converter's folder; told or asked once)
+    "instrument",
+    "board_follow",
+    "board_always_mine",
+    crate::convert::CONFIG_TO,
+    crate::settings::fastout::OFFER_KEY,
+    crate::songlevel::TOLD_KEY,
 ];
 
 /// The device prefs a page shows, back to their defaults (Sound: the devices, the channel, the RS setup;
@@ -121,16 +163,17 @@ pub fn prefs_of(cfg: &Config) -> AudioPrefs {
 }
 
 /// The key groups a page's reset covers: its own, and since P54.5 (D208) the parts that were pages of their own
-/// (Display holds the quickRS Widget card, Tone the amp captures).
+/// (Tone holds the amp captures; the widget is a page again since P62.7).
 pub fn groups(page: &str) -> &'static [&'static str] {
     match page {
-        "display" => &["display", "widget"],
+        "display" => &["display"],
         "tone" => &["tone", "nam"],
         "sound" | "audio" => &["sound"],
         "timing" | "practice" => &["timing"],
         "about" | "updates" => &["about"],
         "library" => &["library"],
         "widget" => &["widget"],
+        "experimental" => &["experimental"],
         "nam" => &["nam"],
         _ => &[],
     }
@@ -141,6 +184,11 @@ pub fn reset(cfg: &mut Config, page: &str) {
     for g in groups(page) {
         for k in keys(g) {
             cfg.remove(k);
+        }
+        // a reset widget opens on its NOTE view (P57.26, D734): written, as a config without the keys keeps the NECK
+        // view it always opened on
+        if *g == "widget" {
+            crate::notewidget::View::Note.write(cfg);
         }
     }
     if matches!(page, "sound" | "audio" | "timing" | "practice") {
@@ -161,27 +209,41 @@ pub fn reset_all(cfg: &mut Config) {
 fn default_of(key: &str) -> Option<Value> {
     Some(match key {
         "volume" | "guitar_volume" => json!(0.8),
-        "monitor" | "lyrics_next" | "select_preview" | "countdown" | "show_fingers" | update::KEY_CHECK => {
+        "monitor" | "select_preview" | "countdown" | "show_fingers" | update::KEY_CHECK => {
             json!(true)
         }
-        "note_widget_scale"
-        | "note_widget_chords"
-        | "note_widget_hold"
-        | "note_widget_hold_rs"
-        | "note_widget_hold_qrs" => json!(true),
-        "monitor_mic" | "string_colors" | "note_widget_more" | "note_widget" | "note_widget_lock" => {
+        "note_widget_chords" | "note_widget_hold" | "note_widget_hold_rs" | "note_widget_hold_qrs" => {
+            json!(true)
+        }
+        // (the widget's NOTE view: what a new widget and a reset one open on, P57.26)
+        "monitor_mic" | "string_colors" | "note_widget_more" | "note_widget_scale" | "note_widget"
+        | "note_widget_lock" => {
             json!(false)
         }
         "hw_rs_lights" | "hw_rs_crowd" | "hw_rs_tones" | "hw_rs_sections" | "hw_rs_beats" => json!(false),
+        crate::experimental::LEVELS | crate::experimental::TEACHER | crate::tones::SONGS_OWN => json!(false),
         "note_widget_heat" => json!(crate::notewidget::HEAT_DEFAULT),
         "input_offset" | "av_offset" | "display_offset" => json!(0.0),
+        crate::volume::MASTER_KEY => json!(1.0),
+        crate::songlevel::EVEN_KEY => json!(true),
+        crate::songlevel::TARGET_KEY => json!(qrs_audio::songlevel::DEFAULT_TARGET),
+        crate::timing_cal::AUTO_KEY => json!(true),
+        crate::timing_cal::WAIT_KEY => json!(false),
         "nam_input_dbu" => json!(qrs_audio::board::nam::INPUT_DBU),
         "tone_v2" => json!("as is"),
-        "knobs" => json!("amp"),
         "text_size" => json!(100),
-        "note_view" => json!("piano"),
+        crate::motion::KEY => json!(crate::motion::asked()),
+        "note_view" => json!("guitar"),
+        "hw_fret_numbers" => json!("rs"),
         update::KEY_SKIP => json!(""),
         _ => return None,
+    })
+}
+
+/// A saved list of card keys that names just `keys`.
+fn same_keys(v: &Value, keys: &[&str]) -> bool {
+    v.as_array().is_none_or(|a| {
+        a.len() == keys.len() && keys.iter().all(|k| a.iter().any(|x| x.as_str() == Some(*k)))
     })
 }
 
@@ -189,26 +251,17 @@ fn default_of(key: &str) -> Option<Value> {
 /// the tiles in their first order, each shown; the custom knobs where they start).
 pub fn is_default(key: &str, v: &Value) -> bool {
     match key {
-        // which saved tone is picked isn't a change by itself
-        "tone_preset" => true,
+        // which saved tone is picked isn't a change by itself, nor are the songs timed so far
+        "tone_preset" | crate::timing_cal::RUNS_KEY => true,
+        // (which cards are folded, in any order)
+        "tiles_collapsed" => same_keys(v, crate::player::tiles::FOLDED_AT_FIRST),
+        crate::player::setup_page::SETUP_FOLDED => same_keys(v, crate::player::setup_page::FOLDED_AT_FIRST),
         "notation" => v
             .as_object()
             .is_none_or(|m| m.values().all(|x| x.as_bool() != Some(false))),
-        "tiles" => {
-            let Some(items) = v.as_array() else {
-                return true;
-            };
-            let saved: Vec<(&str, bool)> = items
-                .iter()
-                .filter_map(|i| Some((i.get(0)?.as_str()?, i.get(1)?.as_bool()?)))
-                .collect();
-            let first: Vec<&str> = TILES
-                .iter()
-                .map(|t| t.0)
-                .filter(|k| saved.iter().any(|s| s.0 == *k))
-                .collect();
-            saved.iter().map(|s| s.0).eq(first) && saved.iter().all(|(_, on)| *on)
-        }
+        // (every card in its first place: the setting-up cards since P60.1; an old list's Rig and Tuner entries,
+        // left from when they were tiles, aren't the column's)
+        "tiles" => v.as_array().is_none() || crate::player::tiles::tiles_are_default(v),
         "tone_custom" => ToneParams::from_json(v) == ToneParams::default(),
         // (the choices as the highway and the tuner read them: an unknown word is their default too)
         "hw_backdrop" => Backdrop::parse(v.as_str().unwrap_or("")) == Backdrop::default(),
@@ -259,7 +312,16 @@ mod tests {
 
     fn full() -> Config {
         let mut c = Config::default();
-        for page in ["sound", "timing", "tone", "display", "widget", "library", "about"] {
+        for page in [
+            "sound",
+            "timing",
+            "tone",
+            "display",
+            "widget",
+            "library",
+            "about",
+            "experimental",
+        ] {
             for k in keys(page) {
                 c.set(k, json!(1));
             }
@@ -271,6 +333,7 @@ mod tests {
         let prefs = AudioPrefs {
             input: Choice::Device(nux()),
             channel: Some(1),
+            // (on: the default is off, so a reset has something to change)
             exclusive: true,
             buffer: Some(128),
             use_rs_setup: false,
@@ -290,7 +353,16 @@ mod tests {
 
     #[test]
     fn no_page_owns_a_kept_key_and_pages_dont_share() {
-        let pages = ["sound", "timing", "tone", "display", "widget", "library", "about"];
+        let pages = [
+            "sound",
+            "timing",
+            "tone",
+            "display",
+            "widget",
+            "library",
+            "about",
+            "experimental",
+        ];
         for page in pages {
             for k in keys(page) {
                 assert!(!KEPT.contains(k), "{page} resets {k}");
@@ -306,6 +378,103 @@ mod tests {
         assert!(!ALL.contains(&"tone"));
     }
 
+    /// Every config key a Settings page writes is one a page's reset removes, or is kept on purpose (P61.12, D937).
+    #[test]
+    fn every_key_a_page_writes_is_reset_or_kept() {
+        let owned: Vec<&str> = [
+            "sound",
+            "timing",
+            "tone",
+            "display",
+            "widget",
+            "library",
+            "about",
+            "experimental",
+            "nam",
+        ]
+        .iter()
+        .flat_map(|p| keys(p).iter().copied())
+        .collect();
+        let known = |k: &str| owned.contains(&k) || KEPT.contains(&k);
+        // written through a name, a value or a helper
+        for k in [
+            "volume",
+            "guitar_volume",
+            "monitor",
+            "monitor_mic",
+            crate::volume::MASTER_KEY,
+            crate::songlevel::EVEN_KEY,
+            crate::songlevel::TARGET_KEY,
+            crate::songlevel::TOLD_KEY,
+            crate::player::hints::FINGERS_KEY,
+            "tiles",
+            "tiles_collapsed",
+            "tone_v2",
+            crate::tones::SONGS_OWN,
+            "tone_custom",
+            "board_follow",
+            "input_cal",
+            "instrument",
+            crate::convert::CONFIG_TO,
+            crate::settings::fastout::OFFER_KEY,
+            crate::timing_cal::AUTO_KEY,
+            crate::timing_cal::WAIT_KEY,
+            crate::timing_cal::RUNS_KEY,
+            update::KEY_CHECK,
+        ] {
+            assert!(known(k), "{k}");
+        }
+        // written by name in the pages' own code: a new one fails here until it's listed
+        let code = [
+            include_str!("mod.rs"),
+            include_str!("audio.rs"),
+            include_str!("balance.rs"),
+            include_str!("convert.rs"),
+            include_str!("fastout.rs"),
+            include_str!("guide.rs"),
+            include_str!("library.rs"),
+            include_str!("nam.rs"),
+            include_str!("namintro.rs"),
+            include_str!("pages.rs"),
+            include_str!("screen_sync.rs"),
+            include_str!("setup.rs"),
+            include_str!("timing.rs"),
+            include_str!("tone.rs"),
+            include_str!("updates.rs"),
+            include_str!("widget.rs"),
+        ];
+        let mut found = 0;
+        for src in code {
+            let src = src.split("mod tests {").next().unwrap_or(src);
+            for lead in ["config.set(\"", "\"toggle:", "\"set:"] {
+                for after in src.split(lead).skip(1) {
+                    let end = after.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+                    let k = &after[..end.unwrap_or(after.len())];
+                    if !k.is_empty() {
+                        found += 1;
+                        assert!(known(k), "{k}");
+                    }
+                }
+            }
+        }
+        assert!(found > 10, "{found}");
+    }
+
+    #[test]
+    fn the_volumes_and_even_levels_reset_with_sound() {
+        for (k, v) in [
+            (crate::volume::MASTER_KEY, json!(0.4)),
+            (crate::songlevel::EVEN_KEY, json!(false)),
+            (crate::songlevel::TARGET_KEY, json!(-20.0)),
+        ] {
+            let mut c = Config::default();
+            c.set(k, v);
+            assert!(differs(&c, "sound"), "{k}");
+            reset(&mut c, "sound");
+            assert!(c.get(k).is_none() && !differs(&c, "sound"), "{k}");
+        }
+    }
+
     #[test]
     fn a_page_reset_touches_only_its_own() {
         let mut c = full();
@@ -317,10 +486,11 @@ mod tests {
         assert!(c.get("input_offset").is_none() && c.get("av_offset").is_none());
         let p = prefs_of(&c);
         assert!(!p.exclusive && p.buffer.is_none());
+        assert!(c.get(crate::timing_cal::RUNS_KEY).is_none());
         // the Sound page's device choice and the other pages' keys stay
         assert_eq!(p.input, before.input);
         assert_eq!(p.channel, Some(1));
-        assert!(c.get("volume").is_some() && c.get("knobs").is_some() && c.get("tone_v2").is_some());
+        assert!(c.get("volume").is_some() && c.get("text_size").is_some() && c.get("tone_v2").is_some());
         reset(&mut c, "sound");
         let p = prefs_of(&c);
         assert_eq!(p.input, Choice::Auto);
@@ -348,10 +518,16 @@ mod tests {
         c.set("notation", json!({"show": true, "rests": true}));
         c.set("tiles", json!([["board", true], ["note", true], ["tuner", true]]));
         assert!(!differs(&c, "display"));
-        c.set("tiles", json!([["note", true], ["board", true]]));
+        c.set("tiles", json!([["score", true], ["note", true]]));
         assert!(differs(&c, "display"));
-        c.set("tiles", json!([["board", false]]));
+        c.set("tiles", json!([["note", false]]));
         assert!(differs(&c, "display"));
+        // (the Rig and the Tuner aren't the column's since P57.16: their old entries are no change)
+        c.set(
+            "tiles",
+            json!([["note", true], ["board", false], ["tuner", false]]),
+        );
+        assert!(!differs(&c, "display"));
         c.set("tiles", json!([["board", true]]));
         c.set("notation", json!({"show": false}));
         assert!(differs(&c, "display"));
@@ -409,11 +585,21 @@ mod tests {
         c.set("hw_size", json!(150));
         reset(&mut c, "display");
         assert!(c.get("hw_size").is_none() && !differs(&c, "display"));
-        // Display's reset covers the widget card, Tone's the amp captures' level (P54.5)
+        // the widget's reset is its own page's (P62.7), Tone's covers the amp captures' level (P54.5)
         c.set("note_widget_heat", json!(true));
-        assert!(differs(&c, "display") && differs(&c, "widget"));
+        assert!(!differs(&c, "display") && differs(&c, "widget"));
         reset(&mut c, "display");
+        assert!(c.get("note_widget_heat").is_some());
+        reset(&mut c, "widget");
         assert!(c.get("note_widget_heat").is_none());
+        // (the experimental switches are their page's since P62.11)
+        c.set(crate::experimental::LEVELS, json!(true));
+        assert!(!differs(&c, "display") && differs(&c, "experimental"));
+        reset(&mut c, "experimental");
+        assert!(c.get(crate::experimental::LEVELS).is_none());
+        // (switched on and off again is no change)
+        c.set(crate::experimental::LEVELS, json!(false));
+        assert!(!differs(&c, "experimental"));
         c.set("nam_input_dbu", json!(4.0));
         assert!(differs(&c, "tone"));
         reset(&mut c, "tone");

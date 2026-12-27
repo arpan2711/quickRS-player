@@ -11,13 +11,16 @@
 //!   three under `SHAKY`, step the speed back down, never below where the ladder started. Each loop keeps its own
 //!   ladder while the song is open, in continuous mode too. One switch, "Step up after clean loops" (config
 //!   `auto_level`, with `speed_ladder` kept the same).
-//! - Writes go through one worker thread, in order (`record_later`, `store_levels_later`; round-3 E8, D619): a
+//! - Writes go through the app's writer thread (`qrs_library::saver`, P61.28), in order (`record_later`, `store_levels_later`; round-3 E8, D619): a
 //!   progress.json locked by OneDrive or an antivirus is retried for about 1.5 s before it's given up on, and that
-//!   wait mustn't freeze the window at every stop. `flush` waits for them (opening a part's kept levels, quitting).
+//!   wait mustn't freeze the window at every stop. A part opened meanwhile takes its levels from
+//!   the queue (`latest_levels`), with no wait.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Condvar, Mutex};
+#[cfg(test)]
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -285,6 +288,12 @@ enum Job {
         Sender<std::io::Result<(Vec<Best>, Outcome)>>,
     ),
     Levels(PathBuf, String, qrs_analysis::dyndiff::Saved, f64, f64),
+    /// A loop's ladder speed: (path, key, range, (speed, from), at).
+    Loop(PathBuf, String, (i64, i64), (f64, f64), f64),
+    /// A loop's kept ladder, read in turn (`load_loop_later`).
+    Kept(PathBuf, String, (i64, i64), Sender<Option<(f64, f64)>>),
+    /// A practised spot (`keep_spot_later`).
+    Spot(PathBuf, String, (i64, i64), Spot),
 }
 
 /// Writes queued and not yet done, and a wake for `flush`.
@@ -294,49 +303,61 @@ fn pending() -> std::sync::MutexGuard<'static, usize> {
     PENDING.0.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Counts a job done when it goes, however it ends (a panic mustn't leave `flush` waiting).
+struct Done;
+
+impl Drop for Done {
+    fn drop(&mut self) {
+        *pending() -= 1;
+        PENDING.1.notify_all();
+    }
+}
+
 fn run_job(job: Job) {
     match job {
         Job::Record(path, key, run, reply) => {
             let _ = reply.send(record(&path, &key, run));
         }
-        Job::Levels(path, key, saved, level, at) => {
-            if let Err(e) = store_levels(&path, &key, &saved, level, at) {
-                crate::applog::write(&format!("progress: couldn't keep the levels: {e}"));
+        Job::Loop(path, key, range, speed_from, at) => {
+            if let Err(e) = store_loop(&path, &key, range, speed_from, at) {
+                crate::applog::write(&format!("progress: couldn't keep the loop's speed: {e}"));
             }
         }
-    }
-}
-
-/// The writer thread, started on first use; None when it couldn't be (the write then runs where it's asked).
-fn writer() -> Option<&'static Sender<Job>> {
-    static TX: OnceLock<Option<Sender<Job>>> = OnceLock::new();
-    TX.get_or_init(|| {
-        let (tx, rx) = channel::<Job>();
-        std::thread::Builder::new()
-            .name("qrs-progress".into())
-            .spawn(move || {
-                for job in rx {
-                    // (a panic in one write mustn't leave `flush` waiting or stop the next)
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(job)));
-                    *pending() -= 1;
-                    PENDING.1.notify_all();
+        Job::Kept(path, key, range, reply) => {
+            let _ = reply.send(load_loop(&path, &key, range));
+        }
+        Job::Spot(path, key, range, spot) => match store_spot(&path, &key, range, spot) {
+            Ok(()) => {
+                let mut q = queued_spots();
+                let k = (path, key, range);
+                if q.get(&k) == Some(&spot) {
+                    q.remove(&k);
                 }
-            })
-            .ok()
-            .map(|_| tx)
-    })
-    .as_ref()
+            }
+            Err(e) => crate::applog::write(&format!("progress: couldn't keep the practice: {e}")),
+        },
+        Job::Levels(path, key, saved, level, at) => match store_levels(&path, &key, &saved, level, at) {
+            Ok(_) => {
+                // (not when a later one is queued behind this)
+                let mut q = queued();
+                let k = (path, key);
+                if q.get(&k).is_some_and(|(s, l)| *s == saved && *l == level) {
+                    q.remove(&k);
+                }
+            }
+            Err(e) => crate::applog::write(&format!("progress: couldn't keep the levels: {e}")),
+        },
+    }
 }
 
+/// On the app's writer thread (`qrs_library::saver`), in order with its other saves.
 fn queue(job: Job) {
-    let Some(tx) = writer() else {
-        return run_job(job);
-    };
     *pending() += 1;
-    if let Err(std::sync::mpsc::SendError(job)) = tx.send(job) {
-        *pending() -= 1;
+    let done = Done;
+    qrs_library::saver::job(move || {
+        let _done = done;
         run_job(job);
-    }
+    });
 }
 
 /// `record` on the writer thread: the answer comes on the receiver.
@@ -348,11 +369,56 @@ pub fn record_later(path: &Path, key: &str, run: Run) -> Receiver<std::io::Resul
 
 /// `store_levels` on the writer thread (a failure is logged).
 pub fn store_levels_later(path: &Path, key: &str, saved: qrs_analysis::dyndiff::Saved, level: f64, at: f64) {
+    queued().insert((path.to_path_buf(), key.to_string()), (saved.clone(), level));
     queue(Job::Levels(path.to_path_buf(), key.to_string(), saved, level, at));
 }
 
+/// Levels on their way to progress.json (a failed write stays here for the session).
+type Queued = HashMap<(PathBuf, String), (qrs_analysis::dyndiff::Saved, f64)>;
+
+fn queued() -> std::sync::MutexGuard<'static, Queued> {
+    static Q: std::sync::LazyLock<Mutex<Queued>> = std::sync::LazyLock::new(Default::default);
+    Q.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A part's kept levels as last said: those still being written, else the file's. No wait for the writer (round 2
+/// L8: opening a part waited up to 2 s on the window's thread).
+pub fn latest_levels(path: &Path, key: &str) -> Option<(qrs_analysis::dyndiff::Saved, f64)> {
+    let waiting = queued().get(&(path.to_path_buf(), key.to_string())).cloned();
+    waiting.or_else(|| load_levels(path, key))
+}
+
+/// `store_loop` on the writer thread (a failure is logged).
+pub fn store_loop_later(path: &Path, key: &str, range: (i64, i64), speed_from: (f64, f64), at: f64) {
+    queue(Job::Loop(
+        path.to_path_buf(),
+        key.to_string(),
+        range,
+        speed_from,
+        at,
+    ));
+}
+
+/// `load_loop` on the writer thread, after what's queued (a loop kept a moment ago is read back), so no frame waits
+/// for a file held by another program.
+pub fn load_loop_later(path: &Path, key: &str, range: (i64, i64)) -> Receiver<Option<(f64, f64)>> {
+    let (tx, rx) = channel();
+    queue(Job::Kept(path.to_path_buf(), key.to_string(), range, tx));
+    qrs_library::saver::hurry();
+    rx
+}
+
+/// A write that hasn't finished, for as long as this is kept (tests: what `flush` waits for).
+#[cfg(test)]
+pub(crate) fn hold_write() -> impl Drop {
+    *pending() += 1;
+    Done
+}
+
 /// Wait (at most `limit`) for the writes queued so far; whether they're all done.
+#[cfg(test)]
 pub fn flush(limit: Duration) -> bool {
+    qrs_library::saver::hurry();
     let n = pending();
     let (n, _) = PENDING
         .1
@@ -481,6 +547,197 @@ pub fn store_loop(
         path,
         &serde_json::to_string(&Value::Object(all)).unwrap_or_default(),
     )
+}
+
+// -- practised spots (D1074) --------------------------------------------------------------------------------------
+
+/// progress.json's key for what each practised loop has reached: {"<song id>|<part>": {"<a ms>-<b ms>": {"acc",
+/// "acc_speed", "full", "best_at", "speed", "at"}}}. An object, as "loops" is: older builds write it back untouched,
+/// and fields a newer one adds to a spot are kept.
+pub const SPOTS_KEY: &str = "spots";
+/// Spots kept per song part, and parts with spots kept at all (the ones practised longest ago go).
+pub const SPOTS_PER_PART: usize = 48;
+pub const SPOT_PARTS: usize = 400;
+
+/// What one loop has reached.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spot {
+    /// The best pass: its accuracy, the speed it was at, with every note showing, and when.
+    pub acc: f64,
+    pub acc_speed: f64,
+    pub full: bool,
+    pub best_at: f64,
+    /// The speed it had got to, and when it was last practised.
+    pub speed: f64,
+    pub at: f64,
+}
+
+impl Spot {
+    /// Played clean, at the song's speed, with every note.
+    pub fn mastered(&self) -> bool {
+        self.full && self.acc >= CLEAN - 1e-9 && self.acc_speed >= 1.0 - 1e-6
+    }
+
+    /// The order of "best": a clean pass over one that isn't, the faster of two clean ones, else the more accurate.
+    fn rank(&self) -> (bool, f64, f64) {
+        let clean = self.acc >= CLEAN - 1e-9;
+        if clean {
+            (true, self.acc_speed + f64::from(u8::from(self.full)), self.acc)
+        } else {
+            (false, self.acc, self.acc_speed)
+        }
+    }
+
+    /// This after one more pass `p` (a spot of that pass alone): the best of both, the newer speed and time.
+    pub fn after(self, p: Spot) -> Spot {
+        let best = if p.rank() >= self.rank() { p } else { self };
+        Spot {
+            speed: p.speed,
+            at: p.at,
+            ..best
+        }
+    }
+
+    /// The best pass in words: "100% at 90% speed, today" (`day`: when it was practised last).
+    pub fn words(&self, day: &str) -> String {
+        let pc = |v: f64| (v * 100.0).round() as i64;
+        let speed = if self.acc_speed >= 1.0 - 1e-6 && self.acc_speed < 1.0 + 1e-6 {
+            "full speed".to_string()
+        } else {
+            format!("{}% speed", pc(self.acc_speed))
+        };
+        format!("{} at {speed}, {day}", super::history::pct(self.acc))
+    }
+}
+
+fn spot_from_json(v: &Value) -> Option<Spot> {
+    let n = |k: &str| v.get(k).and_then(Value::as_f64);
+    let speed = n("speed")?;
+    let acc = n("acc")?.clamp(0.0, 1.0);
+    let at = n("at").unwrap_or(0.0);
+    (0.25..=1.5).contains(&speed).then_some(Spot {
+        acc,
+        acc_speed: n("acc_speed").unwrap_or(speed),
+        full: v.get("full").and_then(Value::as_bool).unwrap_or(false),
+        best_at: n("best_at").unwrap_or(at),
+        speed,
+        at,
+    })
+}
+
+fn range_of(s: &str) -> Option<(i64, i64)> {
+    let (a, b) = s.split_once('-')?;
+    Some((a.parse().ok()?, b.parse().ok()?))
+}
+
+/// Spots still on their way to the file.
+type QueuedSpots = HashMap<(PathBuf, String, (i64, i64)), Spot>;
+
+fn queued_spots() -> std::sync::MutexGuard<'static, QueuedSpots> {
+    static Q: std::sync::LazyLock<Mutex<QueuedSpots>> = std::sync::LazyLock::new(Default::default);
+    Q.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+static SPOT_STAMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Goes up with every spot kept this session (views cache against it).
+pub fn spots_stamp() -> u64 {
+    SPOT_STAMP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A song part's practised loops, by their ends in ms (none when nothing is kept).
+pub fn load_spots(path: &Path, key: &str) -> HashMap<(i64, i64), Spot> {
+    let all = read(path);
+    let mut out: HashMap<(i64, i64), Spot> = all
+        .get(SPOTS_KEY)
+        .and_then(|s| s.get(key))
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| Some((range_of(k)?, spot_from_json(v)?)))
+                .collect()
+        })
+        .unwrap_or_default();
+    for ((p, k, range), spot) in queued_spots().iter() {
+        if p == path && k == key {
+            out.insert(*range, *spot);
+        }
+    }
+    out
+}
+
+/// Keep a spot (the whole of it, as `Spot::after` made it). As the other writes: a progress.json that can't be read
+/// is never saved over (D410), and neither is a "spots" shaped as this build doesn't know.
+pub fn store_spot(path: &Path, key: &str, range: (i64, i64), s: Spot) -> std::io::Result<()> {
+    let mut all = match qrs_library::paths::read_json_file(path) {
+        qrs_library::paths::JsonFile::Object(m) => m,
+        qrs_library::paths::JsonFile::Unreadable(e) => {
+            return Err(std::io::Error::other(format!(
+                "progress.json couldn't be read ({e}), so it isn't saved over"
+            )));
+        }
+        _ => Map::new(),
+    };
+    let newer = || std::io::Error::other("progress.json's spots are from a newer quickRS: left as they are");
+    let mut spots = match all.remove(SPOTS_KEY) {
+        None => Map::new(),
+        Some(Value::Object(m)) => m,
+        Some(_) => return Err(newer()),
+    };
+    let mut part = match spots.remove(key) {
+        None => Map::new(),
+        Some(Value::Object(m)) => m,
+        Some(_) => return Err(newer()),
+    };
+    let name = format!("{}-{}", range.0, range.1);
+    let mut e = match part.remove(&name) {
+        None => Map::new(),
+        Some(Value::Object(m)) => m,
+        Some(_) => return Err(newer()),
+    };
+    let r = |v: f64| (v * 10000.0).round() / 10000.0;
+    for (k, v) in [
+        ("acc", json!(r(s.acc))),
+        ("acc_speed", json!(r(s.acc_speed))),
+        ("full", json!(s.full)),
+        ("best_at", json!(s.best_at.round())),
+        ("speed", json!(r(s.speed))),
+        ("at", json!(s.at.round())),
+    ] {
+        e.insert(k.to_string(), v);
+    }
+    part.insert(name, Value::Object(e));
+    let at = |v: &Value| v.get("at").and_then(Value::as_f64).unwrap_or(0.0);
+    oldest_out(&mut part, SPOTS_PER_PART, at);
+    spots.insert(key.to_string(), Value::Object(part));
+    oldest_out(&mut spots, SPOT_PARTS, |part| {
+        part.as_object()
+            .map_or(0.0, |m| m.values().map(at).fold(0.0, f64::max))
+    });
+    all.insert(SPOTS_KEY.to_string(), Value::Object(spots));
+    qrs_library::paths::write_atomic(
+        path,
+        &serde_json::to_string(&Value::Object(all)).unwrap_or_default(),
+    )
+}
+
+/// Keep `max` entries of `m`, the ones practised last.
+fn oldest_out(m: &mut Map<String, Value>, max: usize, at: impl Fn(&Value) -> f64) {
+    if m.len() <= max {
+        return;
+    }
+    let mut order: Vec<(f64, String)> = m.iter().map(|(k, v)| (at(v), k.clone())).collect();
+    order.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (_, k) in order.drain(max..) {
+        m.remove(&k);
+    }
+}
+
+/// `store_spot` on the writer thread; read back at once through `load_spots`.
+pub fn keep_spot_later(path: &Path, key: &str, range: (i64, i64), spot: Spot) {
+    queued_spots().insert((path.to_path_buf(), key.to_string(), range), spot);
+    SPOT_STAMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    queue(Job::Spot(path.to_path_buf(), key.to_string(), range, spot));
 }
 
 /// Where the player has got to in other songs: the mean level of the `SKILL_PARTS` parts played last (not `but`),
@@ -744,6 +1001,10 @@ mod tests {
         assert_eq!(load_loop(&path, "s|Lead", (6000, 9000)), Some((0.7, 0.7)));
         assert_eq!(load_loop(&path, "t|Bass", (1000, 5000)), Some((0.6, 0.5)));
         assert_eq!(load_loop(&path, "s|Lead", (1000, 5001)), None);
+        // (and through the writer thread, as the player keeps it)
+        store_loop_later(&path, "s|Lead", (2000, 3000), (0.75, 0.6), 5.0);
+        assert!(flush(Duration::from_secs(10)));
+        assert_eq!(load_loop(&path, "s|Lead", (2000, 3000)), Some((0.75, 0.6)));
         assert_eq!(load(&path, "s|Lead").len(), 1, "the bests stay");
         // a step later replaces the loop's entry
         store_loop(&path, "s|Lead", (1000, 5000), (0.9, 0.7), 6.0).unwrap();
@@ -980,5 +1241,78 @@ mod tests {
         let mut h = Ladder::default();
         h.pass(0.8, 0.1);
         assert_eq!(h.pass(0.8, 0.1), Step::Stay);
+    }
+    /// D1074: spots are added to progress.json without touching the rest; an old file has none; what a newer
+    /// quickRS wrote is kept; and the file stays bounded.
+    #[test]
+    fn spots_are_kept_without_harming_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("progress.json");
+        let spot = |at: f64| Spot {
+            acc: 0.97,
+            acc_speed: 0.9,
+            full: true,
+            best_at: at,
+            speed: 0.95,
+            at,
+        };
+        std::fs::write(
+            &path,
+            r#"{"s|Lead": [{"speed":90,"level":100,"acc":0.5}], "newer": 7}"#,
+        )
+        .unwrap();
+        assert!(load_spots(&path, "s|Lead").is_empty(), "an old file");
+        store_spot(&path, "s|Lead", (1000, 2000), spot(5.0)).unwrap();
+        assert_eq!(load_spots(&path, "s|Lead")[&(1000, 2000)], spot(5.0));
+        let v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(v["newer"], 7);
+        assert_eq!(load(&path, "s|Lead").len(), 1);
+        // a newer quickRS's extra field on a spot stays
+        std::fs::write(
+            &path,
+            r#"{"spots": {"s|Lead": {"1000-2000": {"speed":0.8,"acc":0.5,"tries":3}}}}"#,
+        )
+        .unwrap();
+        store_spot(&path, "s|Lead", (1000, 2000), spot(6.0)).unwrap();
+        let v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(v["spots"]["s|Lead"]["1000-2000"]["tries"], 3);
+        // a shape this build doesn't know is left as it is
+        let newer = r#"{"spots": [1, 2]}"#;
+        std::fs::write(&path, newer).unwrap();
+        assert!(store_spot(&path, "s|Lead", (1000, 2000), spot(7.0)).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+        // bounded
+        std::fs::write(&path, "{}").unwrap();
+        for k in 0..SPOTS_PER_PART + 5 {
+            store_spot(&path, "s|Lead", (k as i64, k as i64 + 1), spot(k as f64)).unwrap();
+        }
+        let kept = load_spots(&path, "s|Lead");
+        assert_eq!(kept.len(), SPOTS_PER_PART);
+        assert!(
+            !kept.contains_key(&(0, 1)) && kept.contains_key(&(52, 53)),
+            "the oldest go"
+        );
+    }
+
+    #[test]
+    fn the_best_pass_is_the_fastest_clean_one() {
+        let pass = |acc, speed, at| Spot {
+            acc,
+            acc_speed: speed,
+            full: true,
+            best_at: at,
+            speed,
+            at,
+        };
+        let s = pass(1.0, 0.7, 1.0).after(pass(0.92, 1.0, 2.0));
+        assert_eq!((s.acc, s.acc_speed, s.at), (0.92, 1.0, 2.0));
+        assert!(s.mastered());
+        let s = s.after(pass(0.4, 1.0, 3.0));
+        assert_eq!((s.acc, s.best_at, s.at), (0.92, 2.0, 3.0));
+        assert_eq!(pass(1.0, 0.9, 1.0).words("today"), "100% at 90% speed, today");
+        assert_eq!(
+            pass(0.96, 1.0, 1.0).words("yesterday"),
+            "96% at full speed, yesterday"
+        );
     }
 }

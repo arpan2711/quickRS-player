@@ -17,6 +17,11 @@
 //! - `covered` (D573): a floating panel (`floating`: the full screens' dock cards) lies over what must stay readable
 //!   (`keep_clear`: the tab's cursor row and the row after it). Over any other row it's fine (P54.44, D685): the
 //!   cards are see-through glass over the rows ahead, and their words over the page's aren't an `overlap`;
+//! - `buried` (P57.29): a button (`control`) under a panel painted after it in the same layer: a card drawn over the
+//!   footer's keys (0.6.1 QA: the guitar setup's YOUR SETTINGS over Finish, Back and Close), which no text overlap
+//!   shows when the panel has no words where the key's are;
+//! - `tight` (D1088): two lines of words, one under the other, nearer than 1.25 of their size (1.15 of it for a title
+//!   and its caption, whose sizes differ): larger text on steps drawn for the normal one;
 //! - `small`: text under the readable floor (QUICKRS_LAYOUT_FLOOR physical pixels, 7 by default), unless it's the
 //!   print on a picture (a unit's face, the VU dial: `art` marks where those are drawn; D281).
 //!
@@ -34,26 +39,61 @@ use serde_json::{Value, json};
 static ON: AtomicBool = AtomicBool::new(false);
 /// This frame's pictures with print on them (the frame's pass number, the rect).
 static ART: Mutex<Vec<(u64, Rect)>> = Mutex::new(Vec::new());
+/// This frame's parts of pictures whose words are meant to be read (`read_in_art`).
+static READ: Mutex<Vec<(u64, Rect)>> = Mutex::new(Vec::new());
+/// Textures that are only a soft falloff (a pool of light): any shape is theirs.
+static SOFT: Mutex<Vec<egui::TextureId>> = Mutex::new(Vec::new());
 /// This frame's marks for `empty` and `covered` (the pass number, what, the rect, its name).
 static MARKS: Mutex<Vec<(u64, Mark, Rect, String)>> = Mutex::new(Vec::new());
 /// This frame's floating panels, where their painting starts (the pass number, the layer, the shape index there, the
 /// rect): what's painted from there in the rect is the panel's, what was before it the page under the glass.
 static FLOATS: Mutex<Vec<(u64, LayerId, usize, Rect)>> = Mutex::new(Vec::new());
+/// This frame's buttons, where their painting starts (the pass number, the layer, the shape index there, the rect,
+/// its label), for `buried`.
+static CONTROLS: Mutex<Vec<(u64, LayerId, usize, Rect, String)>> = Mutex::new(Vec::new());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mark {
     Label,
     Floating,
     KeepClear,
+    /// a panel opened on purpose over the page (a menu, the downloads card from its badge): what it covers isn't
+    /// `buried`
+    Popover,
+    /// a scrolled list's view: what its top or bottom edge cuts is scrolled out, not `cut`
+    ScrollView,
+    /// no words in it may be cut (`whole_words`)
+    WholeWords,
+    /// a shorter form of a control's words that says something else (`shortened`)
+    Lost,
+}
+
+/// The frame that marks are of: its pass number. In the tests a window has the process to share with those of the tests
+/// beside it, so theirs has the thread's number over it (P63.7: a key of one was "buried" under a panel of another's).
+fn pass_of(ctx: &egui::Context) -> u64 {
+    let n = ctx.cumulative_pass_nr();
+    #[cfg(test)]
+    {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        thread_local!(static ME: u64 = NEXT.fetch_add(1, Ordering::Relaxed) << 40);
+        ME.with(|t| t | n)
+    }
+    #[cfg(not(test))]
+    n
+}
+
+/// A mark of frame `x` isn't an old one at frame `pass`.
+fn still(x: u64, pass: u64) -> bool {
+    x == pass || cfg!(test) && x >> 40 != pass >> 40
 }
 
 fn mark(ctx: &egui::Context, m: Mark, r: Rect, what: &str) {
     if !ON.load(Ordering::Relaxed) || !r.is_positive() {
         return;
     }
-    let pass = ctx.cumulative_pass_nr();
+    let pass = pass_of(ctx);
     let mut a = MARKS.lock().unwrap_or_else(|e| e.into_inner());
-    a.retain(|x| x.0 == pass);
+    a.retain(|x| still(x.0, pass));
     a.push((pass, m, r, what.to_string()));
 }
 
@@ -69,12 +109,34 @@ pub fn floating(ctx: &egui::Context, layer: LayerId, r: Rect, what: &str, standi
         mark(ctx, Mark::Floating, r, what);
     }
     if ON.load(Ordering::Relaxed) && r.is_positive() {
-        let pass = ctx.cumulative_pass_nr();
+        let pass = pass_of(ctx);
         let at = ctx.graphics(|g| g.get(layer).map_or(0, |l| l.next_idx().0));
         let mut a = FLOATS.lock().unwrap_or_else(|e| e.into_inner());
-        a.retain(|x| x.0 == pass);
+        a.retain(|x| still(x.0, pass));
         a.push((pass, layer, at, r));
     }
+}
+
+/// `r` is a scrolled view: words its top or bottom edge cuts are scrolled out of it.
+pub fn scroll_view(ctx: &egui::Context, r: Rect) {
+    mark(ctx, Mark::ScrollView, r, "");
+}
+
+/// `r` is a button on `layer`, about to be painted: nothing painted after it may cover it (`buried`).
+pub fn control(ctx: &egui::Context, layer: LayerId, r: Rect, what: &str) {
+    if !ON.load(Ordering::Relaxed) || !r.is_positive() {
+        return;
+    }
+    let pass = pass_of(ctx);
+    let at = ctx.graphics(|g| g.get(layer).map_or(0, |l| l.next_idx().0));
+    let mut a = CONTROLS.lock().unwrap_or_else(|e| e.into_inner());
+    a.retain(|x| still(x.0, pass));
+    a.push((pass, layer, at, r, what.to_string()));
+}
+
+/// `r` is a panel the user opened over the page (it closes again): the buttons it covers aren't `buried`.
+pub fn popover(ctx: &egui::Context, r: Rect, what: &str) {
+    mark(ctx, Mark::Popover, r, what);
 }
 
 /// `r` must stay readable: nothing floating may lie over it (the tab's cursor row, the row after it).
@@ -82,10 +144,38 @@ pub fn keep_clear(ctx: &egui::Context, r: Rect, what: &str) {
     mark(ctx, Mark::KeepClear, r, what);
 }
 
+/// No words inside `r` may be cut with "…", however long: each cut there is `short` (a sheet of instructions; R1:
+/// "…(turns Au…" passed as a long title).
+pub fn whole_words(ctx: &egui::Context, r: Rect) {
+    mark(ctx, Mark::WholeWords, r, "whole words");
+}
+
+/// A control at `r` shows `shown` for `whole` (a chip's short form): a "no", "not", "off" or "muted" the whole says
+/// and the shown words don't is a `meaning` problem ("no input" shortened to "input", D1053).
+pub fn shortened(ctx: &egui::Context, r: Rect, shown: &str, whole: &str) {
+    if drops_the_status(shown, whole) {
+        mark(ctx, Mark::Lost, r, &format!("{shown} (for {whole})"));
+    }
+}
+
+/// Whether `shown` loses the word of `whole` that says something isn't so.
+pub fn drops_the_status(shown: &str, whole: &str) -> bool {
+    let says = |s: &str| {
+        s.split(|c: char| !c.is_alphanumeric()).any(|w| {
+            ["no", "not", "off", "muted", "gone"]
+                .iter()
+                .any(|n| w.eq_ignore_ascii_case(n))
+        })
+    };
+    says(whole) && !says(shown)
+}
+
 /// Screenshot mode is on: `art` starts keeping what it's told.
 pub fn turn_on() {
     ON.store(true, Ordering::Relaxed);
     qrs_ui::text::keep_cuts(true);
+    qrs_ui::knobs::keep_dials();
+    qrs_ui::widgets::keep_keys();
 }
 
 /// A cut that loses a short label's meaning: `whole` cut to `shown` (ending in "…").
@@ -97,13 +187,41 @@ pub fn short_cut(shown: &str, whole: &str) -> bool {
     kept < 4 || n <= 14 || (words <= 2 && n <= 20)
 }
 
+/// `r` is a part of a picture whose words are meant to be read (an open unit's added knobs, a cabinet's controls):
+/// held to the floor like the app's own text, though the art round it isn't (P61: "ADDED" was 6 pixels tall and the
+/// report said the smallest text was 10).
+pub fn read_in_art(ctx: &egui::Context, r: Rect) {
+    if !ON.load(Ordering::Relaxed) {
+        return;
+    }
+    let pass = pass_of(ctx);
+    let mut a = READ.lock().unwrap_or_else(|e| e.into_inner());
+    a.retain(|x| still(x.0, pass));
+    a.push((pass, r));
+}
+
+/// `tex` has no shape of its own (a soft disc of light): stretching it isn't a fault.
+pub fn soft(tex: egui::TextureId) {
+    if ON.load(Ordering::Relaxed) {
+        let mut a = SOFT.lock().unwrap_or_else(|e| e.into_inner());
+        if !a.contains(&tex) {
+            a.push(tex);
+        }
+    }
+}
+
+/// Whether text centred at `c` is only a picture's print.
+fn only_art(c: egui::Pos2, art: &[Rect], read: &[Rect]) -> bool {
+    art.iter().any(|r| r.contains(c)) && !read.iter().any(|r| r.contains(c))
+}
+
 /// `r` is a picture whose print isn't meant to be read at every size (a unit's face, a miniature, the VU dial's
 /// numbers): its text isn't held to the floor. Nothing is kept outside screenshot mode.
 pub fn art(ctx: &egui::Context, r: Rect) {
     if !ON.load(Ordering::Relaxed) {
         return;
     }
-    let pass = ctx.cumulative_pass_nr();
+    let pass = pass_of(ctx);
     let mut a = ART.lock().unwrap_or_else(|e| e.into_inner());
     if a.last().is_some_and(|x| x.0 != pass) {
         a.clear();
@@ -119,6 +237,8 @@ struct Text {
     text: String,
     px: f32,
     elided: bool,
+    /// its baseline (its first line's)
+    base: f32,
     /// a space before / after its words (one run of a line drawn in several styles: the space is the line's)
     spaced: (bool, bool),
 }
@@ -158,6 +278,10 @@ struct Scene {
     marks: Vec<(Mark, Rect, String)>,
     /// the floating panels: (layer, the first seq painted for it, its rect)
     floats: Vec<(usize, usize, Rect)>,
+    /// the buttons: (layer, the first seq painted for it, its rect, its label)
+    controls: Vec<(usize, usize, Rect, String)>,
+    /// the dials' ticks: (layer, the seq they're painted from, centre, inner and outer radius)
+    dials: Vec<(usize, usize, egui::Pos2, (f32, f32))>,
 }
 
 impl Scene {
@@ -327,9 +451,13 @@ impl Scene {
             return;
         }
         let mut ink = Rect::NOTHING;
+        let mut base = f32::NAN;
         for row in &g.rows {
-            if row.row.glyphs.is_empty() {
+            let Some(first) = row.row.glyphs.first() else {
                 continue;
+            };
+            if base.is_nan() {
+                base = row.pos.y + first.pos.y;
             }
             let b = row.row.visuals.mesh_bounds;
             if b.is_positive() {
@@ -348,6 +476,7 @@ impl Scene {
             text: text.chars().take(60).collect(),
             px,
             elided: g.elided,
+            base: t.mul_pos(pos2(0.0, base + ts.pos.y)).y,
             spaced,
         });
     }
@@ -364,7 +493,7 @@ pub fn check(ctx: &egui::Context, path: &Path) -> usize {
         .unwrap_or(7.0);
     let mut sc = Scene::default();
     let order: Vec<LayerId> = ctx.memory(|m| m.layer_ids().collect());
-    let pass = ctx.cumulative_pass_nr();
+    let pass = pass_of(ctx);
     let floats: Vec<(LayerId, usize, Rect)> = FLOATS
         .lock()
         .map(|a| {
@@ -374,6 +503,16 @@ pub fn check(ctx: &egui::Context, path: &Path) -> usize {
                 .collect()
         })
         .unwrap_or_default();
+    let controls: Vec<(LayerId, usize, Rect, String)> = CONTROLS
+        .lock()
+        .map(|a| {
+            a.iter()
+                .filter(|x| x.0 == pass)
+                .map(|x| (x.1, x.2, x.3, x.4.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let dials = qrs_ui::knobs::dials(pass);
     for o in [
         Order::Background,
         Order::Middle,
@@ -401,6 +540,13 @@ pub fn check(ctx: &egui::Context, path: &Path) -> usize {
                 for f in floats.iter().filter(|f| f.0 == layer && f.1 == k) {
                     sc.floats.push((li, sc.seq + 1, t.mul_rect(f.2)));
                 }
+                for c in controls.iter().filter(|c| c.0 == layer && c.1 == k) {
+                    sc.controls.push((li, sc.seq + 1, t.mul_rect(c.2), c.3.clone()));
+                }
+                for d in dials.iter().filter(|d| d.layer == layer && d.at == k) {
+                    let r = (d.r.0 * t.scaling, d.r.1 * t.scaling);
+                    sc.dials.push((li, sc.seq + 1, t.mul_pos(d.center), r));
+                }
                 let clip = t.mul_rect(*clip).intersect(screen);
                 sc.walk(li, clip, t, shape);
             }
@@ -421,26 +567,45 @@ pub fn check(ctx: &egui::Context, path: &Path) -> usize {
         .lock()
         .map(|a| a.iter().filter(|x| x.0 == pass).map(|x| x.1).collect())
         .unwrap_or_default();
-    let probs = problems(&sc, screen, ppp, floor, &art, |id| {
+    let read: Vec<Rect> = READ
+        .lock()
+        .map(|a| a.iter().filter(|x| x.0 == pass).map(|x| x.1).collect())
+        .unwrap_or_default();
+    let soft = SOFT.lock().map(|a| a.clone()).unwrap_or_default();
+    let probs = problems(&sc, screen, ppp, floor, (&art, &read), |id| {
+        if soft.contains(&id) {
+            return None;
+        }
         ctx.tex_manager()
             .read()
             .meta(id)
             .map(|m| (m.name.clone(), egui::vec2(m.size[0] as f32, m.size[1] as f32)))
     });
-    // (the smallest words meant to be read: not a picture's print)
-    let min_px = sc
-        .texts
-        .iter()
-        .filter(|t| !art.iter().any(|r| r.contains(t.ink.center())))
-        .map(|t| t.px)
-        .fold(f32::INFINITY, f32::min);
+    // (the smallest words on the screen, and the smallest inside a picture on their own: a count that left those out
+    // said 10 while a unit's own labels were 6)
+    let min_of = |in_art: Option<bool>| {
+        let m = sc
+            .texts
+            .iter()
+            .filter(|t| t.ink.intersect(t.clip).is_positive())
+            .filter(|t| in_art.is_none_or(|w| w == art.iter().any(|r| r.contains(t.ink.center()))))
+            .map(|t| t.px)
+            .fold(f32::INFINITY, f32::min);
+        if m.is_finite() {
+            (m * 10.0).round() / 10.0
+        } else {
+            0.0
+        }
+    };
     let report = json!({
         "size": [(screen.width() * ppp).round(), (screen.height() * ppp).round()],
         "pixels_per_point": ppp,
         "texts": sc.texts.len(),
         "sprites": sc.sprites.len(),
-        "min_text_px": if min_px.is_finite() { (min_px * 10.0).round() / 10.0 } else { 0.0 },
+        "min_text_px": min_of(None),
+        "min_art_text_px": min_of(Some(true)),
         "floor_px": floor,
+        "keys": qrs_ui::widgets::keys_drawn(pass),
         "problems": probs,
     });
     let n = report["problems"].as_array().map_or(0, Vec::len);
@@ -459,6 +624,77 @@ fn music(s: &str) -> bool {
         .all(|c| ('\u{E000}'..='\u{F8FF}').contains(&c) || c.is_whitespace())
 }
 
+/// A point of `v` on a dial's ticks: between the radii, within 135 degrees of 12 o'clock.
+fn on_ticks(v: Rect, c: egui::Pos2, (r0, r1): (f32, f32)) -> Option<egui::Pos2> {
+    if !v.is_positive() {
+        return None;
+    }
+    let (nx, ny) = (v.width().ceil() as usize, v.height().ceil() as usize);
+    let (nx, ny) = (nx.clamp(1, 400), ny.clamp(1, 100));
+    for j in 0..=ny {
+        for i in 0..=nx {
+            let p = v.lerp_inside(egui::vec2(i as f32 / nx as f32, j as f32 / ny as f32));
+            let d = p - c;
+            let deg = d.x.atan2(-d.y).to_degrees().abs();
+            if d.length() >= r0 && d.length() <= r1 && deg <= 135.0 {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// The line of words right under `a` when it's nearer than their sizes ask, and the step they ask (physical pixels).
+fn tight_under<'a>(
+    sc: &'a Scene,
+    a: &Text,
+    seen: impl Fn(&Text) -> Rect,
+    ppp: f32,
+) -> Option<(&'a Text, f32)> {
+    let words = |s: &str| s.chars().filter(|c| c.is_alphabetic()).count() >= 4;
+    if !words(&a.text) {
+        return None;
+    }
+    let va = seen(a);
+    // (words a panel was painted over, whole, aren't seen: the page behind a big card)
+    let hid = |t: &Text, v: Rect| {
+        sc.fills
+            .iter()
+            .any(|f| f.layer == t.layer && f.seq > t.seq && f.hides && f.rect.contains_rect(v))
+    };
+    if hid(a, va) {
+        return None;
+    }
+    let (b, vb) = sc
+        .texts
+        .iter()
+        .filter(|b| b.layer == a.layer && words(&b.text) && (b.base - a.base) * ppp >= 0.5 * a.px)
+        .map(|b| (b, seen(b)))
+        .filter(|(b, vb)| !hid(b, *vb))
+        .filter(|(_, vb)| {
+            // (one column: their left edges, right edges or middles in line)
+            let near = |x: f32, y: f32| (x - y).abs() * ppp <= 6.0;
+            vb.is_positive()
+                && (near(vb.min.x, va.min.x)
+                    || near(vb.max.x, va.max.x)
+                    || near(vb.center().x, va.center().x))
+        })
+        .min_by(|x, y| x.0.base.total_cmp(&y.0.base))?;
+    let step = (b.base - a.base) * ppp;
+    let alike = (a.px - b.px).abs() < 0.6;
+    let need = (a.px + b.px) / 2.0 * if alike { 1.25 } else { 1.15 };
+    // (a fill painted between them, a card's edge or a key, makes them two things, not two lines)
+    let apart = sc.fills.iter().any(|f| {
+        f.layer == a.layer
+            && f.seq > a.seq
+            && f.seq < b.seq
+            && f.hides
+            && f.rect.contains(vb.center())
+            && !f.rect.contains(va.center())
+    });
+    (step < need - 0.6 && !apart).then_some((b, need))
+}
+
 fn px_rect(r: Rect, ppp: f32) -> Value {
     json!([
         (r.min.x * ppp).round(),
@@ -473,7 +709,7 @@ fn problems(
     screen: Rect,
     ppp: f32,
     floor: f32,
-    art: &[Rect],
+    (art, read): (&[Rect], &[Rect]),
     meta: impl Fn(TextureId) -> Option<(String, egui::Vec2)>,
 ) -> Vec<Value> {
     let mut out = Vec::new();
@@ -613,7 +849,13 @@ fn problems(
             let vert = a.ink.min.y < a.clip.min.y - one || a.ink.max.y > a.clip.max.y + one;
             let tight = a.clip.height() < 2.0 * a.ink.height();
             let window = !screen.shrink(one).contains_rect(a.ink);
-            if side || (vert && (tight || window)) {
+            // (at a scrolled view's own top or bottom edge: scrolled out, however little of the line is left)
+            let scrolled = sc.marks.iter().any(|(m, v, _)| {
+                *m == Mark::ScrollView
+                    && ((a.ink.max.y > a.clip.max.y + one && (a.clip.max.y - v.max.y).abs() <= one)
+                        || (a.ink.min.y < a.clip.min.y - one && (a.clip.min.y - v.min.y).abs() <= one))
+            });
+            if side || (vert && (tight && !scrolled || window)) {
                 out.push(json!({
                     "kind": "cut",
                     "layer": layer_name(a.layer),
@@ -622,6 +864,20 @@ fn problems(
                     "clip": px_rect(a.clip, ppp),
                 }));
             }
+        }
+        // tight: the next line of words under it, too near
+        if !only_art(va.center(), art, read)
+            && let Some((b, need)) = tight_under(sc, a, seen, ppp)
+        {
+            out.push(json!({
+                "kind": "tight",
+                "layer": layer_name(a.layer),
+                "text": a.text,
+                "other": b.text,
+                "rect": px_rect(va, ppp),
+                "step": ((b.base - a.base) * ppp * 10.0).round() / 10.0,
+                "need": (need * 10.0).round() / 10.0,
+            }));
         }
         // short: a short label that lost letters to "…"
         if a.text.ends_with('…')
@@ -634,7 +890,11 @@ fn problems(
                 .cuts
                 .iter()
                 .find(|(shown, _)| shown.trim().chars().take(60).collect::<String>() == a.text)
-            && short_cut(&a.text, whole)
+            && (short_cut(&a.text, whole)
+                || sc
+                    .marks
+                    .iter()
+                    .any(|m| m.0 == Mark::WholeWords && m.1.contains(va.center())))
         {
             out.push(json!({
                 "kind": "short",
@@ -685,7 +945,7 @@ fn problems(
                 }));
             }
         }
-        if a.px < floor && !art.iter().any(|r| r.contains(va.center())) {
+        if a.px < floor && !only_art(va.center(), art, read) {
             out.push(json!({
                 "kind": "small",
                 "layer": layer_name(a.layer),
@@ -693,6 +953,90 @@ fn problems(
                 "rect": px_rect(va, ppp),
                 "px": (a.px * 10.0).round() / 10.0,
             }));
+        }
+    }
+    // overlap: words on a dial's ticks (they're part of its box, P61)
+    for (li, s0, c, r) in &sc.dials {
+        for a in &sc.texts {
+            let v = seen(a);
+            if a.layer != *li || !v.is_positive() || art.iter().any(|x| x.contains(v.center())) {
+                continue;
+            }
+            let Some(at) = on_ticks(v.shrink(one), *c, *r) else {
+                continue;
+            };
+            // (a panel painted over one of them hides it from the other)
+            let (lo, hi) = (a.seq.min(*s0), a.seq.max(*s0));
+            if sc
+                .fills
+                .iter()
+                .any(|f| f.layer == *li && f.seq > lo && f.seq < hi && f.hides && f.rect.contains(at))
+            {
+                continue;
+            }
+            out.push(json!({
+                "kind": "overlap",
+                "layer": layer_name(a.layer),
+                "text": a.text,
+                "rect": px_rect(v, ppp),
+                "other": "a dial's ticks",
+                "other_rect": px_rect(Rect::from_center_size(*c, egui::Vec2::splat(2.0 * r.1)), ppp),
+                "touching": false,
+            }));
+        }
+    }
+    // sliced: words part under a small box painted over them (the recording's pill over the song clock, D1053); a
+    // panel that hides them whole is on purpose, and so is a menu or a floating card (a box that is part of a panel
+    // painted after the words, or one over words such a panel already hides)
+    for a in &sc.texts {
+        let v = seen(a);
+        if !v.is_positive() || music(&a.text) || art.iter().any(|x| x.contains(v.center())) {
+            continue;
+        }
+        let over = sc.fills.iter().find(|f| {
+            let x = f.rect.intersect(v);
+            f.layer == a.layer
+                && f.seq > a.seq
+                && f.hides
+                // (a filled box, not a lamp's soft glow)
+                && f.boxy
+                && x.is_positive()
+                && x.width() >= 3.0 * one
+                && x.height() >= 0.5 * v.height()
+                && x.width() <= v.width() - 3.0 * one
+                && f.rect.height() <= 3.0 * v.height()
+                && f.rect.width() <= 0.3 * screen.width()
+                && !sc
+                    .floats
+                    .iter()
+                    .any(|p| p.0 == f.layer && f.seq >= p.1 && p.2.expand(one).contains_rect(f.rect))
+                && !sc
+                    .marks
+                    .iter()
+                    .any(|(m, r, _)| *m == Mark::Popover && r.expand(one).contains_rect(f.rect))
+                && !sc.fills.iter().any(|g| {
+                    g.layer == f.layer
+                        && g.seq > a.seq
+                        && g.seq < f.seq
+                        && g.hides
+                        && (g.rect.expand(one).contains_rect(v)
+                            || (g.rect.expand(one).contains_rect(f.rect) && g.rect.area() >= 3.0 * f.rect.area()))
+                })
+        });
+        if let Some(f) = over {
+            out.push(json!({
+                "kind": "sliced",
+                "layer": layer_name(a.layer),
+                "text": a.text,
+                "rect": px_rect(v, ppp),
+                "box": px_rect(f.rect, ppp),
+            }));
+        }
+    }
+    // meaning: a short form that says the opposite
+    for (m, r, what) in &sc.marks {
+        if *m == Mark::Lost {
+            out.push(json!({ "kind": "meaning", "text": what, "rect": px_rect(*r, ppp) }));
         }
     }
     // empty: a control meant to show words with none drawn in it
@@ -724,6 +1068,30 @@ fn problems(
                     "other_rect": px_rect(*c, ppp),
                 }));
             }
+        }
+    }
+    // buried: a button under an opaque panel painted after it in its layer (not one opened on purpose: a popover,
+    // its shadow's mesh reaching 32 points past it) (its own face is about its size; a panel
+    // is three times that or more, and covers at least 40% of it)
+    for (li, s0, r, what) in &sc.controls {
+        let a = r.area();
+        if let Some(f) = sc.fills.iter().find(|f| {
+            f.layer == *li
+                && f.seq >= *s0
+                && f.hides
+                && f.rect.area() >= 3.0 * a
+                && f.rect.intersect(*r).area() >= 0.4 * a
+                && !sc
+                    .marks
+                    .iter()
+                    .any(|(m, p, _)| *m == Mark::Popover && p.expand(32.0).contains_rect(f.rect))
+        }) {
+            out.push(json!({
+                "kind": "buried",
+                "text": what,
+                "rect": px_rect(*r, ppp),
+                "box": px_rect(f.rect, ppp),
+            }));
         }
     }
     for s in &sc.sprites {
@@ -770,13 +1138,41 @@ mod tests {
             text: words.into(),
             px: 14.0,
             elided: false,
+            base: ink.max.y,
             spaced: (false, false),
         }
     }
 
+    /// D1088: two lines of words nearer than 1.25 of their size are `tight`; at 1.25, beside each other, or on a card
+    /// of its own, they aren't.
+    #[test]
+    fn lines_nearer_than_their_size_asks_are_flagged() {
+        let two = |step: f32, x: f32| Scene {
+            layers: vec![LayerId::background()],
+            texts: vec![
+                text(0, 1, r(10.0, 10.0, 90.0, 21.0), "keep pressing"),
+                text(0, 3, r(x, 10.0 + step, x + 70.0, 21.0 + step), "as you slide"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(kinds(&two(14.0, 10.0)), ["tight"]);
+        assert!(kinds(&two(17.5, 10.0)).is_empty());
+        assert!(kinds(&two(14.0, 200.0)).is_empty(), "not in one column");
+        let mut card = two(14.0, 10.0);
+        card.fills.push(Fill {
+            layer: 0,
+            seq: 2,
+            rect: r(0.0, 22.0, 200.0, 60.0),
+            hides: true,
+            boxy: true,
+            color: Color32::BLACK,
+        });
+        assert!(kinds(&card).is_empty(), "the next thing, not the next line");
+    }
+
     fn kinds(sc: &Scene) -> Vec<String> {
         let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 1000.0));
-        problems(sc, screen, 1.0, 9.0, &[], |_| {
+        problems(sc, screen, 1.0, 9.0, (&[], &[]), |_| {
             Some(("t".into(), egui::vec2(100.0, 50.0)))
         })
         .iter()
@@ -786,6 +1182,45 @@ mod tests {
 
     fn r(x0: f32, y0: f32, x1: f32, y1: f32) -> Rect {
         Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1))
+    }
+
+    /// D1053: the pill over the clock, and a status word dropped from a chip.
+    #[test]
+    fn a_box_over_part_of_a_word_and_a_dropped_no_are_flagged() {
+        let mut sc = Scene {
+            layers: vec![LayerId::background()],
+            ..Default::default()
+        };
+        sc.texts
+            .push(text(0, 1, r(100.0, 10.0, 160.0, 22.0), "1:01 / 4:05"));
+        let pill = |seq, rect| Fill {
+            layer: 0,
+            seq,
+            rect,
+            hides: true,
+            boxy: true,
+            color: Color32::BLACK,
+        };
+        sc.fills.push(pill(2, r(40.0, 6.0, 126.0, 24.0)));
+        assert_eq!(kinds(&sc), ["sliced"]);
+        // wholly under it, or painted before the words: not a slice
+        sc.fills[0] = pill(2, r(90.0, 6.0, 170.0, 24.0));
+        assert!(kinds(&sc).is_empty());
+        sc.fills[0] = pill(0, r(40.0, 6.0, 126.0, 24.0));
+        assert!(kinds(&sc).is_empty());
+        // a key on a menu opened over the words: the menu's, not a slice
+        sc.fills[0] = pill(2, r(30.0, 0.0, 130.0, 200.0));
+        sc.fills.push(pill(3, r(40.0, 6.0, 126.0, 24.0)));
+        assert!(kinds(&sc).is_empty(), "{:?}", kinds(&sc));
+        sc.fills.truncate(1);
+        assert!(drops_the_status("input", "no guitar input \u{b7} not judged"));
+        assert!(!drops_the_status("no input", "no guitar input \u{b7} not judged"));
+        assert!(!drops_the_status("PC slept", "paused: the PC slept"));
+        // and such a form, marked by the control that shows it, is in the report
+        sc.fills.clear();
+        sc.marks
+            .push((Mark::Lost, r(0.0, 40.0, 60.0, 52.0), "input".into()));
+        assert_eq!(kinds(&sc), ["meaning"]);
     }
 
     #[test]
@@ -839,6 +1274,82 @@ mod tests {
         assert_eq!(kinds(&sc3), ["overlap"]);
     }
 
+    /// P57.29: a card painted after the footer's Finish, over it: buried; the key's own face, or a card painted
+    /// before it (the page it sits on), isn't.
+    /// P61: a dial's ticks are part of its box: a heading on them is an overlap; its value in the gap under the
+    /// knob isn't.
+    #[test]
+    fn words_on_a_dials_ticks_are_an_overlap() {
+        let mut sc = Scene {
+            layers: vec![LayerId::background()],
+            ..Default::default()
+        };
+        sc.dials.push((0, 1, pos2(100.0, 100.0), (33.0, 41.0)));
+        let at = |x: f32, y: f32, w: f32| Rect::from_min_size(pos2(x, y), egui::vec2(w, 12.0));
+        sc.texts.push(text(0, 2, at(60.0, 55.0, 80.0), "Power master"));
+        sc.texts.push(text(0, 3, at(88.0, 134.0, 24.0), "5.0"));
+        sc.texts.push(text(0, 4, at(60.0, 40.0, 80.0), "Clear of it"));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(400.0, 300.0));
+        let got = problems(&sc, screen, 1.0, 7.0, (&[], &[]), |_| None);
+        let on: Vec<&str> = got
+            .iter()
+            .filter(|p| p["other"] == "a dial's ticks")
+            .filter_map(|p| p["text"].as_str())
+            .collect();
+        assert_eq!(on, ["Power master"], "{got:?}");
+    }
+
+    #[test]
+    fn a_button_under_a_later_panel_is_buried() {
+        let fill = |seq: usize, rect: Rect| Fill {
+            layer: 0,
+            seq,
+            rect,
+            hides: true,
+            boxy: true,
+            color: Color32::BLACK,
+        };
+        let mut sc = Scene {
+            layers: vec![LayerId::background()],
+            ..Default::default()
+        };
+        let key = r(800.0, 900.0, 900.0, 940.0);
+        sc.controls.push((0, 5, key, "Finish".into()));
+        // the page under it, then its own face
+        sc.fills.push(fill(1, r(0.0, 0.0, 1000.0, 1000.0)));
+        sc.fills.push(fill(5, key));
+        assert!(kinds(&sc).is_empty(), "{:?}", kinds(&sc));
+        // YOUR SETTINGS drawn after it, down over the footer
+        sc.fills.push(fill(9, r(300.0, 700.0, 950.0, 960.0)));
+        assert_eq!(kinds(&sc), ["buried"]);
+        // the same card ending above the footer: fine
+        sc.fills[2].rect = r(300.0, 700.0, 950.0, 880.0);
+        assert!(kinds(&sc).is_empty());
+        // a card opened on purpose over it (a popover): fine
+        sc.fills[2].rect = r(300.0, 700.0, 950.0, 960.0);
+        sc.marks
+            .push((Mark::Popover, r(300.0, 700.0, 950.0, 960.0), "downloads".into()));
+        assert!(kinds(&sc).is_empty());
+    }
+
+    /// P61: a line cut at a scrolled view's edge is scrolled out; the same cut elsewhere is still said.
+    #[test]
+    fn a_line_at_a_scrolled_views_edge_is_not_cut() {
+        let mut sc = Scene {
+            layers: vec![LayerId::background()],
+            ..Default::default()
+        };
+        let mut t = text(0, 2, r(10.0, 500.0, 54.0, 514.0), "100%");
+        t.clip = r(0.0, 486.0, 230.0, 508.0);
+        sc.texts.push(t);
+        assert_eq!(kinds(&sc), ["cut"]);
+        sc.marks
+            .push((Mark::ScrollView, r(0.0, 100.0, 230.0, 508.0), String::new()));
+        assert!(kinds(&sc).is_empty(), "{:?}", kinds(&sc));
+        sc.marks[0].1 = r(0.0, 100.0, 230.0, 560.0);
+        assert_eq!(kinds(&sc), ["cut"]);
+    }
+
     /// P54.39a (D573): the three classes round 3 found the checker passing.
     #[test]
     fn touching_labels_empty_chips_and_covered_rows() {
@@ -886,6 +1397,30 @@ mod tests {
             color: Color32::from_rgb(40, 40, 40),
         });
         assert!(kinds(&sc).is_empty(), "{:?}", kinds(&sc));
+    }
+
+    /// A picture's own print isn't held to the floor; the parts of it meant to be read are (P61: a unit's added knobs).
+    #[test]
+    fn small_words_in_a_picture_count_where_they_are_meant_to_be_read() {
+        let mut sc = Scene {
+            layers: vec![LayerId::background()],
+            ..Default::default()
+        };
+        for x in [10.0, 210.0] {
+            let mut t = text(0, 1, r(x, 10.0, x + 40.0, 20.0), "ADDED");
+            t.px = 6.0;
+            sc.texts.push(t);
+        }
+        let screen = r(0.0, 0.0, 1000.0, 1000.0);
+        let art = [r(0.0, 0.0, 400.0, 400.0)];
+        let small = |read: &[Rect]| {
+            problems(&sc, screen, 1.0, 7.0, (&art, read), |_| None)
+                .iter()
+                .filter(|p| p["kind"] == "small")
+                .count()
+        };
+        assert_eq!(small(&[]), 0);
+        assert_eq!(small(&[r(200.0, 0.0, 300.0, 100.0)]), 1);
     }
 
     #[test]
@@ -961,5 +1496,14 @@ mod tests {
         // a list's name whose whole name is in a tooltip may end in "…" (P54.35)
         sc.tipped = vec!["Contr…".into()];
         assert!(kinds(&sc).is_empty(), "a tipped name is fine");
+        // on a sheet that may cut nothing, a long cut is flagged too (R1: the shortcuts sheet's "(turns Au…")
+        sc.tipped.clear();
+        sc.cuts = vec![(
+            "Away From the Sun…".into(),
+            "Away From the Sun (Deluxe Edition)".into(),
+        )];
+        assert!(kinds(&sc).is_empty(), "a long title may be cut");
+        sc.marks = vec![(Mark::WholeWords, r(0.0, 0.0, 200.0, 100.0), "whole words".into())];
+        assert_eq!(kinds(&sc), ["short"]);
     }
 }

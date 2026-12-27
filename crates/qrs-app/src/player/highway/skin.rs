@@ -1,5 +1,5 @@
-//! The highway's skin (owner's picks, 2026-11-03; research/spec/11): stage plates (MOSS-Image), note materials and an
-//! amp stack (Blender renders of our own models), and a look that rotates by itself, with no setting: the song picks
+//! The highway's skin (owner's picks, 2026-11-03; research/spec/11): stage plates (MOSS-Image), note materials and
+//! speaker stacks at both sides (Blender renders of our own models), and a look that rotates by itself, with no setting: the song picks
 //! its note material and home stage, the stage may swap once (at the solo, or mid-song), a solo goes dark and wide,
 //! "noguitar" sections dim, and the streak heats the stage (amber, red, on fire). Deterministic: hashes of the song.
 
@@ -11,7 +11,6 @@ use eframe::egui::{
 use qrs_formats::Arrangement;
 
 use super::gfx::{BAKELITE, GAME, Pal, TUBE};
-use super::view::View;
 
 const PLATE_BYTES: [&[u8]; 6] = [
     include_bytes!("../../../../../assets/highway/plate_blue.jpg"),
@@ -26,17 +25,33 @@ const GEM_BYTES: [&[u8]; 3] = [
     include_bytes!("../../../../../assets/highway/gems_copper.webp"),
     include_bytes!("../../../../../assets/highway/gems_worn.webp"),
 ];
-const AMP_BYTES: &[u8] = include_bytes!("../../../../../assets/highway/amp.webp");
-const AMP_GLOW_BYTES: &[u8] = include_bytes!("../../../../../assets/highway/amp_glow.webp");
+/// The speaker stack, a render in three layers (P62.17): the dark cabinets, the stage's light along their edges (white,
+/// tinted per stage) and the lit valves with their bloom; the last two are light to add.
+const SPEAKER_BYTES: [&[u8]; 3] = [
+    include_bytes!("../../../../../assets/highway/speaker_body.webp"),
+    include_bytes!("../../../../../assets/highway/speaker_rim.webp"),
+    include_bytes!("../../../../../assets/highway/speaker_valve.webp"),
+];
 
 /// Plates, in `PLATE_BYTES` order.
 const BLUE: usize = 0;
 const WHITE: usize = 1;
 const HEAT: [usize; 3] = [2, 3, 4];
 const SOLO: usize = 5;
-/// The amp's height and where its foot stands, as shares of the highway's height.
-const AMP_H: f32 = 0.36;
-const AMP_FOOT: f32 = 0.76;
+/// The speakers' height, how far under the top their foot is (behind the neck, which hides it) and how far their middle
+/// is from the highway's edge (the outer part is cut off), in the camera's frame (`speaker_rect`).
+const SPEAKER_H: f32 = 0.5;
+const SPEAKER_FOOT: f32 = 0.885;
+const SPEAKER_X: f32 = 0.053;
+/// The light on the speakers' edges in each stage picture: the colour of the lamps behind them, and how much of it.
+const SPEAKER_RIM: [(u32, f32); 6] = [
+    (0x6e6eeb, 0.8),
+    (0xaac3e1, 0.75),
+    (0xffa050, 0.6),
+    (0xe11e50, 0.75),
+    (0xff781e, 0.6),
+    (0x1e3750, 0.8),
+];
 /// The plates' brightness behind the highway, and in "noguitar" sections.
 const PLATE_V: f32 = 0.55;
 const QUIET_V: f32 = 0.45;
@@ -46,11 +61,21 @@ const STREAK: [usize; 3] = [25, 50, 90];
 pub struct Tex {
     plates: Vec<TextureHandle>,
     gems: Vec<TextureHandle>,
-    amp: TextureHandle,
-    amp_glow: TextureHandle,
+    speaker: Vec<TextureHandle>,
 }
 
-fn load(ctx: &Context, name: &str, bytes: &[u8]) -> TextureHandle {
+/// The pictures, plates first, then the gems and the speaker's layers.
+fn pictures() -> impl Iterator<Item = (String, &'static [u8])> {
+    let plates = PLATE_BYTES.iter().enumerate();
+    let gems = GEM_BYTES.iter().enumerate();
+    let speaker = SPEAKER_BYTES.iter().enumerate();
+    plates
+        .map(|(i, b)| (format!("hw-plate{i}"), *b))
+        .chain(gems.map(|(i, b)| (format!("hw-gems{i}"), *b)))
+        .chain(speaker.map(|(i, b)| (format!("hw-speaker{i}"), *b)))
+}
+
+fn load((name, bytes): (String, &[u8]), ctx: &Context) -> TextureHandle {
     let im = image::load_from_memory(bytes)
         .expect("highway skin asset")
         .to_rgba8();
@@ -62,21 +87,72 @@ fn load(ctx: &Context, name: &str, bytes: &[u8]) -> TextureHandle {
     ctx.load_texture(name, ColorImage::from_rgba_unmultiplied(size, im.as_raw()), opts)
 }
 
+/// The pictures being made ahead (`warm`), and the shared ones once they are.
+type Making = std::thread::JoinHandle<Tex>;
+thread_local! {
+    static MAKING: std::cell::RefCell<Option<(u64, Making)>> = const { std::cell::RefCell::new(None) };
+    static SHARED: std::cell::RefCell<Option<(u64, std::rc::Rc<Tex>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The highway is up and waits for the rest: no more pauses between them.
+static HURRY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Which app window's pictures these are (tests make many contexts).
+fn whose(ctx: &Context) -> u64 {
+    let id = egui::Id::new("hw-art-of");
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    ctx.data_mut(|d| {
+        *d.get_temp_mut_or_insert_with(id, || NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    })
+}
+
+/// A song is being opened: the highway's pictures are decoded on another thread meanwhile, and handed to the GPU one
+/// a frame, so its first frame doesn't stop to (60-100 ms, once for every song: D1068). They're kept from song to
+/// song.
+pub fn warm(ctx: &Context) {
+    let me = whose(ctx);
+    if SHARED.with_borrow(|s| s.as_ref().is_some_and(|s| s.0 == me)) || MAKING.with_borrow(|m| m.is_some()) {
+        return;
+    }
+    let to = ctx.clone();
+    let making = std::thread::Builder::new()
+        .name("qrs-highway-art".into())
+        .spawn(move || {
+            Tex::of(pictures().map(|p| {
+                let t = load(p, &to);
+                to.request_repaint();
+                if !HURRY.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
+                t
+            }))
+        });
+    MAKING.set(making.ok().map(|m| (me, m)));
+}
+
 impl Tex {
+    /// The app's pictures: made ahead, or made here and now.
+    pub fn shared(ctx: &Context) -> std::rc::Rc<Tex> {
+        let me = whose(ctx);
+        if let Some(t) = SHARED.with_borrow(|s| s.as_ref().filter(|s| s.0 == me).map(|s| s.1.clone())) {
+            return t;
+        }
+        HURRY.store(true, std::sync::atomic::Ordering::Relaxed);
+        let made = MAKING.take().filter(|m| m.0 == me).and_then(|m| m.1.join().ok());
+        let t = std::rc::Rc::new(made.unwrap_or_else(|| Tex::load(ctx)));
+        SHARED.set(Some((me, t.clone())));
+        t
+    }
+
     pub fn load(ctx: &Context) -> Tex {
+        Tex::of(pictures().map(|p| load(p, ctx)))
+    }
+
+    fn of(mut all: impl Iterator<Item = TextureHandle>) -> Tex {
         Tex {
-            plates: PLATE_BYTES
-                .iter()
-                .enumerate()
-                .map(|(i, b)| load(ctx, &format!("hw-plate{i}"), b))
-                .collect(),
-            gems: GEM_BYTES
-                .iter()
-                .enumerate()
-                .map(|(i, b)| load(ctx, &format!("hw-gems{i}"), b))
-                .collect(),
-            amp: load(ctx, "hw-amp", AMP_BYTES),
-            amp_glow: load(ctx, "hw-amp-glow", AMP_GLOW_BYTES),
+            plates: all.by_ref().take(PLATE_BYTES.len()).collect(),
+            gems: all.by_ref().take(GEM_BYTES.len()).collect(),
+            speaker: all.take(SPEAKER_BYTES.len()).collect(),
         }
     }
 }
@@ -94,10 +170,10 @@ pub fn plain() -> bool {
 /// numbers and lights re-toned). The notes keep their material in all of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Backdrop {
-    /// Plates crossfading with the song, sections and streak heat; the amp pulsing; embers and haze on fire.
+    /// Plates crossfading with the song, sections and streak heat; the speakers' valves answering the playing; embers and haze on fire.
     #[default]
     Live,
-    /// The blue stage plate, fixed: no crossfades, heat, embers or haze; the amp stands still, unlit by hits.
+    /// The blue stage plate, fixed: no crossfades, heat, embers or haze; the speakers' valves don't answer hits.
     Still,
     /// The other stage pictures, each held still as Still holds the blue one.
     White,
@@ -105,9 +181,9 @@ pub enum Backdrop {
     Red,
     Fire,
     Night,
-    /// A dark backdrop, no plates and no amp.
+    /// A dark backdrop, no plates and no speakers.
     Plain,
-    /// A light backdrop (a pale stage floor), no plates and no amp; the highway drawn in ink.
+    /// A light backdrop (a pale stage floor), no plates and no speakers; the highway drawn in ink.
     Light,
 }
 
@@ -194,7 +270,7 @@ impl Backdrop {
         }
     }
 
-    /// No picture and no amp.
+    /// No picture and no speakers.
     pub fn bare(self) -> bool {
         matches!(self, Backdrop::Plain | Backdrop::Light)
     }
@@ -214,6 +290,83 @@ pub const LIGHT_BG: [Color32; 3] = [
 
 /// Plain's backdrop (and `QUICKRS_HW_PLAIN`'s): the night blue the highway drew before its skin.
 pub const PLAIN_BG: Color32 = Color32::from_rgb(4, 9, 18);
+
+/// Each plate's sky (P60.2, D865): the mean sRGB colour of the band the highway's lyric line sits on (5-35% down,
+/// the middle 70% across), in `PLATE_BYTES` order. A test measures the pictures again and checks these.
+const PLATE_SKY: [Color32; 6] = [
+    Color32::from_rgb(43, 40, 85),
+    Color32::from_rgb(110, 132, 154),
+    Color32::from_rgb(105, 68, 39),
+    Color32::from_rgb(45, 2, 12),
+    Color32::from_rgb(54, 26, 10),
+    Color32::from_rgb(11, 16, 23),
+];
+
+/// `sky_ground` for a background at rest (no song's look yet: Live as its blue home stage).
+pub fn still_sky(backdrop: Backdrop, tune: &Tune) -> Color32 {
+    let mut w = [0.0; 6];
+    w[backdrop.plate().unwrap_or(BLUE)] = 1.0;
+    sky_ground(backdrop, &w, PLATE_V, tune)
+}
+
+/// Every sky the lyric line can sit on (the tests'): each background (Live through each of its stages, at full
+/// brightness and in a quiet section) under each shade.
+#[cfg(test)]
+pub fn every_sky() -> Vec<(String, Color32)> {
+    let mut out = Vec::new();
+    for shade in 0..HW_SHADE.words.len() {
+        let tune = Tune::of([HW_NOTES.default, shade, HW_GLOW.default]);
+        for b in Backdrop::ALL {
+            if b == Backdrop::Live {
+                for i in 0..6 {
+                    for v in [PLATE_V, QUIET_V * PLATE_V] {
+                        let mut w = [0.0; 6];
+                        w[i] = 1.0;
+                        out.push((
+                            format!("live plate {i} v {v} shade {shade}"),
+                            sky_ground(b, &w, v, &tune),
+                        ));
+                    }
+                }
+            } else {
+                out.push((format!("{} shade {shade}", b.key()), still_sky(b, &tune)));
+            }
+        }
+    }
+    out
+}
+
+/// The colour behind the highway's lyric line (P60.2, D865): the stage's sky under the toolbar as the background
+/// draws it this frame. The plates in their shares (`w`, Live's crossfades) at their brightness `v`, Plain's and
+/// Light's own colours, then the shade's veil over it, as `Tune::veil` lays it.
+pub fn sky_ground(backdrop: Backdrop, w: &[f32; 6], v: f32, tune: &Tune) -> Color32 {
+    let mix = |a: Color32, b: Color32, k: f32| {
+        let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * k.clamp(0.0, 1.0)).round() as u8;
+        Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+    };
+    let base = match backdrop {
+        Backdrop::Plain => PLAIN_BG,
+        // (the band sits round a fifth of the way down: the sky's colour most of the way to the floor's)
+        Backdrop::Light => mix(LIGHT_BG[0], LIGHT_BG[1], 0.45),
+        _ => {
+            let sum: f32 = w.iter().sum::<f32>().max(1e-3);
+            let ch = |f: fn(Color32) -> u8| {
+                let c: f32 = w.iter().zip(PLATE_SKY).map(|(k, c)| k * f(c) as f32).sum::<f32>() / sum;
+                (c * v.clamp(0.0, 1.0)).round().clamp(0.0, 255.0) as u8
+            };
+            Color32::from_rgb(ch(|c| c.r()), ch(|c| c.g()), ch(|c| c.b()))
+        }
+    };
+    if tune.veil_a <= 0.0 {
+        return base;
+    }
+    let (c, a) = match (backdrop.is_light(), tune.veil == Color32::BLACK) {
+        (false, _) => (tune.veil, tune.veil_a),
+        (true, true) => (Color32::from_rgb(132, 144, 160), tune.veil_a * 0.4),
+        (true, false) => (Color32::WHITE, tune.veil_a * 1.4),
+    };
+    mix(base, c, a.min(1.0))
+}
 
 /// FNV-1a: stable across builds and machines (std's hasher isn't promised to be).
 fn fnv(s: &str) -> u64 {
@@ -322,7 +475,7 @@ pub const HW_SHADE: LookStep = LookStep {
     labels: &["Darkest", "Darker", "Standard", "Lighter", "Lightest"],
     default: 2,
 };
-/// The soft light around things: the strings' and notes' halos, the amp's glow, the embers and haze. A hit's flash
+/// The soft light around things: the strings' and notes' halos, the speakers' valves, the embers and haze. A hit's flash
 /// stays whatever this is: it's how the highway says a note was played.
 pub const HW_GLOW: LookStep = LookStep {
     key: "hw_glow",
@@ -400,7 +553,7 @@ impl Tune {
 
     /// The note material's colours through `note`.
     pub fn pal(&self, p: &Pal) -> Pal {
-        let m = |a: &[Color32; 6]| a.map(|c| self.note(c));
+        let m = |a: &[Color32; 8]| a.map(|c| self.note(c));
         Pal {
             str_game: m(&p.str_game),
             rim: m(&p.rim),
@@ -429,8 +582,8 @@ impl Tune {
         }
     }
 
-    /// How much the background's own light (the amp) is kept: darker dims it with the veil.
-    pub fn amp_dim(&self) -> f32 {
+    /// How much the background's own light (the speakers) is kept: darker dims it with the veil.
+    pub fn speaker_dim(&self) -> f32 {
         if self.veil == Color32::BLACK {
             1.0 - self.veil_a * 0.8
         } else {
@@ -556,7 +709,12 @@ impl Look {
         self.heat += (tier as f32 - self.heat) * k;
     }
 
-    /// How much the scene dims (1 = normal), for the amp and the highway's own lights.
+    /// The colour behind the lyric line this frame (`sky_ground`, P60.2).
+    pub fn sky(&self, backdrop: Backdrop, tune: &Tune) -> Color32 {
+        sky_ground(backdrop, &self.w, self.v, tune)
+    }
+
+    /// How much the scene dims (1 = normal), for the speakers and the highway's own lights.
     pub fn dim(&self) -> f32 {
         self.v / PLATE_V
     }
@@ -715,40 +873,73 @@ fn light_bg(p: &Painter, well: Rect) {
     p.add(Shape::mesh(m));
 }
 
-/// The amp stack at the stage's left edge, like the game's (screen-anchored, so it never stands behind the notes),
-/// drifting a little as the camera pans (unless `drift` is off: Still); `glow` lights its cones and tubes (added light).
-pub fn amp(p: &Painter, v: &View, tex: &Tex, glow: f32, dim: f32, drift: bool) {
-    let well = v.well;
-    let s = tex.amp.size_vec2();
-    let drift = if drift {
-        (v.eye().x - 10.0) * well.width() * 0.004
-    } else {
-        0.0
-    };
-    let r = amp_rect(well, s.x / s.y, drift);
-    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-    image(p, tex.amp.id(), r, uv, grey(0.85 * dim, 1.0));
-    let g = (glow.clamp(0.0, 2.0) * 255.0 * 0.5) as u8;
-    image(
-        p,
-        tex.amp_glow.id(),
-        r,
-        uv,
-        Color32::from_rgba_premultiplied(g, g, g, 0),
-    );
+/// How much a hit `age` seconds ago lifts the valves (0..1): up in 40 ms, then a soft fall over half a second, so fast
+/// playing keeps them up instead of flickering.
+pub fn hit_lift(age: f32) -> f32 {
+    (age / 0.04).clamp(0.0, 1.0) * (1.0 - age / 0.5).clamp(0.0, 1.0).powi(2)
 }
 
-/// Where the amp stands: its size from the well's height, but no taller than a 16:9 well of this width allows (the
-/// camera frames the highway by `min(width, height·16/9)`, so in a tall or narrow window the notes shrink with the
-/// width and a full-height amp would stand in front of them; P53.4).
-fn amp_rect(well: Rect, aspect: f32, drift: f32) -> Rect {
-    let h = AMP_H * well.height().min(well.width() * 9.0 / 16.0);
-    Rect::from_min_size(
-        pos2(
-            well.min.x - 0.05 * well.width() - drift,
-            well.min.y + AMP_FOOT * well.height() - h,
-        ),
-        vec2(h * aspect, h),
+/// The valves' brightness: at rest, up with the streak's heat (0..3) and a little with each hit (`hit_lift`); the Glow
+/// setting halves it at Off. Never over 1, so a hit still shows at the top of a streak.
+fn valves(heat: f32, hit: f32, glow: f32) -> f32 {
+    (0.72 + 0.12 * (heat / 3.0).clamp(0.0, 1.0) + 0.16 * hit.clamp(0.0, 1.0))
+        * (0.5 + 0.5 * glow.clamp(0.0, 1.0))
+}
+
+/// The light on the speakers' edges this frame: each stage's in its share of the background.
+fn speaker_light(look: &Look) -> [f32; 3] {
+    let sum = look.w.iter().sum::<f32>().max(1e-3);
+    let mut c = [0.0; 3];
+    for (w, (hex, k)) in look.w.iter().zip(SPEAKER_RIM) {
+        for (n, c) in c.iter_mut().enumerate() {
+            *c += w / sum * k * ((hex >> (16 - 8 * n)) & 255) as f32;
+        }
+    }
+    c
+}
+
+/// A speaker stack at each side of the stage (P62.17, D1114, the owner's pick; an amp slid about at the left before):
+/// dark, lit from behind in the stage's colour as the stage is, its valves warm. They stand still, and are drawn under
+/// the floor and the neck, which hides their feet. `hit` as `hit_lift`, `glow` the setting.
+pub fn speakers(p: &Painter, well: Rect, tex: &Tex, look: &Look, hit: f32, glow: f32, dim: f32) {
+    let s = tex.speaker[0].size_vec2();
+    let light = |c: [f32; 3], k: f32| {
+        let f = |c: f32| (c * k * dim).clamp(0.0, 255.0) as u8;
+        Color32::from_rgba_premultiplied(f(c[0]), f(c[1]), f(c[2]), 0)
+    };
+    let tints = [
+        grey(0.8 * dim, 1.0),
+        light(speaker_light(look), 1.0),
+        light([255.0; 3], valves(look.heat, hit, glow)),
+    ];
+    for right in [false, true] {
+        let r = speaker_rect(well, s.x / s.y, right);
+        // (the right one is the left one mirrored)
+        let (a, b) = if right { (1.0, 0.0) } else { (0.0, 1.0) };
+        let uv = Rect::from_min_max(pos2(a, 0.0), pos2(b, 1.0));
+        for (t, tint) in tex.speaker.iter().zip(tints) {
+            image(p, t.id(), r, uv, tint);
+        }
+    }
+}
+
+/// Where a stack stands. Sizes come from the camera's frame (`View::new`: as tall as the highway, but no more than a 16:9
+/// one of its width), so in a tall or narrow window they shrink with the notes, and on an ultrawide they keep to the
+/// edges. They don't follow the camera, not even the small lift
+/// that keeps the numbers on screen in a short window (`View::keep_numbers`): it moves with the hand.
+fn speaker_rect(well: Rect, aspect: f32, right: bool) -> Rect {
+    let unit = well.height().min(well.width() * 9.0 / 16.0);
+    let neck = super::view::ANCHOR_Y;
+    let foot = well.min.y + neck * well.height() - (neck - SPEAKER_FOOT) * unit;
+    let h = SPEAKER_H * unit;
+    let x = if right {
+        well.max.x - SPEAKER_X * unit
+    } else {
+        well.min.x + SPEAKER_X * unit
+    };
+    Rect::from_min_max(
+        pos2(x - h * aspect / 2.0, foot - h),
+        pos2(x + h * aspect / 2.0, foot),
     )
 }
 
@@ -798,9 +989,9 @@ pub fn embers(p: &Painter, well: Rect, now: f64, k: f32) {
     }
 }
 
-/// A gem's cell in its material's atlas (low E first).
+/// A gem's cell in its material's atlas (low E first, then the low B's and the low F#'s; `Pen::si`).
 pub fn gem_uv(s: usize) -> Rect {
-    Rect::from_min_max(pos2(s as f32 / 6.0, 0.0), pos2((s + 1) as f32 / 6.0, 1.0))
+    Rect::from_min_max(pos2(s as f32 / 8.0, 0.0), pos2((s + 1) as f32 / 8.0, 1.0))
 }
 
 impl Tex {
@@ -813,18 +1004,49 @@ impl Tex {
 mod tests {
     use super::*;
 
+    /// P62.17: a stack at each side, the same distance in, its foot behind the neck; in a tall window they shrink with
+    /// the notes (each under an eighth of the width at every shape), on an ultrawide they keep to the edges.
     #[test]
-    fn a_tall_window_keeps_the_amp_small_and_left() {
-        // 16:9 and wider: as before (a share of the height)
-        let wide = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1000.0));
-        assert!((amp_rect(wide, 1.2, 0.0).height() - AMP_H * 1000.0).abs() < 1e-3);
-        // a tall window (980x1150): sized from the width, so it stays in the left third, clear of the lanes
-        let tall = Rect::from_min_size(pos2(0.0, 0.0), vec2(980.0, 1150.0));
-        let r = amp_rect(tall, 1.2, 0.0);
-        assert!((r.height() - AMP_H * 980.0 * 9.0 / 16.0).abs() < 1e-3);
-        assert!(r.max.x < tall.width() / 3.0, "{r:?}");
-        // its foot stays where it was
-        assert!((r.max.y - AMP_FOOT * 1150.0).abs() < 1e-3);
+    fn the_speakers_keep_to_the_sides() {
+        for (w, h) in [
+            (1920.0, 1000.0),
+            (1920.0, 1080.0),
+            (980.0, 1150.0),
+            (680.0, 610.0),
+            (3440.0, 1440.0),
+        ] {
+            let well = Rect::from_min_size(pos2(30.0, 20.0), vec2(w, h));
+            let (l, r) = (speaker_rect(well, 0.437, false), speaker_rect(well, 0.437, true));
+            assert!(
+                (l.min.x - well.min.x + r.max.x - well.max.x).abs() < 1e-2,
+                "{w}x{h}: {l:?} {r:?}"
+            );
+            let shows = l.max.x - well.min.x;
+            assert!(shows > 0.0 && shows <= 0.1 * w, "{w}x{h}: {shows}");
+            assert!(l.min.x < well.min.x, "cut off by the edge");
+            assert!((l.height() / l.width() - 1.0 / 0.437).abs() < 1e-3);
+            assert!(
+                l.max.y > well.min.y + 0.88 * h && l.max.y < well.min.y + super::super::view::ANCHOR_Y * h
+            );
+        }
+    }
+
+    /// P62.17: the valves rise with the streak and a hit still shows at its top; the edges take the stage's light.
+    #[test]
+    fn the_speakers_answer_the_playing_and_the_stage() {
+        assert!(valves(3.0, 0.0, 1.0) > valves(0.0, 0.0, 1.0));
+        for heat in [0.0, 3.0] {
+            assert!(valves(heat, 1.0, 1.0) > 1.15 * valves(heat, 0.0, 1.0) && valves(heat, 1.0, 1.0) <= 1.0);
+        }
+        assert!(valves(0.0, 0.0, 0.0) < 0.6 * valves(0.0, 0.0, 1.0));
+        assert!(hit_lift(0.0) == 0.0 && hit_lift(0.04) > 0.8 && hit_lift(0.25) < 0.3 && hit_lift(0.6) == 0.0);
+        let mut look = Look::new(&song());
+        look.step(0.0, 0, 1.0, Backdrop::Red);
+        let red = speaker_light(&look);
+        assert!(red[0] > 2.0 * red[2], "{red:?}");
+        look.step(0.0, 0, 1.0, Backdrop::Still);
+        let blue = speaker_light(&look);
+        assert!(blue[2] > 2.0 * blue[0], "{blue:?}");
     }
 
     #[test]
@@ -898,6 +1120,35 @@ mod tests {
         });
         assert!(plates.len() >= 3, "live moves through stages: {plates:?}");
         assert!(hot > 2.5, "live heats up: {hot}");
+    }
+
+    /// P60.2 (D865): the plates' sky colours are the pictures' own, measured again here.
+    #[test]
+    fn the_plate_skies_are_measured() {
+        for (i, bytes) in PLATE_BYTES.iter().enumerate() {
+            let im = image::load_from_memory(bytes).expect("plate").to_rgb8();
+            let (w, h) = (im.width(), im.height());
+            let (x0, x1, y0, y1) = (w * 15 / 100, w * 85 / 100, h * 5 / 100, h * 35 / 100);
+            let mut sum = [0u64; 3];
+            let mut n = 0u64;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let p = im.get_pixel(x, y);
+                    for k in 0..3 {
+                        sum[k] += p[k] as u64;
+                    }
+                    n += 1;
+                }
+            }
+            let c = PLATE_SKY[i];
+            for (k, want) in [c.r(), c.g(), c.b()].into_iter().enumerate() {
+                let got = (sum[k] as f64 / n as f64).round() as i32;
+                assert!(
+                    (got - want as i32).abs() <= 2,
+                    "plate {i} channel {k}: measured {got}, table {want}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -984,7 +1235,7 @@ mod tests {
         cfg.set("hw_shade", "lightest");
         let l = Tune::from(&cfg);
         assert!(l.veil != Color32::BLACK && l.veil_a > Tune::of([1, 3, 2]).veil_a);
-        assert!(t.amp_dim() < 1.0);
+        assert!(t.speaker_dim() < 1.0);
         cfg.set("hw_glow", 3); // (not a word: the default)
         assert_eq!(Tune::from(&cfg).glow, 1.0);
     }
@@ -1003,8 +1254,8 @@ mod tests {
                     let tune = Tune::of([n, sh, g]);
                     for pal in [&GAME, &BAKELITE, &TUBE] {
                         let p = tune.pal(pal);
-                        for a in 0..6 {
-                            for b in a + 1..6 {
+                        for a in 0..8 {
+                            for b in a + 1..8 {
                                 // (RS's own yellow and orange are only about 41 apart: kept at least 60% of
                                 // what the palette has, and never closer than 25)
                                 let (d, d0) = (
@@ -1088,8 +1339,8 @@ mod tests {
                             let w = contrast(deepen(p.str_game[s]), bg);
                             assert!(w >= floor, "shade {shade}: word on string {s} {w:.2}:1");
                         }
-                        for a in 0..6 {
-                            for b in a + 1..6 {
+                        for a in 0..8 {
+                            for b in a + 1..8 {
                                 assert!(dist(lit[a], lit[b]) >= 15.0, "strings {a} {b} on light");
                             }
                         }
@@ -1136,5 +1387,30 @@ mod tests {
         }
         assert_eq!(plates_drawn(Backdrop::Light), 0);
         assert_eq!(plates_drawn(Backdrop::Fire), 1);
+    }
+
+    /// F4: a song's first highway frame makes no pictures of its own: they were made while it was being opened, and
+    /// the next song has the same ones.
+    #[test]
+    fn the_pictures_are_made_ahead_and_shared() {
+        let ctx = Context::default();
+        let made = |ctx: &Context| ctx.tex_manager().read().allocated().count();
+        let none = made(&ctx);
+        warm(&ctx);
+        let here = made(&ctx);
+        assert!(here <= none + 1, "made on this thread");
+        let a = Tex::shared(&ctx);
+        let all = made(&ctx);
+        assert_eq!(
+            all - none,
+            PLATE_BYTES.len() + GEM_BYTES.len() + SPEAKER_BYTES.len()
+        );
+        warm(&ctx);
+        let b = Tex::shared(&ctx);
+        assert_eq!(made(&ctx), all, "made again");
+        assert_eq!(
+            (a.plates[0].id(), a.speaker[0].id()),
+            (b.plates[0].id(), b.speaker[0].id())
+        );
     }
 }

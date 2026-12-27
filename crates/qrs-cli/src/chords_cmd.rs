@@ -12,9 +12,8 @@
 
 use std::path::PathBuf;
 
-use qrs_analysis::detect::{self, Judgement, Live, Pluck, SampleSource, Scorer};
+use qrs_analysis::detect::{self, Judgement};
 use qrs_audio::board;
-use qrs_audio::rt::onset::OnsetDetector;
 use qrs_audio::synth::{Rng, midi_hz, string_tone};
 use qrs_formats::model::{Arrangement, Beat, Chord, Note, Techs};
 
@@ -54,7 +53,21 @@ pub struct Args {
     /// over), so what the player played is now wrong, and every note or chord still credited is a false accept
     #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
     pub transpose: i32,
+    /// a folder of real recordings with string-level truth (`tools/chordbench/build.py` makes it from GuitarSet's
+    /// separate string signals): each line of its scenarios.jsonl is scored live and every group's verdict is
+    /// written to --out (JSON lines) for `tools/chordbench/report.py`
+    #[arg(long)]
+    pub real: Option<PathBuf>,
+    /// with --real: where the verdicts go (default: results.jsonl in that folder)
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    /// judge chords as before D960, one string passing for the whole chord (to compare with)
+    #[arg(long)]
+    pub before: bool,
 }
+
+/// `--before`: every replay of this run judges chords as before D960.
+static BEFORE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub(crate) const RATE: u32 = 48000;
 const OPENS: [i32; 6] = [40, 45, 50, 55, 59, 64];
@@ -712,6 +725,25 @@ fn negative_cases(r: &mut Rand, n: usize, sets: &Sets) -> Vec<Case> {
         }
     }
     cases.push(mk("previous chord again", items, false));
+    // only the chord's lowest string (its 3rd and 5th harmonics are the fifth and the third: P61.30)
+    for (name, set) in [
+        ("root string alone (power)", &sets.power),
+        ("root string alone (open)", &sets.open),
+        ("root string alone (barre)", &sets.barre),
+    ] {
+        let items = run(r, n, (0.5, 0.9), |r, _, t| {
+            let want = r.pick(set).clone();
+            let play = Some(strum_of(&want[..1].to_vec(), 1, t, Dir::Down, false, r));
+            Item {
+                t,
+                want,
+                play,
+                judged: true,
+                palm: false,
+            }
+        });
+        cases.push(mk(name, items, false));
+    }
     // informative: one string a fret off (RS lets that pass; so may we)
     let items = run(r, n, (0.5, 0.9), |r, _, t| {
         let want = r.pick(&sets.all).clone();
@@ -833,35 +865,6 @@ pub(crate) fn chart(items: &[Item]) -> Arrangement {
     a
 }
 
-/// The recording up to `now` (what the capture ring holds at that moment).
-struct Rec<'a> {
-    x: &'a [f32],
-    now: usize,
-}
-impl SampleSource for Rec<'_> {
-    fn rate(&self) -> u32 {
-        RATE
-    }
-    fn written(&self) -> u64 {
-        self.now as u64
-    }
-    fn read(&self, start: u64, out: &mut [f32]) -> bool {
-        let s = start as usize;
-        if s + out.len() > self.now {
-            return false;
-        }
-        out.copy_from_slice(&self.x[s..s + out.len()]);
-        true
-    }
-    fn latest(&self, out: &mut [f32]) -> bool {
-        if out.len() > self.now {
-            return false;
-        }
-        out.copy_from_slice(&self.x[self.now - out.len()..self.now]);
-        true
-    }
-}
-
 /// Score a take live: the pluck detector in 128-sample blocks, the scorer every 10 ms. Returns each group's
 /// judgement and the plucks found.
 pub(crate) fn score(
@@ -872,50 +875,23 @@ pub(crate) fn score(
     score_moved(arr, x, oracle, 0)
 }
 
-/// `score` with every expected pitch moved `semitones` (`Scorer::transpose`): a null test of `--transpose`.
+/// `score` with every expected pitch moved `semitones` (`Scorer::transpose`): a null test of `--transpose`. The
+/// take is replayed through the live scorer (`qrs_audio::replay`), sample i at chart time i / RATE.
 fn score_moved(
     arr: &Arrangement,
     x: &[f32],
     oracle: Option<Vec<u64>>,
     semitones: i32,
 ) -> (Vec<Option<Judgement>>, Vec<u64>) {
-    let mut plucks = Vec::new();
-    if let Some(o) = oracle {
-        plucks = o;
-    } else {
-        let mut det = OnsetDetector::new(RATE);
-        for (k, c) in x.chunks(128).enumerate() {
-            det.feed(c, (k * 128) as u64, |i, _| plucks.push(i));
-        }
-    }
-    let mut s = Scorer::new(arr);
-    s.transpose(semitones);
-    let step = (0.01 * RATE as f64) as usize;
-    let mut fed = 0;
-    let mut now = 0;
-    while now < x.len() {
-        now = (now + step).min(x.len());
-        let new: Vec<Pluck> = plucks
-            .iter()
-            .skip(fed)
-            .take_while(|&&i| (i as usize) + 256 <= now)
-            .map(|&i| Pluck {
-                index: i,
-                song_time: i as f64 / RATE as f64,
-            })
-            .collect();
-        fed += new.len();
-        s.feed(new);
-        let rec = Rec { x, now };
-        let live = Live {
-            source: &rec,
-            level: 0.05,
-            latency: 0.0,
-        };
-        let t = now as f64 / RATE as f64;
-        s.update(t, Some(&live), t);
-    }
-    (s.groups.iter().map(|g| g.state).collect(), plucks)
+    let opts = qrs_audio::replay::Options {
+        transpose: semitones,
+        plucks: oracle,
+        instrument: None,
+        one_string_passes: BEFORE.load(std::sync::atomic::Ordering::Relaxed),
+    };
+    let timing = qrs_analysis::take::TakeTiming::linear(RATE, 0.0, 1.0);
+    let r = qrs_audio::replay::replay(arr, x, &timing, &opts);
+    (r.states(), r.plucks)
 }
 
 /// Why a chord wasn't heard (or was): the scorer's tests at the best pluck in its window.
@@ -1083,7 +1059,183 @@ fn song_cases(arr: &Arrangement, r: &mut Rand, limit: usize) -> Vec<Case> {
     cases
 }
 
+/// `--real`: each scenario (a WAV and the chart it is played against) through the live scorer, as `score` does.
+/// A scenario: {"id", "wav", "events": [[time, [[string, fret], ..]], ..], ..}, with optionally "cents", "gain_db",
+/// "drive", "board", "native", "speed", "transpose", "tuning" and "capo" (below); any other field is copied to the
+/// output, which has one line per scenario: those fields and "groups": [[event, judgement, dt ms, verdict ms], ..]
+/// (judgement: hit, late, early, miss or none; verdict ms: how long after the strike it was judged).
+fn run_real(dir: &std::path::Path, args: &Args) -> anyhow::Result<()> {
+    use std::io::Write;
+    let list = std::fs::read_to_string(dir.join("scenarios.jsonl"))?;
+    let out = args.out.clone().unwrap_or_else(|| dir.join("results.jsonl"));
+    let mut w = std::io::BufWriter::new(std::fs::File::create(&out)?);
+    let (mut audio, mut spent) = (0.0, 0.0);
+    for line in list.lines().filter(|l| !l.trim().is_empty()) {
+        let mut v: serde_json::Value = serde_json::from_str(line)?;
+        if let Some(only) = &args.only
+            && !v["id"].as_str().unwrap_or("").contains(only.as_str())
+        {
+            continue;
+        }
+        let (x, rate) = crate::take_cmd::load_mono(&dir.join(v["wav"].as_str().unwrap_or("")))?;
+        // ("native": scored at the WAV's own rate, as an interface at 44.1 or 96 kHz)
+        let native = v["native"].as_bool() == Some(true);
+        let mut x = if rate == RATE || native {
+            x
+        } else {
+            resample(&x, rate, RATE)
+        };
+        let rate = if native { rate } else { RATE };
+        // the scenario's condition: the whole guitar off pitch (played faster or slower), a quieter input, a
+        // distortion pedal before the input
+        let faster = (v["cents"].as_f64().unwrap_or(0.0) / 1200.0).exp2();
+        if faster != 1.0 {
+            x = resample(&x, (rate as f64 * faster).round() as u32, rate);
+        }
+        let gain = 10f64.powf(v["gain_db"].as_f64().unwrap_or(0.0) / 20.0) as f32;
+        let drive = v["drive"].as_f64().unwrap_or(0.0) as f32;
+        for s in x.iter_mut() {
+            *s *= gain;
+            if drive > 0.0 {
+                *s = 0.5 * (*s * drive).tanh();
+            }
+        }
+        // an amp modeller before the input: a pedalboard preset
+        if let Some(name) = v["board"].as_str() {
+            let (_, b) = board::presets()
+                .into_iter()
+                .find(|(n, _)| *n == name)
+                .ok_or_else(|| anyhow::anyhow!("no preset called {name}"))?;
+            x = board::render(&b, rate, &x);
+        }
+        // the song's speed (events are in real time), and the pitch it plays shifted by (the chart as written)
+        let speed = v["speed"].as_f64().unwrap_or(1.0);
+        let shift = v["transpose"].as_i64().unwrap_or(0) as i32;
+        let mut a = Arrangement::new("Rhythm");
+        if let Some(t) = v["tuning"].as_i64() {
+            a.tuning = vec![t as i32; 6];
+        } else if let Some(t) = v["tuning"].as_array() {
+            a.tuning = t.iter().map(|t| t.as_i64().unwrap_or(0) as i32).collect();
+        }
+        a.capo = v["capo"].as_i64().unwrap_or(0) as i32;
+        let events = v["events"].as_array().cloned().unwrap_or_default();
+        let mut times = Vec::new();
+        for e in &events {
+            let t = e[0].as_f64().unwrap_or(0.0) / faster * speed;
+            let notes: Vec<Note> = e[1]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|n| {
+                    let mut note = Note::new(
+                        t,
+                        n[0].as_i64().unwrap_or(0) as i32,
+                        n[1].as_i64().unwrap_or(0) as i32,
+                    );
+                    // a third field: hammered on (h), the next note linked on (l), bent by its digit (b1, b2)
+                    let how = n[2].as_str().unwrap_or("");
+                    if how.contains('h') {
+                        note.techniques |= Techs::HAMMER_ON;
+                    }
+                    if how.contains('l') {
+                        note.techniques |= Techs::LINK_NEXT;
+                    }
+                    if let Some(b) = how.split('b').nth(1).and_then(|d| d.parse::<f64>().ok()) {
+                        note.techniques |= Techs::BEND;
+                        note.bend = b;
+                    }
+                    note
+                })
+                .collect();
+            times.push(t);
+            if let [n] = &notes[..] {
+                a.notes.push(n.clone());
+            } else {
+                let mut frets = vec![-1; 6];
+                for n in &notes {
+                    frets[n.string as usize] = n.fret;
+                }
+                a.chords.push(Chord {
+                    time: t,
+                    chord_id: 0,
+                    name: String::new(),
+                    notes,
+                    techniques: Techs::NONE,
+                    sustain: 0.0,
+                    frets,
+                    fingers: vec![],
+                    high_density: false,
+                });
+            }
+        }
+        let end = x.len() as f64 / rate as f64 * speed;
+        a.beats = (0..(end * 2.0) as usize + 4)
+            .map(|i| Beat {
+                time: i as f64 * 0.5,
+                measure: if i % 4 == 0 { 1 } else { -1 },
+            })
+            .collect();
+        let began = std::time::Instant::now();
+        let timing = qrs_analysis::take::TakeTiming::linear(rate, 0.0, speed);
+        let opts = qrs_audio::replay::Options {
+            one_string_passes: args.before,
+            transpose: shift,
+            ..Default::default()
+        };
+        let r = qrs_audio::replay::replay(&a, &x, &timing, &opts);
+        spent += began.elapsed().as_secs_f64();
+        audio += end;
+        let groups: Vec<serde_json::Value> = r
+            .scorer
+            .groups
+            .iter()
+            .filter_map(|g| {
+                let e = times.iter().position(|t| (t - g.t).abs() < 0.016)?;
+                let j = match g.state {
+                    Some(Judgement::Hit) => "hit",
+                    Some(Judgement::Late) => "late",
+                    Some(Judgement::Early) => "early",
+                    Some(Judgement::Miss) => "miss",
+                    None => "none",
+                };
+                let credited = matches!(g.state, Some(Judgement::Hit | Judgement::Late | Judgement::Early));
+                let verdict = if credited {
+                    (g.judged_wall - (g.t + g.dt) / speed) * 1000.0
+                } else {
+                    0.0
+                };
+                Some(serde_json::json!([
+                    e,
+                    j,
+                    (g.dt * 1000.0).round(),
+                    verdict.round()
+                ]))
+            })
+            .collect();
+        if let Some(o) = v.as_object_mut() {
+            o.remove("events");
+            o.insert("groups".into(), groups.into());
+            o.insert("plucks".into(), r.plucks.len().into());
+            o.insert("plucks_at".into(), r.plucks.clone().into());
+        }
+        writeln!(w, "{v}")?;
+    }
+    w.flush()?;
+    println!(
+        "{:.0} s of audio scored in {:.1} s ({:.0}x real time); verdicts in {}",
+        audio,
+        spent,
+        audio / spent.max(1e-9),
+        out.display()
+    );
+    Ok(())
+}
+
 pub fn run_bench(song: Option<Arrangement>, args: &Args) -> anyhow::Result<()> {
+    BEFORE.store(args.before, std::sync::atomic::Ordering::Relaxed);
+    if let Some(dir) = &args.real {
+        return run_real(dir, args);
+    }
     if let Some(take) = &args.take {
         let Some(arr) = song else {
             anyhow::bail!("--take needs --song (and --arr: the part played)");
@@ -1125,6 +1277,8 @@ pub fn run_bench(song: Option<Arrangement>, args: &Args) -> anyhow::Result<()> {
             if matches!(
                 c.name.as_str(),
                 "full barre"
+                    | "full power"
+                    | "root string alone (power)"
                     | "partial open"
                     | "eighths"
                     | "song sloppy"

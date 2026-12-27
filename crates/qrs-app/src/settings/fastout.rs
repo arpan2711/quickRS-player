@@ -2,12 +2,12 @@
 //! Timing. It was also first on the song's Controls > Practise tab (D174) until P54.5 (D208): one home now.
 //!
 //!     REDUCE DELAY                              [in 10.6 ms + out 10.6 ms  ·  WASAPI exclusive]
-//!     ( FAST  Low-latency output         (o ) )    Buffer
-//!     (       skips the mixer; other apps go quiet)  smaller is quicker; raise it if you hear crackles
+//!     ( Turbo                            (o ) )    Buffer
+//!     ( shorter delay; other apps go silent   )    smaller is quicker; raise it if you hear crackles
 //!                                                   [Auto | 64 | 128 | 256 | 512]
 //!
-//! The Low-latency output switch sits on a quiet sunken plate with a small grey TURBO tag (P54.13, D422; it was a
-//! glowing emerald / orange plate). Too narrow for two columns (a small window), the buffer goes under the plate and the
+//! The Turbo switch (Low-latency output until D1117: one name everywhere) sits on a quiet sunken plate (P54.13, D422;
+//! it was a glowing emerald / orange plate). Too narrow for two columns (a small window), the buffer goes under the plate and the
 //! latency chip under the heading if it doesn't fit beside it; nothing is cut short. Switching reopens the output
 //! (WASAPI exclusive or shared; ASIO is exclusive anyway, so the chip reads ASIO and the switch only matters for a
 //! WASAPI output); the engine keeps the song, its position and whether it's playing across the reopen
@@ -20,6 +20,7 @@ use qrs_audio::devices::AudioPrefs;
 use qrs_ui::paint;
 use qrs_ui::text::{self, Style};
 use qrs_ui::theme::t;
+use qrs_ui::tip::TipExt;
 use qrs_ui::units::px;
 use qrs_ui::widgets::{self, Segmented, interact, switch_size};
 
@@ -36,28 +37,56 @@ pub const BUFFERS: [(&str, Option<u32>); 5] = [
 ];
 
 /// The switch's words (the same in both places).
-pub const LABEL: &str = "Low-latency output";
-pub const HINT: &str = "skips the mixer; other apps go quiet";
-/// Its badge (P54.23, D372: "turbo", the word the guitar setup's offer and the EXTRAS row use too; was FAST).
+pub const LABEL: &str = "Turbo";
+pub const HINT: &str = "shorter delay; other apps go silent";
+/// The stamp's word (P54.23, D372).
 pub const BADGE: &str = "TURBO";
 pub const HEADING: &str = "REDUCE DELAY";
 const BUFFER_HINT: &str = "smaller is quicker; raise it if you hear crackles";
 
+/// A buffer choice's tip: "128 samples, about 2.7 ms at 48 kHz" (`rate` 0: the samples alone).
+pub fn buffer_tip(size: Option<u32>, rate: u32) -> String {
+    let Some(n) = size else {
+        return "The device's own size".into();
+    };
+    if rate == 0 {
+        return format!("{n} samples");
+    }
+    let (ms, k) = (n as f64 * 1000.0 / rate as f64, rate as f64 / 1000.0);
+    let k = if k.fract() == 0.0 {
+        format!("{k:.0}")
+    } else {
+        format!("{k:.1}")
+    };
+    format!("{n} samples, about {ms:.1} ms at {k} kHz")
+}
+
 /// What the card shows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shown {
+    /// The Turbo switch is shown (Windows: WASAPI's exclusive mode; macOS and Linux have no such mode,
+    /// their output already skips a mixer of quickRS's, so the card shows the buffer alone).
+    pub switch: bool,
     pub on: bool,
     pub buffer: Option<u32>,
     pub latency: String,
+    /// The output's sample rate (Hz), for each size's length in ms (0: not known).
+    pub rate: u32,
 }
 
 impl Shown {
     pub fn of(st: &AppState) -> Shown {
         let prefs = st.audio.as_ref().map(|a| a.prefs()).unwrap_or_default();
         Shown {
+            switch: cfg!(windows),
             on: prefs.exclusive,
             buffer: prefs.buffer,
             latency: latency_text(st),
+            rate: st
+                .audio
+                .as_ref()
+                .and_then(|a| a.engine.status().output)
+                .map_or(0, |o| o.rate),
         }
     }
 }
@@ -95,9 +124,9 @@ pub fn set(prefs: &mut AudioPrefs, act: Act) -> String {
         Act::Toggle => {
             prefs.exclusive = !prefs.exclusive;
             if prefs.exclusive {
-                "Low-latency output: other programs go quiet while quickRS plays".into()
+                "Turbo on: a shorter delay, and other apps are silent".into()
             } else {
-                "Shared output: other programs can play too".into()
+                "Turbo off: other apps have their sound back".into()
             }
         }
         Act::Buffer(b) => {
@@ -162,8 +191,8 @@ pub fn latency_text(st: &AppState) -> String {
 pub const OFFER_KEY: &str = "turbo_offer";
 
 /// What turbo trades, in plain words (the offer, the EXTRAS row's page).
-pub const TRADE: &str = "quickRS takes the sound device to itself: other apps go quiet while it plays, and on some \
-                         computers it can crackle (turn it off, or raise the Buffer).";
+pub const TRADE: &str = "Other apps go silent while it's on and quickRS is open, and on some computers it can crackle \
+                         (turn it off, or raise the Buffer).";
 
 /// One side of the sound's trip (the guitar coming in, the sound going out): its delay now, and whether it goes
 /// through Windows' sound mixer (WASAPI shared), which is what turbo takes out.
@@ -240,12 +269,12 @@ pub fn offer_words(o: Offer) -> Option<(String, &'static str, Vec<(&'static str,
         )),
         Offer::On { now_ms } => Some((
             format!("Turbo is on: your sound comes back about {now_ms:.0} ms after you play."),
-            "Other apps go quiet while quickRS plays. Crackles? Turn it off here or in Settings > Timing.",
+            "Other apps are silent while quickRS is open. Crackles? Turn it off here or in Settings › Timing.",
             vec![("Turn it off", "turbo_off", false)],
         )),
         Offer::Refused => Some((
             "Your sound device wouldn't give itself to quickRS, so it stays as it was.".into(),
-            "Nothing else changed. Settings > Timing has the switch if you want to try again later.",
+            "Nothing else changed. Settings › Timing has the switch if you want to try again later.",
             vec![("Put it back", "turbo_off", false)],
         )),
     }
@@ -302,6 +331,93 @@ pub fn apply_on(st: &mut AppState, on: bool) -> Result<String, String> {
     }
 }
 
+/// The output now, for the song's Output card (D1102): its name ("Speakers"), and whether turbo is really running: the
+/// stream's own mode, not the switch (a device can refuse, and the output is then Windows' shared one). Only Windows has
+/// the mode, so the stamp is never lit elsewhere. None with no output (Silent, no device).
+pub fn output_now(st: &AppState) -> Option<(String, bool)> {
+    if st.audio_mode == AudioMode::Silent {
+        return None;
+    }
+    st.audio
+        .as_ref()?
+        .engine
+        .status()
+        .output
+        .as_ref()
+        .map(output_words)
+}
+
+fn output_words(o: &StreamInfo) -> (String, bool) {
+    let name = o.device_name.split('(').next().unwrap_or("").trim();
+    let name = if name.is_empty() {
+        o.device_name.trim()
+    } else {
+        name
+    };
+    (name.to_string(), o.mode == "WASAPI exclusive")
+}
+
+/// The lit TURBO stamp's height (points at 100%).
+const STAMP_H: f32 = 19.0;
+
+/// How wide the lit TURBO stamp is.
+pub fn stamp_w(ctx: &egui::Context) -> f32 {
+    snap(text::width(ctx, BADGE, stamp_style(true)) + px(8.0 + 7.0 + 5.0 + 9.0))
+}
+
+fn stamp_style(lit: bool) -> Style {
+    let ink = if lit {
+        qrs_ui::glass::primary_ink()
+    } else {
+        t().accent_ink
+    };
+    let mut st = Style::new(10.5, 800, ink);
+    st.track = 0.05;
+    st
+}
+
+/// The lit TURBO stamp (D1102, the owner's pick of three mock-ups): the main keys' amber glass with a bolt, its right
+/// edge's middle at `at`. Drawn only while turbo is running. Returns its rect.
+pub fn turbo_stamp(p: &egui::Painter, at: egui::Pos2) -> Rect {
+    stamp(p, at, true)
+}
+
+/// The stamp lit (`turbo_stamp`), or not: its outline and its bolt alone, as the setup names the extra (D1117).
+pub fn stamp(p: &egui::Painter, at: egui::Pos2, lit: bool) -> Rect {
+    let size = vec2(stamp_w(p.ctx()), snap(px(STAMP_H)));
+    let r = Rect::from_min_size(pos2(snap(at.x - size.x), snap(at.y - size.y / 2.0)), size);
+    if lit {
+        qrs_ui::glass::primary(p, r, qrs_ui::glass::State::of(false, false));
+    } else {
+        p.rect_filled(r, px(6.0), t().accent.gamma_multiply(0.10));
+        p.rect_stroke(
+            r,
+            px(6.0),
+            egui::Stroke::new(qrs_ui::units::px_line(1.0), t().accent.gamma_multiply(0.62)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let st = stamp_style(lit);
+    // the bolt, in a 7 x 10 box: two convex halves meeting along its waist
+    let o = pos2(r.min.x + px(8.0), r.center().y - px(5.0));
+    let q = |x: f32, y: f32| o + vec2(px(x), px(y));
+    for half in [
+        vec![q(4.4, 0.0), q(0.3, 5.6), q(2.8, 5.6), q(3.9, 4.2)],
+        vec![q(3.9, 4.2), q(2.8, 5.6), q(2.3, 10.0), q(6.7, 4.2)],
+    ] {
+        p.add(egui::Shape::convex_polygon(half, st.color, egui::Stroke::NONE));
+    }
+    text::draw(
+        p,
+        BADGE,
+        pos2(o.x + px(7.0 + 5.0), r.center().y),
+        Align2::LEFT_CENTER,
+        st,
+        None,
+    );
+    r
+}
+
 /// A small outlined TURBO pill (the EXTRAS row, the guitar setup's offer), `h` tall at `at`, in the Timing card's
 /// tag style: a grey outline and grey ink (P54.39a, D569: one name and one look for low latency everywhere; the first
 /// run's was orange, round 3 M4). Returns its rect.
@@ -342,7 +458,6 @@ pub struct Layout {
     pub heading: egui::Pos2,
     pub chip: Rect,
     pub plate: Rect,
-    pub badge: Rect,
     /// The switch row on the plate (its label, its hint lines, the switch at its right).
     pub row: Rect,
     pub switch: Rect,
@@ -359,10 +474,6 @@ pub struct Layout {
 fn h_switch() -> f32 {
     let sh = switch_size("lg").y;
     px(sh + 8.0).max(px(40.0))
-}
-
-fn badge_style() -> Style {
-    Style::new(11.0, 800, t().caption)
 }
 
 pub fn layout(ctx: &egui::Context, x0: f32, y0: f32, w: f32, shown: &Shown) -> Layout {
@@ -390,39 +501,30 @@ pub fn layout(ctx: &egui::Context, x0: f32, y0: f32, w: f32, shown: &Shown) -> L
         r
     };
     let colw = if columns { colw2 } else { wd };
-    // the plate: the badge, then the switch row (label, hint, the switch at the right)
+    // the plate: the switch row (label, hint, the switch at the right)
     let lx = x + px(12.0);
     let lwd = colw - px(24.0);
-    let bw = text::width(ctx, BADGE, badge_style()) + px(16.0);
     let sw = switch_size("lg");
-    // the badge before the label, or over it when the label wouldn't fit beside it (a very narrow panel)
-    let label_w = text::width(ctx, LABEL, Style::new(15.0, 700, Color32::WHITE));
-    let above = label_w > lwd - bw - px(8.0) - px(sw.x) - px(12.0);
-    let (rx, rw, top) = if above {
-        (lx, lwd, px(20.0))
-    } else {
-        (lx + bw + px(8.0), lwd - bw - px(8.0), 0.0)
-    };
-    let hint_max = rw - px(sw.x) - px(20.0);
+    let hint_max = lwd - px(sw.x) - px(20.0);
     let hst = Style::new(12.0, 500, Color32::WHITE);
     let hint_lines = if text::width(ctx, HINT, hst) <= hint_max {
         vec![HINT.to_string()]
     } else {
         text::wrap(ctx, HINT, hst, hint_max)
     };
-    let extra = (hint_lines.len().max(1) - 1) as f32 * line_h(ctx, 12.0) + top;
-    let plate = Rect::from_min_size(pos2(x, yy), vec2(colw, hs + px(14.0) + extra));
+    let extra = (hint_lines.len().max(1) - 1) as f32 * line_h(ctx, 12.0);
+    let plate = if shown.switch {
+        Rect::from_min_size(pos2(x, yy), vec2(colw, hs + px(14.0) + extra))
+    } else {
+        Rect::from_min_size(pos2(x, yy - px(14.0)), vec2(colw, 0.0)) // (the buffer goes where it was)
+    };
+    let columns = columns && shown.switch;
     let ly = yy + px(7.0);
-    let row = Rect::from_min_size(pos2(rx, ly + top), vec2(rw, hs + extra - top));
+    let row = Rect::from_min_size(pos2(lx, ly), vec2(lwd, hs + extra));
     let swr = Rect::from_min_size(
         pos2(row.max.x - px(sw.x), centre_y(row) - snap(px(sw.y) / 2.0)),
         vec2(px(sw.x), px(sw.y)),
     );
-    let badge = if above {
-        Rect::from_min_size(pos2(lx, ly + px(2.0)), vec2(bw, px(16.0)))
-    } else {
-        Rect::from_min_size(pos2(lx, ly + hs / 2.0 - px(9.0) - px(8.0)), vec2(bw, px(16.0)))
-    };
     // the buffer: beside the plate, or under it with the choices beside its name
     let seg_h = px(40.0);
     let (buffer_title, buffer_hint, seg, bottom) = if columns {
@@ -437,7 +539,9 @@ pub fn layout(ctx: &egui::Context, x0: f32, y0: f32, w: f32, shown: &Shown) -> L
         let by = plate.max.y + px(14.0);
         let tw_b = text::width(ctx, "Buffer", Style::new(15.0, 700, Color32::WHITE));
         let seg_h = px(34.0);
-        let seg = Rect::from_min_size(pos2(x + tw_b + px(16.0), by), vec2(wd - tw_b - px(16.0), seg_h));
+        // (as wide as it needs on a wide page: the buffer alone, no switch beside it)
+        let seg_w = (wd - tw_b - px(16.0)).min(px(440.0));
+        let seg = Rect::from_min_size(pos2(x + tw_b + px(16.0), by), vec2(seg_w, seg_h));
         let title = pos2(x, by + snap(seg_h / 2.0) - snap(line_h(ctx, 15.0) / 2.0));
         let hint_y = seg.max.y + px(6.0);
         let bottom = hint_y + line_h(ctx, 12.0) * text::wrap(ctx, BUFFER_HINT, hst, wd).len() as f32 + pad;
@@ -449,7 +553,6 @@ pub fn layout(ctx: &egui::Context, x0: f32, y0: f32, w: f32, shown: &Shown) -> L
         heading,
         chip,
         plate,
-        badge,
         row,
         switch: swr,
         hint_lines,
@@ -478,25 +581,23 @@ pub fn draw(ui: &Ui, x: f32, y: f32, w: f32, shown: &Shown, salt: &'static str) 
         pos2(centre_x(l.chip), centre_y(l.chip)),
         Align2::CENTER_CENTER,
         Style::chip(t().text_2),
-        Some(l.chip.width() - px(16.0)),
+        Some(l.chip.width() - px(6.0)),
     );
-    // Low-latency output on a quiet plate like the rest of the page, FAST a small grey tag (P54.13, D422: the glowing
-    // green plate shouted over the page's own main key, Calibrate timing)
+    // Turbo on a quiet plate like the rest of the page (P54.13, D422: the glowing green plate shouted over the page's
+    // own main key)
+    if shown.switch {
+        draw_switch_plate(ui, &l, shown, salt, &mut act);
+    }
+    draw_buffer(ui, &l, shown, salt, &mut act);
+    (l.card, act)
+}
+
+/// The Turbo switch on its plate (Windows).
+fn draw_switch_plate(ui: &Ui, l: &Layout, shown: &Shown, salt: &'static str, act: &mut Option<Act>) {
+    let th = t();
+    let p = ui.painter().clone();
+    let ctx = ui.ctx().clone();
     paint::inset(&p, l.plate, Some(14.0), 2.0, paint::Fill::Base);
-    p.rect_stroke(
-        l.badge,
-        px(8.0),
-        egui::Stroke::new(1.0, th.line),
-        egui::StrokeKind::Inside,
-    );
-    text::draw(
-        &p,
-        BADGE,
-        l.badge.center(),
-        Align2::CENTER_CENTER,
-        badge_style(),
-        None,
-    );
     widgets::draw_switch(&p, l.switch, egui::Id::new((salt, "fastout-sw")), shown.on);
     let row = l.row;
     let top_cy = row.min.y + snap(h_switch() / 2.0);
@@ -535,9 +636,15 @@ pub fn draw(ui: &Ui, x: f32, y: f32, w: f32, shown: &Shown, salt: &'static str) 
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     if resp.clicked() {
-        act = Some(Act::Toggle);
+        *act = Some(Act::Toggle);
     }
-    // the buffer: smaller is quicker, bigger rides out a busy computer
+}
+
+/// The buffer: smaller is quicker, bigger rides out a busy computer.
+fn draw_buffer(ui: &Ui, l: &Layout, shown: &Shown, salt: &'static str, act: &mut Option<Act>) {
+    let th = t();
+    let p = ui.painter().clone();
+    let ctx = ui.ctx().clone();
     let tr = text::draw(
         &p,
         "Buffer",
@@ -563,19 +670,49 @@ pub fn draw(ui: &Ui, x: f32, y: f32, w: f32, shown: &Shown, salt: &'static str) 
     so.pad = 4.0;
     so.r = 14.0;
     so.inner_r = 10.0;
-    let (_, clicked) = widgets::segmented(ui, l.seg, (salt, "fastout-buffer"), &so);
+    let (rects, clicked) = widgets::segmented(ui, l.seg, (salt, "fastout-buffer"), &so);
+    for (i, (r, b)) in rects.iter().zip(BUFFERS).enumerate() {
+        ui.interact(*r, ui.id().with((salt, "fastout-tip", i)), egui::Sense::hover())
+            .tip(qrs_ui::tip::Tip::new(buffer_tip(b.1, shown.rate)));
+    }
     if let Some(i) = clicked
         && Some(i) != sel
     {
-        act = Some(Act::Buffer(BUFFERS[i].1));
+        *act = Some(Act::Buffer(BUFFERS[i].1));
     }
-    (l.card, act)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use egui::{Event, PointerButton, Pos2, RawInput, Shape};
+
+    /// D1102: the Output card's stamp goes by the stream that opened, not the switch.
+    #[test]
+    fn the_stamp_is_lit_only_while_the_output_is_exclusive() {
+        let o = |name: &str, mode: &str| StreamInfo {
+            device: qrs_audio::backend::DeviceId {
+                backend: qrs_audio::backend::Backend::Null,
+                id: String::new(),
+            },
+            device_name: name.into(),
+            rate: 48000,
+            channels: 2,
+            block: 128,
+            max_block: 128,
+            latency: 0.0,
+            mode: mode.into(),
+        };
+        let on = ("Speakers".to_string(), true);
+        assert_eq!(
+            output_words(&o("Speakers (Realtek(R) Audio)", "WASAPI exclusive")),
+            on
+        );
+        for mode in ["WASAPI shared", "ASIO", "System", "None"] {
+            assert!(!output_words(&o("Speakers", mode)).1, "{mode}");
+        }
+        assert_eq!(output_words(&o("(odd)", "System")).0, "(odd)");
+    }
 
     /// P54.23 (D371): the guitar setup offers turbo only where it helps, says what it would save, and never asks
     /// again after No thanks.
@@ -628,7 +765,7 @@ mod tests {
         })
         .unwrap();
         assert!(line.contains("32 ms") && line.contains("about 12 ms") && line.contains("Turbo"));
-        assert!(trade.contains("other apps go quiet") && trade.contains("crackle"));
+        assert!(trade.contains("ther apps go silent") && trade.contains("crackle"));
         let acts: Vec<&str> = buttons.iter().map(|b| b.1).collect();
         assert_eq!(acts, ["turbo_yes", "turbo_no"]);
         assert!(buttons.iter().all(|b| !b.2), "no amber key: it's optional");
@@ -645,11 +782,27 @@ mod tests {
         assert_eq!(BADGE, "TURBO");
     }
 
+    #[test]
+    fn a_buffer_size_s_tip_says_its_length_at_the_device_s_rate() {
+        assert_eq!(
+            buffer_tip(Some(128), 48000),
+            "128 samples, about 2.7 ms at 48 kHz"
+        );
+        assert_eq!(
+            buffer_tip(Some(256), 44100),
+            "256 samples, about 5.8 ms at 44.1 kHz"
+        );
+        assert_eq!(buffer_tip(Some(64), 0), "64 samples");
+        assert_eq!(buffer_tip(None, 48000), "The device's own size");
+    }
+
     fn shown(on: bool) -> Shown {
         Shown {
+            switch: true,
             on,
             buffer: Some(128),
             latency: "in 10.6 ms + out 10.6 ms  \u{b7}  WASAPI exclusive".into(),
+            rate: 48000,
         }
     }
 
@@ -731,7 +884,7 @@ mod tests {
     }
 
     /// P41.4: wide and narrow, the card draws the same thing: the same words, whole (nothing cut short with an
-    /// ellipsis), the TURBO tag, the switch's state; a narrow one stacks to fit.
+    /// ellipsis), the switch's state; a narrow one stacks to fit.
     #[test]
     fn wide_and_narrow_draw_the_same_card() {
         let mut c = Card::new();
@@ -745,7 +898,7 @@ mod tests {
                     !t_.iter().any(|x| x.contains('\u{2026}')),
                     "nothing cut short: {t_:?}"
                 );
-                for want in [BADGE, LABEL, "Buffer", "Auto", "128", "512", s.latency.as_str()] {
+                for want in [LABEL, "Buffer", "Auto", "128", "512", s.latency.as_str()] {
                     assert!(t_.iter().any(|x| x == want), "{want} drawn: {t_:?}");
                 }
                 assert!(t_.iter().any(|x| x.contains("REDUCE")), "{t_:?}");
@@ -758,11 +911,11 @@ mod tests {
                         && l.card.contains_rect(l.seg)
                         && l.card.contains_rect(l.chip)
                 );
-                assert!(l.plate.contains_rect(l.switch) && l.plate.contains_rect(l.badge));
+                assert!(l.plate.contains_rect(l.switch));
                 assert!(!l.plate.intersects(l.seg));
             }
         }
-        // narrower: the chip under the heading, the badge over the label, the hint wrapped; all whole
+        // narrower: the chip under the heading, the hint wrapped; all whole
         for w in [364.0, 324.0] {
             let (l, t_, _, _) = c.frame(w, &shown(true), vec![]);
             assert!(l.chip.min.y > l.heading.y + 4.0, "the chip under the heading");
@@ -771,12 +924,38 @@ mod tests {
                 "{w}: {t_:?}"
             );
             assert!(l.card.contains_rect(l.plate) && l.card.contains_rect(l.chip));
-            assert!(l.plate.contains_rect(l.badge) && !l.badge.intersects(l.row));
+            assert!(l.plate.contains_rect(l.row) && l.row.contains_rect(l.switch));
         }
     }
 
     /// P41.4: a click on the switch or a buffer asks for the same thing wide and narrow, and the action string
     /// comes back to it (Settings then calls `apply`).
+    /// macOS and Linux have no low-latency mode to switch: the card shows the buffer alone, wide or narrow.
+    #[test]
+    fn without_the_switch_the_card_is_the_buffer() {
+        let s = Shown {
+            switch: false,
+            ..shown(true)
+        };
+        let mut c = Card::new();
+        for w in [1000.0, 420.0] {
+            let (l, ts, _, _) = c.frame(w, &s, vec![]);
+            assert!(!l.columns);
+            assert!(!ts.iter().any(|x| x == LABEL), "{ts:?}");
+            for want in ["Buffer", "Auto", "512", s.latency.as_str()] {
+                assert!(ts.iter().any(|x| x == want), "{want} drawn: {ts:?}");
+            }
+            assert!(l.seg.min.y > l.heading.y && l.card.max.y > l.seg.max.y);
+            let at = pos2(l.seg.min.x + l.seg.width() * 0.7, l.seg.center().y);
+            assert_eq!(c.click(w, &s, at), Some(Act::Buffer(Some(256))), "{w}");
+            // (where the switch's row would be, no switch: the buffer has moved up there)
+            let full = layout(&c.ctx, 40.0, 30.0, w, &shown(true));
+            for at in [full.row.center(), full.switch.center(), full.row.left_center()] {
+                assert_ne!(c.click(w, &s, at), Some(Act::Toggle), "{w}");
+            }
+        }
+    }
+
     #[test]
     fn a_click_asks_the_same_wide_and_narrow() {
         let s = shown(false);
@@ -797,10 +976,10 @@ mod tests {
     #[test]
     fn set_switches_and_says_so() {
         let mut p = AudioPrefs::default();
-        assert!(!p.exclusive);
-        assert!(set(&mut p, Act::Toggle).starts_with("Low-latency output"));
+        assert!(!p.exclusive, "Turbo is off for new settings (D1116)");
+        assert!(set(&mut p, Act::Toggle).starts_with("Turbo on"));
         assert!(p.exclusive);
-        assert!(set(&mut p, Act::Toggle).starts_with("Shared output"));
+        assert!(set(&mut p, Act::Toggle).starts_with("Turbo off"));
         assert!(!p.exclusive);
         set(&mut p, Act::Buffer(Some(128)));
         assert_eq!(p.buffer, Some(128));

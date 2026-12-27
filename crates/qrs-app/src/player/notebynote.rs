@@ -2,9 +2,7 @@
 //! played and waits until you play it (qrs-analysis `Scorer::wait_on`: the right note or chord, whenever you pluck
 //! it), then goes on. Played in time it never stops. W, its key on the row above the transport (P54.26) or Controls ›
 //! Practise turns it on and off; the key's name says what it waits for. Enter skips the note it's waiting at; Space
-//! pauses as usual. In a lesson the coach has it (P16.3, P17.2): a learn
-//! item's Practise step turns it on and off (W), waiting only at the item's own notes; off in every other step. Not
-//! a scored run (a Practise pass with it on isn't counted).
+//! pauses as usual. Not a scored run (a Practise pass with it on isn't counted).
 
 #[cfg(feature = "shots")]
 use std::time::Duration;
@@ -54,17 +52,12 @@ impl Waiting {
 }
 
 /// The note group the song stops at, at chart time `now`: the first still to be played from just behind the line to
-/// `HOLD_LEAD` ahead of it, within `span` (chart seconds: a lesson's stretch, else the whole song); none yet while a
+/// `HOLD_LEAD` ahead of it; none yet while a
 /// pluck being read (`in_flight(from)`: one heard at `from` or later) may be it, until `HOLD_GRACE` past it.
-pub fn hold_at(
-    groups: &[NoteGroup],
-    now: f64,
-    span: (f64, f64),
-    in_flight: impl Fn(f64) -> bool,
-) -> Option<usize> {
-    let i0 = groups.partition_point(|g| g.t < (now - HOLD_GRACE - 0.05).max(span.0 - 0.02));
+pub fn hold_at(groups: &[NoteGroup], now: f64, in_flight: impl Fn(f64) -> bool) -> Option<usize> {
+    let i0 = groups.partition_point(|g| g.t < now - HOLD_GRACE - 0.05);
     let gi = (i0..groups.len())
-        .take_while(|&i| groups[i].t <= now + HOLD_LEAD && groups[i].t < span.1 - 0.01)
+        .take_while(|&i| groups[i].t <= now + HOLD_LEAD)
         .find(|&i| groups[i].state.is_none())?;
     let t = groups[gi].t;
     if now < t + HOLD_GRACE && in_flight(t - EARLY) {
@@ -76,13 +69,6 @@ pub fn hold_at(
 impl PlayerView {
     /// Turn note by note on or off (off lets go of a note it was waiting at, and the song carries on).
     pub fn set_note_by_note(&mut self, on: bool) {
-        #[cfg(feature = "lessons")]
-        if self.coach.is_some() {
-            // (in a lesson it's Practise's: practise.rs)
-            let _ = on;
-            self.practise_nbn();
-            return;
-        }
         self.nbn = on;
         if on {
             if self.started_playing() {
@@ -109,26 +95,13 @@ impl PlayerView {
         }
     }
 
-    /// Every frame: when the song reaches a note still to be played, stop it there. In a lesson the mode is on only
-    /// in Practise with its note by note on (the item's own notes only); the guitar lost while the song waits lets
+    /// Every frame: when the song reaches a note still to be played, stop it there. The guitar lost while the song waits lets
     /// it play on (as the song keeps time without it).
     pub(super) fn nbn_watch(&mut self) {
         if self.take.as_ref().is_some_and(super::take::Session::going) {
             // (a take is played through: the mode stands aside until it's over)
             self.nbn_release(true);
             return;
-        }
-        #[cfg_attr(not(feature = "lessons"), allow(unused_mut))]
-        let mut span = (f64::NEG_INFINITY, f64::INFINITY);
-        #[cfg(feature = "lessons")]
-        if let Some(c) = self.coach.as_ref() {
-            if c.step != super::coach::Step::Practise || !c.nbn || c.tuner {
-                self.nbn = false;
-                self.waiting = None;
-                return;
-            }
-            self.nbn = true;
-            span = (c.riff.start, c.riff.end);
         }
         if !self.has_input() {
             self.nbn_release(true);
@@ -138,7 +111,7 @@ impl PlayerView {
             return;
         }
         let now = self.now();
-        let Some(gi) = hold_at(&self.scorer.groups, now, span, |from| self.scorer.in_flight(from)) else {
+        let Some(gi) = hold_at(&self.scorer.groups, now, |from| self.scorer.in_flight(from)) else {
             return;
         };
         let t = self.scorer.groups[gi].t;
@@ -238,39 +211,22 @@ mod tests {
         let mut g = groups(&[0.5, 1.0, 2.0]);
         g[1].state = Some(Judgement::Hit);
         let none = |_: f64| false;
-        let all = (f64::NEG_INFINITY, f64::INFINITY);
-        assert_eq!(hold_at(&g, 0.4, all, none), None, "before the first note");
-        assert_eq!(hold_at(&g, 0.48, all, none), Some(0), "just before it");
+        assert_eq!(hold_at(&g, 0.4, none), None, "before the first note");
+        assert_eq!(hold_at(&g, 0.48, none), Some(0), "just before it");
         assert_eq!(
-            hold_at(&g, 1.5, all, none),
+            hold_at(&g, 1.5, none),
             None,
             "0.5 is long gone and 1.0 was played"
         );
-        assert_eq!(hold_at(&g, 1.96, all, none), None);
-        assert_eq!(hold_at(&g, 1.98, all, none), Some(2));
-        assert_eq!(
-            hold_at(&g, 2.1, all, none),
-            Some(2),
-            "a frame late still stops there"
-        );
+        assert_eq!(hold_at(&g, 1.96, none), None);
+        assert_eq!(hold_at(&g, 1.98, none), Some(2));
+        assert_eq!(hold_at(&g, 2.1, none), Some(2), "a frame late still stops there");
         // played in time, its pluck still being read: the song goes on until the grace runs out
         let reading = |from: f64| from <= 1.9;
-        assert_eq!(hold_at(&g, 2.0, all, reading), None);
-        assert_eq!(hold_at(&g, 2.1, all, reading), None);
-        assert_eq!(hold_at(&g, 2.16, all, reading), Some(2));
+        assert_eq!(hold_at(&g, 2.0, reading), None);
+        assert_eq!(hold_at(&g, 2.1, reading), None);
+        assert_eq!(hold_at(&g, 2.16, reading), Some(2));
         g[2].state = Some(Judgement::Hit);
-        assert_eq!(hold_at(&g, 2.1, all, none), None, "played: no stop");
-    }
-
-    #[test]
-    fn in_a_lesson_only_the_stretchs_notes_are_waited_at() {
-        // the loop's lead-in plays notes before the stretch: they don't stop it, nor do notes after its end
-        let g = groups(&[0.5, 1.0, 2.0, 3.0]);
-        let none = |_: f64| false;
-        let span = (0.95, 2.5);
-        assert_eq!(hold_at(&g, 0.5, span, none), None, "in the lead-in");
-        assert_eq!(hold_at(&g, 0.98, span, none), Some(1));
-        assert_eq!(hold_at(&g, 1.99, span, none), Some(2));
-        assert_eq!(hold_at(&g, 2.99, span, none), None, "after the stretch");
+        assert_eq!(hold_at(&g, 2.1, none), None, "played: no stop");
     }
 }

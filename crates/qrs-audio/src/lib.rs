@@ -3,14 +3,17 @@
 //! Designed fresh for this app (docs/PLAN.md §4); the Python app's engine is only a list of features here.
 
 pub mod backend;
+pub mod beat;
 pub mod board;
 pub mod clock;
 pub mod decode;
 pub mod devices;
 pub mod engine;
-pub mod jam;
 pub mod recorder;
+pub mod replay;
+pub mod riff;
 pub mod rt;
+pub mod songlevel;
 pub mod stems;
 pub mod stretch;
 pub mod synth;

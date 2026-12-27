@@ -1,10 +1,14 @@
 //! The amp room's sounds and scenes (PLAN.md P22.2, D47). New code (no Python source).
 //!
 //! - userdata.json `room_rigs`: the sounds you saved, a list of {name, tags, color, slot, based_on, board, scenes,
-//!   scene_names, saved}. (`rigs` is a song's tones as you changed them, D26.) Kept with the playlists, so it goes where they go.
+//!   scene_names, saved}, and since P56.3 lufs, captures and from (`soundlinks`, where songs' links to them are). (`rigs` is a song's tones as you changed them, D26.) Kept with the playlists, so it goes where they go.
 //! - config.json `tone_board` is the rig in the room (your own board: the player's MINE is the same board), and
 //!   `room` = {rig, based_on, scene, scenes} what the room had when you left it: the saved sound it is (its name),
 //!   what it was based on, the scene playing and the four scenes. The last rig reopens when you come back.
+//! - P63.1 (the new room, `bench`): a sound with a `draft` is a rig that was changed and never saved, waiting in the
+//!   list; `star` is its star. `room` gains `v: 2` and where the rig came from (`bench::keep_bench`); written by
+//!   anything else (`RoomState::save`: the player's list; the version before) those are gone again, and
+//!   the new room works them out afresh.
 //!
 //! A scene keeps which blocks are on and their knobs (as a board's JSON). Scenes of the same chain switch in place:
 //! the settings go onto the rig block by block, the uids stay, and the engine changes knobs and bypasses (no gap). A
@@ -13,6 +17,9 @@
 use qrs_audio::board::{self, Board};
 use qrs_library::{Config, UserData};
 use serde_json::{Map, Value, json};
+
+use super::bench::Draft;
+use crate::soundlinks::{self, CaptureFact, Origin};
 
 pub const SCENES: usize = 4;
 /// A scene's name when the user hasn't named it (B9: fixed "Clean / Crunch / Lead / Ambient" promised sounds that
@@ -23,8 +30,6 @@ pub fn scene_label(names: &[String; SCENES], i: usize) -> String {
         _ => format!("Scene {}", i + 1),
     }
 }
-pub const SCENE_COLOURS: [[u8; 3]; SCENES] =
-    [[74, 139, 224], [62, 196, 109], [240, 100, 90], [138, 107, 224]];
 /// A sound's colour choices (the save sheet's swatches).
 pub const COLOURS: [[u8; 3]; 8] = [
     [74, 139, 224],
@@ -36,20 +41,8 @@ pub const COLOURS: [[u8; 3]; 8] = [
     [232, 106, 166],
     [232, 226, 210],
 ];
-/// The tags the save sheet offers: (group, tags).
-pub const TAGS: [(&str, &[&str]); 2] = [
-    (
-        "GENRE",
-        &["Indie", "Garage rock", "Rock", "Punk", "Blues", "Pop", "Metal"],
-    ),
-    (
-        "CHARACTER",
-        &["Clean", "Crunch", "Lead", "Ambient", "Fuzz", "Bass"],
-    ),
-];
-
 /// A saved sound.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Rig {
     pub name: String,
     pub tags: Vec<String>,
@@ -64,11 +57,25 @@ pub struct Rig {
     /// took the last one's).
     pub names: [String; SCENES],
     pub saved: f64,
+    /// How loud its board played when it was saved (LUFS on the reference DI; None: not measured).
+    pub lufs: Option<f32>,
+    /// The level quickRS gave its board (P61, D922; None: the level is yours). A board still at it was never set by hand.
+    /// Kept as `level_by` ("quickrs" or "you", round 3: said, not read off the number); a sound saved before that is
+    /// quickRS's at this level, or at 0 (`level_app_from`).
+    pub level_app: Option<f32>,
+    /// What its captures are (`store` fills them in).
+    pub captures: Vec<CaptureFact>,
+    /// The song's tone it was saved from.
+    pub from: Option<Origin>,
+    /// It was changed and never saved: where it came from (P63.1; None: a rig you saved).
+    pub draft: Option<Draft>,
+    /// Its star, as you set it (P63.1; None: never set, and a favourite slot reads as one: `starred`).
+    pub star: Option<bool>,
 }
 
 impl Rig {
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "name": self.name,
             "tags": self.tags,
             "color": self.color,
@@ -78,7 +85,27 @@ impl Rig {
             "scenes": scenes_json(&self.scenes),
             "scene_names": self.names.to_vec(),
             "saved": self.saved,
-        })
+        });
+        if let Some(l) = self.lufs {
+            v["lufs"] = json!(soundlinks::tenths(l));
+        }
+        if let Some(l) = self.level_app {
+            v["level_app"] = json!(level_json(l));
+        }
+        v["level_by"] = json!(level_by(self.levelled_here()));
+        if !self.captures.is_empty() {
+            v["captures"] = soundlinks::facts_json(&self.captures);
+        }
+        if let Some(f) = &self.from {
+            v["from"] = f.to_json();
+        }
+        if let Some(d) = &self.draft {
+            v["draft"] = d.to_json();
+        }
+        if let Some(s) = self.star {
+            v["star"] = json!(s);
+        }
+        v
     }
 
     pub fn from_json(v: &Value) -> Option<Rig> {
@@ -112,13 +139,65 @@ impl Rig {
             scenes: scenes_from(v.get("scenes")),
             names: names_from(v.get("scene_names")),
             saved: v.get("saved").and_then(Value::as_f64).unwrap_or(0.0),
+            lufs: soundlinks::lufs_from(v),
+            level_app: level_app_from(
+                v,
+                v.get("board").map(Board::from_json).unwrap_or_default().level_db,
+            ),
+            captures: soundlinks::facts_from(v.get("captures")),
+            from: v.get("from").and_then(Origin::from_json),
+            draft: v.get("draft").and_then(Draft::from_json),
+            star: v.get("star").and_then(Value::as_bool),
         })
+    }
+
+    /// It has a star: set, or one of the favourite slots of before P63.
+    pub fn starred(&self) -> bool {
+        self.star.unwrap_or(self.slot > 0)
+    }
+
+    /// Nobody set its level by hand: it goes to the loudness every sound has (`soundlinks::fit`, D922).
+    pub fn levelled_here(&self) -> bool {
+        self.level_app.is_some_and(|l| at_level(&self.board, l))
     }
 
     /// Its blocks in order, as names: "Squeeze › Mean Green › Perspex 100".
     pub fn chain(&self) -> String {
         chain_text(&self.board)
     }
+}
+
+/// Whose a kept board's level is, as its JSON says it (`level_by`).
+pub fn level_by(quickrs: bool) -> &'static str {
+    if quickrs { "quickrs" } else { "you" }
+}
+
+/// What a kept board's JSON says of whose its level is (None: kept before round 3, it doesn't say).
+pub fn level_by_of(v: &Value) -> Option<bool> {
+    v.get("level_by").and_then(Value::as_str).map(|b| b == "quickrs")
+}
+
+/// The level quickRS gave a saved sound whose board is at `level`: as it says (`level_by`); one saved before that is
+/// quickRS's at the level it noted, or at 0, where nobody had set one. (Round 3 L1: a level set by hand to exactly 0 was
+/// taken for quickRS's on every reading; now it's said when it's saved.)
+fn level_app_from(v: &Value, level: f32) -> Option<f32> {
+    let noted = v.get("level_app").and_then(Value::as_f64).map(|l| l as f32);
+    match level_by_of(v) {
+        Some(true) => Some(level),
+        Some(false) => None,
+        None if level.abs() < 0.006 => Some(0.0),
+        None => noted,
+    }
+}
+
+/// A level as a board's JSON has it.
+pub fn level_json(l: f32) -> f64 {
+    (l as f64 * 100.0).round() / 100.0
+}
+
+/// The board's level is `l` (as kept: to 0.01 dB).
+pub fn at_level(b: &Board, l: f32) -> bool {
+    (b.level_db - l).abs() < 0.006
 }
 
 pub fn chain_text(b: &Board) -> String {
@@ -133,6 +212,19 @@ pub fn chain_text(b: &Board) -> String {
         })
         .collect::<Vec<_>>()
         .join(" \u{203a} ")
+}
+
+/// What a rig is found by besides its name: its pieces, what each is modelled on, its captures' own names.
+pub fn found_by(b: &Board) -> String {
+    let mut s = chain_text(b);
+    for x in &b.blocks {
+        s.push(' ');
+        s.push_str(&match crate::player::board::Rack::file_name(x) {
+            Some(n) if x.asset != 0 => n,
+            _ => x.def().after.to_string(),
+        });
+    }
+    s
 }
 
 pub fn scenes_json(s: &[Option<Board>; SCENES]) -> Value {
@@ -175,8 +267,35 @@ pub fn saved(ud: &UserData) -> Vec<Rig> {
         .unwrap_or_default()
 }
 
-/// Keep a sound (replacing one of the same name, any case); a favourite slot it takes is freed on the others.
+/// Keep a sound (replacing one of the same name, any case); a favourite slot it takes is freed on the others. What
+/// its captures are is written with it; keys the stored one has that this version doesn't know stay (P56.3).
 pub fn store(ud: &mut UserData, rig: &Rig) {
+    put(ud, rig);
+    ud.save();
+}
+
+/// What the captures on a rig are: from the library, else as it already says. A draft's base has some of its own (Put
+/// back and Compare play it, on another computer too).
+pub fn facts(rig: &Rig) -> Vec<CaptureFact> {
+    crate::captures::with(|l| {
+        let mut out = soundlinks::facts_of(rig, &l.items, &rig.captures);
+        if let Some(d) = &rig.draft {
+            let base = Rig {
+                board: d.base.clone(),
+                ..Default::default()
+            };
+            for f in soundlinks::facts_of(&base, &l.items, &rig.captures) {
+                if !out.iter().any(|o| o.asset == f.asset) {
+                    out.push(f);
+                }
+            }
+        }
+        out
+    })
+}
+
+/// `store`, not saved yet (several at once).
+pub fn put(ud: &mut UserData, rig: &Rig) {
     let mut list: Vec<Value> = ud
         .other
         .get("room_rigs")
@@ -195,12 +314,30 @@ pub fn store(ud: &mut UserData, rig: &Rig) {
             }
         }
     }
-    match list.iter().position(same) {
-        Some(i) => list[i] = rig.to_json(),
-        None => list.push(rig.to_json()),
+    let at = list.iter().position(same);
+    let old = at.and_then(|i| Rig::from_json(&list[i]));
+    let mut rig = rig.clone();
+    rig.captures = facts(&rig);
+    // (another board than the one measured: its loudness is measured again, `soundlinks::measure_later`)
+    if old.as_ref().is_some_and(|o| !same_sound(&o.board, &rig.board)) {
+        rig.lufs = None;
+    }
+    let new = rig.to_json();
+    match at.and_then(|i| list.get_mut(i)) {
+        Some(Value::Object(m)) => {
+            m.remove("lufs");
+            m.remove("level_app");
+            m.remove("level_by");
+            m.remove("captures");
+            m.remove("draft");
+            m.remove("star");
+            if let Value::Object(new) = new {
+                m.extend(new);
+            }
+        }
+        _ => list.push(new),
     }
     ud.other.insert("room_rigs".into(), Value::Array(list));
-    ud.save();
 }
 
 pub fn delete(ud: &mut UserData, name: &str) {
@@ -208,14 +345,14 @@ pub fn delete(ud: &mut UserData, name: &str) {
         a.retain(|v| {
             !v.get("name")
                 .and_then(Value::as_str)
-                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                .is_some_and(|n| n.trim().eq_ignore_ascii_case(name.trim()))
         });
         ud.save();
     }
 }
 
-/// A sound matches a search: every word is in its name, tags, what it's based on or its chain (the Sounds tab's
-/// test; `words` lower case).
+/// A sound matches a search: every word is in its name, tags, what it's based on or its chain (`words`
+/// lower case).
 pub fn matches(r: &Rig, words: &[&str]) -> bool {
     let hay = format!("{} {} {} {}", r.name, r.tags.join(" "), r.based_on, r.chain()).to_lowercase();
     words.iter().all(|w| hay.contains(w))
@@ -241,8 +378,14 @@ pub fn sound_board(r: &Rig) -> Board {
     scene_sound(r, 0)
 }
 
-/// What a saved sound plays on scene `scene`: its board with that scene's settings on it, when it has the scene.
+/// What a saved sound plays here on scene `scene`: its board with that scene's settings on it, when it has the scene
+/// (its captures found in this library, or our models of them: `soundlinks::fit`).
 pub fn scene_sound(r: &Rig, scene: usize) -> Board {
+    scene_of(&soundlinks::fit(r), scene)
+}
+
+/// `scene_sound` of the sound as it's saved.
+pub fn scene_of(r: &Rig, scene: usize) -> Board {
     match r.scenes.get(scene).and_then(Option::as_ref) {
         Some(s) => scene_board(&r.board, s),
         None => r.board.clone(),
@@ -253,7 +396,8 @@ pub fn scene_sound(r: &Rig, scene: usize) -> Board {
 /// whichever scene it was saved on, so a sound saved on scene 2 read as edited when loaded on scene 1). A scene the
 /// sound doesn't have keeps what was playing, so any of its scenes counts there.
 pub fn unedited(r: &Rig, scene: usize, now: &Board) -> bool {
-    if same_sound(&scene_sound(r, scene), now) {
+    // (or as it's kept: one put on before its level was evened, D922)
+    if same_sound(&scene_sound(r, scene), now) || same_sound(&scene_of(r, scene), now) {
         return true;
     }
     r.scenes.get(scene).is_some_and(Option::is_none)
@@ -262,6 +406,7 @@ pub fn unedited(r: &Rig, scene: usize, now: &Board) -> bool {
 
 /// The room's state with a saved sound put on (at its first scene).
 pub fn state_for(r: &Rig) -> RoomState {
+    let r = &soundlinks::fit(r);
     RoomState {
         rig: Some(r.name.clone()),
         based_on: r.based_on.clone(),
@@ -293,6 +438,15 @@ pub fn fresh_name(list: &[Rig], base: &str) -> String {
 /// Two boards sound the same: the same blocks, on or off, knobs and level (uids aside).
 pub fn same_sound(a: &Board, b: &Board) -> bool {
     a.to_json() == b.to_json()
+}
+
+/// `same_sound` but for the level (quickRS moves that by itself, D922).
+pub fn same_but_level(a: &Board, b: &Board) -> bool {
+    a.blocks.len() == b.blocks.len()
+        && a.blocks
+            .iter()
+            .zip(&b.blocks)
+            .all(|(x, y)| x.model == y.model && x.to_json() == y.to_json())
 }
 
 /// The room as you left it (config.json `room`).
@@ -392,6 +546,37 @@ pub fn apply_scene(rig: &Board, scene: &Board) -> Board {
 mod tests {
     use super::*;
 
+    /// Round 3 L1: a level set by hand to exactly 0 dB was quickRS's on every reading. A sound says whose its level is when
+    /// it's saved; one saved before that reads as it did.
+    #[test]
+    fn a_sound_says_whose_its_level_is() {
+        let of = |level: f32, extra: Value| {
+            let mut b = Board::new(Vec::new());
+            b.level_db = level;
+            let mut v = json!({"name": "A", "board": b.to_json()});
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            Rig::from_json(&v).unwrap()
+        };
+        // saved before: at 0, or at the level quickRS noted, it's quickRS's
+        assert!(of(0.0, json!({})).levelled_here());
+        assert!(of(-2.3, json!({"level_app": -2.3})).levelled_here());
+        assert!(!of(-2.5, json!({"level_app": -2.3})).levelled_here());
+        assert!(!of(-2.5, json!({})).levelled_here());
+        // a hand on the knob, to 0: yours, said so, and still yours read again
+        let mut r = of(-2.3, json!({"level_app": -2.3}));
+        r.board.level_db = 0.0;
+        assert!(!r.levelled_here());
+        let v = r.to_json();
+        assert_eq!(v["level_by"], "you");
+        assert!(!Rig::from_json(&v).unwrap().levelled_here());
+        // ... and quickRS's own says so too
+        let v = of(-2.3, json!({"level_app": -2.3})).to_json();
+        assert_eq!(v["level_by"], "quickrs");
+        assert!(Rig::from_json(&v).unwrap().levelled_here());
+    }
+
     #[test]
     fn a_scene_with_another_capture_is_another_chain() {
         let mut a = Board::new(vec![
@@ -434,6 +619,7 @@ mod tests {
             scenes,
             names: [String::new(), String::new(), "Solo".into(), String::new()],
             saved: 1_700_000_000.0,
+            ..Default::default()
         }
     }
 
@@ -519,10 +705,12 @@ mod tests {
         assert_eq!(out.blocks[0].on, scene.blocks[0].on);
         assert_eq!(out.blocks[1].v, scene.blocks[1].v);
         let cmds = board::diff(&rig, &out, 48_000).expect("an in-place change");
-        assert!(
-            cmds.iter()
-                .all(|c| matches!(c, board::BoardCmd::Knob { .. } | board::BoardCmd::Bypass { .. }))
-        );
+        // (a switch, a Choice knob, crossfades to a pedal made with it in the same block: P58.8)
+        assert!(cmds.iter().all(|c| match c {
+            board::BoardCmd::Knob { .. } | board::BoardCmd::Bypass { .. } => true,
+            board::BoardCmd::Replace { block, .. } => rig.blocks.iter().any(|b| b.uid == block.uid),
+            _ => false,
+        }));
         // a block the scene doesn't have keeps its settings
         let mut more = rig.clone();
         more.blocks.push(board::Block::of("plate").unwrap());

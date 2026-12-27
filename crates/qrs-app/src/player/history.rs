@@ -22,6 +22,8 @@ pub struct SavedRun {
     pub notes: Vec<(f64, Judgement)>,
     /// Its review in short (runs saved before P34.6 have none).
     pub gist: Option<Gist>,
+    /// Notes that passed while the input was gone, not in `notes`: a part run, never the best (D1014).
+    pub unheard: usize,
 }
 
 /// A review in short, for Home.
@@ -33,19 +35,74 @@ pub struct Gist {
     pub worst: String,
     /// The run's accuracy with the listed parts played clean.
     pub potential: f64,
+    /// The first listed part's name, and the run's accuracy with that one alone played clean (none: saved before
+    /// P61.14).
+    pub first: Option<(String, f64)>,
+    /// Each listed part's place, in list order (D1074: Home leaves out the ones mastered since; none: saved before).
+    pub places: Vec<GistSpot>,
+    /// Listed parts mastered since the run (`since_practice`; not saved).
+    pub done: usize,
+}
+
+/// One listed part in a run's gist.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GistSpot {
+    /// The loop it's practised as, its ends in ms.
+    pub range: (i64, i64),
+    /// As `Gist::worst` words it, and its name alone.
+    pub words: String,
+    pub name: String,
+    /// The run's accuracy with this one played clean.
+    pub gain: f64,
+}
+
+/// A run's gist as the practice since leaves it: the parts whose loop has been mastered after the run are left out.
+pub fn since_practice(
+    mut g: Gist,
+    acc: f64,
+    run_at: f64,
+    spots: &std::collections::HashMap<(i64, i64), super::progress::Spot>,
+) -> Gist {
+    let left: Vec<GistSpot> = g
+        .places
+        .iter()
+        .filter(|p| {
+            !spots
+                .get(&p.range)
+                .is_some_and(|s| s.mastered() && s.best_at >= run_at)
+        })
+        .cloned()
+        .collect();
+    let done = g.places.len() - left.len();
+    if done == 0 {
+        return g;
+    }
+    g.done = done;
+    g.spots = g.spots.saturating_sub(done);
+    g.worst = left.first().map(|p| p.words.clone()).unwrap_or_default();
+    g.first = left.first().map(|p| (p.name.clone(), p.gain));
+    g.potential = (acc + left.iter().map(|p| p.gain - acc).sum::<f64>()).min(1.0);
+    g.places = left;
+    g
+}
+
+/// An accuracy as shown: 100% only when nothing at all was lost.
+pub fn pct(a: f64) -> String {
+    let n = (a * 100.0).round() as i64;
+    format!("{}%", if a < 1.0 - 1e-9 { n.min(99) } else { n })
 }
 
 /// Home's lines on a part's last review (P34.6): an encouraging headline, the worst part, and what cleaning up
 /// would make; or, for a run saved without its gist, the headline from its accuracy and where to look.
 pub fn gist_lines(acc: f64, gist: Option<&Gist>) -> Vec<String> {
-    let pc = |a: f64| format!("{}%", (a * 100.0).round() as i64);
+    let perfect = acc >= 1.0 - 1e-9;
     let Some(g) = gist else {
         let head = match acc {
-            a if a >= 0.995 => "A perfect run last time".to_string(),
-            a if a >= 0.95 => format!("Almost there: {} last time", pc(a)),
-            a if a >= 0.85 => format!("A little here and there: {}", pc(a)),
-            a if a >= 0.7 => format!("Getting there: {} last time", pc(a)),
-            a => format!("A tough one: {} last time", pc(a)),
+            _ if perfect => "A perfect run last time".to_string(),
+            a if a >= 0.95 => format!("Almost there: {} last time", pct(a)),
+            a if a >= 0.85 => format!("A little here and there: {}", pct(a)),
+            a if a >= 0.7 => format!("Getting there: {} last time", pct(a)),
+            a => format!("{} last time", pct(a)),
         };
         return vec![head, "Open it to see where to practise".to_string()];
     };
@@ -56,19 +113,31 @@ pub fn gist_lines(acc: f64, gist: Option<&Gist>) -> Vec<String> {
         format!("{n} spots")
     };
     let head = match acc {
-        _ if n == 0 && acc >= 0.995 => "A perfect run: nothing to clean up".to_string(),
-        _ if n == 0 => "Clean: no spot lost a whole note".to_string(),
+        _ if n == 0 && g.done == 1 => "That spot is clean in practice now".to_string(),
+        _ if n == 0 && g.done > 1 => format!("All {} spots are clean in practice now", g.done),
+        _ if n == 0 && perfect => "A perfect run: nothing to clean up".to_string(),
+        a if n == 0 && a >= 0.9 => "Clean: no spot lost a whole note".to_string(),
+        a if n == 0 => format!("{} last time", pct(a)),
         a if a >= 0.95 => format!("Almost there: {spots} left to clean up"),
         a if a >= 0.85 => format!("A little here and there: {spots}"),
         a if a >= 0.7 => format!("Getting there: {spots} to work on"),
-        _ => format!("A tough one: {spots}, start with the worst"),
+        _ if n == 1 => format!("{spots} to work on"),
+        _ => format!("{spots} to work on, worst first"),
     };
     let mut out = vec![head];
     if !g.worst.is_empty() {
         out.push(g.worst.clone());
     }
-    if n > 0 && g.potential > acc + 0.005 {
-        out.push(format!("Clean them up and you'd be at {}", pc(g.potential)));
+    // one reachable target: the first part's own gain (all of them, for a run saved before that was kept)
+    let (what, to) = match &g.first {
+        Some((name, a)) => (name.as_str(), *a),
+        None => ("them", g.potential),
+    };
+    if n > 0 && pct(to) != pct(acc) && to > acc {
+        out.push(match &g.first {
+            Some(_) => format!("Get {what} clean and you'd be at about {}", pct(to)),
+            None => format!("Clean {what} up and you'd be at {}", pct(to)),
+        });
     }
     out
 }
@@ -99,8 +168,22 @@ fn to_json(r: &SavedRun) -> Value {
         .map(|&(t, j)| json!([(t * 1000.0).round() as i64, code(j)]))
         .collect();
     let mut v = json!({"at": r.at, "acc": r.acc, "notes": notes});
+    if r.unheard > 0 {
+        v["unheard"] = json!(r.unheard);
+    }
     if let Some(g) = &r.gist {
         v["gist"] = json!({"spots": g.spots, "worst": g.worst, "potential": g.potential});
+        if let Some((name, gain)) = &g.first {
+            v["gist"]["first"] = json!({"name": name, "gain": gain});
+        }
+        if !g.places.is_empty() {
+            let places: Vec<Value> = g
+                .places
+                .iter()
+                .map(|p| json!({"a": p.range.0, "b": p.range.1, "words": p.words, "name": p.name, "gain": p.gain}))
+                .collect();
+            v["gist"]["places"] = Value::Array(places);
+        }
     }
     v
 }
@@ -122,11 +205,32 @@ fn from_json(v: &Value) -> Option<SavedRun> {
         at: v.get("at")?.as_f64()?,
         acc: v.get("acc").and_then(Value::as_f64).unwrap_or(0.0),
         notes,
+        unheard: v.get("unheard").and_then(Value::as_u64).unwrap_or(0) as usize,
         gist: v.get("gist").and_then(|g| {
             Some(Gist {
                 spots: g.get("spots")?.as_u64()? as usize,
                 worst: g.get("worst").and_then(Value::as_str).unwrap_or("").to_string(),
                 potential: g.get("potential").and_then(Value::as_f64).unwrap_or(0.0),
+                first: g
+                    .get("first")
+                    .and_then(|f| Some((f.get("name")?.as_str()?.to_string(), f.get("gain")?.as_f64()?))),
+                places: g
+                    .get("places")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|p| {
+                                Some(GistSpot {
+                                    range: (p.get("a")?.as_i64()?, p.get("b")?.as_i64()?),
+                                    words: p.get("words")?.as_str()?.to_string(),
+                                    name: p.get("name")?.as_str()?.to_string(),
+                                    gain: p.get("gain")?.as_f64()?,
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                done: 0,
             })
         }),
     })
@@ -250,7 +354,8 @@ fn cap_part(runs: &mut Vec<SavedRun>) {
     if runs.len() <= KEEP {
         return;
     }
-    let best = (0..runs.len()).max_by(|&a, &b| runs[a].acc.total_cmp(&runs[b].acc).then(b.cmp(&a)));
+    let whole = (0..runs.len()).filter(|&i| runs[i].unheard == 0);
+    let best = whole.max_by(|&a, &b| runs[a].acc.total_cmp(&runs[b].acc).then(b.cmp(&a)));
     let best = best.filter(|&i| i >= KEEP).map(|i| runs[i].clone());
     runs.truncate(KEEP);
     runs.extend(best);
@@ -303,7 +408,7 @@ pub fn generation(path: &Path) -> Option<u64> {
     (!matches!(st.load, Load::Loading)).then_some(st.stamp)
 }
 
-/// The newest saved run of `key`, without waiting (None: not read yet, or being written; `Some(None)`: none).
+/// The newest saved run of `key` (a whole one before a part run), without waiting (None: not read yet, or being written; `Some(None)`: none).
 /// For Home, on the UI thread.
 pub fn peek_newest(path: &Path, key: &str) -> Option<Option<SavedRun>> {
     let s = shared(path);
@@ -311,7 +416,8 @@ pub fn peek_newest(path: &Path, key: &str) -> Option<Option<SavedRun>> {
     if matches!(st.load, Load::Loading) {
         return None;
     }
-    Some(st.runs.get(key).and_then(|r| r.first().cloned()))
+    let newest = |r: &Vec<SavedRun>| r.iter().find(|r| r.unheard == 0).or(r.first()).cloned();
+    Some(st.runs.get(key).and_then(newest))
 }
 
 fn wait_ready(s: &Shared) -> std::sync::MutexGuard<'_, Store> {
@@ -334,7 +440,7 @@ pub fn load(path: &Path, key: &str) -> Vec<SavedRun> {
     st.runs.get(key).map(|r| with_notes(r)).unwrap_or_default()
 }
 
-/// Save a run for `key`: kept in memory now, written on a thread (`flush` waits for it). Returns the part's
+/// Save a run for `key`: kept in memory now, written on the writer thread (`flush` waits for it). Returns the part's
 /// reviewable runs, newest first. An error, keeping nothing, when reviews.json couldn't be read at start.
 pub fn save(path: &Path, key: &str, run: SavedRun) -> std::io::Result<Vec<SavedRun>> {
     let s = shared(path);
@@ -366,14 +472,7 @@ pub fn save(path: &Path, key: &str, run: SavedRun) -> std::io::Result<Vec<SavedR
         lock(&s2.m).pending -= 1;
         s2.cv.notify_all();
     };
-    if let Err(e) = std::thread::Builder::new()
-        .name("reviews-write".into())
-        .spawn(job)
-    {
-        // (no thread: nothing written this time; the next save writes everything)
-        lock(&s.m).pending -= 1;
-        crate::applog::write(&format!("reviews: no thread to save on: {e}"));
-    }
+    qrs_library::saver::job(job);
     Ok(out)
 }
 
@@ -382,6 +481,7 @@ pub fn flush(path: &Path) {
     let Some(s) = lock(stores()).get(path).cloned() else {
         return;
     };
+    qrs_library::saver::hurry();
     let mut st = lock(&s.m);
     while st.pending > 0 {
         st = s.cv.wait(st).unwrap_or_else(|e| e.into_inner());
@@ -416,6 +516,7 @@ mod tests {
                 (3.0, Judgement::Early),
             ],
             gist: None,
+            unheard: 0,
         }
     }
 
@@ -441,6 +542,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// D1014: a part run is kept with its count, but it's neither the best nor what Home shows before a whole one.
+    #[test]
+    fn a_part_run_is_never_the_best() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reviews.json");
+        let part = |at: f64| SavedRun {
+            acc: 0.99,
+            unheard: 7,
+            ..run(at)
+        };
+        save(&path, "s", run(1.0)).unwrap();
+        for k in 2..8 {
+            save(&path, "s", if k == 2 { part(2.0) } else { run(k as f64) }).unwrap();
+        }
+        save(&path, "s", part(9.0)).unwrap();
+        flush(&path);
+        forget(&path);
+        let runs = load(&path, "s");
+        assert_eq!((runs[0].at, runs[0].unheard), (9.0, 7));
+        assert!(runs.iter().all(|r| r.at != 2.0), "not kept as the best: {runs:?}");
+        assert_eq!(peek_newest(&path, "s").flatten().map(|r| r.at), Some(7.0));
+    }
+
     #[test]
     fn a_gist_is_kept_with_its_run() {
         let dir = std::env::temp_dir().join(format!("qrs-gist-{}", std::process::id()));
@@ -450,6 +574,14 @@ mod tests {
             spots: 2,
             worst: "Main riff, plays 6×".into(),
             potential: 0.97,
+            first: Some(("Main riff".into(), 0.91)),
+            places: vec![GistSpot {
+                range: (16000, 24000),
+                words: "Main riff, plays 6×".into(),
+                name: "Main riff".into(),
+                gain: 0.91,
+            }],
+            done: 0,
         };
         save(
             &path,
@@ -609,6 +741,9 @@ mod tests {
             spots,
             worst: worst.into(),
             potential,
+            first: None,
+            places: Vec::new(),
+            done: 0,
         };
         assert_eq!(
             gist_lines(0.96, Some(&g(2, "Breakdown riff, bars 41–44", 0.99))),
@@ -624,8 +759,34 @@ mod tests {
         );
         assert_eq!(
             gist_lines(0.6, Some(&g(5, "Solo", 0.8)))[0],
-            "A tough one: 5 spots, start with the worst"
+            "5 spots to work on, worst first"
         );
+        assert_eq!(gist_lines(0.0, Some(&g(1, "Solo", 1.0)))[0], "1 spot to work on");
+        // the target is the first part's own gain, not all of them
+        let one = Gist {
+            first: Some(("Riff A".into(), 0.84)),
+            ..g(3, "Riff A, plays 7×", 1.0)
+        };
+        assert_eq!(
+            gist_lines(0.6, Some(&one))[2],
+            "Get Riff A clean and you'd be at about 84%"
+        );
+        // never praise at nothing played right, and never 100% for a run that lost a note
+        for lines in [
+            gist_lines(0.0, Some(&one)),
+            gist_lines(0.0, None),
+            gist_lines(0.0, Some(&g(0, "", 0.0))),
+        ] {
+            assert!(
+                ["Clean:", "perfect", "Almost", "Getting", "little"]
+                    .iter()
+                    .all(|w| !lines[0].contains(w)),
+                "{lines:?}"
+            );
+        }
+        assert_eq!(pct(0.9999), "99%");
+        assert_eq!(pct(1.0), "100%");
+        assert!(!gist_lines(0.999, None)[0].contains("perfect"));
         assert_eq!(
             gist_lines(1.0, Some(&g(0, "", 1.0))),
             vec!["A perfect run: nothing to clean up"]

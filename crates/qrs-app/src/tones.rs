@@ -3,6 +3,9 @@
 //! the Python app reads as "as is") and `tone_custom` the custom tone's knobs (port of the tone half of
 //! rsplay/settingsview.py and engine.TONES). The Python app's saved tones (`tone_presets`, `tone_preset`) stay in the
 //! file untouched (D557). The pedalboard's own keys are in `pedalboard.rs` (D26).
+//!
+//! `tone_v2` is the tone outside songs: the menus, Home, nothing playing. A song keeps it too, until its own tones are
+//! asked for (`songs_own`, D1112): then the rig plays them in songs, and leaving puts `tone_v2` back.
 
 use qrs_audio::tone::{KNOBS, Preset, ToneParams, ToneSpec};
 use qrs_library::Config;
@@ -12,8 +15,10 @@ use serde_json::{Map, Value};
 pub const TONES: [&str; 8] = [
     "as is", "board", "clean", "crunch", "lead", "bass", "acoustic", "custom",
 ];
-/// What the T key steps through (the Python app's TONES, and the pedalboard).
-const CYCLE: [&str; 6] = ["as is", "board", "clean", "crunch", "lead", "custom"];
+/// What the T key steps through (not Custom: no screen edits it since P54.5).
+const CYCLE: [&str; 5] = ["as is", "board", "clean", "crunch", "lead"];
+/// Songs play their own tones although the tone outside them isn't the rig (absent: off).
+pub const SONGS_OWN: &str = "tone_songs_own";
 
 pub fn label(name: &str) -> &'static str {
     match name {
@@ -53,7 +58,7 @@ pub fn spec_of(name: &str, custom: ToneParams) -> ToneSpec {
         "acoustic" => preset(Preset::Acoustic),
         "custom" => ToneSpec::Custom { params: custom },
         "board" => ToneSpec::Board {
-            board: qrs_audio::board::presets().swap_remove(0).1,
+            board: qrs_audio::board::preset("Clean").expect("ready-made"),
         },
         _ => ToneSpec::AsIs,
     }
@@ -99,8 +104,46 @@ pub fn current(cfg: &Config) -> ToneSpec {
     spec_for(cfg, &cfg.str("tone_v2", "as is"))
 }
 
+/// The name of the tone outside songs.
+pub fn outside(cfg: &Config) -> &'static str {
+    name_of(&spec_of(&cfg.str("tone_v2", "as is"), ToneParams::default()))
+}
+
+/// Its words on the screen: the rig is your own sound there.
+pub fn outside_label(cfg: &Config) -> &'static str {
+    match outside(cfg) {
+        "board" => "Your sound",
+        n => label(n),
+    }
+}
+
+/// Whether songs play their own tones: the rig follows them, or they were asked for over another tone.
+pub fn songs_own(cfg: &Config) -> bool {
+    if outside(cfg) == "board" {
+        crate::pedalboard::follow(cfg) && !crate::pedalboard::always_mine(cfg)
+    } else {
+        cfg.bool(SONGS_OWN, false)
+    }
+}
+
+/// Songs play their own tones, or (off) the tone outside them.
+pub fn set_songs_own(cfg: &mut Config, on: bool) {
+    crate::pedalboard::set_always_mine(cfg, false);
+    let rig = outside(cfg) == "board";
+    if on || rig {
+        crate::pedalboard::set_follow(cfg, on);
+    }
+    if on && !rig {
+        cfg.set(SONGS_OWN, true);
+    } else {
+        cfg.remove(SONGS_OWN);
+    }
+}
+
+/// A tone picked: outside songs and in them.
 pub fn store(cfg: &mut Config, spec: &ToneSpec) {
     cfg.set("tone_v2", name_of(spec));
+    cfg.remove(SONGS_OWN);
     if let ToneSpec::Custom { params } = spec {
         cfg.set("tone_custom", params_json(params));
     }
@@ -141,12 +184,34 @@ mod tests {
         store(&mut c, &ToneSpec::Custom { params: p });
         assert_eq!(c.str("tone_v2", ""), "custom");
         assert_eq!(custom(&c).delay, 0.25);
-        assert_eq!(next("lead"), "custom");
+        assert_eq!(next("lead"), "as is");
         assert_eq!(next("custom"), "as is");
         assert_eq!(next("as is"), "board");
         assert_eq!(next("bass"), "as is");
         for t in TONES {
             assert_eq!(name_of(&spec_of(t, p)), t);
         }
+    }
+
+    /// D1112: a tone picked is kept in songs; their own can be asked for over it, and the pick after that wins again.
+    #[test]
+    fn songs_keep_the_tone_picked_until_their_own_is_asked_for() {
+        let mut c = cfg(r#"{"tone_v2": "clean", "board_follow": false}"#);
+        assert!(!songs_own(&c));
+        set_songs_own(&mut c, true);
+        assert!(songs_own(&c) && crate::pedalboard::follow(&c));
+        assert_eq!(outside(&c), "clean");
+        store(&mut c, &spec_of("lead", ToneParams::default()));
+        assert!(!songs_own(&c) && c.get(SONGS_OWN).is_none());
+        // (on the rig: its own switch, as before)
+        store(&mut c, &spec_of("board", ToneParams::default()));
+        assert!(songs_own(&c));
+        set_songs_own(&mut c, false);
+        assert!(!songs_own(&c) && !crate::pedalboard::follow(&c));
+        assert_eq!(outside_label(&c), "Your sound");
+        // (your sound kept on every song from the card: Settings says so)
+        set_songs_own(&mut c, true);
+        crate::pedalboard::set_always_mine(&mut c, true);
+        assert!(!songs_own(&c));
     }
 }

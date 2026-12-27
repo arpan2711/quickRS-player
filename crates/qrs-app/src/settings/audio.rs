@@ -4,7 +4,7 @@
 //! running) with Change… for the list; the guitar's channel, with a meter on each choice (found by itself from the
 //! first clear notes); a line on hearing yourself (a song's Controls hold it, P54.5); the input level (Check level,
 //! the kind of input, the trim folded); folded under Advanced, the RS2014 setup it starts from and every device. Low-latency output and
-//! the buffer are Timing's (timing.rs), the note widget Display's card (widget.rs). Every change is saved as
+//! the buffer are Timing's (timing.rs), the note widget a page of its own (widget.rs). Every change is saved as
 //! config.json "audio" (`AudioPrefs`) and the device manager re-plans the route. Whole pixels, as the Python app's pages.
 
 use eframe::egui;
@@ -21,6 +21,7 @@ use qrs_ui::units::{pixels, px};
 use qrs_ui::widgets::{self, Segmented};
 
 use super::{SettingsView, caption_lines, centre_x, centre_y, fastout, line_h, snap};
+use crate::calibrate::Kind;
 use crate::devstatus::same_device;
 use crate::state::{AppState, AudioMode};
 
@@ -29,6 +30,40 @@ pub(super) struct Row {
     label: String,
     note: String,
     choice: Choice,
+}
+
+/// The kinds offered for an input; when quickRS can't tell (`ask`), only your answers.
+pub(super) fn kinds_offered(ask: bool) -> &'static [Kind] {
+    &[Kind::Auto, Kind::Dry, Kind::Modeller, Kind::Mic][ask as usize..]
+}
+
+pub(super) const ASK_LABELS: [&str; 3] = ["Guitar or bass", "An amp or modeller", "A microphone"];
+
+/// The question for an input quickRS can't tell (D940).
+pub(super) fn input_question(name: &str) -> String {
+    let who = if cfg!(windows) {
+        "Windows"
+    } else if cfg!(target_os = "macos") {
+        "Your Mac"
+    } else {
+        "Your computer"
+    };
+    if name.to_lowercase().contains("microphone") {
+        format!("{who} calls this a microphone. What's plugged into it?")
+    } else {
+        "What's plugged into this input?".into()
+    }
+}
+
+/// Beside the answers on the Sound page, whose label asks: why it's asked, and what answering does.
+fn ask_hint(name: &str) -> String {
+    // (the question's first sentence where the name calls it a microphone)
+    let q = input_question(name);
+    let why = match q.split_once(". ") {
+        Some((why, _)) => why.to_string(),
+        None => "quickRS can't tell from its name".into(),
+    };
+    format!("{why}. You'll hear it once you say.")
 }
 
 /// How a device's sound goes, in plain words (P54.8, D232): ASIO talks to the device directly, Windows' shared
@@ -46,6 +81,9 @@ fn kind_note(r: &RankedInput) -> String {
         InputKind::RealToneCable => "Real Tone Cable",
         InputKind::Interface if r.device.id.backend == Backend::Asio => "",
         InputKind::Interface => "interface",
+        InputKind::Microphone if r.device.id.id == "default-in" => {
+            return "follows the system: a microphone".into();
+        }
         InputKind::Microphone => "microphone",
         InputKind::SystemDefault => return "follows the system".into(),
         InputKind::Virtual => "virtual",
@@ -118,7 +156,7 @@ pub(super) fn input_rows(audio: &Audio, prefs: &AudioPrefs) -> (Vec<Row>, Option
         if current.is_none() {
             rows.push(Row {
                 label: p.name.clone(),
-                note: "not connected".into(),
+                note: gone_note(audio, true, &p.name),
                 choice: Choice::Device(p.clone()),
             });
             current = Some(rows.len() - 1);
@@ -133,6 +171,20 @@ pub(super) fn input_rows(audio: &Audio, prefs: &AudioPrefs) -> (Vec<Row>, Option
         current = Some(rows.len() - 1);
     }
     (rows, current)
+}
+
+/// The input card's heading names what's being listened to, not what was chosen: a chosen device that isn't
+/// connected has another standing in (the line under the heading names the missing one), and Automatic waiting for
+/// the guitar's interface listens to nothing. None keeps the choice's own name.
+fn input_heading(choice: &Choice, in_use: Option<String>, waiting: bool, noun: &str) -> Option<String> {
+    match (choice, in_use) {
+        (Choice::Off, _) => None,
+        (Choice::Auto, Some(d)) => Some(format!("Automatic: {d}")),
+        (Choice::Auto, None) if waiting => Some(format!("Automatic: waiting for your {noun}")),
+        (Choice::Auto, None) => None,
+        (Choice::Device(_), Some(d)) => Some(d),
+        (Choice::Device(_), None) => Some("No input".into()),
+    }
 }
 
 /// Automatic (the guitar's interface when it has an output, D232; else the system's default output, followed when
@@ -182,7 +234,7 @@ pub(super) fn output_rows(audio: &Audio, prefs: &AudioPrefs) -> (Vec<Row>, Optio
         if current.is_none() {
             rows.push(Row {
                 label: p.name.clone(),
-                note: "not connected".into(),
+                note: gone_note(audio, false, &p.name),
                 choice: Choice::Device(p.clone()),
             });
             current = Some(rows.len() - 1);
@@ -239,7 +291,7 @@ pub(super) fn rows_all(audio: &Audio, prefs: &AudioPrefs, input: bool) -> (Vec<R
     {
         rows.push(Row {
             label: p.name.clone(),
-            note: "not connected".into(),
+            note: gone_note(audio, input, &p.name),
             choice: Choice::Device(p.clone()),
         });
         current = Some(rows.len() - 1);
@@ -255,6 +307,28 @@ pub(super) fn rows_all(audio: &Audio, prefs: &AudioPrefs, input: bool) -> (Vec<R
         }
     }
     (rows, current)
+}
+
+/// What a chosen device missing from the list says: nothing wrong while the engine is playing through it (a driver
+/// in use needn't be listed: the row said "not connected" over "Listening", R2).
+fn gone_note(audio: &Audio, input: bool, name: &str) -> String {
+    let status = audio.engine.status();
+    let running = if input {
+        status.input.as_ref().map(|i| &i.device_name)
+    } else {
+        status.output.as_ref().map(|o| &o.device_name)
+    };
+    if running.is_some_and(|d| d == name) {
+        "in use".into()
+    } else {
+        "not connected".into()
+    }
+}
+
+/// The width of a device card's Change… (Close while its list is open).
+fn change_w(ctx: &egui::Context, open: bool) -> f32 {
+    let label = if open { "Close" } else { "Change\u{2026}" };
+    widgets::button_width(ctx, label, "", 14.0, false).max(px(104.0))
 }
 
 /// A device's status under its name, without the name again: "Listening: NUX Audio (ASIO)  ·  ASIO  ·  2 ch" is
@@ -386,7 +460,10 @@ impl SettingsView {
         } else {
             self.outputs = choices;
         }
-        2.0 * px(8.0) + n * px(row_h) + (n - 1.0).max(0.0) * px(4.0)
+        // (as `radio_rows` lays it out, its pixels rounded: px's truncated ones came short by a pixel a row, and
+        // the status line under the list ran into it at 980 x 574)
+        let r = qrs_ui::units::pxr;
+        2.0 * r(8.0) + n * r(row_h) + (n - 1.0).max(0.0) * r(4.0)
     }
 
     /// The guitar's channel: a choice for each (Auto, each channel, all mixed), a meter on each, and a line on how
@@ -436,14 +513,21 @@ impl SettingsView {
         so.gap = 6.0;
         so.extra = true;
         let so = widgets::fit_segmented(ui.ctx(), seg.width(), so, None);
+        let acts: Vec<String> = opts
+            .iter()
+            .map(|o| match o.1 {
+                None => "ch:auto".into(),
+                Some(c) => format!("ch:{c}"),
+            })
+            .collect();
+        if n_ch > 1 {
+            self.choice("ch", seg, Some(sel), acts.clone());
+        }
         let (rects, clicked) = widgets::segmented(ui, seg, "set-inch", &so);
         if let Some(i) = clicked
             && n_ch > 1
         {
-            self.acts.push(match opts[i].1 {
-                None => "ch:auto".into(),
-                Some(c) => format!("ch:{c}"),
-            });
+            self.acts.push(acts[i].clone());
         }
         let live = status.input.is_some() && !silent;
         let all_peak = meters.channels[..meters.channel_count.min(meters.channels.len())]
@@ -509,9 +593,10 @@ pub(super) fn level_meter(
             groove.min + vec2(px(2.0), inset),
             pos2(at(raw_db).max(groove.min.x + px(12.0)), groove.max.y - inset),
         );
-        let col = if raw_db > -1.0 {
+        // (the one meter scale, D1053; the accent below its amber)
+        let col = if f64::from(raw_db) >= knobs::METER_RED_DB {
             th.miss
-        } else if raw_db > -4.0 {
+        } else if f64::from(raw_db) >= knobs::METER_AMBER_DB {
             th.warn
         } else {
             th.accent
@@ -595,7 +680,9 @@ impl SettingsView {
             st.save_config();
             calibrate::apply(st);
         }
+        crate::inputguard::level_checked();
         self.say(out.message.clone());
+        self.cal_unheard = out.verdict == crate::calibrate::Verdict::Nothing;
         self.cal_out = Some(out.clone());
         Some(out)
     }
@@ -658,9 +745,12 @@ impl SettingsView {
         }
         // the devices: each the chosen one, Change… for the list
         y = self.draw_devices(ui, st, body, y) + gap;
-        // hearing yourself: a line pointing at the song's Controls (P54.5)
-        y = self.draw_hearing(ui, st, &engine, body, y - px(10.0)) + gap;
+        // hearing yourself: the switch (M)
+        y = self.draw_hearing(ui, st, &engine, body, y) + gap;
+        // songs at an even level (P57.15, D731): the switch, and its target while it's on
+        y = self.draw_even_level(ui, st, body, y) + gap;
         // the input level: the meter, Check level, what kind of input; the trim folded
+        self.anchor("level", y, body);
         y = self.draw_input_level(ui, st, body, y) + gap;
 
         // advanced, folded: the RS2014 setup, every device
@@ -693,10 +783,35 @@ impl SettingsView {
             .map(|(id, _)| calibrate::load(&st.config, id))
             .unwrap_or_else(|| calibrate::load(&st.config, ""));
         let seg_h = px(40.0);
-        let card_h = 2.0 * pad + hh + seg_h.max(3.0 * line_h(&ctx, 13.0));
+        let (x, wd) = (body.min.x + pad, body.width() - 2.0 * pad);
+        let seg_w = snap(wd * 0.42);
+        let words = match cal.instrument {
+            Instrument::Bass5 => {
+                "Notes are read as a bass's, down to the low B; bass parts open first, and the tuner has your five \
+                 strings. Calibrate it as a bass."
+            }
+            Instrument::Bass => {
+                "Notes are read as a bass's, down to the low E; bass parts open first, and the tuner has your four \
+                 strings. Calibrate it as a bass."
+            }
+            Instrument::Guitar => {
+                "Playing a bass? Pick Bass: its notes are read a bass's way and bass parts open first. A guitar can \
+                 still play bass parts."
+            }
+        };
+        // (as tall as the words beside the keys: the spare third line goes to the cards under it, R1 M21)
+        let n = text::wrap_max(
+            &ctx,
+            words,
+            Style::new(13.0, 500, t().caption),
+            wd - seg_w - px(20.0),
+            3,
+        )
+        .len()
+        .min(3);
+        let card_h = 2.0 * pad + hh + seg_h.max(n as f32 * line_h(&ctx, 13.0));
         let card = Rect::from_min_size(pos2(body.min.x, y), vec2(body.width(), card_h));
         paint::card(&p, card, 24.0, false);
-        let (x, wd) = (card.min.x + pad, card.width() - 2.0 * pad);
         let note = match &input {
             Some((_, name)) => format!("{name}  \u{b7}  each input keeps its own"),
             None => "no input yet: the setup's pick".into(),
@@ -712,31 +827,21 @@ impl SettingsView {
         );
         let labels = ["Guitar", "Bass", "5-string bass"];
         let sel = Instrument::ALL.iter().position(|i| *i == cal.instrument);
-        let seg_w = snap(wd * 0.42);
         let seg = Rect::from_min_size(pos2(x, yy), vec2(seg_w, seg_h));
         let mut so = Segmented::new(&labels, sel);
         so.size = 13.0;
         so.pad = 4.0;
         so.r = 14.0;
         so.inner_r = 10.0;
+        let acts: Vec<String> = Instrument::ALL
+            .iter()
+            .map(|i| format!("calinst:{}", i.key()))
+            .collect();
+        self.choice("calinst", seg, sel, acts.clone());
         let (_, clicked) = widgets::segmented(ui, seg, "set-calinst", &so);
         if let Some(i) = clicked {
-            self.acts.push(format!("calinst:{}", Instrument::ALL[i].key()));
+            self.acts.push(acts[i].clone());
         }
-        let words = match cal.instrument {
-            Instrument::Bass5 => {
-                "Notes are read as a bass's, down to the low B; bass parts open first, and the tuner has your five \
-                 strings. Check its level as a bass."
-            }
-            Instrument::Bass => {
-                "Notes are read as a bass's, down to the low E; bass parts open first, and the tuner has your four \
-                 strings. Check its level as a bass."
-            }
-            Instrument::Guitar => {
-                "Playing a bass? Pick Bass: its notes are read a bass's way and bass parts open first. A guitar can \
-                 still play bass parts."
-            }
-        };
         let hx = seg.max.x + px(20.0);
         caption_lines(&p, words, hx, yy, x + wd - hx, 13.0, 3);
         card.max.y
@@ -757,11 +862,50 @@ impl SettingsView {
         let (outputs, out_cur) = output_rows(audio, &prefs);
         let in_status = device_status(st, audio, true);
         let out_status = device_status(st, audio, false);
-        let chosen_h = px(60.0);
+        let inst = st.instrument();
+        // (not before the devices are listed: there's no route to name yet)
+        let in_use = audio.ready().then(|| audio.plan()).and_then(|plan| {
+            let waiting = !plan.notes.is_empty();
+            let device = plan.input.map(|i| i.device.label());
+            input_heading(&prefs.input, device, waiting, inst.noun())
+        });
+        // the chosen device's name and what's running, on as many lines as they take: a long name's telling part is
+        // often at its end (D1003)
+        let colw_in = colw - 2.0 * pad;
+        let name_style = Style::new(15.0, 800, th.text);
+        let stat_style = Style::new(12.0, 500, th.caption);
+        let chosen: Vec<(Vec<String>, Vec<String>)> = [
+            ("input", &inputs, in_cur, &in_status, "dev_input"),
+            ("output", &outputs, out_cur, &out_status, "dev_output"),
+        ]
+        .into_iter()
+        .map(|(kind, rows_, cur, stat, fold)| {
+            let label = match cur.and_then(|i| rows_.get(i)) {
+                Some(r) if r.choice == Choice::Auto && !r.note.is_empty() => format!("Automatic: {}", r.note),
+                Some(r) => r.label.clone(),
+                None => "Automatic".into(),
+            };
+            let label = match &in_use {
+                Some(heading) if kind == "input" => heading.clone(),
+                _ => label,
+            };
+            let tw = colw_in - change_w(&ctx, self.folds.is_open(fold)) - px(46.0);
+            (
+                text::wrap(&ctx, &label, name_style, tw),
+                text::wrap(&ctx, &short_status(&stat.1), stat_style, tw),
+            )
+        })
+        .collect();
+        let (name_step, stat_step) = (line_h(&ctx, 15.0), line_h(&ctx, 12.0));
+        let block_h =
+            |c: &(Vec<String>, Vec<String>)| c.0.len() as f32 * name_step + c.1.len() as f32 * stat_step;
+        let chosen_h = snap(chosen.iter().map(block_h).fold(px(42.0), f32::max) + px(18.0)).max(px(60.0));
         let list_h = |n: usize| 2.0 * px(8.0) + n as f32 * px(46.0) + (n as f32 - 1.0).max(0.0) * px(4.0);
         let in_open = self.folds.is_open("dev_input");
         let out_open = self.folds.is_open("dev_output");
-        let chan_h = px(14.0) + line_h(&ctx, 14.0) + px(10.0) + px(76.0) + px(14.0) + line_h(&ctx, 13.0);
+        // (the hint under the channels may take two lines: counted as one, its last sat on the card's edge, R1 M21)
+        let chan_h =
+            px(14.0) + line_h(&ctx, 14.0) + px(10.0) + px(76.0) + px(14.0) + 2.0 * line_h(&ctx, 13.0);
         let in_h = pad
             + hh
             + chosen_h
@@ -784,7 +928,6 @@ impl SettingsView {
             + 2.0 * line_h(&ctx, 13.0)
             + pad;
         let card_h = in_h.max(out_h);
-        let inst = st.instrument();
         let (in_title, in_note) = (
             inst.say("GUITAR INPUT"),
             format!("what your {} plugs into", inst.noun()),
@@ -812,20 +955,17 @@ impl SettingsView {
         .into_iter()
         .enumerate()
         {
-            let card = Rect::from_min_size(pos2(body.min.x + c as f32 * (colw + gap), y), vec2(colw, card_h));
+            // (each as tall as what's in it: the output's, stretched to the input's, was half empty, R2)
+            let own_h = if c == 0 { in_h } else { out_h };
+            let card = Rect::from_min_size(pos2(body.min.x + c as f32 * (colw + gap), y), vec2(colw, own_h));
             paint::card(&p, card, 24.0, false);
             let (x, wd) = (card.min.x + pad, card.width() - 2.0 * pad);
             let mut yy = self.heading(&p, title, x, card.min.y + pad, Some(card.max.x - pad), note, "");
             // the chosen device: its light, its name, what's running; Change… at the right
             let row = Rect::from_min_size(pos2(x, yy), vec2(wd, chosen_h));
             paint::inset(&p, row, Some(16.0), 3.0, paint::Fill::Base);
-            let label = match cur.and_then(|i| rows_.get(i)) {
-                Some(r) if r.choice == Choice::Auto && !r.note.is_empty() => format!("Automatic: {}", r.note),
-                Some(r) => r.label.clone(),
-                None => "Automatic".into(),
-            };
             let blabel = if open { "Close" } else { "Change\u{2026}" };
-            let bw = widgets::button_width(&ctx, blabel, "", 14.0, false).max(px(104.0));
+            let bw = change_w(&ctx, open);
             let br = Rect::from_min_size(
                 pos2(row.max.x - px(8.0) - bw, centre_y(row) - px(21.0)),
                 vec2(bw, px(42.0)),
@@ -850,35 +990,30 @@ impl SettingsView {
                 None => paint::dot(&p, lc, 4.0, th.unlit),
             }
             let tw = br.min.x - row.min.x - px(46.0);
-            text::draw(
-                &p,
-                &label,
-                pos2(row.min.x + px(34.0), centre_y(row) - px(9.0)),
-                Align2::LEFT_CENTER,
-                Style::new(15.0, 800, th.text),
-                Some(tw),
-            );
-            text::draw(
-                &p,
-                &short_status(&stat.1),
-                pos2(row.min.x + px(34.0), centre_y(row) + px(11.0)),
-                Align2::LEFT_CENTER,
-                Style::new(
-                    12.0,
-                    500,
-                    if stat.0 == Some(false) {
-                        th.miss
-                    } else {
-                        th.caption
-                    },
-                ),
-                Some(tw),
-            );
+            let (names, stats) = &chosen[c];
+            let lx = row.min.x + px(34.0);
+            let mut ty = centre_y(row) - block_h(&chosen[c]) / 2.0;
+            for line in names {
+                let at = pos2(lx, ty + name_step / 2.0);
+                text::draw(&p, line, at, Align2::LEFT_CENTER, name_style, Some(tw));
+                ty += name_step;
+            }
+            let ink = if stat.0 == Some(false) {
+                th.miss
+            } else {
+                th.caption
+            };
+            for line in stats {
+                let at = pos2(lx, ty + stat_step / 2.0);
+                let st = Style::new(12.0, 500, ink);
+                text::draw(&p, line, at, Align2::LEFT_CENTER, st, Some(tw));
+                ty += stat_step;
+            }
             yy = row.max.y;
             if open {
                 let labels: Vec<String> = rows_.iter().map(|r| r.label.clone()).collect();
                 let notes: Vec<String> = rows_.iter().map(|r| r.note.clone()).collect();
-                let (_, clicked) = widgets::radio_rows(
+                let (rects, clicked) = widgets::radio_rows(
                     ui,
                     Rect::from_min_size(pos2(x, yy + px(12.0)), vec2(wd, 0.0)),
                     ("set-dev", kind),
@@ -888,6 +1023,7 @@ impl SettingsView {
                     46.0,
                     14.0,
                 );
+                self.radios(kind, "", &rects);
                 if let Some(i) = clicked {
                     self.acts.push(format!("{kind}:{i}"));
                 }
@@ -931,8 +1067,8 @@ impl SettingsView {
         y + card_h
     }
 
-    /// Hearing yourself and the volumes live in a song's Controls › Sound since P54.5 (D208; the keys M, 7 8, 9 0 work
-    /// here too): one quiet line says so where they were.
+    /// Hear my guitar (the key M), a real switch (P61.18); the volumes are a song's knobs since P54.5 (D208; 7 8, 9 0
+    /// and Shift 9 0 work here too). Returns the card's bottom.
     fn draw_hearing(
         &mut self,
         ui: &mut Ui,
@@ -942,21 +1078,111 @@ impl SettingsView {
         y: f32,
     ) -> f32 {
         let p = ui.painter().clone();
-        let words = format!(
-            "{} {}  \u{b7}  M switches it, 7 8 and 9 0 set the {} and song volumes; in a song: Controls \u{203a} Sound.",
-            st.instrument().say("Hear guitar:"),
-            if engine.monitor() { "on" } else { "off" },
-            st.instrument().noun(),
+        let pad = px(20.0);
+        let sw_h = Self::h_switch("md", true);
+        let cap_h = line_h(ui.ctx(), 12.0);
+        let card = Rect::from_min_size(
+            pos2(body.min.x, y),
+            vec2(body.width(), 2.0 * pad + sw_h + px(10.0) + cap_h),
+        );
+        paint::card(&p, card, 24.0, false);
+        let (x, wd) = (card.min.x + pad, card.width() - 2.0 * pad);
+        let label = st.instrument().say("Hear my guitar");
+        self.switch_row(
+            ui,
+            x,
+            card.min.y + pad,
+            wd,
+            &label,
+            if st.input_unsure() {
+                "off until you say what's plugged in"
+            } else {
+                "through quickRS, with the song's tone"
+            },
+            engine.monitor(),
+            "monitor",
+            "md",
+            "M",
+            700,
         );
         caption_lines(
             &p,
-            &words,
-            body.min.x + px(4.0),
-            y,
-            body.width() - px(8.0),
+            "Volumes are the knobs under a song.",
+            x,
+            card.min.y + pad + sw_h + px(10.0),
+            wd,
             12.0,
-            2,
-        )
+            1,
+        );
+        card.max.y
+    }
+
+    /// The "Even out song levels" card (P57.15, D731): a switch, and while it's on the target (in words) and what
+    /// it does to the song open. Returns the card's bottom.
+    fn draw_even_level(&mut self, ui: &mut Ui, st: &mut AppState, body: Rect, y: f32) -> f32 {
+        use crate::songlevel;
+        let p = ui.painter().clone();
+        let on = songlevel::enabled(&st.config);
+        let pad = px(20.0);
+        let sw_h = Self::h_switch("md", true);
+        let seg_h = px(34.0);
+        let card_h = 2.0 * pad + sw_h + if on { px(12.0) + seg_h } else { 0.0 };
+        let card = Rect::from_min_size(pos2(body.min.x, y), vec2(body.width(), card_h));
+        paint::card(&p, card, 24.0, false);
+        let (x, wd) = (card.min.x + pad, card.width() - 2.0 * pad);
+        let m = self.song_open.then(songlevel::open_song_level).flatten();
+        let hint = if self.song_open && on {
+            songlevel::song_words(&st.config, m)
+        } else {
+            "Loud songs are turned down to one level, never up; quiet ones are left".into()
+        };
+        self.switch_row(
+            ui,
+            x,
+            card.min.y + pad,
+            wd,
+            "Even out song levels",
+            &hint,
+            on,
+            &format!("toggle:{}:on", songlevel::EVEN_KEY),
+            "md",
+            "",
+            700,
+        );
+        if on {
+            let target = songlevel::target(&st.config);
+            let labels: Vec<String> = (0..qrs_audio::songlevel::TARGETS.len())
+                .map(songlevel::target_words)
+                .collect();
+            let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+            let sel = qrs_audio::songlevel::TARGETS.iter().position(|v| *v == target);
+            let seg_w = snap((wd * 0.72).min(px(540.0)));
+            let seg = Rect::from_min_size(pos2(x, card.min.y + pad + sw_h + px(12.0)), vec2(seg_w, seg_h));
+            let mut so = Segmented::new(&labels, sel);
+            so.size = 13.0;
+            so.pad = 4.0;
+            so.r = 12.0;
+            so.inner_r = 9.0;
+            let acts: Vec<String> = qrs_audio::songlevel::TARGETS
+                .iter()
+                .map(|v| format!("songtarget:{v}"))
+                .collect();
+            self.choice("songtarget", seg, sel, acts.clone());
+            let (_, clicked) = widgets::segmented(ui, seg, "set-songtarget", &so);
+            if let Some(i) = clicked {
+                self.acts.push(acts[i].clone());
+            }
+            caption_lines(
+                &p,
+                "The loudest a song plays. Quieter leaves the guitar more room.",
+                seg.max.x + px(16.0),
+                seg.min.y + px(2.0),
+                card.max.x - pad - seg.max.x - px(16.0),
+                12.0,
+                2,
+            );
+        }
+        card.max.y
     }
 
     /// The RS2014 setup, folded: what was found, and the switch to start from it.
@@ -1101,6 +1327,7 @@ impl SettingsView {
                 46.0,
                 14.0,
             );
+            self.radios(kind, "a", &rects);
             if let Some(i) = clicked {
                 self.acts.push(format!("{kind}:a{i}"));
             }
@@ -1161,7 +1388,13 @@ impl SettingsView {
         );
         let tx = card.min.x + pad + px(20.0);
         let tw = br.min.x - tx - pad;
+        let unsure = input.is_some() && st.input_unsure();
         let (title, note) = match (&input, &cal) {
+            // (why there's no sound, at the top of the page the toast sends you to)
+            _ if unsure => (
+                "Say what's plugged in, and you'll hear it".to_string(),
+                "Choose under Input level below, or let the setup take you through it.".to_string(),
+            ),
             (Some((_, name)), Some(c)) => (
                 format!("{name} is set up"),
                 match c.floor_db {
@@ -1175,12 +1408,12 @@ impl SettingsView {
             ),
             (Some((_, name)), None) => (
                 format!("Set up {name}, step by step"),
-                "About a minute: input and output, a level check, calibration and a short tune to play."
+                "About two minutes: input and output, a level check, calibration and the open strings."
                     .to_string(),
             ),
             (None, _) => (
                 format!("Set up your {}, step by step", st.instrument().noun()),
-                "About a minute: input and output, a level check, calibration and a short tune to play."
+                "About two minutes: input and output, a level check, calibration and the open strings."
                     .to_string(),
             ),
         };
@@ -1193,7 +1426,7 @@ impl SettingsView {
             Some(tw),
         );
         let lc = pos2(card.min.x + pad + px(5.0), centre_y(tr));
-        if cal.is_some() {
+        if cal.is_some() && !unsure {
             paint::led(&p, lc, 8.0, th.hit);
         } else {
             paint::led(&p, lc, 8.0, th.accent);
@@ -1227,6 +1460,16 @@ impl SettingsView {
             .unwrap_or_else(|| calibrate::load(&st.config, "")); // (no input: the setup's instrument)
         let slider_h = line_h(&ctx, 15.0) + px(16.0) + px(12.0) + px(14.0);
         let trim_open = self.folds.is_open("trim");
+        // (P56.5: a saved noise reading too loud to be noise, said under the result with the way to fix it)
+        let wrong = input
+            .as_ref()
+            .and_then(|_| crate::inputguard::wrong_floor(&cal))
+            .filter(|_| self.cal_run.is_none());
+        // (and a level only the interface's knob or another check puts right: Check level is in this card)
+        let level =
+            crate::inputguard::level_doubt(st).filter(|_| self.cal_run.is_none() && self.cal_out.is_none());
+        let level_h = 2.0 * line_h(&ctx, 13.0) + px(14.0);
+        let noise_h = px(38.0).max(2.0 * line_h(&ctx, 13.0)) + px(14.0);
         let kind_h = px(44.0);
         let card_h = 2.0 * pad
             + hh
@@ -1237,7 +1480,13 @@ impl SettingsView {
             + 2.0 * line_h(&ctx, 13.0)
             + px(14.0)
             + px(widgets::FOLD_ROW_H)
-            + if trim_open { px(14.0) + slider_h } else { 0.0 };
+            + if trim_open {
+                px(14.0) + slider_h + px(14.0) + Self::h_switch("sm", true)
+            } else {
+                0.0
+            }
+            + if level.is_some() { level_h } else { 0.0 }
+            + if wrong.is_some() { noise_h } else { 0.0 };
         let card = Rect::from_min_size(pos2(body.min.x, y), vec2(body.width(), card_h));
         paint::card(&p, card, 24.0, false);
         let (x, wd) = (card.min.x + pad, card.width() - 2.0 * pad);
@@ -1256,7 +1505,7 @@ impl SettingsView {
         );
 
         // the meter: -60..0 dBFS of what comes in (before the trim), the zone the boards like, the trim's result
-        let bw = widgets::button_width(&ctx, "Check level", "", 14.0, false).max(px(150.0));
+        let bw = widgets::button_width(&ctx, "Calibrate", "", 14.0, false).max(px(150.0));
         let mw = snap(wd - bw - px(32.0));
         let groove = Rect::from_min_size(pos2(x, yy + px(8.0)), vec2(mw, px(18.0)));
         let raw = meters.as_ref().map(|m| m.peak).unwrap_or(0.0);
@@ -1288,7 +1537,7 @@ impl SettingsView {
             self.button(
                 ui,
                 br,
-                "Check level",
+                "Calibrate",
                 "",
                 "setup:calibrate",
                 widgets::ButtonStyle {
@@ -1302,9 +1551,19 @@ impl SettingsView {
         yy += px(58.0) + px(14.0);
 
         // what kind of input this is, and what that means
+        // (an input quickRS can't tell: asked, nothing assumed, D940)
+        let ask = input
+            .as_ref()
+            .filter(|_| st.input_unsure())
+            .map(|(_, name)| ask_hint(name));
+        self.anchor("ask", yy, body);
         let lr = text::draw(
             &p,
-            "This input is",
+            if ask.is_some() {
+                "What's plugged in?"
+            } else {
+                "This input is"
+            },
             pos2(x, yy + snap(kind_h / 2.0)),
             Align2::LEFT_CENTER,
             Style::new(15.0, 700, th.text),
@@ -1317,40 +1576,39 @@ impl SettingsView {
         };
         let dry = format!("Dry {}", st.instrument().noun());
         let labels = [auto_label, dry.as_str(), "Amp / modeller", "Mic"];
-        let sel = match cal.kind {
-            Kind::Auto => 0,
-            Kind::Dry => 1,
-            Kind::Modeller => 2,
-            Kind::Mic => 3,
-        };
+        let labels: &[&str] = if ask.is_some() { &ASK_LABELS } else { &labels };
+        let kinds = kinds_offered(ask.is_some());
+        let sel = kinds.iter().position(|k| *k == cal.kind);
         let sx = lr.max.x + px(18.0);
         let seg_w = snap((wd * 0.58).min(x + wd - sx - px(180.0)));
         let seg = Rect::from_min_size(pos2(sx, yy), vec2(seg_w, kind_h));
-        let mut so = Segmented::new(&labels, Some(sel));
+        let mut so = Segmented::new(labels, sel);
         so.size = 13.0;
         so.pad = 4.0;
         so.r = 14.0;
         so.inner_r = 10.0;
         // (options sized to their bold labels: equal quarters cut "Amp / modeller", P54.13)
         let so = widgets::fit_segmented(ui.ctx(), seg.width(), so, None);
+        let acts: Vec<String> = kinds.iter().map(|k| format!("calkind:{}", k.key())).collect();
+        self.choice("calkind", seg, sel, acts.clone());
         let (_, clicked) = widgets::segmented(ui, seg, "set-calkind", &so);
         if let Some(i) = clicked {
-            self.acts.push(format!(
-                "calkind:{}",
-                [Kind::Auto, Kind::Dry, Kind::Modeller, Kind::Mic][i].key()
-            ));
+            self.acts.push(acts[i].clone());
         }
         let hx = seg.max.x + px(16.0);
-        caption_lines(
+        // (two lines at most, and the next line goes under them: at 980 x 574 its third line ran into it, P57.29)
+        let hint_bottom = caption_lines(
             &p,
-            "Dry: quickRS's tone plays it. Amp / modeller: heard as it is (the tone As is).",
+            ask.as_deref()
+                .unwrap_or("Dry: quickRS's rig plays it. Amp / modeller / mic: heard as it is."),
             hx,
             yy + px(2.0),
             x + wd - hx,
             12.0,
-            3,
+            // (the question is read whole)
+            if ask.is_some() { 3 } else { 2 },
         );
-        yy += kind_h + px(14.0);
+        yy = (yy + kind_h).max(hint_bottom) + px(14.0);
 
         // what's happening, or the last result, or how to start
         let pluck = format!(
@@ -1369,7 +1627,7 @@ impl SettingsView {
             )
         } else if let (Some(pk), Some(fl)) = (cal.peak_db, cal.floor_db) {
             (
-                format!("Level checked: peaks at {pk:.0} dB, noise at {fl:.0} dB; {pluck}{own}"),
+                format!("Calibrated: peaks at {pk:.0} dB, noise at {fl:.0} dB; {pluck}{own}"),
                 th.text_2,
             )
         } else if cal.instrument.is_bass() {
@@ -1382,7 +1640,7 @@ impl SettingsView {
             )
         } else {
             (
-                "Check level: turn the guitar's volume and tone all the way up, keep still for 2 seconds, then strum \
+                "Calibrate: turn the guitar's volume and tone all the way up, keep still for 2 seconds, then strum \
                  as hard as you can until the bar fills. A dry input gets the rig; an amp or modeller is \
                  heard as it is."
                     .into(),
@@ -1402,6 +1660,46 @@ impl SettingsView {
         }
         yy += 2.0 * line_h(&ctx, 13.0) + px(14.0);
 
+        if let Some(l) = level {
+            let stl = Style::new(13.0, 600, th.warn);
+            for (i, line) in text::wrap_max(&ctx, l.words(), stl, wd, 2)
+                .iter()
+                .take(2)
+                .enumerate()
+            {
+                let at = pos2(x, yy + i as f32 * line_h(&ctx, 13.0));
+                text::draw(&p, line, at, Align2::LEFT_TOP, stl, None);
+            }
+            yy += level_h;
+        }
+        if let Some(f) = wrong {
+            let h = noise_h - px(14.0);
+            let label = match crate::inputguard::learning() {
+                Some(u) => format!("Hands off\u{2026} {:.0}%", u * 100.0),
+                None => "Learn noise".to_string(),
+            };
+            // (as wide as its widest words: it doesn't jump while it listens)
+            let bw = widgets::button_width(&ctx, "Hands off\u{2026} 100%", "", 13.0, false);
+            let words = format!(
+                "The noise reading, {f:.0} dB, is too loud to be noise, so the noise gates don't use it. Take your \
+                 hands off the strings and learn it again."
+            );
+            caption_lines(&p, &words, x, yy, wd - bw - px(20.0), 13.0, 2);
+            self.button(
+                ui,
+                Rect::from_min_size(pos2(x + wd - bw, yy), vec2(bw, h)),
+                &label,
+                "",
+                "cal:learn",
+                widgets::ButtonStyle {
+                    size: 13.0,
+                    r: Some(12.0),
+                    ..Default::default()
+                },
+            );
+            yy += noise_h;
+        }
+
         // the trim, folded: Check level sets it
         let (h, open) = self.fold(
             ui,
@@ -1411,7 +1709,7 @@ impl SettingsView {
             "trim",
             "Input boost by hand",
             &format!(
-                "{:+.1} dB  \u{b7}  Check level sets it; change it only if the meter stays out of the green zone",
+                "{:+.1} dB  \u{b7}  Calibrate sets it; change it only if the meter stays out of the green zone",
                 cal.trim_db
             ),
         );
@@ -1436,7 +1734,7 @@ impl SettingsView {
                 "",
             );
             if cal.has_recommendation() {
-                let label = "Back to what Check level found";
+                let label = "Back to what Calibrate found";
                 let bw = widgets::button_width(&ctx, label, "", 13.0, false);
                 self.button(
                     ui,
@@ -1452,6 +1750,29 @@ impl SettingsView {
                     },
                 );
             }
+            // drive match (P56.5)
+            let now = match crate::inputguard::input(st)
+                .map(|(_, c, k)| crate::inputguard::gain_for(&st.config, &c, k))
+            {
+                Some(g) if g.abs() >= 0.5 => format!("now {g:+.0} dB  \u{b7}  "),
+                _ => String::new(),
+            };
+            let on = crate::inputguard::enabled(&st.config);
+            self.switch_row(
+                ui,
+                tx,
+                yy + slider_h + px(14.0),
+                wd - px(42.0),
+                "Match how hard I play",
+                &format!(
+                    "{now}turns a loud input down for the rig, slowly, between notes; scoring isn't touched"
+                ),
+                on,
+                "cal:match",
+                "sm",
+                "",
+                600,
+            );
         }
         card.max.y
     }
@@ -1491,6 +1812,16 @@ impl SettingsView {
                     o.cal = Some(c);
                 }
                 self.say(format!("Kept for {name}: trim and pluck threshold as measured"));
+                return;
+            }
+            ("cal", "learn") => {
+                crate::inputguard::learn_start();
+                return;
+            }
+            ("cal", "match") => {
+                let on = !crate::inputguard::enabled(&st.config);
+                st.config.set("board_drive_match", on);
+                st.save_config();
                 return;
             }
             ("cal", "cancel") => {
@@ -1555,6 +1886,9 @@ impl SettingsView {
         }
         calibrate::save(&mut st.config, &id, &cal);
         st.save_config();
+        if verb == "calkind" {
+            crate::pedalboard::answer_kind(st, &id, cal.kind);
+        }
         calibrate::apply(st);
     }
 
@@ -1641,6 +1975,33 @@ impl SettingsView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_input_heading_names_what_is_listened_to() {
+        let cable = Choice::Device(DevicePref {
+            backend: Backend::System,
+            id: "plughw:CARD=Adapter,DEV=0".into(),
+            name: "Cable".into(),
+        });
+        let mic = || Some("Mic".to_string());
+        assert_eq!(
+            input_heading(&cable, mic(), true, "guitar").as_deref(),
+            Some("Mic")
+        );
+        assert_eq!(
+            input_heading(&cable, None, true, "guitar").as_deref(),
+            Some("No input")
+        );
+        assert_eq!(
+            input_heading(&Choice::Auto, None, true, "bass").as_deref(),
+            Some("Automatic: waiting for your bass")
+        );
+        assert_eq!(
+            input_heading(&Choice::Auto, mic(), false, "guitar").as_deref(),
+            Some("Automatic: Mic")
+        );
+        assert_eq!(input_heading(&Choice::Off, None, false, "guitar"), None);
+    }
 
     #[test]
     fn a_chosen_device_s_status_leaves_its_name_out() {

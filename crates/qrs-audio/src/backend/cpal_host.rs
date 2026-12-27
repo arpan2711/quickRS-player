@@ -16,7 +16,7 @@ use crossbeam_channel::bounded;
 use parking_lot::Mutex;
 
 use super::{
-    Backend, BufferSize, DeviceId, DeviceInfo, Failure, Hardware, OpenError, Stream, StreamInfo, oerr,
+    Backend, BufferSize, DeviceId, DeviceInfo, Failure, Hardware, OpenError, Stream, StreamInfo, linux, oerr,
 };
 use crate::clock::now_ns;
 use crate::rt::Duplex;
@@ -72,7 +72,8 @@ fn device_name(d: &cpal::Device) -> String {
 /// Linux (P28.3): ALSA lists every plugin and pseudo-device (null, which records silence; jack, which reports at
 /// length that it isn't running; rate converters, up- and down-mixers, each card's front/surround/dmix/dsnoop...).
 /// Besides the system default (the desktop's sound server, PipeWire or PulseAudio), only one entry per real card is
-/// kept: its `plughw:` device (the card itself, with ALSA's format conversion), its ALSA name as the id.
+/// kept: its `plughw:` device (the card itself, with ALSA's format conversion). This is cpal's name for it, with
+/// the card's number; the id quickRS keeps has the card's name (`linux::named_card`).
 fn alsa_card(d: &cpal::Device) -> Option<String> {
     let id = d.description().ok()?.driver()?.to_string();
     id.starts_with("plughw:CARD=").then_some(id)
@@ -110,7 +111,10 @@ pub fn enumerate(host_id: Option<cpal::HostId>, backend: Backend, defaults_only:
                 default_rate: rate,
                 is_default_input: input,
                 is_default_output: !input,
-                hardware: Hardware::default(),
+                hardware: Hardware {
+                    microphone: input && cfg!(target_os = "linux") && linux::default_input_is_microphone(),
+                    ..Default::default()
+                },
             });
         }
         if defaults_only {
@@ -119,17 +123,16 @@ pub fn enumerate(host_id: Option<cpal::HostId>, backend: Backend, defaults_only:
     }
     let Ok(devices) = h.devices() else { return out };
     for d in devices {
-        let mut name = device_name(&d);
-        let mut id = name.clone();
+        let name = device_name(&d);
         if cfg!(target_os = "linux") {
-            // (a card straight, not through the desktop's sound server: "direct")
             let Some(card) = alsa_card(&d) else { continue };
-            name = format!("{name} (direct)");
-            id = card;
+            out.push(direct_card(&d, &name, &card, backend));
+            continue;
         }
         if name.is_empty() {
             continue;
         }
+        let id = name.clone();
         let inp = d.default_input_config().ok();
         let outp = d.default_output_config().ok();
         if inp.is_none() && outp.is_none() {
@@ -154,6 +157,26 @@ pub fn enumerate(host_id: Option<cpal::HostId>, backend: Backend, defaults_only:
     out
 }
 
+/// A Linux card taken straight, not through the desktop's sound server ("direct"). It's listed by what cpal knows
+/// without opening it: a card someone is recording from (quickRS itself too) won't open a second time, and would
+/// drop out of the list. `plughw:` converts to stereo at 48 kHz whatever the card has.
+fn direct_card(d: &cpal::Device, name: &str, card: &str, backend: Backend) -> DeviceInfo {
+    DeviceInfo {
+        id: DeviceId {
+            backend,
+            id: linux::named_card(card),
+        },
+        name: format!("{name} (direct)"),
+        input_channels: if d.supports_input() { 2 } else { 0 },
+        output_channels: if d.supports_output() { 2 } else { 0 },
+        input_channel_names: vec![],
+        default_rate: 48000,
+        is_default_input: false,
+        is_default_output: false,
+        hardware: Hardware::default(),
+    }
+}
+
 fn find_device(h: &cpal::Host, id: &str, input: bool) -> Option<cpal::Device> {
     match id {
         "default-in" => h.default_input_device(),
@@ -165,11 +188,11 @@ fn find_device(h: &cpal::Host, id: &str, input: bool) -> Option<cpal::Device> {
                 h.default_output_device()
             }
         }
-        // (by name; on Linux by its ALSA name)
-        name => h
-            .devices()
-            .ok()?
-            .find(|d| device_name(d) == name || alsa_card(d).as_deref() == Some(name)),
+        // (by name; on Linux by its ALSA name, with the card's name)
+        name => h.devices().ok()?.find(|d| match alsa_card(d) {
+            Some(card) => linux::named_card(&card) == name,
+            None => device_name(d) == name,
+        }),
     }
 }
 

@@ -5,6 +5,7 @@
 
 use eframe::egui;
 use egui::{Align2, Color32, CursorIcon, Painter, Rect, Response, Sense, Ui, pos2};
+use qrs_ui::theme::t;
 use qrs_ui::units::px;
 use qrs_ui::widgets::interact;
 use qrs_ui::{glass, paint};
@@ -12,6 +13,8 @@ use qrs_ui::{glass, paint};
 use crate::listen::Listen;
 
 mod head;
+pub use head::meter;
+
 use crate::state::AppState;
 
 /// How far inside the glass plate the head is drawn (points): its 4 unit corners then sit within the plate's 16 point
@@ -69,6 +72,12 @@ pub fn draw(p: &Painter, r: Rect, listen: &Listen, rig: &str, glass: Option<glas
     } else {
         body
     };
+    // Daylight lays its own plate, one face and one rim: the head's plate inside the glass's rim and hairline read
+    // as a doubled rim with broken corners (R1 M5)
+    let own = glass.filter(|_| !qrs_ui::theme::is_dark());
+    if let Some(state) = own {
+        light_plate(p, body, state == glass::State::Pressed);
+    }
     head::draw(
         p,
         head_r,
@@ -77,10 +86,26 @@ pub fn draw(p: &Painter, r: Rect, listen: &Listen, rig: &str, glass: Option<glas
         &sub,
         hot,
         glass.is_none(),
+        own.is_none(),
     );
-    if let Some(state) = glass {
+    if let Some(state) = glass.filter(|_| own.is_none()) {
         glass::key(p, body, state);
     }
+}
+
+/// Daylight's button: the theme's raised card with a soft shadow and one 1.5 px white rim.
+fn light_plate(p: &Painter, r: Rect, pressed: bool) {
+    let rad = px(16.0);
+    let shadow = egui::epaint::Shadow {
+        offset: [0, if pressed { 1 } else { 2 }],
+        blur: if pressed { 4 } else { 9 },
+        spread: 0,
+        color: Color32::from_black_alpha(34),
+    };
+    p.add(shadow.as_shape(r, rad));
+    let face = if pressed { t().base_hi } else { t().card };
+    let rim = egui::Stroke::new(1.5 / p.pixels_per_point(), Color32::from_white_alpha(204));
+    p.rect(r, rad, face, rim, egui::StrokeKind::Inside);
 }
 
 /// The button's state: the guitar's input, and the room's rig as it names it (read again every 2 s).
@@ -99,12 +124,12 @@ impl Amp {
         let engine = st.audio.as_ref().map(|a| a.engine.clone());
         self.listen.set_instrument(st.instrument());
         let live = self.listen.update(engine.as_deref());
+        // (through `repaint`, P57.8: egui takes a frame off a raw 33 ms, so a guitar ringing on Home drew it 60 times
+        // a second, not D632's 30)
         if live {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(33));
+            crate::repaint::request_after(ui.ctx(), crate::repaint::LIVE);
         } else if engine.as_ref().is_some_and(|e| e.status().input.is_some()) {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(250));
+            crate::repaint::request_after(ui.ctx(), crate::repaint::REST);
         }
         if self
             .rig_text
@@ -119,22 +144,20 @@ impl Amp {
         if resp.hovered() || self.shot_hover {
             let l = &self.listen;
             let how = if engine.is_none() {
-                "audio is off".to_string()
+                "Audio is off".to_string()
             } else if l.hot() {
-                format!("input {:.0} dB, too hot", l.peak_db)
+                format!("Input {:.0} dB, too hot", l.peak_shown())
             } else if l.level_db < -60.0 {
-                "nothing heard yet".into()
+                "Nothing heard yet".into()
             } else {
-                let word = if l.level_db < -40.0 {
-                    "quiet"
-                } else {
-                    "a good level"
-                };
+                // (the peak, judged by the guitar setup's own marks, D1089)
+                let db = l.peak_shown();
+                let word = crate::guitar_setup::level_word(db);
                 match l.note() {
                     Some((n, o, c)) => {
-                        format!("input {:.0} dB, {word} \u{b7} {n}{o} {c:+}\u{a2}", l.level_db)
+                        format!("Input {db:.0} dB, {word} \u{b7} {n}{o} {c:+}\u{a2}")
                     }
-                    None => format!("input {:.0} dB, {word}", l.level_db),
+                    None => format!("Input {db:.0} dB, {word}"),
                 }
             };
             // (over the page drawn after the strip)
@@ -144,13 +167,85 @@ impl Amp {
             ));
             crate::player::draw_tip(
                 &top,
-                &format!("Open the amp room \u{b7} {how}"),
-                if key { "A" } else { "" },
+                &qrs_ui::tip::Tip::new("Open the amp room")
+                    .note(how)
+                    .keys(if key { "A / F3" } else { "F3" }),
                 pos2(body.center().x, body.min.y - px(10.0)),
                 Align2::CENTER_BOTTOM,
                 st.ctx.content_rect(),
             );
         }
         resp.clicked()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// P57.8 (D632): Home's amp button asks for at most 4 frames a second with a silent input, and 30 (not 60) while
+    /// a guitar is heard. Its raw 33 ms request came out at 16 ms once egui took a frame off it; drive mode's stand-in
+    /// guitar showed it as "Home draws 60 a second at rest".
+    #[test]
+    fn an_idle_page_asks_for_no_more_than_4_frames_a_second() {
+        assert_eq!(frames_asked("null"), Duration::from_millis(250));
+    }
+
+    #[test]
+    fn a_guitar_heard_on_home_asks_for_30_frames_a_second_not_60() {
+        let wait = frames_asked("null:sine");
+        assert!(wait >= Duration::from_millis(32), "{wait:?}");
+    }
+
+    /// The shortest wait the amp button asks for between frames, once its needle has settled (after 1.5 s of frames
+    /// 15 ms apart), on a running engine with the null input `id`.
+    fn frames_asked(id: &str) -> Duration {
+        use qrs_audio::backend::Backend;
+        let ctx = egui::Context::default();
+        qrs_ui::text::install(&ctx);
+        let dir = std::env::temp_dir().join(format!("qrs-ampbutton-{}-{}", std::process::id(), id.len()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut st = AppState::for_test(&ctx, dir.clone(), Default::default());
+        let device = || {
+            qrs_audio::Choice::Device(qrs_audio::DevicePref {
+                backend: Backend::Null,
+                id: id.into(),
+                name: "Test signal".into(),
+            })
+        };
+        st.audio_mode = crate::state::AudioMode::Devices;
+        st.audio = Some(qrs_audio::Audio::start(
+            qrs_audio::AudioPrefs {
+                input: device(),
+                channel: Some(0),
+                output: device(),
+                use_rs_setup: false,
+                ..Default::default()
+            },
+            Vec::new(),
+        ));
+        let delays = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&delays);
+        ctx.set_request_repaint_callback(move |info| seen.lock().unwrap().push(info.delay));
+        let mut amp = Amp::default();
+        let t = Instant::now();
+        let mut shortest = Duration::MAX;
+        while t.elapsed() < Duration::from_secs(3) {
+            delays.lock().unwrap().clear();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let r = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 120.0));
+                amp.ui(ui, &st, r, false);
+            });
+            out.textures_delta.clear();
+            if t.elapsed() > Duration::from_millis(1500)
+                && let Some(&d) = delays.lock().unwrap().iter().min()
+            {
+                shortest = shortest.min(d);
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        shortest
     }
 }

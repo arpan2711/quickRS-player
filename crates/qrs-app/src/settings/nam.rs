@@ -292,7 +292,7 @@ impl SettingsView {
                 self.say(if on {
                     "Songs play on your captures where you have them"
                 } else {
-                    "Songs play on quickRS's own models"
+                    "Songs play on quickRS's models"
                 });
             }
             "finish" => {
@@ -429,7 +429,7 @@ impl SettingsView {
                 let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let f = flag.clone();
                 std::thread::spawn(move || {
-                    let n = crate::namcheck::calibrate(true);
+                    let n = crate::namcheck::calibrate(true, 2);
                     crate::applog::write(&format!("captures: {n} level trims measured again"));
                     f.store(true, std::sync::atomic::Ordering::Release);
                 });
@@ -494,6 +494,30 @@ impl SettingsView {
         self.nam.note = Some(
             "TONE3000 is open in your browser: pick a capture there and it downloads here by itself.".into(),
         );
+    }
+
+    /// The TONE3000 key's steps (`namintro::key_block`), with their rows for the cursor. Returns the bottom.
+    fn nam_key_block(&mut self, ui: &mut Ui, id: &str, x: f32, y: f32, w: f32) -> f32 {
+        let (bottom, act, [site, text_box, save]) =
+            namintro::key_block(ui, id, x, y, w, &mut self.nam.key_in);
+        if let Some(r) = site {
+            self.row(
+                "nam:site",
+                r,
+                px(12.0),
+                super::cursor::Ctl::Press("nam:site".into()),
+            );
+        }
+        if let Some(r) = text_box {
+            let ctl = super::cursor::Ctl::Text(super::library::key_box_id(&format!("t3k-{id}")));
+            self.row("box:t3k", r, px(12.0), ctl);
+        }
+        if let Some(r) = save {
+            let ctl = super::cursor::Ctl::Press("nam:savekey".into());
+            self.row("nam:savekey", r, px(12.0), ctl);
+        }
+        self.nam_key_act(act);
+        bottom
     }
 
     /// The download started here, and a measuring run: what they say now (the card over the page shows the
@@ -738,8 +762,7 @@ impl SettingsView {
         .max
         .y + px(12.0);
         if self.nam_key(st).is_none() {
-            let (b, act) = namintro::key_block(ui, "nam", x, y, w, &mut self.nam.key_in);
-            self.nam_key_act(act);
+            let b = self.nam_key_block(ui, "nam", x, y, w);
             y = b + px(16.0);
         } else {
             y = caption_lines(
@@ -866,7 +889,7 @@ impl SettingsView {
 
     /// Use them for songs?: No / Yes, the two keys.
     fn nam_songs_choice(&mut self, ui: &Ui, st: &AppState, x: f32, y: f32, w: f32) -> f32 {
-        let labels = ["No: quickRS's own amps", "Yes: captures where I have them"];
+        let labels = ["No: quickRS's models", "Yes: captures where I have them"];
         let seg = Rect::from_min_size(pos2(x, y), vec2(px(620.0).min(w), px(46.0)));
         // (Yes shown chosen until answered: Next takes it, P54.13)
         let mut so = widgets::Segmented::new(&labels, Some(self.nam_use(st).unwrap_or(true) as usize));
@@ -874,22 +897,21 @@ impl SettingsView {
         so.pad = 4.0;
         so.r = 14.0;
         so.inner_r = 10.0;
+        let acts = vec!["nam:songs:no".to_string(), "nam:songs:yes".to_string()];
+        self.choice("nam-songs", seg, so.sel, acts.clone());
         let (_, clicked) = widgets::segmented(ui, seg, "set-nam-songs", &so);
         if let Some(i) = clicked {
-            self.acts
-                .push(if i == 1 { "nam:songs:yes" } else { "nam:songs:no" }.into());
+            self.acts.push(acts[i].clone());
         }
         let words = match self.nam_use(st) {
             Some(true) => {
                 "Songs play on your captures where you have one for their gear, and on quickRS's models for the rest."
             }
             Some(false) => {
-                "Every song plays on quickRS's own amps, cabs and pedals. Your captures stay in the amp room, where \
-                 each amp has MODELLED or NAM; turn this on here any time."
+                "Every song plays on quickRS's models: amps, cabs and pedals. Your captures stay in the amp room, to \
+                 put in any rig; turn this on here any time."
             }
-            None => {
-                "Not sure? Yes is safe: a song with no capture for its gear plays on quickRS's own models."
-            }
+            None => "Not sure? Yes is safe: a song with no capture for its gear plays on quickRS's models.",
         };
         caption_lines(ui.painter(), words, x + px(4.0), seg.max.y + px(14.0), w, 13.0, 2) + px(4.0)
     }
@@ -911,7 +933,7 @@ impl SettingsView {
                 "Songs",
                 match use_nam {
                     Some(true) => "your captures where you have them, quickRS's models for the rest".into(),
-                    _ => "quickRS's own models".into(),
+                    _ => "quickRS's models".into(),
                 },
             ),
             (
@@ -968,8 +990,8 @@ impl SettingsView {
         .y + px(4.0);
         y = caption_lines(
             &p,
-            "Open a song whose gear you have a capture of: it plays through it by itself. Or the amp room: any amp's \
-             MODELLED / NAM switch compares quickRS's model with your capture.",
+            "Open a song whose gear you have a capture of: it plays through it by itself. Or the amp room: \
+             open an amp and press Change, and your captures are there beside quickRS's gear.",
             x,
             y,
             w.min(px(860.0)),
@@ -1049,8 +1071,7 @@ impl SettingsView {
                 );
             }
             _ => {
-                let (b, act) = namintro::key_block(ui, "manage", x, y, w, &mut self.nam.key_in);
-                self.nam_key_act(act);
+                let b = self.nam_key_block(ui, "manage", x, y, w);
                 y = b + px(4.0);
             }
         }
@@ -1087,17 +1108,8 @@ impl SettingsView {
         let staged = self.nam.staged.is_some();
         // the songs' gear is read here too (it was only started by the amp room and the board editor, so the first
         // run's "Get captures for my songs" said there were no songs, P54.13): once the scan is done
-        if crate::captures::suggest::SHOWN
-            && !staged
-            && st.audio_mode != crate::state::AudioMode::Shots
-            && !st.scanning()
-            && !st.songs.is_empty()
-        {
-            crate::gearindex::start(
-                st.songs.clone(),
-                st.keys.clone(),
-                st.data.cache().join("gear.json"),
-            );
+        if crate::captures::suggest::SHOWN && !staged {
+            crate::gearindex::follow(st);
         }
         let (list, covered, total) = super::setup::nam_suggestions(staged, limit, st.instrument());
         let mut y = y;
@@ -1134,7 +1146,7 @@ impl SettingsView {
             let words = if crate::gearindex::reading().is_some() || st.scanning() {
                 "Reading your songs' gear\u{2026}"
             } else {
-                "No songs with RS tones yet: add your songs in Settings › Library, then look here again."
+                "No songs' tones yet: add your songs in Settings › Library, then look here again."
             };
             return text::draw(
                 &p,
@@ -1194,6 +1206,10 @@ impl SettingsView {
                 );
             }
             let br = Rect::from_min_size(pos2(r.max.x - bw, cy - px(15.0)), vec2(bw, px(30.0)));
+            if !sg.have {
+                let act = format!("nam:find:{i}");
+                self.row(act.clone(), br, px(11.0), super::cursor::Ctl::Press(act));
+            }
             match crate::downloads::suggestion_tail(ui, ("nam-sg", i), br, sg.unit, sg.have, sg.songs) {
                 Some(crate::downloads::RowAct::Find) => self.acts.push(format!("nam:find:{i}")),
                 Some(crate::downloads::RowAct::Cancel(id)) => self.acts.push(format!("nam:dlcancel:{id}")),
@@ -1242,7 +1258,7 @@ impl SettingsView {
         ) + px(14.0);
         caption_lines(
             &p,
-            "Off: every song plays on quickRS's own models. The amp room has MODELLED or NAM on each amp either way.",
+            "Off: every song plays on quickRS's models. The amp room has your captures either way.",
             x,
             y,
             wd,
@@ -1325,7 +1341,7 @@ impl SettingsView {
             x,
             c1.min.y + pad,
             Some(c1.max.x - pad),
-            "what full scale means",
+            "full scale",
             "",
         );
         let y = caption_lines(&p, lvl_words, x, y, wd, 13.0, lw) + px(14.0);
@@ -1338,10 +1354,16 @@ impl SettingsView {
         so.pad = 4.0;
         so.r = 14.0;
         so.inner_r = 10.0;
+        let acts: Vec<String> = (0..=LEVELS.len())
+            .map(|i| {
+                let v = LEVELS.get(i).map(|l| l.2).unwrap_or((dbu + 1.0).round());
+                format!("nam:level:{v}")
+            })
+            .collect();
+        self.choice("nam-level", seg, Some(sel), acts.clone());
         let (_, clicked) = widgets::segmented(ui, seg, "set-nam-level", &so);
         if let Some(i) = clicked {
-            let v = LEVELS.get(i).map(|l| l.2).unwrap_or((dbu + 1.0).round());
-            self.acts.push(format!("nam:level:{v}"));
+            self.acts.push(acts[i].clone());
         }
         let y = seg.max.y + px(12.0);
         // (the 1 dB steps only for a custom level: the presets are the switch above)
@@ -1374,13 +1396,20 @@ impl SettingsView {
         let x2 = c2.min.x + pad;
         let (n, trimmed) =
             captures::with(|l| (l.items.len(), l.items.iter().filter(|i| i.trim.is_some()).count()));
-        let y2 = self.heading(&p, "LEVEL MATCHING", x2, c2.min.y + pad, None, "", "");
+        // (the count in the heading's note: at the caption's end it was the part cut, 0.6.1 QA)
+        let y2 = self.heading(
+            &p,
+            "LEVEL MATCHING",
+            x2,
+            c2.min.y + pad,
+            Some(c2.max.x - pad),
+            &format!("{trimmed} of {n} measured"),
+            "",
+        );
         let y2 = caption_lines(
             &p,
-            &format!(
-                "Each capture is measured once against the quickRS model it stands in for, so switching MODELLED and \
-                 NAM keeps the level, and a gain ladder's steps sit together. {trimmed} of {n} measured."
-            ),
+            "Each capture is measured once against the quickRS model it stands in for, so going from one to \
+             the other keeps the level, and a gain ladder's steps sit together.",
             x2,
             y2,
             wd,
@@ -1635,7 +1664,7 @@ fn step_words(step: Step, use_nam: Option<bool>) -> &'static [&'static str] {
              where you have one.",
         ],
         Step::Done if use_nam == Some(false) => &[
-            "Songs play on quickRS's own models. Settings › Tone › NAM captures keeps everything NAM: turn it on, add \
+            "Songs play on quickRS's models. Settings › Tone › NAM captures keeps everything NAM: turn it on, add \
              captures or change the input level any time.",
         ],
         Step::Done => &[

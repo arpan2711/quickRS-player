@@ -300,7 +300,7 @@ impl Env {
             open: Box::new(crate::update::open_url),
             add: Box::new(super::add_bytes),
             measure: Box::new(|| {
-                let n = crate::namcheck::calibrate(false);
+                let n = crate::namcheck::calibrate(false, 2);
                 if n > 0 {
                     crate::applog::write(&format!("captures: {n} level trims measured"));
                 }

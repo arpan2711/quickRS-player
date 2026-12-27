@@ -11,13 +11,24 @@
 //! raises neither the RMS nor the high end, and the live detector found 6-16 of 50-65 strums while the take
 //! analysis (onsets.rs: spectral flux) found nearly all. So the same spectral flux runs here too, as the input
 //! comes (`Flux`: 21 ms frames every 2.7 ms, a peak judged 16 ms later); a pluck either finds is one.
+//!
+//! 2026-12-23 (P61.34, D992): every length counted in samples is the same time at any rate (`at_rate`), and the high
+//! end and the flux are measured as at 48 kHz. With a hop of 256 samples at 96 kHz (2.7 ms, a quarter of a low E's
+//! period) the ripple of a ringing string made up to five plucks for one.
 
 use std::sync::Arc;
 
 use realfft::num_complex::Complex;
 use realfft::{RealFftPlanner, RealToComplex};
 
+/// The detector's hop at 48 kHz (`at_rate` elsewhere).
 pub const HOP: usize = 256;
+
+/// `n` samples at 48 kHz as the samples of the same time at `rate`.
+fn at_rate(n: usize, rate: u32) -> usize {
+    ((n as f64 * rate as f64 / 48000.0).round() as usize).max(1)
+}
+
 /// How far a hop's high end must jump over the hops before it to be a pluck on a ringing chord.
 const HF_RISE: f32 = 2.0;
 
@@ -35,9 +46,11 @@ pub struct Onset {
 
 pub struct OnsetDetector {
     rate: u32,
-    hop: [f32; HOP],
+    /// Samples a hop, and this hop's so far with their sum of squares.
+    hop: usize,
     hop_len: usize,
-    /// Capture index of hop[0].
+    hop_sum: f32,
+    /// Capture index of the hop's first sample.
     hop_start: u64,
     hist: [f32; 4],
     hist_pos: usize,
@@ -49,7 +62,11 @@ pub struct OnsetDetector {
     last_sum: f32,
     hf_hist: [f32; 4],
     hf_floor: f32,
-    last_sample: f32,
+    /// The latest samples (a ring) the difference is taken over: 1 at 48 kHz, 2 at 96, 4 at 192, so it weighs the
+    /// frequencies as at 48 kHz.
+    late: [f32; MAX_LAG],
+    late_pos: usize,
+    lag: usize,
     /// Minimum energy for an onset; raised for microphones (room noise). The calibration's pluck threshold.
     pub min_energy: f32,
     /// The loudest hop lately (decays over ~10 s): the threshold used is never above `PLAYING_SHARE` of it, so a
@@ -60,6 +77,8 @@ pub struct OnsetDetector {
     pub bass: bool,
     bass_plucks: BassPlucks,
 }
+
+const MAX_LAG: usize = 8;
 
 /// The threshold in use is at most this share of the loudest recent playing (-12 dB under it)...
 const PLAYING_SHARE: f32 = 0.25;
@@ -101,17 +120,21 @@ struct Flux {
     w_recent: usize,
     min_gap: i64,
     last: i64,
-    /// The fine energy (dB) in blocks of 64 samples, a ring of BLOCKS, and the block being summed: a pluck is
+    /// The fine energy (dB) in blocks of 64 samples at 48 kHz, a ring of BLOCKS, and the block being summed: a pluck is
     /// moved to where it rises most (as onsets.rs's `Envelope::refine`).
     blk_db: [f32; BLOCKS],
     blk_end: [u64; BLOCKS],
     blk_n: u64,
     blk_sum: f32,
     blk_len: usize,
+    /// Samples a block (BLK at 48 kHz).
+    blk: usize,
     /// Each frame's log spectrum (bins 0..=hi+1), a ring of FH: a pluck without a clear rise in level must change
     /// the spectrum for good (onsets.rs: "a new pitch must stay"), not ripple.
     specs: Vec<f32>,
     width: usize,
+    /// A longer frame's magnitudes brought to a 1024-sample one's: the log compresses by level.
+    scale: f32,
 }
 
 /// A bass's plucks (D176; new in quickRS). A hop or a flux frame is shorter than a low note's period, so the level of
@@ -124,7 +147,8 @@ struct BassPlucks {
     a: f32,
     x1: [f32; 2],
     y1: [f32; 2],
-    /// The block being summed, and the rings of whole blocks (energy overall and above the corner).
+    /// Samples a block; the block being summed, and the rings of whole blocks (energy overall and above the corner).
+    block: usize,
     n: usize,
     sum: f32,
     sum_hi: f32,
@@ -158,8 +182,8 @@ const BASS_FALL: f32 = 1.0;
 
 impl BassPlucks {
     fn new(rate: u32) -> BassPlucks {
-        let span =
-            ((BASS_SPAN * rate as f64 / BASS_BLOCK as f64).round() as usize).clamp(4, BASS_RING / 2 - 1);
+        let block = at_rate(BASS_BLOCK, rate);
+        let span = ((BASS_SPAN * rate as f64 / block as f64).round() as usize).clamp(4, BASS_RING / 2 - 1);
         let mut weights = [0.0; BASS_RING];
         for (k, w) in weights.iter_mut().take(span).enumerate() {
             *w = 0.5 - 0.5 * (std::f32::consts::TAU * (k as f32 + 0.5) / span as f32).cos();
@@ -168,6 +192,7 @@ impl BassPlucks {
             a: (-std::f32::consts::TAU * 150.0 / rate as f32).exp(),
             x1: [0.0; 2],
             y1: [0.0; 2],
+            block,
             n: 0,
             sum: 0.0,
             sum_hi: 0.0,
@@ -182,7 +207,7 @@ impl BassPlucks {
             settled: true,
             last: -1_000_000_000,
             min_gap: (0.06 * rate as f64) as i64,
-            lag: (span as f64 * BASS_LAG * BASS_BLOCK as f64) as u64,
+            lag: (span as f64 * BASS_LAG * block as f64) as u64,
         }
     }
 
@@ -193,7 +218,7 @@ impl BassPlucks {
             let at = (self.blocks as usize + BASS_RING * 2 - 1 - back - k) % BASS_RING;
             s += self.weights[k] * ring[at];
         }
-        2.0 * s / (self.span * BASS_BLOCK) as f32
+        2.0 * s / (self.span * self.block) as f32
     }
 
     /// The rise that peaked just ended: its pluck, unless it's too close to the last.
@@ -219,7 +244,7 @@ impl BassPlucks {
         self.sum += s * s;
         self.sum_hi += v * v;
         self.n += 1;
-        if self.n < BASS_BLOCK {
+        if self.n < self.block {
             return None;
         }
         let at = self.blocks as usize % BASS_RING;
@@ -258,14 +283,15 @@ impl BassPlucks {
     }
 }
 
-/// Fine-energy blocks kept (64 samples each: about 170 ms at 48 kHz).
+/// Fine-energy blocks kept (64 samples each at 48 kHz: about 170 ms).
 const BLOCKS: usize = 128;
 const BLK: usize = 64;
 
 impl Flux {
     fn new(rate: u32) -> Flux {
-        let n = ((rate as f64 * 0.0213) as usize).next_power_of_two().max(256);
-        let hop = n / 8;
+        // (not a power of two at 44.1 kHz: the same time as 1024 samples at 48 kHz finds the same plucks)
+        let hop = at_rate(128, rate).max(32);
+        let n = 8 * hop;
         let fft = RealFftPlanner::<f32>::new().plan_fft_forward(n);
         let binhz = rate as f32 / n as f32;
         let lo = ((50.0 / binhz) as usize).max(1);
@@ -306,6 +332,8 @@ impl Flux {
             blk_n: 0,
             blk_sum: 0.0,
             blk_len: 0,
+            blk: at_rate(BLK, rate),
+            scale: 1024.0 / n as f32,
             specs: vec![0.0; FH * (hi + 2)],
             width: hi + 2,
         }
@@ -320,9 +348,9 @@ impl Flux {
     fn push(&mut self, x: f32, idx: u64, min_energy: f32) -> Option<u64> {
         self.blk_sum += x * x;
         self.blk_len += 1;
-        if self.blk_len == BLK {
+        if self.blk_len == self.blk {
             let slot = (self.blk_n as usize) % BLOCKS;
-            self.blk_db[slot] = 10.0 * (self.blk_sum / BLK as f32 + 1e-12).log10();
+            self.blk_db[slot] = 10.0 * (self.blk_sum / self.blk as f32 + 1e-12).log10();
             self.blk_end[slot] = idx + 1;
             self.blk_n += 1;
             self.blk_sum = 0.0;
@@ -346,7 +374,7 @@ impl Flux {
             .fft
             .process_with_scratch(&mut self.input, &mut self.spec, &mut self.scratch);
         for k in self.lo - 1..=self.hi + 1 {
-            self.cur[k] = (1.0 + self.spec[k].norm()).ln();
+            self.cur[k] = (1.0 + self.spec[k].norm() * self.scale).ln();
         }
         let mut d = 0.0f32;
         if self.frames > 0 {
@@ -438,14 +466,14 @@ impl Flux {
             if end <= f_start {
                 break;
             }
-            if end > f_end + BLK as u64 {
+            if end > f_end + self.blk as u64 {
                 continue;
             }
             let k2 = (k + BLOCKS - 2) % BLOCKS;
             let rise = self.blk_db[k] - self.blk_db[k2];
             if rise > best {
                 best = rise;
-                idx = end as i64 - BLK as i64;
+                idx = end as i64 - self.blk as i64;
             }
         }
         if idx - self.last < self.min_gap {
@@ -460,8 +488,9 @@ impl OnsetDetector {
     pub fn new(rate: u32) -> OnsetDetector {
         OnsetDetector {
             rate,
-            hop: [0.0; HOP],
+            hop: at_rate(HOP, rate),
             hop_len: 0,
+            hop_sum: 0.0,
             hop_start: 0,
             hist: [0.0; 4],
             hist_pos: 0,
@@ -471,7 +500,9 @@ impl OnsetDetector {
             last_sum: 0.0,
             hf_hist: [0.0; 4],
             hf_floor: 0.0005,
-            last_sample: 0.0,
+            late: [0.0; MAX_LAG],
+            late_pos: 0,
+            lag: at_rate(1, rate).min(MAX_LAG),
             min_energy: 0.004,
             loud: 0.0,
             flux: Flux::new(rate),
@@ -482,6 +513,7 @@ impl OnsetDetector {
 
     pub fn reset(&mut self) {
         self.hop_len = 0;
+        self.hop_sum = 0.0;
         self.hf_sum = 0.0;
     }
 
@@ -508,25 +540,27 @@ impl OnsetDetector {
             {
                 emit(i, e);
             }
-            self.hop[self.hop_len] = s;
+            self.hop_sum += s * s;
             self.hop_len += 1;
-            let d = s - self.last_sample;
-            self.last_sample = s;
+            let d = s - self.late[self.late_pos];
+            self.late[self.late_pos] = s;
+            self.late_pos = (self.late_pos + 1) % self.lag;
             self.hf_sum += d * d;
-            if self.hop_len < HOP {
+            if self.hop_len < self.hop {
                 continue;
             }
-            let sum = self.hop.iter().map(|v| v * v).sum::<f32>();
-            let e = (sum / HOP as f32).sqrt();
+            let hop = self.hop as f32;
+            let sum = std::mem::take(&mut self.hop_sum);
+            let e = (sum / hop).sqrt();
             // (the loudest lately: down 60 dB over ~10 s of hops)
-            let decay = 10f32.powf(-3.0 * HOP as f32 / (10.0 * self.rate as f32));
+            let decay = 10f32.powf(-3.0 * hop / (10.0 * self.rate as f32));
             self.loud = (self.loud * decay).max(e);
             // the rise is judged on this hop and the one before (D46: a hop is shorter than a low string's period,
             // so a ringing chord's hop RMS swings by 2-4x and a single hop used to make plucks of its own)
-            let e2 = ((sum + self.last_sum) / (2 * HOP) as f32).sqrt();
+            let e2 = ((sum + self.last_sum) / (2.0 * hop)).sqrt();
             self.last_sum = sum;
             let prev = self.hist.iter().sum::<f32>() / self.hist.len() as f32;
-            let eh = (self.hf_sum / HOP as f32).sqrt();
+            let eh = (self.hf_sum / hop).sqrt();
             self.hf_sum = 0.0;
             let hf_prev = self.hf_hist.iter().sum::<f32>() / self.hf_hist.len() as f32;
             let idx = self.hop_start as i64;
@@ -553,7 +587,7 @@ impl OnsetDetector {
             self.hf_hist[self.hist_pos] = eh;
             self.hist_pos = (self.hist_pos + 1) % self.hist.len();
             self.hop_len = 0;
-            self.hop_start += HOP as u64;
+            self.hop_start += self.hop as u64;
         }
     }
 }
@@ -709,6 +743,54 @@ mod tests {
             found.len(),
             at.len()
         );
+    }
+
+    /// The same strums at 44.1, 48, 88.2, 96 and 192 kHz: the same plucks, at the same times to a hop (P61.34; at 96 kHz a ringing
+    /// low string's ripple used to make plucks of its own).
+    #[test]
+    fn every_rate_finds_the_same_plucks() {
+        // palm-heavy low strings: a loud, slow ripple under each strum
+        let take = |rate: u32| {
+            let mut x = vec![0.0f32; rate as usize * 8];
+            for k in 0..10 {
+                let a = ((0.5 + 0.7 * k as f64) * rate as f64) as usize;
+                let n = (0.65 * rate as f64) as usize;
+                for i in 0..n.min(x.len() - a) {
+                    let t = i as f64 / rate as f64;
+                    let on = (t / 0.002).min(1.0) * ((0.65 - t) / 0.02).min(1.0);
+                    let v: f64 = [
+                        (82.4, 1.0),
+                        (164.9, 0.8),
+                        (247.5, 0.6),
+                        (123.6, 0.7),
+                        (370.0, 0.3),
+                        (1480.0, 0.1),
+                    ]
+                    .iter()
+                    .map(|&(f, g)| g * (std::f64::consts::TAU * f * t).sin() * (-t * (1.0 + f / 200.0)).exp())
+                    .sum();
+                    x[a + i] += (0.15 * on * v) as f32;
+                }
+            }
+            x
+        };
+        let found = |rate: u32| {
+            let (x, mut found) = (take(rate), Vec::new());
+            let mut d = OnsetDetector::new(rate);
+            for (k, c) in x.chunks(128).enumerate() {
+                d.feed(c, (k * 128) as u64, |i, _| found.push(i as f64 / rate as f64));
+            }
+            found
+        };
+        let at48 = found(48000);
+        assert_eq!(at48.len(), 10, "{at48:?}");
+        for rate in [44100, 88200, 96000, 192000] {
+            let f = found(rate);
+            assert_eq!(f.len(), at48.len(), "{rate}: {f:?}");
+            for (a, b) in f.iter().zip(&at48) {
+                assert!((a - b).abs() < 0.0054, "{rate}: {a:.4} s for {b:.4} s");
+            }
+        }
     }
 
     #[test]

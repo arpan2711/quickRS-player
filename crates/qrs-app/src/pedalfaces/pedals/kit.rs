@@ -215,6 +215,32 @@ impl Cv {
             self.fill(&p, paint);
         }
     }
+
+    /// A rendered picture (premultiplied RGBA) laid over (x, y, w, h) in mockup units: resized to the pixels it
+    /// covers first (Catmull-Rom, so a small miniature is filtered, not aliased), then drawn 1:1 (P57.27).
+    pub fn picture(&mut self, im: &image::RgbaImage, (x, y, w, h): (f32, f32, f32, f32)) {
+        let (sx, sy) = (self.tr.sx, self.tr.sy);
+        let (px, py) = (self.tr.tx + x * sx, self.tr.ty + y * sy);
+        let (pw, ph) = ((w * sx).round().max(1.0) as u32, (h * sy).round().max(1.0) as u32);
+        let mut sized =
+            image::imageops::resize(im, pw, ph, image::imageops::FilterType::CatmullRom).into_raw();
+        // (the filter's overshoot may leave a colour above its alpha: premultiplied pixels must not)
+        for p in sized.chunks_exact_mut(4) {
+            let a = p[3];
+            p[..3].iter_mut().for_each(|c| *c = (*c).min(a));
+        }
+        let Some(src) = Pixmap::from_vec(sized, tiny_skia::IntSize::from_wh(pw, ph).expect("size")) else {
+            return;
+        };
+        self.pm.draw_pixmap(
+            px.round() as i32,
+            py.round() as i32,
+            src.as_ref(),
+            &tiny_skia::PixmapPaint::default(),
+            Transform::identity(),
+            None,
+        );
+    }
 }
 
 // -- paths -------------------------------------------------------------------------------------------------------------
@@ -644,66 +670,6 @@ pub fn wood(cv: &mut Cv, m: &Mask, (x, y, w, h): (f32, f32, f32, f32), dark: C) 
     }
 }
 
-/// A rubber pad's ribs.
-pub fn rubber(cv: &mut Cv, x: f32, y: f32, w: f32, h: f32, rx: f32, base: C) {
-    let Some(pad) = rrect(x, y, w, h, rx) else { return };
-    // its shadow
-    if let Some(sh) = rrect(x + 0.5, y + 1.8, w, h, rx) {
-        cv.fill(&sh, &col(0, 0.45));
-    }
-    cv.fill(&pad, &col(dk(base, 0.25), 1.0));
-    let m = cv.mask(&pad);
-    let mut yy = y + 0.6;
-    while yy < y + h {
-        cv.fill_in(
-            &PathBuilder::from_rect(
-                SkRect::from_xywh(x, yy, w, 2.6).unwrap_or(SkRect::from_xywh(0.0, 0.0, 1.0, 1.0).unwrap()),
-            ),
-            &col(lt(base, 0.08), 1.0),
-            &m,
-        );
-        cv.fill_in(
-            &PathBuilder::from_rect(
-                SkRect::from_xywh(x, yy, w, 0.55).unwrap_or(SkRect::from_xywh(0.0, 0.0, 1.0, 1.0).unwrap()),
-            ),
-            &col(lt(base, 0.18), 1.0),
-            &m,
-        );
-        yy += 5.0;
-    }
-    cv.fill(&pad, &matte(x, y, w, h));
-    cv.stroke(&pad, &col(0, 0.9), 0.8);
-}
-
-/// Diamond tread (a wah's rubber): little raised squares turned 45 degrees.
-pub fn diamond(cv: &mut Cv, m: &Mask, (x, y, w, h): (f32, f32, f32, f32)) {
-    cv.fill_in(
-        &PathBuilder::from_rect(
-            SkRect::from_xywh(x, y, w, h).unwrap_or(SkRect::from_xywh(0.0, 0.0, 1.0, 1.0).unwrap()),
-        ),
-        &col(0x121315, 1.0),
-        m,
-    );
-    let step = 9.0;
-    let mut j = 0u32;
-    let mut yy = y;
-    while yy < y + h + step {
-        let mut xx = x + if j.is_multiple_of(2) { 0.0 } else { step * 0.5 };
-        while xx < x + w + step {
-            let d = 3.3;
-            if let Some(p) = poly(&[(xx, yy - d), (xx + d, yy), (xx, yy + d), (xx - d, yy)]) {
-                cv.fill_in(&p, &col(0x26272a, 1.0), m);
-            }
-            if let Some(p) = raster::polyline(&[(xx - d, yy), (xx, yy - d), (xx + d, yy)]) {
-                cv.stroke_in(&p, &col(0x3a3b3f, 1.0), 0.7, m);
-            }
-            xx += step;
-        }
-        yy += step * 0.5;
-        j += 1;
-    }
-}
-
 /// A woven cloth: two sets of fine diagonals.
 pub fn cloth(cv: &mut Cv, m: &Mask, (x, y, w, h): (f32, f32, f32, f32), ink: C, a: f32, step: f32) {
     let mut k = -h;
@@ -764,8 +730,6 @@ pub enum Ks {
     Chicken(bool),
     /// Fender-style skirted knob numbered 1-10 on the skirt (colour of the skirt, the numbers, the cap).
     Numbered(C, C, C),
-    /// A rack knob: chrome skirt, black top.
-    Rack,
     /// A modern matte knob with a coloured pointer.
     Modern(C),
     /// A cream thumb wheel (the radio).
@@ -774,18 +738,19 @@ pub enum Ks {
     Brass,
     /// A console knob with a coloured cap (SSL style).
     Ssl(C),
-    /// A big aluminium knob (the rack compressor).
-    Alu,
     /// A silver-skirted black knob (the tape echo).
     SSkirt,
     /// Nothing drawn (a treadle).
     Hidden,
+    /// A knob rendered into the face's plate (the studio racks' fluted black knobs, P57.30): only its pointer, a
+    /// white line, is drawn.
+    Baked,
 }
 
 /// A knob's static body (everything but its pointer).
 pub fn knob_body(cv: &mut Cv, s: Ks, cx: f32, cy: f32, r: f32) {
     match s {
-        Ks::Hidden => {}
+        Ks::Hidden | Ks::Baked => {}
         Ks::Boss => {
             kshadow(cv, cx, cy, r, 0.5);
             cv.circle(cx, cy, r, &col(0x101010, 1.0));
@@ -830,13 +795,6 @@ pub fn knob_body(cv: &mut Cv, s: Ks, cx: f32, cy: f32, r: f32) {
         }
         Ks::Numbered(..) => {
             kshadow(cv, cx, cy, r, 0.5);
-        }
-        Ks::Rack => {
-            kshadow(cv, cx, cy, r, 0.5);
-            cv.circle(cx, cy, r, &chrome(cx - r, cy - r, 2.0 * r, 2.0 * r));
-            cv.ring(cx, cy, r, &col(0x2a2d31, 1.0), 0.7);
-            cv.circle(cx, cy, r * 0.74, &knob_top(cx, cy, r * 0.74));
-            cv.ring(cx, cy, r * 0.74, &col(0, 1.0), 0.6);
         }
         Ks::Modern(_) => {
             kshadow(cv, cx, cy, r, 0.5);
@@ -930,36 +888,6 @@ pub fn knob_body(cv: &mut Cv, s: Ks, cx: f32, cy: f32, r: f32) {
                         (0.55, cap, 1.0),
                         (1.0, dk(cap, 0.35), 1.0),
                     ],
-                ),
-            );
-        }
-        Ks::Alu => {
-            kshadow(cv, cx, cy, r, 0.6);
-            cv.circle(cx, cy, r * 1.04, &col(0x050505, 1.0));
-            // a conic-ish brushed top: bands of light round it
-            for i in 0..16 {
-                let a0 = i as f32 * 22.5;
-                let pts: Vec<(f32, f32)> = std::iter::once((cx, cy))
-                    .chain(arc_pts(cx, cy, r, a0, a0 + 22.5, 4))
-                    .collect();
-                let t = (((a0 + 11.25).to_radians() * 2.0).cos() * 0.5 + 0.5) * 0.7 + 0.15;
-                if let Some(p) = poly(&pts) {
-                    cv.fill(&p, &col(mix(0x8b9095, 0xeef0f2, t), 1.0));
-                }
-            }
-            cv.circle(
-                cx,
-                cy,
-                r,
-                &rad_box(
-                    cx - r,
-                    cy - r,
-                    2.0 * r,
-                    2.0 * r,
-                    0.4,
-                    0.32,
-                    0.6,
-                    &[(0.0, 0xffffff, 0.5), (1.0, 0xffffff, 0.0)],
                 ),
             );
         }
@@ -1075,9 +1003,20 @@ pub fn screw(cv: &mut Cv, cx: f32, cy: f32, r: f32, a: f32, phillips: bool) {
 /// Chrome jack nuts sticking out of both side walls of a box `w` wide.
 pub fn jacks(cv: &mut Cv, w: f32, y: f32, h: f32) {
     for (x0, s) in [(0.0f32, -1.0f32), (w, 1.0)] {
+        // (a dark line round it, as round the box: light metal melted into Daylight's page)
+        let (o, line) = (0.7, col(0x15161a, 0.75));
         let xa = x0.min(x0 + s * 5.0);
-        cv.rect(xa, y - h / 2.0, 5.0, h, 1.0, &chrome_v(xa, y - h / 2.0, 5.0, h));
+        cv.rect(xa - o, y - h / 2.0 - o, 5.0 + 2.0 * o, h + 2.0 * o, 1.4, &line);
         let xb = (x0 + s * 5.0).min(x0 + s * 8.0);
+        cv.rect(
+            xb - o,
+            y - h * 0.36 - o,
+            3.0 + 2.0 * o,
+            h * 0.72 + 2.0 * o,
+            1.2,
+            &line,
+        );
+        cv.rect(xa, y - h / 2.0, 5.0, h, 1.0, &chrome_v(xa, y - h / 2.0, 5.0, h));
         cv.rect(
             xb,
             y - h * 0.36,
@@ -1110,8 +1049,6 @@ pub enum Finish {
     Crinkle,
     /// Hammertone dimples under satin.
     Hammer,
-    /// Brushed metal under satin.
-    Brushed,
     /// Wood grain under gloss.
     Wood,
     None,
@@ -1160,13 +1097,12 @@ impl Finish {
                 true,
             ),
             Finish::Hammer => hammer(cv, m, b, 7),
-            Finish::Brushed => brushed(cv, m, b, 3, 1.0),
             Finish::Wood => wood(cv, m, b, 0x2a1606),
             _ => {}
         }
         let over = match self {
             Finish::Gloss | Finish::Sparkle | Finish::Wood => Some(gloss(x, y, w, h)),
-            Finish::Satin | Finish::Grain | Finish::Hammer | Finish::Brushed => Some(satin(x, y, w, h)),
+            Finish::Satin | Finish::Grain | Finish::Hammer => Some(satin(x, y, w, h)),
             Finish::Crinkle => Some(matte(x, y, w, h)),
             Finish::None => None,
         };
@@ -1194,17 +1130,15 @@ pub fn pointer(p: &Painter, f: &Fit, s: Ks, cx: f32, cy: f32, r: f32, u: f32) {
     };
     match s {
         Ks::Hidden => {}
+        Ks::Baked => {
+            line(r * 0.3, r * 0.76, Color32::from_rgb(236, 233, 226), r * 0.075);
+        }
         Ks::Boss => line(r * 0.16, r * 0.58, Color32::WHITE, r * 0.13),
         Ks::Mxr => line(r * 0.3, r * 0.8, Color32::WHITE, r * 0.12),
         Ks::Modern(c) => line(r * 0.34, r * 0.84, c32(c), r * 0.15),
         Ks::Chrome => line(r * 0.1, r * 0.62, Color32::from_rgb(26, 26, 26), r * 0.1),
         Ks::SilverCap => line(r * 0.08, r * 0.6, Color32::from_rgb(17, 17, 17), r * 0.11),
-        Ks::Rack => {
-            line(r * 0.2, r * 0.68, Color32::WHITE, r * 0.09);
-            line(r * 0.78, r * 0.98, Color32::from_rgb(17, 17, 17), r * 0.09);
-        }
         Ks::Ssl(_) => line(r * 0.45, r * 0.93, Color32::WHITE, r * 0.08),
-        Ks::Alu => line(r * 0.45, r * 0.95, Color32::from_rgb(17, 17, 17), r * 0.1),
         Ks::SSkirt => line(r * 0.7, r * 0.98, Color32::from_rgb(250, 250, 250), r * 0.09),
         Ks::Brass => line(r * 0.25, r * 0.62, Color32::from_rgb(42, 26, 15), r * 0.12),
         Ks::Wheel => {
@@ -1324,13 +1258,13 @@ pub fn numbered(p: &Painter, f: &Fit, cx: f32, cy: f32, r: f32, u: f32, skirt: C
 }
 
 /// An LED's lens, lit or dark, with its glow.
-pub fn led_lens(p: &Painter, f: &Fit, cx: f32, cy: f32, r: f32, c: C, on: bool) {
+/// `light`: on a light face.
+#[allow(clippy::too_many_arguments)]
+pub fn led_lens(p: &Painter, f: &Fit, cx: f32, cy: f32, r: f32, c: C, on: bool, light: bool) {
     let ctr = f.p(cx, cy);
     let rr = f.s(r).max(1.2);
     if on {
-        for (k, a) in [(3.4, 0.10), (2.4, 0.18), (1.6, 0.32)] {
-            p.circle_filled(ctr, rr * k, c32a(c, a));
-        }
+        super::super::light::lamp_glow(p, ctr, rr * 1.4, rgb(c), light);
         p.circle_filled(ctr, rr, c32(c));
         p.circle_filled(ctr, rr * 0.5, c32a(lt(c, 0.65), 0.95));
     } else {
@@ -1344,13 +1278,13 @@ pub fn led_lens(p: &Painter, f: &Fit, cx: f32, cy: f32, r: f32, c: C, on: bool) 
 }
 
 /// A jewel lamp: faceted lens in its bezel, lit or dark.
-pub fn jewel_lens(p: &Painter, f: &Fit, cx: f32, cy: f32, r: f32, c: C, on: bool) {
+/// `light`: on a light face.
+#[allow(clippy::too_many_arguments)]
+pub fn jewel_lens(p: &Painter, f: &Fit, cx: f32, cy: f32, r: f32, c: C, on: bool, light: bool) {
     let ctr = f.p(cx, cy);
     let rr = f.s(r).max(1.5);
     if on {
-        for (k, a) in [(2.8, 0.1), (2.0, 0.2), (1.4, 0.3)] {
-            p.circle_filled(ctr, rr * k, c32a(c, a));
-        }
+        super::super::light::lamp_glow(p, ctr, rr * 1.38, rgb(c), light);
     }
     let base = if on { c } else { mix(c, 0, 0.66) };
     p.circle_filled(ctr, rr, c32(base));
@@ -1396,6 +1330,9 @@ pub fn vgrad(p: &Painter, r: Rect, top: Color32, bottom: Color32) {
 /// Text in a lettering, rotated `angle` radians (clockwise) about its centre `c`.
 pub fn text_rot(p: &Painter, s: &str, c: Pos2, size: f32, color: Color32, style: Lettering, angle: f32) {
     let ctx = p.ctx();
+    if size * ctx.pixels_per_point() < super::super::SMUDGE_PX {
+        return;
+    }
     let family = match super::super::lettering_family(ctx, style) {
         Some(f) => f,
         None => egui::FontFamily::Proportional,

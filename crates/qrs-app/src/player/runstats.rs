@@ -3,17 +3,17 @@
 //! and the change since the last run. Pure functions over the scorer's judgements and the chart.
 
 use eframe::egui;
-use egui::{Align2, Color32, Painter, Pos2, Rect, pos2, vec2};
+use egui::{Align2, Color32, Painter, Pos2, Rect, pos2};
 use qrs_analysis::Judgement;
 use qrs_formats::Techs;
 use qrs_formats::ascii_tab::section_label;
 use qrs_library::userdata::Run;
-use qrs_ui::paint;
-use qrs_ui::raster::mix;
 use qrs_ui::text::{self, Style};
 use qrs_ui::theme::t;
-use qrs_ui::units::px;
+use qrs_ui::units::{px, px_line};
+use qrs_ui::{knobs, paint};
 
+use super::history::pct;
 use super::{PlayerView, ipos, snap};
 use crate::library::{caps, txt};
 
@@ -216,6 +216,10 @@ pub struct RunStats {
     pub techs: Vec<TechMiss>,
     /// The accuracy of the run saved before this one (reviews.json), if there's one.
     pub last_acc: Option<f64>,
+    /// Why the card's button names its part: what it cost and how often it plays.
+    pub cost: Option<String>,
+    /// Next to no note matched: the part played, to check.
+    pub none_hit: Option<String>,
 }
 
 impl PlayerView {
@@ -244,33 +248,60 @@ impl PlayerView {
         let last_acc = (self.runs_for == self.history_key())
             .then(|| {
                 let this_saved = self.runs.first().is_some_and(|r| r.notes.len() == judged.len());
-                self.runs.get(usize::from(this_saved)).map(|r| r.acc)
+                // (a part run compares with nothing, either way)
+                let before = self
+                    .runs
+                    .iter()
+                    .skip(usize::from(this_saved))
+                    .find(|r| r.unheard == 0);
+                before.map(|r| r.acc)
             })
             .flatten()
-            .filter(|_| !judged.is_empty());
+            .filter(|_| !judged.is_empty() && self.scorer.unheard() == 0);
         RunStats {
             acc: self.scorer.accuracy(),
             sections: by_section(&secs, &judged),
             techs: tech_misses(&notes, &states),
             last_acc,
+            cost: (self.run_advice().1 == "sum_worst")
+                .then(|| {
+                    let (name, n, _) = self.advice_part()?;
+                    let plays = if n > 1 {
+                        format!(": it plays {n} times")
+                    } else {
+                        String::new()
+                    };
+                    Some(format!("{name} cost you the most{plays}"))
+                })
+                .flatten(),
+            none_hit: (self.run_advice().1 == "sum_tuner").then(|| self.part_name.clone()),
         }
     }
 }
 
-/// The rows of the run's box (points): padding, caption, gap, the section strip, gap, the weakest line, gap, the
-/// techniques line, padding.
-pub const STATS_H: [f32; 9] = [14.0, 13.0, 8.0, 22.0, 10.0, 17.0, 5.0, 17.0, 12.0];
+/// The rows of the run's box (points): padding, caption, the figures' row, the section strip, gap, the lowest line,
+/// gap, the techniques line, padding.
+const STATS_H: [f32; 9] = [13.0, 13.0, 26.0, 11.0, 8.0, 17.0, 5.0, 19.0, 12.0];
 
-/// An accuracy's colour: the miss red below 50%, through the late orange to the hit green at 90%.
+/// Those rows at the text size in use (D1088: at 125% the figures stood against the caption over them).
+pub fn stats_h() -> [f32; 9] {
+    let mut h = STATS_H;
+    let more = (text::text_size() as f32 / 100.0 - 1.0).max(0.0);
+    h[2] += 28.0 * more;
+    h[5] += 8.0 * more;
+    h[6] += 8.0 * more;
+    h
+}
+
+/// An accuracy's colour, the same on the results card, the review and its map, and the loop history (D979): three
+/// flat steps by the percent shown, the miss red under 60, the warning orange to 84, the hit green from 85. No blend:
+/// between red and green lie olive and brown.
 pub fn acc_color(acc: f64) -> Color32 {
     let th = t();
-    let a = acc as f32;
-    if a >= 0.9 {
-        th.hit
-    } else if a >= 0.7 {
-        mix(th.warn, th.hit, (a - 0.7) / 0.2)
-    } else {
-        mix(th.miss, th.warn, ((a - 0.5) / 0.2).clamp(0.0, 1.0))
+    match (acc * 100.0).round() as i64 {
+        ..60 => th.miss,
+        60..85 => th.warn,
+        _ => th.hit,
     }
 }
 
@@ -297,15 +328,91 @@ pub fn summary_line(p: &Painter, parts: &[(String, Color32, u16)], at: Pos2, max
     x
 }
 
+/// The results ring (P61 R2, D1029): it carries how the run felt. Under 60% a flat amber with no light, to 84% the
+/// gauge as everywhere, from 85% lit resin; a run that beat an old best (`old`: its accuracy, marked by a tick) is lit
+/// at any score. The light comes up once for a run (`run`), in about a second, and then asks for no more frames.
+pub fn draw_ring(p: &Painter, c: Pos2, acc: f64, old: Option<f64>, whole: bool, run: impl std::hash::Hash) {
+    let th = t();
+    let (r, w, u) = (64.0, 12.0, acc as f32);
+    let (glow, lit) = ring_mood(acc, old.is_some(), whole);
+    let color = (!glow).then(|| {
+        let back = th.unlit;
+        qrs_ui::raster::mix(back, th.accent, 0.55)
+    });
+    knobs::ring_gauge_glow(p, c, r, w, u, color, if glow { th.glow_a } else { 0.0 });
+    let band = knobs::ring_band(p.pixels_per_point(), c, r, w, u);
+    if lit {
+        let k = qrs_ui::anim::smooth(p.ctx(), ("results-ring", run), 1.0, 0.5, Some(0.0));
+        knobs::ring_lit(p, &band, k);
+    }
+    if let Some(b) = old {
+        knobs::ring_tick(p, &band, b as f32, 2.0);
+    }
+}
+
+/// (whether the ring's arc glows, whether it's lit resin) for an accuracy, by the percent shown; `beat`: an old best;
+/// `whole`: not a part run (D1014), which is never lit.
+fn ring_mood(acc: f64, beat: bool, whole: bool) -> (bool, bool) {
+    let pc = (acc * 100.0).round() as i64;
+    let beat = beat && whole;
+    (pc >= 60 || beat, (pc >= 85 && whole) || beat)
+}
+
+/// The sections the strip gives their percentage (R2's M12): the lowest two and the best, in the order they come; the
+/// earlier of equals. All alike, none is either: no figures.
+fn labelled(secs: &[SectionAcc]) -> Vec<usize> {
+    let acc = |k: usize| secs[k].tally.acc();
+    let mut order: Vec<usize> = (0..secs.len()).collect();
+    order.sort_by(|&a, &b| acc(a).total_cmp(&acc(b)));
+    let (Some(&low), Some(&high)) = (order.first(), order.last()) else {
+        return Vec::new();
+    };
+    if secs.len() > 1 && acc(high) - acc(low) < 1e-9 {
+        return Vec::new();
+    }
+    let best = order
+        .iter()
+        .copied()
+        .find(|&k| acc(k) == acc(high))
+        .unwrap_or(high);
+    // (the second lowest only while it's under the best)
+    let mut out: Vec<usize> = order
+        .into_iter()
+        .take(2)
+        .filter(|&k| acc(k) < acc(best))
+        .collect();
+    out.push(best);
+    out.sort_unstable();
+    out
+}
+
+/// Where the figures over the strip start: each centred on its section (`mid`), kept inside `lo..hi` and `gap` apart.
+/// The sections keep their true widths; it's the figures that give way.
+fn figure_places(mid: &[f32], w: &[f32], lo: f32, hi: f32, gap: f32) -> Vec<f32> {
+    let mut at: Vec<f32> = mid.iter().zip(w).map(|(m, w)| m - w / 2.0).collect();
+    let mut from = lo;
+    for (x, w) in at.iter_mut().zip(w) {
+        *x = x.max(from);
+        from = *x + w + gap;
+    }
+    let mut to = hi;
+    for (x, w) in at.iter_mut().zip(w).rev() {
+        *x = x.min(to - w);
+        to = *x - gap;
+    }
+    at
+}
+
 /// The run's box on the results card (P37.6d): "BY SECTION", a strip of the sections as long as they last coloured by
-/// their accuracy (the percentage in those wide enough), the weakest two named, then the techniques that lost the
-/// most notes.
+/// their accuracy (the lowest two and the best with their percentage over them), the lowest two named, then
+/// the techniques that lost the most notes.
 pub fn draw_run_stats(p: &Painter, ctx: &egui::Context, bx: Rect, stats: &RunStats) {
     let th = t();
+    let rows = stats_h();
     paint::display(p, bx, Some(16.0), 4.0);
     let x0 = snap(bx.min.x + px(18.0));
     let x1 = snap(bx.max.x - px(18.0));
-    let mut y = snap(bx.min.y + px(STATS_H[0]));
+    let mut y = snap(bx.min.y + px(rows[0]));
     caps(
         p,
         "THIS RUN BY SECTION",
@@ -314,78 +421,189 @@ pub fn draw_run_stats(p: &Painter, ctx: &egui::Context, bx: Rect, stats: &RunSta
         Align2::LEFT_TOP,
         None,
     );
-    y = snap(y + px(STATS_H[1] + STATS_H[2]));
-    // the strip: each section as wide as it lasts (at least a sliver), 2 px apart
+    y = snap(y + px(rows[1] + rows[2]));
+    // the strip: each section where it is in the song and as wide as it lasts, 2 px apart; the figures over theirs
     let secs = &stats.sections;
-    let gap = px(2.0);
+    let gap = px_line(2.0);
     let total: f64 = secs.iter().map(|s| (s.end - s.start).max(0.1)).sum();
-    let room = (x1 - x0) - gap * (secs.len().saturating_sub(1)) as f32;
-    let strip_h = px(STATS_H[3]);
-    let mut x = x0;
-    let ink = Color32::from_rgb(14, 16, 18);
+    let strip_h = px(rows[3]);
+    let mut done = 0.0;
+    let mut mids = Vec::with_capacity(secs.len());
     for (k, sec) in secs.iter().enumerate() {
-        let w = if k + 1 == secs.len() {
-            x1 - x
+        let at = |t: f64| x0 + (x1 - x0) * (t / total) as f32;
+        let from = snap(at(done));
+        done += (sec.end - sec.start).max(0.1);
+        let to = if k + 1 == secs.len() {
+            x1
         } else {
-            (room * ((sec.end - sec.start).max(0.1) / total) as f32).max(px(3.0))
+            snap(at(done)) - gap
         };
-        let r = Rect::from_min_size(pos2(x, y), vec2(w.max(px(1.0)), strip_h));
+        let r = Rect::from_min_max(pos2(from, y), pos2(to.max(from + px_line(1.0)), y + strip_h));
+        mids.push(r.center().x);
         let col = acc_color(sec.tally.acc());
-        p.rect_filled(r, px(4.0).min(w / 2.0), col.gamma_multiply(0.9));
-        let label = format!("{}%", (sec.tally.acc() * 100.0).round() as i64);
-        if text::width(ctx, &label, Style::new(11.0, 800, ink)) + px(8.0) <= w {
-            txt(p, &label, r.center(), 11.0, ink, 800, Align2::CENTER_CENTER, None);
+        // (nothing right in it: faint over a solid foot, as the review's map)
+        let faint = sec.tally.acc() == 0.0;
+        let fill = col.gamma_multiply(if faint { 0.35 } else { 0.9 });
+        p.rect_filled(r, px(3.0).min(r.width() / 2.0), fill);
+        if faint {
+            let foot = Rect::from_min_max(pos2(r.min.x, r.max.y - px(2.0)), r.max);
+            p.rect_filled(foot, 0.0, col);
         }
-        x = snap(x + w + gap);
     }
-    y = snap(y + strip_h + px(STATS_H[4]));
-    // the weakest two (below 95%), or that there's none
+    let shown = labelled(secs);
+    let words: Vec<String> = shown.iter().map(|&k| pct(secs[k].tally.acc())).collect();
+    let fst = |k: usize| Style::new(11.0, 800, acc_color(secs[k].tally.acc()));
+    let widths: Vec<f32> = shown
+        .iter()
+        .zip(&words)
+        .map(|(&k, s)| text::width(ctx, s, fst(k)))
+        .collect();
+    let mids: Vec<f32> = shown.iter().map(|&k| mids[k]).collect();
+    for ((&k, s), x) in shown
+        .iter()
+        .zip(&words)
+        .zip(figure_places(&mids, &widths, x0, x1, px(6.0)))
+    {
+        text::draw(
+            p,
+            s,
+            pos2(snap(x), y - px(1.0)),
+            Align2::LEFT_BOTTOM,
+            fst(k),
+            None,
+        );
+    }
+    y = snap(y + strip_h + px(rows[4]));
+    let second = snap(y + px(rows[5] + rows[6]));
+    if let Some(part) = &stats.none_hit {
+        let line = |words: String, y: f32| summary_line(p, &[(words, th.text_2, 700)], pos2(x0, y), x1 - x0);
+        let none = secs.iter().all(|s| s.tally.acc() == 0.0);
+        let words = if none {
+            "Not one note matched."
+        } else {
+            "Next to nothing matched."
+        };
+        line(words.into(), y);
+        line(
+            format!("Check your tuning and that you're on the right part ({part})."),
+            second,
+        );
+        return;
+    }
+    // the lowest two (below 95%)
     let mut weak: Vec<&SectionAcc> = secs.iter().filter(|s| s.tally.acc() < 0.95).collect();
     weak.sort_by(|a, b| a.tally.acc().total_cmp(&b.tally.acc()));
-    let mut parts: Vec<(String, Color32, u16)> = Vec::new();
-    if weak.is_empty() {
-        parts.push(("Every section at 95% or better".into(), th.hit, 700));
+    let all = weak.len();
+    let mut low: Vec<(String, Color32, u16)> = Vec::new();
+    // (all alike: none is the lowest)
+    let same = secs.len() > 1
+        && secs
+            .iter()
+            .all(|s| (s.tally.acc() - secs[0].tally.acc()).abs() < 1e-9);
+    if same && all > 0 {
+        let a = secs[0].tally.acc();
+        low.push(("Every section the same: ".into(), th.caption, 600));
+        low.push((pct(a), acc_color(a), 800));
+    } else if weak.is_empty() {
+        low.push(("Every section at 95% or better".into(), th.hit, 700));
     } else {
-        parts.push(("Weakest: ".into(), th.caption, 600));
+        low.push(("Lowest sections: ".into(), th.caption, 600));
         for (k, s) in weak.iter().take(2).enumerate() {
             if k > 0 {
-                parts.push(("  ·  ".into(), th.caption, 500));
+                low.push(("  ·  ".into(), th.caption, 500));
             }
-            parts.push((format!("{} ", s.name), th.text_2, 700));
-            parts.push((
-                format!("{}%", (s.tally.acc() * 100.0).round() as i64),
-                acc_color(s.tally.acc()),
-                800,
-            ));
+            low.push((format!("{} ", s.name), th.text_2, 700));
+            low.push((pct(s.tally.acc()), acc_color(s.tally.acc()), 800));
         }
     }
-    summary_line(p, &parts, pos2(x0, y), x1 - x0);
-    y = snap(y + px(STATS_H[5] + STATS_H[6]));
     // the techniques that lost the most notes
-    let mut parts: Vec<(String, Color32, u16)> = Vec::new();
+    let mut missed: Vec<(String, Color32, u16)> = Vec::new();
     if stats.techs.is_empty() {
-        parts.push(("No note missed on a technique or a chord".into(), th.text_2, 600));
+        missed.push(("No note missed on a technique or a chord".into(), th.text_2, 600));
     } else {
-        parts.push(("Most missed: ".into(), th.caption, 600));
+        missed.push(("Most missed: ".into(), th.caption, 600));
         for (k, tm) in stats.techs.iter().take(3).enumerate() {
             if k > 0 {
-                parts.push(("  ·  ".into(), th.caption, 500));
+                missed.push(("  ·  ".into(), th.caption, 500));
             }
-            parts.push((format!("{} ", tm.name), th.text_2, 700));
+            missed.push((format!("{} ", tm.name), th.text_2, 700));
             let of = if k == 0 {
                 format!("{} of {} missed", tm.tally.missed, tm.tally.judged)
             } else {
                 format!("{} of {}", tm.tally.missed, tm.tally.judged)
             };
-            parts.push((of, acc_color(tm.tally.acc()), 800));
+            missed.push((of, th.text, 800));
         }
     }
-    summary_line(p, &parts, pos2(x0, y), x1 - x0);
+    // the button loops a part: why that one first, then the lowest sections (under 90%) or what was missed
+    let (first, next) = match &stats.cost {
+        Some(cost) => (
+            vec![(cost.clone(), th.text, 700)],
+            if stats.acc < 0.9 { low } else { missed },
+        ),
+        None => (low, missed),
+    };
+    summary_line(p, &first, pos2(x0, y), x1 - x0);
+    summary_line(p, &next, pos2(x0, second), x1 - x0);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D1029: flat under 60%, as everywhere to 84, lit from 85; beating an old best lights it at any score.
+    #[test]
+    fn the_ring_follows_the_run() {
+        assert_eq!(ring_mood(0.15, false, true), (false, false));
+        assert_eq!(ring_mood(0.594, false, true), (false, false));
+        assert_eq!(ring_mood(0.60, false, true), (true, false));
+        assert_eq!(ring_mood(0.844, false, true), (true, false));
+        assert_eq!(ring_mood(0.846, false, true), (true, true));
+        assert_eq!(ring_mood(0.15, true, true), (true, true));
+        // a part run is never lit, whatever its score
+        assert_eq!(ring_mood(0.95, true, false), (true, false));
+        assert_eq!(ring_mood(0.4, true, false), (false, false));
+    }
+
+    /// M12: the figures are the lowest two and the best, whatever their widths.
+    #[test]
+    fn the_strip_labels_the_lowest_two_and_the_best() {
+        let secs = |accs: &[f64]| -> Vec<SectionAcc> {
+            accs.iter()
+                .map(|&a| SectionAcc {
+                    name: "x".into(),
+                    start: 0.0,
+                    end: 1.0,
+                    tally: Tally {
+                        judged: 100,
+                        missed: 0,
+                        points: a * 100.0,
+                    },
+                })
+                .collect()
+        };
+        assert_eq!(labelled(&secs(&[0.9, 0.5, 0.7, 1.0, 0.6, 1.0])), [1, 3, 4]);
+        assert_eq!(labelled(&secs(&[0.5, 0.9])), [0, 1]);
+        assert_eq!(labelled(&secs(&[0.9, 0.5, 0.9])), [0, 1]);
+        assert_eq!(labelled(&secs(&[0.7])), [0]);
+        assert!(labelled(&secs(&[0.8, 0.8, 0.8])).is_empty());
+        assert!(labelled(&[]).is_empty());
+    }
+
+    /// The figures stay in the strip's width and off each other, and sit on their section where they can.
+    #[test]
+    fn the_strips_figures_give_way_not_its_sections() {
+        let w = [20.0, 20.0, 20.0];
+        assert_eq!(
+            figure_places(&[50.0, 100.0, 150.0], &w, 0.0, 200.0, 6.0),
+            [40.0, 90.0, 140.0]
+        );
+        for mid in [[2.0, 4.0, 6.0], [195.0, 197.0, 199.0], [100.0, 101.0, 199.0]] {
+            let at = figure_places(&mid, &w, 0.0, 200.0, 6.0);
+            assert!(at[0] >= 0.0 && at[2] + 20.0 <= 200.0, "{at:?}");
+            assert!(at.windows(2).all(|p| p[1] - p[0] >= 26.0 - 1e-3), "{at:?}");
+        }
+    }
 
     fn run(score: i64, acc: f64, at: f64) -> Run {
         Run {
@@ -393,6 +611,22 @@ mod tests {
             acc: Some(acc),
             speed: 1.0,
             at: Some(at),
+        }
+    }
+
+    /// D979: three flat colours by the percent shown, never a blend.
+    #[test]
+    fn accuracy_has_three_flat_colours() {
+        let th = t();
+        for (a, c) in [
+            (0.0, th.miss),
+            (0.594, th.miss),
+            (0.595, th.warn),
+            (0.844, th.warn),
+            (0.845, th.hit),
+            (1.0, th.hit),
+        ] {
+            assert_eq!(acc_color(a), c, "{a}");
         }
     }
 

@@ -107,6 +107,7 @@ fn songs(p: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn main() {
+    qrs_audio::backend::asio_in_process();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let keys = load_keys(Some(Path::new(&args[0])), &[]).expect("keys");
     let mut files = Vec::new();

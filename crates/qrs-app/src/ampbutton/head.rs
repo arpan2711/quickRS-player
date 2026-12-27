@@ -104,6 +104,8 @@ const DAYLIGHT: [u8; 3] = [214, 215, 218];
 #[derive(Clone, Copy, Hash)]
 struct Finish {
     mid: [u8; 3],
+    /// the plate under the meter (none where the button lays its own, Daylight: R1 M5)
+    panel: bool,
 }
 
 impl Finish {
@@ -114,7 +116,10 @@ impl Finish {
         } else {
             DAYLIGHT
         };
-        Finish { mid: shade(c, 0.10) }
+        Finish {
+            mid: shade(c, 0.10),
+            panel: true,
+        }
     }
 }
 
@@ -130,20 +135,22 @@ fn body(w: u32, h: u32, f: Finish) -> Image {
     // meets it
     let (px, py, pw, ph) = (5.0, 4.5, wu - 10.0, 47.0);
     let panel = || rrect(px, py, pw, ph, 4.0);
-    fill(&mut pm, panel(), &solid(rgb(f.mid)), t, None);
-    if let Some(p) = linear(
-        (0.0, py),
-        (0.0, py + ph),
-        vec![
-            (0.0, sk([0, 0, 0], 0.18)),
-            (0.12, sk([0, 0, 0], 0.0)),
-            (0.9, sk([0, 0, 0], 0.0)),
-            (1.0, sk([0, 0, 0], 0.12)),
-        ],
-    ) {
-        fill(&mut pm, panel(), &p, t, None);
+    if f.panel {
+        fill(&mut pm, panel(), &solid(rgb(f.mid)), t, None);
+        if let Some(p) = linear(
+            (0.0, py),
+            (0.0, py + ph),
+            vec![
+                (0.0, sk([0, 0, 0], 0.18)),
+                (0.12, sk([0, 0, 0], 0.0)),
+                (0.9, sk([0, 0, 0], 0.0)),
+                (1.0, sk([0, 0, 0], 0.12)),
+            ],
+        ) {
+            fill(&mut pm, panel(), &p, t, None);
+        }
+        outline(&mut pm, panel(), &solid(sk([0, 0, 0], 0.45)), 0.6, t);
     }
-    outline(&mut pm, panel(), &solid(sk([0, 0, 0], 0.45)), 0.6, t);
     // the meter's bezel sits on it, its shadow under it
     let mt = t.pre_translate(MX, MY);
     fill(
@@ -484,17 +491,62 @@ fn lamp_colour(i: f32) -> Color32 {
 
 /// The button in `r` (points): the head, the needle at `needle` (0..1), the lamp at `glow`, and engraved on the
 /// plate "Amp Room" and the rig (or, too hot, what's wrong), centred between the meter and the right-hand screws;
-/// `plexi_on`: the acrylic sheet over it all (left off under a glass key, which takes its place: P34.7).
-pub fn draw(p: &Painter, r: Rect, needle: f32, glow: f32, sub: &str, hot: bool, plexi_on: bool) {
-    let ppp = p.pixels_per_point();
-    let (x0, y0) = ((r.min.x * ppp).round(), (r.min.y * ppp).round());
-    let (w, h) = (
+/// `plexi_on`: the acrylic sheet over it all (left off under a glass key, which takes its place: P34.7). `panel`:
+/// the plate under the meter and the words (off where the button lays its own).
+#[allow(clippy::too_many_arguments)]
+pub fn draw(p: &Painter, r: Rect, needle: f32, glow: f32, sub: &str, hot: bool, plexi_on: bool, panel: bool) {
+    let r = dial(p, r, needle, glow, panel);
+    words(p, r, sub, hot);
+    // the plastic over everything
+    if plexi_on {
+        let ppp = p.pixels_per_point();
+        let (w, h) = pixels(r, ppp);
+        let (tex, size) = paint::texture(
+            p.ctx(),
+            Store::Face,
+            paint::key_of(("amphead-plexi", w, h)),
+            || plexi(w, h),
+        );
+        paint::blit(
+            p,
+            tex,
+            size,
+            (r.min.x * ppp).round(),
+            (r.min.y * ppp).round(),
+            Color32::WHITE,
+        );
+    }
+}
+
+/// The meter alone, its bezel filling `r` (3 wide to 2 tall), its needle at `needle` (0..1).
+pub fn meter(p: &Painter, r: Rect, needle: f32) {
+    let u = r.height() / 40.0;
+    let at = r.min - egui::vec2(MX - VX, MY - VY) * u;
+    let whole = Rect::from_min_size(at, egui::vec2((UW - 2.0 * VX) * u, VH * u));
+    // (nothing beside the bezel but its shadow)
+    let clip = r.expand(2.0 * u).intersect(p.clip_rect());
+    dial(&p.with_clip_rect(clip), whole, needle, 0.0, false);
+}
+
+/// A rect's size in whole pixels.
+fn pixels(r: Rect, ppp: f32) -> (u32, u32) {
+    (
         (r.width() * ppp).round().max(2.0) as u32,
         (r.height() * ppp).round().max(2.0) as u32,
-    );
+    )
+}
+
+/// The head's body, needle, lamp and dial print; returns `r` on whole pixels.
+fn dial(p: &Painter, r: Rect, needle: f32, glow: f32, panel: bool) -> Rect {
+    let ppp = p.pixels_per_point();
+    let (x0, y0) = ((r.min.x * ppp).round(), (r.min.y * ppp).round());
+    let (w, h) = pixels(r, ppp);
     let ctx = p.ctx();
     // (the plate in the theme's material: drawn again when the theme changes)
-    let f = Finish::of_theme();
+    let f = Finish {
+        panel,
+        ..Finish::of_theme()
+    };
     let (tex, size) = paint::texture(ctx, Store::Face, paint::key_of(("amphead-body", w, h, f)), || {
         body(w, h, f)
     });
@@ -502,8 +554,6 @@ pub fn draw(p: &Painter, r: Rect, needle: f32, glow: f32, sub: &str, hot: bool, 
     // (in points from here, on the texture's whole pixels)
     let r = Rect::from_min_size(pos2(x0 / ppp, y0 / ppp), r.size());
     let u = r.height() / VH;
-    let wu = units_wide(r.width(), r.height());
-    let at = |x: f32, y: f32| pos2(r.min.x + (ux(x, wu) - VX) * u, r.min.y + (y - VY) * u);
     let m = |x: f32, y: f32| pos2(r.min.x + (MX + x - VX) * u, r.min.y + (MY + y - VY) * u);
     let face = Rect::from_min_max(m(FACE.0, FACE.1), m(FACE.0 + FACE.2, FACE.1 + FACE.3));
     let fp = p.with_clip_rect(face.intersect(p.clip_rect()));
@@ -590,8 +640,15 @@ pub fn draw(p: &Painter, r: Rect, needle: f32, glow: f32, sub: &str, hot: bool, 
         Lettering::Condensed,
         false,
     );
-    // the lettering, centred between the meter's border and the right-hand screws: Amp Room, a rule, the rig (or
-    // what's wrong)
+    r
+}
+
+/// The lettering, centred between the meter's border and the right-hand screws: Amp Room, a rule, the rig (or what's
+/// wrong).
+fn words(p: &Painter, r: Rect, sub: &str, hot: bool) {
+    let u = r.height() / VH;
+    let wu = units_wide(r.width(), r.height());
+    let at = |x: f32, y: f32| pos2(r.min.x + (ux(x, wu) - VX) * u, r.min.y + (y - VY) * u);
     let (l, rt) = (at(82.0, 0.0).x, at(UW - 15.0, 0.0).x);
     let (mid, room) = ((l + rt) / 2.0, (rt - l).max(10.0 * u));
     let (ink, ink2) = if qrs_ui::theme::is_dark() {
@@ -639,14 +696,6 @@ pub fn draw(p: &Painter, r: Rect, needle: f32, glow: f32, sub: &str, hot: bool, 
         Lettering::Condensed,
         true,
     );
-    // the plastic over everything
-    if !plexi_on {
-        return;
-    }
-    let (tex, size) = paint::texture(ctx, Store::Face, paint::key_of(("amphead-plexi", w, h)), || {
-        plexi(w, h)
-    });
-    paint::blit(p, tex, size, x0, y0, Color32::WHITE);
 }
 
 #[cfg(test)]
@@ -671,7 +720,11 @@ mod tests {
     #[test]
     fn the_body_and_glass_draw_at_any_size() {
         for (w, h) in [(232, 56), (464, 120), (300, 60)] {
-            let b = body(w, h, Finish { mid: [200, 200, 200] });
+            let f = Finish {
+                mid: [200, 200, 200],
+                panel: true,
+            };
+            let b = body(w, h, f);
             let g = glass(w, h);
             assert_eq!((b.w, b.h), (w as usize, h as usize));
             assert_eq!((g.w, g.h), (w as usize, h as usize));

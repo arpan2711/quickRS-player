@@ -8,6 +8,7 @@
 //! pygame.draw (lines, bars, chips, the cursor's marker, stems and rests) is drawn pixel for pixel as pygame does,
 //! aliased. Only the scroll (and what's derived from it for the player) stays in points.
 
+use qrs_ui::tip::Tip;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
@@ -37,6 +38,84 @@ pub use staff::Score;
 /// How far the loop's bars are tinted towards the accent, and the selection.
 pub const LOOP_WASH: f32 = 0.08;
 pub const SEL_WASH: f32 = 0.08;
+
+/// Where the selection's bar is: between the rows over the selection or under it, or at the well's edge when neither
+/// has room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelSide {
+    Over,
+    Under,
+    Docked,
+}
+
+/// Where the selection's bar goes (pixels, D1100): over the selection (`over`: the middle to centre on, its y), else
+/// under it, else at the well's top or foot, never on what floats over the tab (`avoid`: the toolbar's plate, the
+/// full screen's panels) nor, while there's any other place, on the selected bars (`sel_y`, top and bottom). It slides
+/// sideways past what's in its way. `keep`: the side it was on, kept while it still fits.
+fn place_sel_bar(
+    (w, h): (f64, f64),
+    well: PRect,
+    avoid: &[PRect],
+    over: (f64, f64),
+    under: (f64, f64),
+    sel_y: (f64, f64),
+    keep: Option<SelSide>,
+) -> (PRect, SelSide) {
+    let (edge, gap) = (ipx(12.0), ipx(12.0));
+    let (left, right) = (well.x + edge, well.right() - edge - w);
+    let (top, foot) = (well.y + ipx(8.0), well.bottom() - ipx(12.0) - h);
+    let clear = |x: f64, y: f64| {
+        avoid.iter().all(|a| {
+            x >= a.right() + gap
+                || x + w + gap <= a.x
+                || y >= a.bottom() + ipx(6.0)
+                || y + h + ipx(6.0) <= a.y
+        })
+    };
+    let off_sel = |y: f64| y + h <= sel_y.0 || y >= sel_y.1;
+    // the free x nearest `x` at `y`
+    let slide = |x: f64, y: f64| {
+        let want = int_(x).min(right).max(left);
+        let mut xs = vec![want];
+        for a in avoid {
+            xs.extend([int_(a.x - gap - w), int_(a.right() + gap).ceil()]);
+        }
+        xs.into_iter()
+            .filter(|&x| x == want || (left..=right).contains(&x))
+            .filter(|&x| clear(x, y))
+            .min_by(|a, b| (a - want).abs().total_cmp(&(b - want).abs()))
+    };
+    let at = |x: f64, y: f64| PRect { x, y, w, h };
+    let mut sides = [(SelSide::Over, over), (SelSide::Under, under)];
+    if keep == Some(SelSide::Under) {
+        sides.swap(0, 1);
+    }
+    for (side, (mid, y)) in sides {
+        if (top..=foot).contains(&y)
+            && off_sel(y)
+            && let Some(x) = slide(mid - w / 2.0, y)
+        {
+            return (at(x, y), side);
+        }
+    }
+    // at the well's top beside the toolbar, under it, at the foot, over the panels there, or right by the selection; the selected bars only when they fill the well
+    let mut ys = vec![top];
+    ys.extend(avoid.iter().map(|a| (a.bottom() + ipx(6.0)).ceil()));
+    ys.push(foot);
+    ys.extend(avoid.iter().map(|a| (a.y - ipx(6.0) - h).floor()));
+    ys.extend([(sel_y.1 + ipx(4.0)).ceil(), (sel_y.0 - ipx(4.0) - h).floor()]);
+    ys.retain(|y| (top..=foot).contains(y));
+    for strict in [true, false] {
+        for &y in &ys {
+            if (!strict || off_sel(y))
+                && let Some(x) = slide(left, y)
+            {
+                return (at(x, y), SelSide::Docked);
+            }
+        }
+    }
+    (at(left, foot.max(well.y)), SelSide::Docked)
+}
 /// Seconds of playback after you scroll away before the page follows the cursor again.
 const RELOCK_AFTER: f32 = 4.0;
 /// Two notes on a string closer than this (grace notes, flams) are drawn side by side.
@@ -554,10 +633,27 @@ pub struct TabCtx<'a> {
     pub levels: &'a [(f64, f32)],
 }
 
+/// One row's heights (pixels).
+struct Heights {
+    line_gap: f64,
+    staff_h: f64,
+    /// With its lyric line, where the staff has it.
+    stave_h: f64,
+    lyric_h: f64,
+    top_m: f64,
+    bot_m: f64,
+}
+
+impl Heights {
+    fn row_h(&self) -> f64 {
+        self.top_m + self.stave_h + self.staff_h + self.bot_m
+    }
+}
+
 pub struct TabView {
     /// The line for a technique mark under the pointer (P54.9, `marks`): (text, key, where, anchor), drawn by the
     /// player with its other tips.
-    pub tip: Option<(String, String, Pos2, Align2)>,
+    pub tip: Option<(Tip, Pos2, Align2)>,
     pub zoom: f32,
     /// On top of the zoom (owner request): how wide the bars are, and how far apart the strings (1 = as the zoom has
     /// them), so the page needn't keep one shape.
@@ -582,7 +678,8 @@ pub struct TabView {
     scroll_px: f64,
     max_scroll_px: f64,
     idle: f32,
-    last: Instant,
+    /// When the page was last drawn (the follow's frame time; a test sets it to say how long the frame was).
+    pub(super) last: Instant,
     /// The selection's play position at the last draw (its loop going round shows as a step back).
     synth_last: Option<f64>,
     /// (pointer y, scroll) when the scrollbar's thumb was grabbed (pixels).
@@ -606,6 +703,13 @@ pub struct TabView {
     /// paper): following, the page keeps the cursor's row under it and only the row before's foot (its played
     /// rhythm and words) above.
     pub plate: Option<Rect>,
+    /// The full screen's dock panels as last drawn (points): they lie over the tab, so the selection's bar keeps off
+    /// them too.
+    pub panels: Vec<Rect>,
+    /// The selection's bar as drawn (points; NOTHING while it isn't), and the side of the selection it's on: it stays
+    /// there while it fits, so a scrolling page doesn't flip it over and back.
+    pub sel_tools: Rect,
+    sel_side: Option<((f64, f64), SelSide)>,
     // the layout, in the Python app's pixels
     /// The well's inside, where rows are drawn (clipped), and the screen y of the first row at scroll 0.
     region: PRect,
@@ -670,6 +774,9 @@ impl Default for TabView {
             menu_up: false,
             cur_rows: (Rect::NOTHING, Rect::NOTHING),
             plate: None,
+            panels: Vec::new(),
+            sel_tools: Rect::NOTHING,
+            sel_side: None,
             region: PRect::default(),
             top: 0.0,
             key: None,
@@ -897,6 +1004,70 @@ impl TabView {
             }
     }
 
+    /// A row's heights with the rows compact or not (pixels): what `layout` draws, and what the player asks before
+    /// it puts anything over the tab's foot (P61 H4).
+    fn heights(&self, ctx: &egui::Context, c: &TabCtx, compact: bool) -> Heights {
+        let s = sc();
+        let zoom = self.zoom as f64;
+        let hk = self.height_k as f64 * if compact { 0.8 } else { 1.0 };
+        let line_gap = (22.0 * s * zoom.clamp(0.8, 1.3) * hk).trunc();
+        let staff_h = if c.score.tab() {
+            line_gap * (c.chart.n_strings.max(1) - 1) as f64
+        } else {
+            0.0
+        };
+        // the lyric line (P54.21): one line of words under the staff (between it and the tab), or under the tab alone
+        let lyric_h = lyric_line_h(
+            !c.lyrics.is_empty(),
+            compact,
+            th_px(ctx, Style::new(lyrics::lyric_size(compact), 600, Color32::WHITE)),
+        );
+        let mut stave_h = staff::staff_sizes(c, line_gap).map_or(0.0, |m| m.2);
+        if c.score.staff() {
+            stave_h += lyric_h;
+        }
+        // above the staff, top down: section labels, chord names, then a line of its own for the bar numbers
+        // (compact: the section labels share the chord names' line, and the margins are tighter)
+        let top_m = ipx(if compact { 46.0 } else { 72.0 });
+        // (with the staff shown its rhythm is the one: the tab's own rhythm row would contradict a shuffle, P49)
+        let lane_h = if c.notation && c.chart.rhythm.is_some() && c.score.tab() && !c.score.staff() {
+            ipx(if compact { 40.0 } else { 46.0 })
+        } else {
+            0.0
+        };
+        let bot_m =
+            ipx(if compact { 18.0 } else { 26.0 }) + lane_h + if c.score.staff() { 0.0 } else { lyric_h };
+        Heights {
+            line_gap,
+            staff_h,
+            stave_h,
+            lyric_h,
+            top_m,
+            bot_m,
+        }
+    }
+
+    /// Where the row after the one being read ends once following rests, in a tab drawn in `well` with the rows
+    /// compact or not (a y in points). What floats at the tab's foot stays under it (D573, P61 H4).
+    pub(super) fn reading_bottom(&self, ctx: &egui::Context, c: &TabCtx, well: Rect, compact: bool) -> f32 {
+        let s = sc();
+        let well = PRect::of(well);
+        let h = self.heights(ctx, c, compact);
+        let mut top = well.y + ipx(22.0);
+        if let Some(plate) = self.plate.filter(|r| r.is_positive()) {
+            top = top.max((plate.max.y as f64 * s).round() + 6.0 * s);
+        }
+        let k = self.zoom.clamp(0.8, 1.0) as f64;
+        let k = if (22.0 * s * k).trunc() > h.line_gap {
+            (h.line_gap / (22.0 * s)).max(0.6)
+        } else {
+            k
+        };
+        let region_h = well.h - 2.0 * ipx(10.0);
+        let lead = self.lead_in(h.row_h(), h.bot_m, (22.0 * s * k).trunc(), top, region_h);
+        ((top + lead + 2.0 * h.row_h()) / s) as f32
+    }
+
     /// Measures packed into rows across `content` (the well's inside, less its padding).
     fn layout(&mut self, ctx: &egui::Context, c: &TabCtx, content: PRect) {
         let chart = c.chart;
@@ -926,44 +1097,19 @@ impl TabView {
         let zoom = self.zoom as f64;
         // the bars' width and the strings' spacing can each be stretched on top of the zoom
         let wzoom = zoom * self.width_k as f64;
-        let hk = self.height_k as f64 * if self.compact { 0.8 } else { 1.0 };
-        self.line_gap = (22.0 * s * zoom.clamp(0.8, 1.3) * hk).trunc();
-        self.staff_h = self.line_gap * (chart.n_strings.max(1) - 1) as f64;
         // the staff (P44.1): its band above the tab, and the clef and key signature left of the first bar
+        let h = self.heights(ctx, c, self.compact);
+        self.line_gap = h.line_gap;
         self.staff_layout(c);
-        if !c.score.tab() {
-            self.staff_h = 0.0;
-        }
-        // the lyric line (P54.21): one line of words under the staff (between it and the tab), or under the tab alone
-        self.lyric_h = lyric_line_h(
-            !c.lyrics.is_empty(),
-            self.compact,
-            th_px(
-                ctx,
-                Style::new(lyrics::lyric_size(self.compact), 600, Color32::WHITE),
-            ),
-        );
-        if c.score.staff() {
-            self.stave_h += self.lyric_h;
-        }
+        (self.line_gap, self.staff_h, self.stave_h) = (h.line_gap, h.staff_h, h.stave_h);
+        self.lyric_h = h.lyric_h;
         self.left = content.x + ipx(40.0) + self.clef_w;
         self.names_x = self.left - ipx(28.0); // string names, centred in the margin
         self.row_w = content.right() - self.left - ipx(6.0);
-        // above the staff, top down: section labels, chord names, then a line of its own for the bar numbers
-        // (compact: the section labels share the chord names' line, and the margins are tighter)
-        self.top_m = ipx(if self.compact { 46.0 } else { 72.0 });
+        self.top_m = h.top_m;
         self.band_m = ipx(if self.compact { 26.0 } else { 30.0 });
-        // (with the staff shown its rhythm is the one: the tab's own rhythm row would contradict a shuffle, P49)
-        let lane_h = if c.notation && chart.rhythm.is_some() && c.score.tab() && !c.score.staff() {
-            ipx(if self.compact { 40.0 } else { 46.0 })
-        } else {
-            0.0
-        };
-        let bot_m = ipx(if self.compact { 18.0 } else { 26.0 })
-            + lane_h
-            + if c.score.staff() { 0.0 } else { self.lyric_h };
-        self.row_h = self.top_m + self.stave_h + self.staff_h + bot_m;
-        self.foot = bot_m;
+        self.row_h = h.row_h();
+        self.foot = h.bot_m;
         self.pad = ipx(12.0);
         // the fret numbers (on chips) shrink a little when zoomed out, with the strings (never below 80%)
         self.note_k = zoom.clamp(0.8, 1.0);
@@ -1141,20 +1287,6 @@ impl TabView {
         Some(&self.measures[self.measure_index(time).min(self.measures.len() - 1)])
     }
 
-    /// Where a chart time is on the screen (P17.3, a lesson's callout flags): its x, and the top and bottom of its
-    /// bar's band (points), when its row is in view.
-    #[cfg(feature = "lessons")]
-    pub fn screen_at(&self, time: f64) -> Option<(f32, f32, f32)> {
-        let m = self.measure_at(time)?;
-        let x = self.x_of(time, Some(m));
-        let y0 = self.top + self.row_top(m.row) - self.scroll_px + self.top_m + self.stave_h;
-        let (top, bottom) = (y0 - self.stave_h - self.band_m, y0 + self.staff_h);
-        if bottom < self.region.y || top > self.region.bottom() {
-            return None;
-        }
-        Some((pt(x), pt(top), pt(bottom)))
-    }
-
     /// Where a note at a chart time on a string is drawn (points; P17.11, a take's "your tab" marks), when its row is
     /// in view. `time` as the page places it (`TabView::tt`).
     pub fn note_pos(&self, time: f64, string: i32, n_strings: usize) -> Option<Pos2> {
@@ -1172,28 +1304,6 @@ impl TabView {
     /// The gap between two strings (points; P53.9, "your tab"'s badges sit in it).
     pub fn string_gap(&self) -> f32 {
         pt(self.line_gap)
-    }
-
-    /// The bands of the bars that start in [t0, t1) that are in view (points; P17.13, "new here" bars).
-    #[cfg(feature = "lessons")]
-    pub fn bar_bands(&self, t0: f64, t1: f64) -> Vec<Rect> {
-        let mut out = Vec::new();
-        for m in self
-            .measures
-            .iter()
-            .filter(|m| m.start >= t0 - 0.01 && m.start < t1 - 0.01)
-        {
-            let y0 = self.top + self.row_top(m.row) - self.scroll_px + self.top_m + self.stave_h;
-            let (top, bottom) = (y0 - self.stave_h - self.band_m, y0 + self.staff_h);
-            if bottom < self.region.y || top > self.region.bottom() {
-                continue;
-            }
-            out.push(Rect::from_min_max(
-                pos2(pt(m.x), pt(top)),
-                pos2(pt(m.x + m.w), pt(bottom)),
-            ));
-        }
-        out
     }
 
     /// The well's inside, where the rows are drawn (points).
@@ -1226,16 +1336,21 @@ impl TabView {
     /// the plate lies over that row's foot (its played rhythm and words) and the cursor's row starts under the
     /// plate; where the foot is too short for both (no rhythm or lyrics, the staff modes), the cursor's row wins.
     pub(super) fn follow_lead(&self, region_h: f64) -> f64 {
-        let lead = (self.row_h * 0.3).min(region_h * 0.12);
+        self.lead_in(self.row_h, self.foot, self.chip_h, self.top, region_h)
+    }
+
+    /// [`Self::follow_lead`] for rows of these heights under `top`.
+    fn lead_in(&self, row_h: f64, foot: f64, chip_h: f64, top: f64, region_h: f64) -> f64 {
+        let lead = (row_h * 0.3).min(region_h * 0.12);
         let Some(plate) = self.plate.filter(|r| r.is_positive()) else {
             return lead;
         };
         let s = sc();
         let (p_top, p_bottom) = (plate.min.y as f64 * s, plate.max.y as f64 * s);
         // the cursor's row's top (its section label, chords and bar number) under the plate
-        let least = p_bottom + 6.0 * s - self.top;
+        let least = p_bottom + 6.0 * s - top;
         // the row before's last string line and its notes above the plate
-        let most = self.foot - self.chip_h / 2.0 - 2.0 * s + (p_top - self.top);
+        let most = foot - chip_h / 2.0 - 2.0 * s + (p_top - top);
         lead.min(most).max(least).max(0.0)
     }
 
@@ -1417,7 +1532,9 @@ impl TabView {
         }
         let mut prev_note_x: Option<f64> = None;
         for (k, (pc, &x)) in pieces.iter().zip(&xs).enumerate() {
-            let col = if pc.t >= c.now - 0.05 {
+            let col = if pc.rest {
+                th.rest_ink(pc.t < c.now - 0.05)
+            } else if pc.t >= c.now - 0.05 {
                 th.rhythm
             } else {
                 th.bar_line
@@ -1707,7 +1824,10 @@ impl TabView {
             && self.tip.is_none()
             && let (Some(b), Some(h)) = (hover_bar, hover)
             && let Some(band) = self.bar_band(b)
+            && self.hint.fresh(h, ctx.input(|i| i.time))
         {
+            // (painted again when its time on a resting pointer is up)
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
             pick::draw_hint(&p, band, h.x, region.rect());
             self.hint.shown();
         }
@@ -1889,7 +2009,7 @@ impl TabView {
                     self.names_x,
                     y,
                     Align2::CENTER_CENTER,
-                    Style::new(13.0, 800, string_color(st as usize)),
+                    Style::new(13.0, 800, string_color(st as usize, chart.n_strings)),
                     None,
                 );
             }
@@ -1918,37 +2038,6 @@ impl TabView {
                 if c.score.tab() {
                     bars.line((int_(m.x), y0), (int_(m.x), y0 + self.staff_h), lw);
                 }
-                if m.number > 0 {
-                    let num = m.number.to_string();
-                    let num_st = Style::new(12.0, 700, th.caption);
-                    let nr = put(
-                        &pc,
-                        &num,
-                        int_(bar_number_x(
-                            m.x + ipx(6.0),
-                            tw(&ctx, &num, num_st),
-                            cur_x,
-                            6.0 * s,
-                        )),
-                        num_y,
-                        Align2::LEFT_BOTTOM,
-                        Style::new(12.0, 700, th.caption),
-                        None,
-                    );
-                    // a phrase starting in this bar below its top level: how much of it shows (P54.39b, D579)
-                    let k = c.levels.partition_point(|l| l.0 < m.start - 1e-3);
-                    if let Some(&(_, f)) = c.levels.get(k).filter(|l| l.0 < m.end - 1e-3) {
-                        put(
-                            &pc,
-                            &level_tick(f),
-                            nr.right() + ipx(5.0),
-                            num_y,
-                            Align2::LEFT_BOTTOM,
-                            Style::new(10.0, 600, th.caption.gamma_multiply(0.8)),
-                            None,
-                        );
-                    }
-                }
             }
             if c.score.tab() {
                 bars.line((int_(x1), y0), (int_(x1), y0 + self.staff_h), lw);
@@ -1971,9 +2060,10 @@ impl TabView {
                     );
                     let pill = PRect {
                         x: int_(self.x_of(sec.start, None)) - ipx(4.0),
-                        y: int_(top + 2.0 * s),
+                        // (compact, the bar numbers' line is just under it: it sits at the row's top, P61.R3)
+                        y: int_(top + if self.compact { 0.0 } else { 2.0 * s }),
                         w: name_w + kind_w + ipx(16.0),
-                        h: ipx(20.0),
+                        h: ipx(if self.compact { 18.0 } else { 20.0 }),
                     };
                     if c.print.is_some() {
                         // (paper: a thin outline, not a label pressed into the screen)
@@ -2004,6 +2094,44 @@ impl TabView {
                             pill.centery(),
                             Align2::LEFT_CENTER,
                             kind_st,
+                            None,
+                        );
+                    }
+                }
+            }
+            for &mi in row {
+                let m = &self.measures[mi];
+                if m.number > 0 {
+                    let num = m.number.to_string();
+                    let num_st = Style::new(12.0, 700, th.caption);
+                    let w = tw(&ctx, &num, num_st);
+                    let mut at = bar_number_x(m.x + ipx(6.0), w, cur_x, 6.0 * s);
+                    // (past a section's label it would meet: drawn small, "VERSE 3" sat on bar 13, R3 M6)
+                    let top = num_y - th_px(&ctx, num_st) * 0.85;
+                    for l in &pills {
+                        if l.y + l.h > top && at < l.x + l.w && at + w > l.x {
+                            at = l.x + l.w + ipx(5.0);
+                        }
+                    }
+                    let nr = put(
+                        &pc,
+                        &num,
+                        int_(at),
+                        num_y,
+                        Align2::LEFT_BOTTOM,
+                        Style::new(12.0, 700, th.caption),
+                        None,
+                    );
+                    // a phrase starting in this bar below its top level: how much of it shows (P54.39b, D579)
+                    let k = c.levels.partition_point(|l| l.0 < m.start - 1e-3);
+                    if let Some(&(_, f)) = c.levels.get(k).filter(|l| l.0 < m.end - 1e-3) {
+                        put(
+                            &pc,
+                            &level_tick(f),
+                            nr.right() + ipx(5.0),
+                            num_y,
+                            Align2::LEFT_BOTTOM,
+                            Style::new(10.0, 600, th.caption.gamma_multiply(0.8)),
                             None,
                         );
                     }
@@ -2285,8 +2413,7 @@ impl TabView {
                     && let Some(line) = super::marks::tip(&super::marks::of_note(&g.token, g.tech))
                 {
                     self.tip = Some((
-                        line,
-                        String::new(),
+                        Tip::new(line),
                         Pos2::new(bx.rect().center().x, bx.rect().min.y - units::px(8.0)),
                         Align2::CENTER_BOTTOM,
                     ));
@@ -2316,8 +2443,7 @@ impl TabView {
                         {
                             self.tip = super::marks::tip(&[super::marks::PALM_MUTE]).map(|line| {
                                 (
-                                    line,
-                                    String::new(),
+                                    Tip::new(line),
                                     Pos2::new(pm.rect().center().x, pm.rect().min.y - units::px(6.0)),
                                     Align2::CENTER_BOTTOM,
                                 )
@@ -2395,6 +2521,16 @@ impl TabView {
         (mb.row == row && (xb - mx).abs() <= tol).then_some(a)
     }
 
+    #[cfg(test)]
+    pub fn bar_band_at(&self, t: f64) -> Option<Rect> {
+        self.bar_band(self.measure_index(t))
+    }
+
+    #[cfg(test)]
+    pub fn sel_side_now(&self) -> String {
+        format!("{:?}", self.sel_side.map(|s| s.1))
+    }
+
     /// A bar's band on the screen (points), when its row is in view: what the hover outline rings.
     pub fn bar_band(&self, bar: usize) -> Option<Rect> {
         let m = self.measures.get(bar)?;
@@ -2424,6 +2560,7 @@ impl TabView {
     /// caption saying what's selected.
     fn draw_sel_buttons(&mut self, ui: &Ui, c: &TabCtx, well: PRect) -> Vec<TabAct> {
         let mut acts = Vec::new();
+        self.sel_tools = Rect::NOTHING;
         let Some((sa, sb)) = self.sel else { return acts };
         // (not while the right-click menu is up: three layers over the selected bars, P54.13)
         if (self.sel_anchor.is_some() && self.sel_live) || self.menu_up {
@@ -2431,7 +2568,6 @@ impl TabView {
         }
         let ctx = ui.ctx().clone();
         let p = ui.painter().clone();
-        let th = t();
         let s = sc();
         use qrs_audio::synth::SynthState;
         let slow = c.sel_slow < 0.999;
@@ -2447,87 +2583,127 @@ impl TabView {
         } else {
             "Slow".to_string()
         };
-        let items: [(&str, &str, &'static str, f64); 6] = [
-            ("", "", "sel_source", bh),
-            (
-                play,
-                "P",
-                "sel_play",
-                button_w(&ctx, play, "P", 14.0, icon.is_some()),
-            ),
-            // (whether hearing it repeats: lit while on; it was "Loop", offered while the selection already was the
-            // loop, P54.13)
-            (
-                "Repeat",
-                "",
-                "sel_loop",
-                button_w(&ctx, "Repeat", "", 14.0, false) + ipx(15.0),
-            ),
-            // (as wide in all three states)
-            (
-                &slow_label,
-                "S",
-                "sel_slow",
-                button_w(&ctx, "Slow 70%", "S", 14.0, false) + ipx(18.0),
-            ),
-            // save the selection as a lick (the Saved licks page)
-            (
-                "Save lick",
-                "Ctrl S",
-                "lick_sel",
-                button_w(&ctx, "Save lick", "Ctrl S", 14.0, false),
-            ),
-            ("", "", "sel_clear", bh),
-        ];
-        let total = 2.0 * pad + items.iter().map(|i| i.3).sum::<f64>() + gap * (items.len() as f64 - 1.0);
-        let mi = self.measure_index(sb - 1e-3).min(self.measures.len() - 1);
-        let m = self.measures[mi].clone();
-        let row = &self.rows[m.row];
-        let first = &self.measures[row[0]];
+        // (in a narrow well the key caps go, then the lick key's second word: nothing runs off or wraps)
+        let room = well.w - 2.0 * ipx(12.0);
+        let exit_gap = ipx(8.0);
+        let mut fit = None;
+        for (caps, lick) in [(true, "Save lick"), (false, "Save lick"), (false, "Save")] {
+            let cap = |k: &'static str| if caps { k } else { "" };
+            let w = |label: &str, key: &str, icon: bool| button_w(&ctx, label, key, 14.0, icon);
+            let items: [(&str, &str, &'static str, f64); 6] = [
+                ("", "", "sel_source", bh),
+                (play, cap("P"), "sel_play", w(play, cap("P"), icon.is_some())),
+                // (whether hearing it repeats: lit while on; it was "Loop", offered while the selection already was
+                // the loop, P54.13)
+                ("Repeat", "", "sel_loop", w("Repeat", "", false) + ipx(15.0)),
+                // (as wide in all three states)
+                (
+                    &slow_label,
+                    cap("S"),
+                    "sel_slow",
+                    w("Slow 70%", cap("S"), false) + ipx(18.0),
+                ),
+                // save the selection as a lick (the Saved licks page)
+                (lick, cap("Ctrl S"), "lick_sel", w(lick, cap("Ctrl S"), false)),
+                ("", "", "sel_clear", bh),
+            ];
+            let total = 2.0 * pad
+                + items.iter().map(|i| i.3).sum::<f64>()
+                + gap * (items.len() as f64 - 1.0)
+                + exit_gap;
+            let fits = total <= room;
+            fit = Some((items, total));
+            if fits {
+                break;
+            }
+        }
+        let Some((items, total)) = fit else { return acts };
+        let h = bh + 2.0 * pad;
+        // where it goes: between the rows, over the selection's first row or under its last (`place_sel_bar`)
+        let fi = self.measure_index(sa + 1e-3).min(self.measures.len() - 1);
+        let li = self.measure_index(sb - 1e-3).min(self.measures.len() - 1).max(fi);
+        let (first, last) = (self.measures[fi].clone(), self.measures[li].clone());
+        let end_of = |row: usize| {
+            let m = &self.measures[*self.rows[row].last().unwrap()];
+            m.x + m.w
+        };
+        let start_of = |row: usize| self.measures[self.rows[row][0]].x;
         let x0 = if sa <= first.start {
             first.x
         } else {
-            self.x_of(sa, None)
+            self.x_of(sa, Some(&first))
         };
-        let x1 = if sb < m.end {
-            self.x_of(sb, Some(&m))
+        let x1 = if sb < last.end {
+            self.x_of(sb, Some(&last))
         } else {
-            m.x + m.w
+            last.x + last.w
         };
-        let x = int_((x0 + x1) / 2.0 - total / 2.0);
-        let y = int_(
-            self.top + self.row_top(m.row) - self.scroll_px
-                + self.top_m
-                + self.staff_h
-                + self.line_gap * 0.64
-                + 12.0 * s,
+        let one = first.row == last.row;
+        let over = (x0 + if one { x1 } else { end_of(first.row) }) / 2.0;
+        let under = (if one { x0 } else { start_of(last.row) } + x1) / 2.0;
+        let y_of = |row: usize| self.top + self.row_top(row) - self.scroll_px;
+        // over row `row`: above its chord names and section label where the row before leaves room under its strings, never on its bars
+        let bot_m = self.row_h - self.top_m - self.stave_h - self.staff_h;
+        let note = (self.line_gap * 0.45).max(self.chip_h / 2.0 + 2.0 * s);
+        let between = |row: usize| {
+            let band = y_of(row) + self.top_m - self.band_m;
+            let names = band - ipx(if self.compact { 18.0 } else { 40.0 });
+            let strings = y_of(row) - bot_m + note + ipx(6.0);
+            int_((names - ipx(6.0) - h).max(strings).min(band - ipx(8.0) - h))
+        };
+        let sel_y = (
+            y_of(first.row) + self.top_m - self.band_m - ipx(2.0),
+            y_of(last.row) + self.row_h - bot_m + note + ipx(4.0),
         );
-        let x = (well.x + ipx(12.0)).max(x.min(well.right() - ipx(12.0) - total));
-        // over the selection's row, above its chord names and bar numbers, never on the selected bars (P54.13: under
-        // or over the staff it covered bar numbers, strings and chord names); under the row when there's no room
-        // above it
-        let h = bh + 2.0 * pad;
-        let band_top = int_(self.top + self.row_top(m.row) - self.scroll_px + self.top_m - self.band_m);
-        let above = band_top - ipx(8.0) - h;
-        let limit = well.bottom() - h - ipx(12.0);
-        let y = if above >= well.y + ipx(8.0) {
-            above
-        } else {
-            y.min(limit)
-        };
-        let y = (well.y + ipx(8.0)).max(y);
-        let bx = PRect {
-            x,
-            y,
-            w: total,
-            h: bh + 2.0 * pad,
-        };
-        paint::raised(&p, bx.rect(), Some(18.0), 8.0, Fill::Base, 0.0);
+        let avoid: Vec<PRect> = self
+            .plate
+            .iter()
+            .chain(&self.panels)
+            .filter(|r| r.is_positive())
+            .map(|r| PRect::of(*r))
+            .collect();
+        let keep = self
+            .sel_side
+            .filter(|(s, _)| *s == (sa, sb))
+            .map(|(_, side)| side);
+        let (bx, side) = place_sel_bar(
+            (total, h),
+            well,
+            &avoid,
+            (over, between(first.row)),
+            (under, between(last.row + 1)),
+            sel_y,
+            keep,
+        );
+        if side != SelSide::Docked {
+            self.sel_side = Some(((sa, sb), side));
+        }
+        self.sel_tools = bx.rect();
+        // a plum glass of its own (D1100, owner: "a different color... so it's something to look at")
+        let look = qrs_ui::theme::sel_bar(t());
+        p.add(
+            egui::Shadow {
+                offset: [0, 0],
+                blur: units::px(16.0) as u8,
+                spread: units::px(2.0) as u8,
+                color: look.glow,
+            }
+            .as_shape(bx.rect(), units::px(18.0)),
+        );
+        paint::raised(&p, bx.rect(), Some(18.0), 8.0, Fill::Color(look.plate), 0.0);
+        paint::ring(&p, bx.rect(), Some(18.0), 1.0, look.edge, false);
         // a click on the toolbar's plate doesn't reach the tab under it
         let _ = interact(ui, bx.rect(), "sel-plate", Sense::click());
         let mut kx = bx.x + pad;
         let mut tip: Option<(PRect, String)> = None;
         for (i, (label, key, action, w)) in items.iter().enumerate() {
+            if *action == "sel_clear" {
+                // (the way out stands apart from the tools)
+                let x = pt(kx - gap / 2.0 + exit_gap / 2.0);
+                let (y0, y1) = (pt(bx.y + pad + ipx(8.0)), pt(bx.bottom() - pad - ipx(8.0)));
+                p.vline(x, y0..=y1, (1.0, look.edge.gamma_multiply(0.7)));
+                kx += exit_gap;
+            }
             let r = PRect {
                 x: kx,
                 y: bx.y + pad,
@@ -2538,6 +2714,7 @@ impl TabView {
                 size: 14.0,
                 r: Some(13.0),
                 sunk: true,
+                floor: Some(look.well),
                 seed: i as u32,
                 ..Default::default()
             };
@@ -2603,18 +2780,28 @@ impl TabView {
                     ButtonStyle { active: slow, ..st },
                 ),
                 "lick_sel" => widgets::button(ui, r.rect(), "sel-lick", label, key, st),
-                _ => widgets::button(
-                    ui,
-                    r.rect(),
-                    "sel-clear",
-                    "",
-                    "",
-                    ButtonStyle {
-                        size: 13.0,
-                        icon: Some(Icon::X),
-                        ..st
-                    },
-                ),
+                _ => {
+                    // red (owner: "so people know, okay, I can exit from there")
+                    let resp = widgets::button(
+                        ui,
+                        r.rect(),
+                        "sel-clear",
+                        "",
+                        "",
+                        ButtonStyle {
+                            size: 13.0,
+                            icon: Some(Icon::X),
+                            icon_size: 18.0,
+                            floor: Some(look.exit),
+                            color: Some(look.exit_ink),
+                            ..st
+                        },
+                    );
+                    if resp.hovered() {
+                        tip = Some((r, "Closes this and lets the selection go (Esc)".into()));
+                    }
+                    resp
+                }
             };
             if resp.clicked() {
                 acts.push(TabAct::Act(action));
@@ -2622,27 +2809,20 @@ impl TabView {
             kx += w + gap;
         }
         if let Some((r, tip)) = tip {
-            // what the first key does, over it
-            let st = Style::new(13.0, 700, th.text);
-            let pw = tw(&ctx, &tip, st) + ipx(28.0);
-            let ph = ipx(34.0);
-            let plate = PRect {
-                x: (well.x + ipx(8.0))
-                    .max((r.centerx() - (pw / 2.0).floor()).min(well.right() - ipx(8.0) - pw)),
-                y: bx.y - ipx(8.0) - ph,
-                w: pw,
-                h: ph,
-            };
-            paint::raised(&p, plate.rect(), Some(14.0), 4.0, Fill::Base, 0.0);
-            put(
-                &p,
-                &tip,
-                plate.centerx(),
-                plate.centery(),
-                Align2::CENTER_CENTER,
-                st,
-                None,
+            // what the first key does, over it (the one plate, P57.3)
+            let tip = Tip::parse(&tip);
+            let area = Rect::from_min_max(
+                pos2(well.rect().min.x + units::px(8.0), f32::MIN),
+                pos2(well.rect().max.x - units::px(8.0), f32::MAX),
             );
+            // (under the bar where it's at the well's top: no room over it)
+            let above = bx.rect().min.y - well.rect().min.y > units::px(50.0);
+            let (y, anchor) = if above {
+                (bx.rect().min.y - units::px(8.0), Align2::CENTER_BOTTOM)
+            } else {
+                (bx.rect().max.y + units::px(8.0), Align2::CENTER_TOP)
+            };
+            qrs_ui::tip::draw(&p, &tip, pos2(r.rect().center().x, y), anchor, area);
         }
         acts
     }

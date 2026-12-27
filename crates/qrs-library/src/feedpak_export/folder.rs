@@ -52,6 +52,58 @@ pub fn made_by_older_converter(target: &Path) -> bool {
     named && version < super::EXPORT_VERSION
 }
 
+/// The psarc a pack says it was made from (`rocksmith.rsplay_id`, "file_p.psarc|SongKey"); None when it says
+/// nothing or can't be read.
+fn made_from(target: &Path) -> Option<String> {
+    let id = qrs_formats::feedpak::FeedpakPackage::open(target)
+        .ok()?
+        .source_id();
+    (!id.is_empty()).then_some(id)
+}
+
+/// Where `psarc`'s song (`id`, its rsplay_id) goes in `to`, and whether its pack is there already: "Artist - Title",
+/// then " (2)"... passing over names another song of this run has (`taken`, in any case: Windows) and packs made from
+/// something else (P61: a pack of the same name was taken for this song's, which was then never converted).
+fn place(to: &Path, stem: &str, id: &str, dir: bool, taken: &mut HashSet<String>) -> (PathBuf, bool) {
+    let (mut free, mut n) = (None, 1);
+    loop {
+        let file = if n == 1 {
+            format!("{stem}.feedpak")
+        } else {
+            format!("{stem} ({n}).feedpak")
+        };
+        let path = to.join(&file);
+        if !taken.contains(&file.to_lowercase()) {
+            // (a folder pack is whole once it has its manifest: one cut short before P53.8 is made again)
+            let there = if dir {
+                path.join("manifest.yaml").is_file()
+            } else {
+                path.exists()
+            };
+            if there && made_from(&path).is_some_and(|m| m.to_lowercase() == id.to_lowercase()) {
+                taken.insert(file.to_lowercase());
+                return (path, true);
+            }
+            if !there && free.is_none() {
+                free = Some((n, path));
+            }
+        }
+        // (a few past the first free name: this song's pack may sit after one since deleted)
+        if let Some((first, path)) = &free
+            && n >= first + 3
+        {
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_lowercase();
+            taken.insert(name);
+            return (path.clone(), false);
+        }
+        n += 1;
+    }
+}
+
 /// How one song went.
 enum Done {
     Made,
@@ -105,7 +157,7 @@ pub fn convert_folder_with(
         files: files.len(),
         ..Default::default()
     });
-    let taken = Mutex::new(HashSet::<PathBuf>::new());
+    let taken = Mutex::new(HashSet::<String>::new());
     let workers = workers
         .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4))
         .clamp(1, 8);
@@ -137,33 +189,16 @@ pub fn convert_folder_with(
                             .file_stem()
                             .map(|s| s.to_string_lossy().into_owned())
                             .unwrap_or_default();
-                        // the same artist and title from two files: the second gets " (2)"
-                        let target = {
+                        // the psarc's rsplay_id, as `export` writes it
+                        let id = format!("{name}|{}", sk.as_deref().unwrap_or(""));
+                        let (target, there) = {
                             let mut t = taken.lock().unwrap_or_else(|e| e.into_inner());
-                            let mut n = 1;
-                            loop {
-                                let file = if n == 1 {
-                                    format!("{stem}.feedpak")
-                                } else {
-                                    format!("{stem} ({n}).feedpak")
-                                };
-                                let path = to.join(file);
-                                if t.insert(path.clone()) {
-                                    break path;
-                                }
-                                n += 1;
-                            }
+                            place(to, &stem, &id, dir, &mut t)
                         };
                         let shown = target
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_default();
-                        // (a folder pack is whole once it has its manifest: one cut short before P53.8 is made again)
-                        let there = if dir {
-                            target.join("manifest.yaml").is_file()
-                        } else {
-                            target.exists()
-                        };
                         let older = there && !force && made_by_older_converter(&target);
                         if there && !force && !older {
                             results.push(Ok((shown, Done::Skipped)));
@@ -249,5 +284,44 @@ mod tests {
         for p in [&current, &own, &other, &broken] {
             assert!(!made_by_older_converter(p), "{}", p.display());
         }
+    }
+
+    fn demo_in(dir: &Path, name: &str) {
+        use qrs_formats::testutil::{TEST_PSARC_KEY, demo_psarc};
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(name), demo_psarc(Some(&TEST_PSARC_KEY))).unwrap();
+    }
+
+    /// P61: a song is "already there" only when the pack was made from that psarc: a pack of the same artist and
+    /// title made from another file was taken for it, and the song silently left out. (The synthetic psarc has no
+    /// real audio, so "not skipped" shows as a conversion that fails on it.)
+    #[test]
+    fn only_the_same_psarcs_pack_counts_as_already_there() {
+        let d = tempfile::tempdir().unwrap();
+        let (from, to) = (d.path().join("a"), d.path().join("out"));
+        demo_in(&from, "m_p.psarc");
+        let keys = qrs_formats::testutil::test_keys();
+        let name = super::super::default_out(&from.join("m_p.psarc"), &keys, None);
+        let stem = name.file_stem().unwrap().to_string_lossy().into_owned();
+        let made = |file: &str, id: &str| {
+            std::fs::create_dir_all(&to).unwrap();
+            pack(&to, file, &format!("rocksmith:\n  rsplay_id: \"{id}\"\n"));
+        };
+        made(&format!("{stem}.feedpak"), "z_p.psarc|");
+        let go = || convert_folder(&keys, &from, &to, true, false, &AtomicBool::new(false), &|_| {}).unwrap();
+        assert_eq!(go().skipped, 0, "another file's pack");
+        made(&format!("{stem} (2).feedpak"), "M_P.PSARC|");
+        assert_eq!(go().skipped, 1, "its own pack, whatever the case");
+    }
+
+    /// P61: two songs of one run never share a name, in any case (Windows).
+    #[test]
+    fn names_differing_in_case_dont_collide() {
+        let d = tempfile::tempdir().unwrap();
+        let mut taken = HashSet::new();
+        let (a, _) = place(d.path(), "Band - Go", "a.psarc|", false, &mut taken);
+        let (b, _) = place(d.path(), "BAND - GO", "b.psarc|", false, &mut taken);
+        assert_eq!(a, d.path().join("Band - Go.feedpak"));
+        assert_eq!(b, d.path().join("BAND - GO (2).feedpak"));
     }
 }

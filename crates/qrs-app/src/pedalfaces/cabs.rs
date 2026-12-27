@@ -11,14 +11,13 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use eframe::egui::{Align2, Color32, Painter, Pos2, Rect, Shape, Stroke, Vec2, pos2, vec2};
+use eframe::egui::{Align2, Color32, Painter, Pos2, Rect, Stroke, Vec2, pos2, vec2};
 use qrs_audio::board::{Block, Face};
 use qrs_ui::knobs::{self, KnobStyle, Scale};
-use qrs_ui::paint::{self, Store};
 use qrs_ui::raster::Image;
 use qrs_ui::theme::t;
 
-use super::amps::{self, Amp, Cloth, Cv, c32, ca, cloth, ghost, grille, logo, tolex};
+use super::amps::{self, Amp, Cloth, Cv, c32, ghost, grille, logo, tolex, weave};
 use super::{Detail, Hot, Layout, Lettering};
 
 /// How the 2x12 is dressed (the others have one look each).
@@ -44,7 +43,7 @@ fn size(id: &str) -> Vec2 {
         "cab_1x12" => vec2(162.0, 142.0),
         "cab_2x12" => vec2(236.0, 186.0),
         "cab_4x12" => vec2(212.0, 210.0),
-        "cab_8x10" => vec2(112.0, 212.0),
+        "cab_8x10" => vec2(130.0, 212.0),
         "cab_4x10" => vec2(196.0, 204.0),
         "cab_2x10" => vec2(196.0, 140.0),
         "cab_4x15" => vec2(176.0, 236.0),
@@ -56,6 +55,12 @@ fn size(id: &str) -> Vec2 {
 /// The engineer's strip beside the cab in Full (P37.13): its width at a face 200 points high (it scales with the face).
 const STRIP_W: f32 = 236.0;
 const UNIT_H: f32 = 200.0;
+
+/// How much of the face's height the strip takes: it stops short of the cabinet's top (as high it was the larger thing
+/// on the page, a dark wall in Daylight; P61 R3 D1083, R4 D1086).
+const STRIP_H: f32 = 0.84;
+/// From one fader across to the next, at the face's own scale.
+pub(super) const FADER_PITCH: f32 = 44.0 * STRIP_H;
 
 /// The open unit's size: the cabinet at its proportions, 200 points high, and the strip beside it.
 pub(super) fn unit_size(b: &Block) -> Vec2 {
@@ -89,6 +94,17 @@ fn cab_rect(id: &str, a: Rect) -> Rect {
         pos2(a.min.x, a.min.y + top.clamp(2.0, 10.0)),
         pos2(a.max.x, a.max.y - bot.clamp(2.0, 10.0)),
     )
+}
+
+/// The mic that's heard: 0 a dynamic, 1 a ribbon, 2 a condenser (a named one is what it is, whatever Mic type says).
+pub fn mic_kind(b: &Block) -> usize {
+    let named = b.def().knob_index("mic_model").map_or(0.0, |k| b.v[k].round());
+    match named as usize {
+        1 | 3 => 0,
+        2 => 1,
+        4 => 2,
+        _ => b.v[2].round().clamp(0.0, 2.0) as usize,
+    }
 }
 
 /// The grille(s) and speakers: (grilles, speakers (centre, radius), the one the mic is on).
@@ -131,12 +147,12 @@ fn parts(id: &str, look: Look, c: Rect) -> (Vec<Rect>, Vec<(Pos2, f32)>, usize) 
             (vec![g], s, 3)
         }
         "cab_8x10" => {
-            let b = 0.14;
-            let gap = 0.03;
+            let b = 0.095;
+            let gap = 0.025;
             let half = (1.0 - 2.0 * b * w / h - gap) / 2.0;
             let g1 = at(b, b * w / h, 1.0 - 2.0 * b, half);
             let g2 = at(b, b * w / h + half + gap, 1.0 - 2.0 * b, half);
-            let r = w * 0.19;
+            let r = w * 0.182;
             let mut s = Vec::new();
             for g in [g1, g2] {
                 for (a, bb) in [(0.27, 0.25), (0.73, 0.25), (0.27, 0.75), (0.73, 0.75)] {
@@ -247,24 +263,33 @@ fn art(id: &str, look: Look, a: Rect, ppp: f32) -> Image {
     }
     // the covering
     match (id, look) {
-        ("cab_1x12", _) | ("cab_4x10_open", _) => cv.pattern(c, rad, |x, y| {
-            let d = cloth(Cloth::Tweed, x, y, 1.0);
-            let e = (x.min(w - x).min(y).min(h - y) / (w.min(h) * 0.12)).clamp(0.0, 1.0);
-            let burn = (1.0 - e).powf(1.5) * 0.55;
-            let lit = 0.08 * (1.0 - y / h * 3.0).max(0.0);
-            let f = |v: f32, kk: f32| v * (1.0 - burn * kk) + lit;
-            [f(d[0], 0.9), f(d[1], 1.05), f(d[2], 1.25), 1.0]
-        }),
-        ("cab_2x12", Look::Dartford) => cv.pattern(c, rad, |x, y| {
-            let d = cloth(Cloth::Basket, x, y, k);
-            let s = 0.05 * (1.0 - y / h * 4.0).max(0.0) - 0.1 * ((y / h - 0.7) * 3.0).max(0.0);
-            [d[0] + s, d[1] + s, d[2] + s, 1.0]
-        }),
-        ("cab_1x15", _) => cv.pattern(c, rad, |x, y| {
-            let d = cloth(Cloth::BlueCheck, x, y, 1.0);
-            let s = 0.05 * (1.0 - y / h * 4.0).max(0.0) - 0.12 * ((y / h - 0.7) * 3.0).max(0.0);
-            [d[0] + s, d[1] + s, d[2] + s, 1.0]
-        }),
+        ("cab_1x12", _) | ("cab_4x10_open", _) => {
+            let tweed = weave(Cloth::Tweed, 1.0, cv.s);
+            cv.pattern(c, rad, |x, y| {
+                let d = tweed.at(x, y);
+                let e = (x.min(w - x).min(y).min(h - y) / (w.min(h) * 0.12)).clamp(0.0, 1.0);
+                let burn = (1.0 - e).powf(1.5) * 0.55;
+                let lit = 0.08 * (1.0 - y / h * 3.0).max(0.0);
+                let f = |v: f32, kk: f32| v * (1.0 - burn * kk) + lit;
+                [f(d[0], 0.9), f(d[1], 1.05), f(d[2], 1.25), 1.0]
+            })
+        }
+        ("cab_2x12", Look::Dartford) => {
+            let basket = weave(Cloth::Basket, k, cv.s);
+            cv.pattern(c, rad, |x, y| {
+                let d = basket.at(x, y);
+                let s = 0.05 * (1.0 - y / h * 4.0).max(0.0) - 0.1 * ((y / h - 0.7) * 3.0).max(0.0);
+                [d[0] + s, d[1] + s, d[2] + s, 1.0]
+            })
+        }
+        ("cab_1x15", _) => {
+            let check = weave(Cloth::BlueCheck, 1.0, cv.s);
+            cv.pattern(c, rad, |x, y| {
+                let d = check.at(x, y);
+                let s = 0.05 * (1.0 - y / h * 4.0).max(0.0) - 0.12 * ((y / h - 0.7) * 3.0).max(0.0);
+                [d[0] + s, d[1] + s, d[2] + s, 1.0]
+            })
+        }
         ("cab_4x12", _) | ("cab_4x15", _) => cv.pattern(c, rad, tolex(0x121212, 1.4, h)),
         ("cab_4x10", _) => cv.pattern(c, rad, tolex(0x202022, 0.6, h)),
         _ => cv.pattern(c, rad, tolex(0x141414, 0.9, h)),
@@ -430,6 +455,12 @@ fn art(id: &str, look: Look, a: Rect, ppp: f32) -> Image {
             cv.rr(q, 2.0, 0x0b0b0c, 1.0);
         }
     }
+    let black = matches!(id, "cab_8x10" | "cab_4x10" | "cab_2x10" | "cab_4x15");
+    if black {
+        for gg in &gs {
+            cones(&mut cv, *gg, &sps);
+        }
+    }
     // light from above, shade at the sides
     cv.rr_v(
         c,
@@ -454,7 +485,44 @@ fn art(id: &str, look: Look, a: Rect, ppp: f32) -> Image {
         ],
     );
     cv.rr_stroke(c, rad, 1.0, 0x000000, 0.7);
+    if black {
+        // (its edge catches the light: black stood on a dark room without an outline)
+        cv.rr_stroke(c.shrink(1.4), rad, 1.2, 0xc8d4e4, 0.2);
+    }
     cv.image()
+}
+
+/// The cones behind a black grille: paper lighter than the cloth round it, lit from the upper left, the frame's edge and
+/// the cap catching it (P61 R3, D1083: black on black, neither they nor the mic before them showed).
+fn cones(cv: &mut Cv, g: Rect, sps: &[(Pos2, f32)]) {
+    cv.pattern(g, 2.0, |x, y| {
+        let at = g.min + vec2(x, y);
+        for &(c, r) in sps {
+            let v = (at - c) / r;
+            let d = v.length();
+            if d > 1.06 {
+                continue;
+            }
+            let side = if d > 1e-3 {
+                -(v.x * 0.65 + v.y * 0.76) / d
+            } else {
+                0.0
+            };
+            let band = |at: f32, wide: f32| (1.0 - ((d - at) / wide).abs()).max(0.0);
+            let a = if d < 0.27 {
+                // (the cap bulges out, the cone goes in: lit on opposite sides)
+                0.16 + 0.12 * side * (d / 0.27)
+            } else if d < 0.9 {
+                // (deeper towards the cap, so darker)
+                (0.03 + 0.12 * (d - 0.27) / 0.63 - 0.07 * side * d) * ((0.9 - d) / 0.05).min(1.0)
+            } else {
+                0.0
+            };
+            let a = a + band(0.98, 0.05) * (0.2 + 0.24 * side) + band(0.27, 0.025) * 0.1;
+            return [0.80, 0.86, 0.94, a.clamp(0.0, 0.6)];
+        }
+        [0.0; 4]
+    });
 }
 
 fn linen_plate(c: Rect) -> Rect {
@@ -473,8 +541,8 @@ fn fridge_plate(c: Rect) -> Rect {
 
 fn fridge_tag(c: Rect) -> Rect {
     Rect::from_min_size(
-        pos2(c.max.x - c.width() * 0.36, c.max.y - c.height() * 0.1),
-        vec2(c.width() * 0.17, c.height() * 0.032),
+        pos2(c.min.x + c.width() * 0.13, c.max.y - c.height() * 0.1),
+        vec2(c.width() * 0.24, c.height() * 0.045),
     )
 }
 
@@ -511,28 +579,17 @@ fn horn(id: &str, c: Rect) -> Option<Rect> {
 /// The 2x10's ports: two slots under the grille.
 fn ports(c: Rect) -> [Rect; 2] {
     let (w, h) = (c.width(), c.height());
-    let y = c.min.y + h * 0.83;
+    let y = c.min.y + h * 0.815;
     [0.12, 0.56].map(|fx| Rect::from_min_size(pos2(c.min.x + w * fx, y), vec2(w * 0.32, h * 0.075)))
 }
 
-/// Perforated black steel (the modern bass cabs' grille): staggered round holes, the light catching the top.
+/// Perforated black steel over a rect, the light catching the top.
 fn perforated(cv: &mut Cv, q: Rect, rad: f32) {
     let h = q.height();
+    let holes = weave(Cloth::Holes, 1.0, cv.s);
     cv.pattern(q, rad, |x, y| {
-        let s = 3.4;
-        let row = (y / s).floor();
-        let ox = if (row as i32) % 2 == 0 { 0.0 } else { s * 0.5 };
-        let tx = (x + ox).rem_euclid(s) - s * 0.5;
-        let ty = y.rem_euclid(s) - s * 0.5;
-        let d = (tx * tx + ty * ty).sqrt();
+        let c = holes.at(x, y);
         let lit = 0.07 * (1.0 - y / h * 2.5).max(0.0);
-        let c = if d < 1.05 {
-            amps::rgbf(0x060607)
-        } else if d < 1.35 && ty > 0.0 {
-            amps::rgbf(0x55595e)
-        } else {
-            amps::rgbf(0x2c2e31)
-        };
         [c[0] + lit, c[1] + lit, c[2] + lit, 1.0]
     });
     cv.rr_stroke(q, rad, 1.4, 0x000000, 0.7);
@@ -542,7 +599,7 @@ pub(super) fn layout(b: &Block, r: Rect, detail: Detail) -> Layout {
     let def = b.def();
     let a = art_rect(def.id, r, detail);
     let c = cab_rect(def.id, a);
-    let (gs, sps, mic) = parts(def.id, look_of(b), c);
+    let (gs, ..) = parts(def.id, look_of(b), c);
     let mut l = Layout {
         radius: if detail == Detail::Full {
             10.0
@@ -551,7 +608,6 @@ pub(super) fn layout(b: &Block, r: Rect, detail: Detail) -> Layout {
         },
         panel: gs[0],
         name: gs[0],
-        cone: sps.get(mic).copied(),
         led: pos2(r.max.x - 10.0, r.min.y + 10.0),
         switch: Rect::NOTHING,
         ..Default::default()
@@ -563,11 +619,12 @@ pub(super) fn layout(b: &Block, r: Rect, detail: Detail) -> Layout {
         let x1 = r.max.x - 14.0 * k;
         let x0 = (x1 - (STRIP_W - 30.0) * k).max(a.max.x + 10.0);
         let cw = (x1 - x0).max(40.0);
-        let mut y = r.min.y + 26.0 * k;
+        let v = STRIP_H;
+        let mut y = r.max.y - r.height() * v + 26.0 * k * v;
         for i in [0usize, 1] {
             l.faders
                 .push((i, Rect::from_min_size(pos2(x0, y), vec2(cw, 8.0 * k))));
-            y += 44.0 * k;
+            y += FADER_PITCH * k;
         }
         l.choices
             .push((2, Rect::from_min_size(pos2(x0, y - 6.0 * k), vec2(cw, 20.0 * k))));
@@ -584,7 +641,60 @@ pub(super) fn layout(b: &Block, r: Rect, detail: Detail) -> Layout {
     l
 }
 
-/// The body (cached per size): in the editor, the strip the controls sit on; the cabinet itself is drawn (and cached
+/// The plate the controls sit on beside the cabinet (Full).
+fn strip(r: Rect, l: &Layout) -> Rect {
+    let x = l.faders.first().map_or(r.max.x, |f| f.1.min.x);
+    let top = r.max.y - r.height() * STRIP_H;
+    Rect::from_min_max(pos2(x - 16.0 * r.height() / UNIT_H, top), r.max)
+}
+
+/// The strip's shadow, under it.
+pub(super) fn cast_strip(p: &Painter, r: Rect, l: &Layout) {
+    if !l.faders.is_empty() {
+        super::light::cast(p, strip(r, l), 4.6 * r.height() / UNIT_H);
+    }
+}
+
+/// The strip in the room's light: on a light page the daylight falling across its face (P61 R4, D1086: the same dark steel stood in Daylight as a hole in the page).
+fn stand(p: &Painter, q: Rect, k: f32) {
+    if t().dark && !qrs_ui::theme::dark_in_art() {
+        return;
+    }
+    p.rect_stroke(
+        q,
+        4.6 * k,
+        Stroke::new(1.0, Color32::from_black_alpha(60)),
+        eframe::egui::StrokeKind::Outside,
+    );
+    let i = q.shrink(1.0);
+    let wash = |a: u8| Color32::from_rgba_unmultiplied(255, 246, 230, a);
+    let mut m = eframe::egui::Mesh::default();
+    for (at, a) in [
+        (i.left_top(), 56),
+        (i.right_top(), 32),
+        (i.right_bottom(), 10),
+        (i.left_bottom(), 24),
+    ] {
+        m.colored_vertex(at, wash(a));
+    }
+    m.add_triangle(0, 1, 2);
+    m.add_triangle(0, 2, 3);
+    p.add(m);
+}
+
+/// The cabinet itself in its face `r`, down to its feet.
+pub(super) fn standing(b: &Block, r: Rect, l: &Layout) -> Rect {
+    let detail = if l.faders.is_empty() {
+        Detail::Board
+    } else {
+        Detail::Full
+    };
+    let a = art_rect(b.def().id, r, detail);
+    let c = cab_rect(b.def().id, a);
+    Rect::from_min_max(c.min, pos2(c.max.x, a.max.y))
+}
+
+/// The body (cached per size): when open, the strip the controls sit on; the cabinet itself is drawn (and cached
 /// by its look) in `controls`.
 pub(super) fn body(_b: &Block, r: Rect, l: &Layout, ppp: f32) -> Image {
     if l.faders.is_empty() {
@@ -593,154 +703,13 @@ pub(super) fn body(_b: &Block, r: Rect, l: &Layout, ppp: f32) -> Image {
     let Some(mut cv) = Cv::new(r, ppp) else {
         return Image::new(1, 1);
     };
-    cv.rr(r.shrink(0.5), 10.0, 0x1d1f23, 1.0);
-    cv.rr_stroke(r.shrink(0.5), 10.0, 1.0, 0xffffff, 0.07);
+    // (the strip only: the cabinet stands on its own beside it, P61)
+    // (the same steel as an added knob's bracket, P61 R3)
+    super::bracket::steel(&mut cv, strip(r, l).shrink(0.5), r.height() / UNIT_H * 1.15);
     cv.image()
 }
 
-/// The mic types' silhouettes, the head at `m`; returns where the stand holds it.
-fn mic(p: &Painter, m: Pos2, kind: usize, s: f32) -> Pos2 {
-    let poly = |pts: &[Vec2], fill: Color32| {
-        let v: Vec<Pos2> = pts.iter().map(|&q| m + q * s).collect();
-        p.add(Shape::convex_polygon(
-            v,
-            fill,
-            Stroke::new(0.5, Color32::from_black_alpha(160)),
-        ));
-    };
-    match kind {
-        0 => {
-            // a 57-style dynamic, end-on, angled down and right
-            let (sn, cs) = 36f32.to_radians().sin_cos();
-            let ax = vec2(cs, sn);
-            let pp = vec2(-sn, cs);
-            let quad = |a0: f32, a1: f32, w0: f32, w1: f32| {
-                vec![
-                    ax * a0 - pp * w0,
-                    ax * a1 - pp * w1,
-                    ax * a1 + pp * w1,
-                    ax * a0 + pp * w0,
-                ]
-            };
-            let sh: Vec<Pos2> = quad(0.0, 140.0, 9.6, 6.6)
-                .iter()
-                .map(|&q| m + q * s + vec2(6.0, 7.0) * s)
-                .collect();
-            p.add(Shape::convex_polygon(
-                sh,
-                Color32::from_black_alpha(90),
-                Stroke::NONE,
-            ));
-            poly(&quad(40.0, 128.0, 7.6, 6.6), c32(0x141517));
-            poly(&quad(128.0, 140.0, 6.4, 6.4), c32(0xc3c8cd));
-            poly(&quad(36.0, 40.0, 7.7, 7.7), c32(0x1b1c1e));
-            poly(&quad(0.0, 36.0, 9.6, 7.7), c32(0x5c6065));
-            for k in 1..6 {
-                let a = 6.0 * k as f32;
-                p.line_segment(
-                    [m + (ax * a - pp * 8.6) * s, m + (ax * a + pp * 8.6) * s],
-                    Stroke::new(0.6, ca(0x26282b, 0.8)),
-                );
-            }
-            p.line_segment(
-                [m + (ax * 42.0 - pp * 5.5) * s, m + (ax * 126.0 - pp * 4.8) * s],
-                Stroke::new(0.8, ca(0xffffff, 0.16)),
-            );
-            m + (ax * 104.0 + pp * 14.0) * s
-        }
-        1 => {
-            // a slim ribbon, side-on
-            let body = Rect::from_min_max(m + vec2(-11.0, -64.0) * s, m + vec2(11.0, 60.0) * s);
-            p.rect_filled(
-                body.translate(vec2(7.0, 5.0) * s),
-                11.0 * s,
-                Color32::from_black_alpha(90),
-            );
-            p.rect_filled(body, 11.0 * s, c32(0xbfc4c9));
-            p.rect_filled(
-                Rect::from_min_max(body.min, pos2(body.min.x + 6.0 * s, body.max.y)),
-                6.0 * s,
-                ca(0xffffff, 0.35),
-            );
-            let win = Rect::from_min_max(m + vec2(-7.0, -55.0) * s, m + vec2(7.0, 15.0) * s);
-            p.rect_filled(win, 7.0 * s, c32(0x26282b));
-            p.rect_filled(win.shrink2(vec2(4.5 * s, 3.0 * s)), 3.0 * s, ca(0x0d0e0f, 0.8));
-            p.rect_filled(
-                Rect::from_min_max(m + vec2(-8.0, 59.0) * s, m + vec2(8.0, 67.0) * s),
-                1.5 * s,
-                c32(0x2b2d31),
-            );
-            m + vec2(0.0, 76.0) * s
-        }
-        _ => {
-            // a large-diaphragm condenser in its shock mount
-            let head = Rect::from_min_max(m + vec2(-16.0, -66.0) * s, m + vec2(16.0, -6.0) * s);
-            let body = Rect::from_min_max(m + vec2(-15.0, 0.0) * s, m + vec2(15.0, 78.0) * s);
-            p.rect_filled(
-                Rect::from_min_max(head.min, body.max).translate(vec2(9.0, 6.0) * s),
-                14.0 * s,
-                Color32::from_black_alpha(90),
-            );
-            p.rect_filled(body, 6.0 * s, c32(0xb9bec3));
-            p.rect_filled(
-                Rect::from_min_max(body.min, pos2(body.min.x + 8.0 * s, body.max.y)),
-                4.0 * s,
-                ca(0xffffff, 0.3),
-            );
-            p.rect_filled(head, 15.0 * s, c32(0xc9cdd2));
-            for k in 0..8 {
-                let y = head.min.y + head.height() * (k as f32 + 0.5) / 8.0;
-                p.line_segment(
-                    [pos2(head.min.x + 2.0 * s, y), pos2(head.max.x - 2.0 * s, y)],
-                    Stroke::new(0.5, ca(0x6f757b, 0.7)),
-                );
-            }
-            p.line_segment(
-                [
-                    pos2(head.min.x, head.center().y),
-                    pos2(head.max.x, head.center().y),
-                ],
-                Stroke::new(1.2 * s.max(0.6), c32(0xa7adb3)),
-            );
-            p.rect_filled(
-                Rect::from_min_max(m + vec2(-17.5, -8.0) * s, m + vec2(17.5, -1.0) * s),
-                2.0 * s,
-                c32(0x9da3a9),
-            );
-            // the shock mount's ring
-            let ring: Vec<Pos2> = (0..=24)
-                .map(|i| {
-                    let a = i as f32 / 24.0 * std::f32::consts::TAU;
-                    m + vec2(30.0 * a.cos(), 18.0 + 9.0 * a.sin()) * s
-                })
-                .collect();
-            p.add(Shape::line(ring, Stroke::new((3.0 * s).max(1.0), c32(0x1b1d20))));
-            m + vec2(41.0, 33.0) * s
-        }
-    }
-}
-
-/// The stand from the clip down to the floor: a boom, a pole, three legs.
-fn stand(p: &Painter, joint: Pos2, floor: f32, s: f32) {
-    let dark = c32(0x1b1d20);
-    let w = (3.6 * s).max(1.2);
-    let px = joint.x + 34.0 * s;
-    let py = (joint.y + 14.0 * s).min(floor - 10.0 * s);
-    let hub = floor - (26.0 * s).max(6.0);
-    p.line_segment([joint, pos2(px, py)], Stroke::new(w, dark));
-    p.line_segment([pos2(px, py), pos2(px, hub)], Stroke::new(w, dark));
-    p.line_segment(
-        [pos2(px - w * 0.3, py), pos2(px - w * 0.3, hub)],
-        Stroke::new((w * 0.25).max(0.5), c32(0x62676d)),
-    );
-    let leg = (24.0 * s).max(6.0);
-    for dx in [-leg, leg, leg * 0.25] {
-        p.line_segment([pos2(px, hub), pos2(px + dx, floor)], Stroke::new(w * 0.9, dark));
-    }
-    p.circle_filled(joint, w * 1.1, c32(0x2a2b2e));
-}
-
-/// What's drawn live over the body: the cabinet (cached), the mic, the controls in the editor.
+/// What's drawn live over the body: the cabinet (cached), the mic, the controls when open.
 pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Detail, hot: Hot) {
     let def = b.def();
     let th = t();
@@ -756,6 +725,7 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
     let a = art_rect(def.id, r, detail);
     let c = cab_rect(def.id, a);
     let ppp = p.pixels_per_point();
+    super::light::cast(p, c, l.radius.min(c.width() * 0.05));
     let k = super::key((
         "cab-art",
         def.id,
@@ -763,10 +733,11 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
         (a.width() * ppp) as i32,
         (a.height() * ppp) as i32,
     ));
-    let (tex, _) = paint::texture(ctx, Store::Face, k, || art(def.id, look, a, ppp));
+    let id = def.id;
+    let tex = super::ahead::texture(ctx, k, || Box::new(move || art(id, look, a, ppp)));
     p.image(
         tex,
-        a,
+        super::on_pixels(a, ppp),
         Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
         Color32::WHITE,
     );
@@ -867,12 +838,18 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
             let (y, al) = if def.id == "cab_4x10" {
                 (g.min.y + g.height() * 0.035, Align2::RIGHT_TOP)
             } else {
-                (c.max.y - h * 0.035, Align2::RIGHT_BOTTOM)
+                (c.max.y - h * 0.022, Align2::LEFT_BOTTOM)
+            };
+            // (the 2x10's at the left: the mic's stand is in front of the right corner)
+            let x = if def.id == "cab_4x10" {
+                g.max.x - g.width() * 0.04
+            } else {
+                g.min.x + g.width() * 0.02
             };
             logo(
                 p,
                 word,
-                pos2(g.max.x - g.width() * 0.04, y),
+                pos2(x, y),
                 al,
                 (h * 0.06).clamp(6.0, 18.0),
                 c32(0xd8dbe0),
@@ -910,87 +887,107 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
             );
         }
     }
-    // the mic on its stand in front of one speaker: Mic slides it from the edge (0) to the cap (10), Distance pulls
-    // it back (smaller, its shadow further off)
+    // the mic on its boom in front of one speaker: Mic slides it from the edge (0) to the cap (10), Distance pulls it
+    // back (smaller, its shadow further off)
     if let Some(&(sc, sr)) = sps.get(mic_i) {
         let u = (b.v[0] / 10.0).clamp(0.0, 1.0);
         let dist = (b.v[1] / 10.0).clamp(0.0, 1.0);
-        let kind = b.v[2].round().clamp(0.0, 2.0) as usize;
-        let s = sr * 0.0105 * (1.0 - dist * 0.3) * if kind == 0 { 1.0 } else { 0.85 };
+        let kind = mic_kind(b);
+        // (the fridge's tens are small on the page: its mic a little over their scale, to be seen)
+        let s = sr * if def.id == "cab_8x10" { 0.0134 } else { 0.0112 } * if kind == 0 { 1.0 } else { 0.85 };
         let m = pos2(sc.x - (1.0 - u) * sr * 0.85, sc.y);
-        let floor = a.max.y;
-        // the stand goes behind the mic
-        let joint = match kind {
-            0 => {
-                let (sn, cs) = 36f32.to_radians().sin_cos();
-                m + (vec2(cs, sn) * 104.0 + vec2(-sn, cs) * 14.0) * s
-            }
-            1 => m + vec2(0.0, 76.0) * s,
-            _ => m + vec2(41.0, 33.0) * s,
-        };
-        stand(p, joint, floor, s * 1.6);
-        mic(p, m, kind, s);
+        // (on a low stand in front of the cabinet's lower right corner, P61 R3: the arm came out of the controls)
+        let foot = pos2(c.max.x - w * 0.13, a.max.y - h * 0.004);
+        super::mic::draw(p, m, kind, s, dist, foot, h * 0.2, c);
         let any_hot = matches!(hot.hover.or(hot.active), Some(0..=2));
         if any_hot {
             p.circle_stroke(m, sr * 0.22, Stroke::new(1.5, th.accent));
         }
     }
+    // (the mic panel is on the cab's dark screen in every theme: the dark theme's sliders and chips, not
+    // Daylight's white tracks inside the dark card, P57.31)
     if detail == Detail::Full {
-        let ink = th.caption;
-        for &(i, track) in &l.faders {
-            super::fader(
-                p,
-                track,
-                &def.knobs[i],
-                b.v[i],
-                Face::Cab,
-                ink,
-                hot.active == Some(i) || hot.hover == Some(i),
-            );
-        }
-        for &(i, cr) in &l.choices {
-            super::choice(
-                p,
-                cr,
-                def.knobs[i],
-                b.v[i],
-                Face::Cab,
-                ink,
-                def.colour,
-                hot.hover == Some(i),
-            );
-        }
-        for &(i, kc, d) in &l.knobs {
-            let kd = &def.knobs[i];
-            knobs::knob_in(
-                p,
-                kc,
-                d,
-                kd.to_u(b.v[i]),
-                Scale {
-                    zero: None,
-                    ..Default::default()
-                },
-                Some(KnobStyle::Chrome),
-                qrs_ui::glass::State::of(hot.hover == Some(i), hot.active == Some(i)),
-            );
-            let shown = hot.active == Some(i) || hot.hover == Some(i);
-            let pos = pos2(kc.x, kc.y + d * 0.5 + 10.0);
-            let n = l.knobs.len().max(1) as f32;
-            let col = l.faders.first().map_or(d + 26.0, |f| f.1.width() / n).max(d);
-            if shown {
-                qrs_ui::text::draw(
+        crate::layoutcheck::read_in_art(ctx, strip(r, l));
+        stand(p, strip(r, l), r.height() / UNIT_H);
+        qrs_ui::theme::in_art(|| {
+            let th = t();
+            let ink = th.caption;
+            for &(i, track) in &l.faders {
+                super::fader(
                     p,
-                    &kd.text(b.v[i]),
-                    pos,
-                    Align2::CENTER_CENTER,
-                    qrs_ui::text::Style::new(10.0, 800, th.accent_ink),
-                    Some(col),
+                    track,
+                    &def.knobs[i],
+                    b.v[i],
+                    Face::Cab,
+                    ink,
+                    hot.active == Some(i) || hot.hover == Some(i),
                 );
-            } else {
-                super::label(p, kd.label, pos, 8.0, ink, col - 4.0);
             }
-        }
+            for &(i, cr) in &l.choices {
+                super::choice(
+                    p,
+                    cr,
+                    def.knobs[i],
+                    b.v[i],
+                    Face::Cab,
+                    ink,
+                    def.colour,
+                    hot.hover == Some(i),
+                );
+            }
+            // (the names one size: the widest sets it)
+            let col = l
+                .faders
+                .first()
+                .map_or(60.0, |f| f.1.width() / l.knobs.len().max(1) as f32);
+            let size = l
+                .knobs
+                .iter()
+                .fold(super::strip_print(p, r.height() / UNIT_H), |z, k| {
+                    let w = super::names::breadth(ctx, def.knobs[k.0].label, Lettering::Condensed);
+                    z.min((col - 5.0) / w.max(0.1))
+                });
+            for &(i, kc, d) in &l.knobs {
+                let kd = &def.knobs[i];
+                knobs::knob_in(
+                    p,
+                    kc,
+                    d,
+                    kd.to_u(b.v[i]),
+                    Scale {
+                        zero: None,
+                        ..Default::default()
+                    },
+                    Some(KnobStyle::Chrome),
+                    qrs_ui::glass::State::of(hot.hover == Some(i), hot.active == Some(i)),
+                );
+                let shown = hot.active == Some(i) || hot.hover == Some(i);
+                let k = r.height() / UNIT_H;
+                let pos = pos2(kc.x, kc.y + d * 0.5 + (7.0 * k).clamp(10.0, 16.0));
+                if shown {
+                    qrs_ui::text::draw(
+                        p,
+                        &kd.text(b.v[i]),
+                        pos,
+                        Align2::CENTER_CENTER,
+                        qrs_ui::text::Style::new((5.6 * k).clamp(10.0, 13.0), 800, th.accent_ink),
+                        Some(col),
+                    );
+                } else {
+                    super::lettering(
+                        p,
+                        kd.label,
+                        pos,
+                        Align2::CENTER_CENTER,
+                        size,
+                        super::STAMPED,
+                        col,
+                        Lettering::Condensed,
+                        true,
+                    );
+                }
+            }
+        });
     }
 }
 

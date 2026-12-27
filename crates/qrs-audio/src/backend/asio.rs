@@ -15,18 +15,27 @@ const HOST: Option<cpal::HostId> = Some(cpal::HostId::Asio);
 /// `helper()` has been called (the programs do, first thing), each driver is first loaded by a helper process, this
 /// program run again with `--asio-probe`, and this process sees and loads only those that loaded there (the patched
 /// asio-sys, D186). A driver that crashes or hangs the helper is left out until quickRS restarts (`left_out`).
-/// Without the helper (tests, examples) the drivers are loaded here, as before.
+/// Without the helper no driver is listed or loaded, so `cargo test` never touches the PC's sound drivers (P61,
+/// D898); the examples ask for them with `in_process`.
 pub fn enumerate() -> Vec<DeviceInfo> {
     match HELPER.get() {
         Some(exe) => probe::enumerate(exe),
-        None => enumerate_here(),
+        None if IN_PROCESS.load(std::sync::atomic::Ordering::Relaxed) => enumerate_here(),
+        None => Vec::new(),
     }
 }
 
+static IN_PROCESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Load the ASIO drivers in this process, without the helper (examples that try real devices).
+pub fn in_process() {
+    IN_PROCESS.store(true, std::sync::atomic::Ordering::Relaxed);
+    asio_sys::show_only_drivers(None);
+}
+
 /// The drivers loaded in this process. The ASIO SDK's driver list initialises COM itself and finds nothing on a
-/// thread in the multithreaded apartment unless that thread was the process's first ASIO user (measured with
-/// examples/apartment_probe.rs: the device manager's thread lost the NUX driver 5 s after start). So drivers
-/// are listed from a thread of their own, the way streams are opened (cpal_host::open).
+/// thread in the multithreaded apartment unless that thread was the process's first ASIO user (measured, D16:
+/// the device manager's thread lost the driver 5 s after start). So drivers are listed from a thread of their own, the way streams are opened (cpal_host::open).
 fn enumerate_here() -> Vec<DeviceInfo> {
     std::thread::scope(|s| {
         s.spawn(|| cpal_host::enumerate(HOST, Backend::Asio, false))
@@ -216,6 +225,40 @@ mod probe {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn tests_never_load_the_pcs_drivers() {
+            assert!(super::super::enumerate().is_empty());
+            assert!(asio_sys::Asio::new().driver_names().is_empty());
+            for name in super::super::driver_names() {
+                assert!(asio_sys::Asio::new().load_driver(&name).is_err());
+            }
+        }
+        /// P61 (R1-H1): a driver whose interface was unplugged refuses to stop, to give its buffers back, or both: it's
+        /// still exited and let go of, or the next load releases a dead one.
+        #[test]
+        fn a_driver_that_wont_stop_is_still_let_go() {
+            use std::cell::RefCell;
+            let bad = || asio_sys::AsioError::HardwareMalfunction;
+            for (stop_fails, dispose_fails) in [(false, false), (true, false), (false, true), (true, true)] {
+                let steps = RefCell::new(Vec::new());
+                let step = |name, fails: bool| {
+                    steps.borrow_mut().push(name);
+                    if fails { Err(bad()) } else { Ok(()) }
+                };
+                let left = asio_sys::bindings::leave(
+                    true,
+                    true,
+                    || step("stop", stop_fails),
+                    || step("dispose", dispose_fails),
+                    || step("exit", false),
+                    || steps.borrow_mut().push("let go"),
+                );
+                assert_eq!(*steps.borrow(), ["stop", "dispose", "exit", "let go"]);
+                assert_eq!(left.is_err(), stop_fails || dispose_fails);
+            }
+        }
+
         use crate::backend::{Backend, DeviceId, Hardware};
 
         fn dev(name: &str) -> DeviceInfo {

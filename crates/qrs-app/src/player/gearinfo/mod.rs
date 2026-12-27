@@ -1,8 +1,7 @@
-//! What the pedalboard's editor says about each model (PLAN.md P21.4): an About card (the real unit it's after,
+//! What the amp room says about each model (PLAN.md P21.4): an About card (the real unit it's after,
 //! its era, what it is, famous records), a plain-English tip for every knob with its sweet spot, and a few named
 //! starting points. New code (no Python source). Data only; keyed by the catalogue's model ids and knob keys,
-//! which never change (D26). `info` holds the amp room's "i" dot text (P37.14): the real unit each model is
-//! inspired by (brand only in the `brands` build), its era, about, players and a line per front control.
+//! which never change (D26). `info` holds what the gear is found by (P37.14).
 
 #[cfg(test)]
 use qrs_audio::board::{MODELS, Unit};
@@ -11,11 +10,11 @@ use qrs_audio::board::{ModelDef, catalog};
 mod data;
 mod info;
 
-#[allow(unused_imports)] // (the room's "i" dot reads them, P37.14)
-pub use info::{INFO, Info, info};
+pub use info::info;
 
 /// A knob's tip: what it does, where it usually sits.
 #[derive(Clone, Copy, Debug)]
+#[allow(dead_code)] // (the sweet spots were the old editor's, gone at P63.12: every knob has one, kept and tested)
 pub struct KnobTip {
     pub key: &'static str,
     /// What turning it does, in a sentence or two.
@@ -28,6 +27,7 @@ pub struct KnobTip {
 
 /// A record the real unit is heard on.
 #[derive(Clone, Copy, Debug)]
+#[allow(dead_code)] // (`year`: as `KnobTip`'s sweet spots)
 pub struct Heard {
     pub song: &'static str,
     pub artist: &'static str,
@@ -41,8 +41,9 @@ pub struct Start {
     pub knobs: &'static [(&'static str, f32)],
 }
 
-/// Everything the editor says about a model.
+/// Everything the room says about a model.
 #[derive(Clone, Copy, Debug)]
+#[allow(dead_code)] // (`year`: as `KnobTip`'s sweet spots)
 pub struct About {
     pub id: &'static str,
     /// The real unit, in full ("Marshall 1959 Super Lead"); shown only when `catalog::SHOW_BRANDS`.
@@ -106,56 +107,6 @@ pub fn start_values(def: &ModelDef, s: &Start) -> [f32; qrs_audio::board::MAX_KN
         }
     }
     v
-}
-
-/// The LFO range (Hz at 0 and at 10) behind a modulation knob that sets a rate, for tempo sync. These mirror the
-/// DSP's `sweep(lo, hi, dial / 10)` in `qrs-audio/src/board/{modfx,delay}.rs`.
-pub fn rate_range(id: &str, key: &str) -> Option<(f32, f32)> {
-    match (id, key) {
-        ("chorus", "rate") => Some((0.12, 6.0)),
-        ("flanger", "rate") => Some((0.05, 4.0)),
-        ("phaser", "speed") => Some((0.08, 8.0)),
-        ("tremolo", "speed") => Some((1.0, 12.0)),
-        ("vibe", "speed") => Some((0.6, 9.0)),
-        ("mod_delay", "rate") => Some((0.1, 3.0)),
-        _ => None,
-    }
-}
-
-/// A rate knob's dial position for `hz` (clamped to the knob).
-pub fn dial_for_hz(range: (f32, f32), hz: f32) -> f32 {
-    let (lo, hi) = range;
-    (10.0 * (hz / lo).ln() / (hi / lo).ln()).clamp(0.0, 10.0)
-}
-
-/// The rate in Hz at a dial position.
-pub fn hz_for_dial(range: (f32, f32), dial: f32) -> f32 {
-    let (lo, hi) = range;
-    lo * (hi / lo).powf((dial / 10.0).clamp(0.0, 1.0))
-}
-
-/// Note values for tempo sync: (label, length in quarter notes).
-pub const NOTES: [(&str, f32); 8] = [
-    ("1/2", 2.0),
-    ("1/4", 1.0),
-    ("1/4 dotted", 1.5),
-    ("1/4 triplet", 2.0 / 3.0),
-    ("1/8", 0.5),
-    ("1/8 dotted", 0.75),
-    ("1/8 triplet", 1.0 / 3.0),
-    ("1/16", 0.25),
-];
-
-/// A note value's length in ms at `bpm`.
-pub fn note_ms(bpm: f32, quarters: f32) -> f32 {
-    60_000.0 / bpm.max(1.0) * quarters
-}
-
-/// The note value a time in ms is (within 1.5%), at `bpm`.
-pub fn note_of(bpm: f32, ms: f32) -> Option<usize> {
-    NOTES
-        .iter()
-        .position(|(_, q)| (note_ms(bpm, *q) - ms).abs() <= ms.abs() * 0.015 + 0.5)
 }
 
 /// The models with no card.
@@ -228,6 +179,23 @@ mod tests {
         }
     }
 
+    /// 10 is the middle of the speaker, bright, and 0 its edge: the starting points had it the other way round.
+    #[test]
+    fn a_cabs_bright_starts_have_the_mic_at_the_middle() {
+        for m in MODELS.iter().filter(|m| m.knob_index("mic").is_some()) {
+            for s in about(m.id).unwrap().starts {
+                let Some(mic) = s.knobs.iter().find(|k| k.0 == "mic").map(|k| k.1) else {
+                    continue;
+                };
+                let n = s.name.to_lowercase();
+                let bright = ["bright", "growl", "cutting"].iter().any(|w| n.contains(w));
+                let dark = ["deep", "thump", "dark", "smooth"].iter().any(|w| n.contains(w));
+                assert!(!bright || mic >= 6.0, "{}: {} at {mic}", m.id, s.name);
+                assert!(!dark || mic <= 4.0, "{}: {} at {mic}", m.id, s.name);
+            }
+        }
+    }
+
     #[test]
     fn starting_points_are_in_range() {
         for m in MODELS {
@@ -247,23 +215,6 @@ mod tests {
                         .knob_index(k)
                         .unwrap_or_else(|| panic!("{}: {} sets no knob {k}", m.id, s.name));
                     assert!(fits(&m.knobs[i], v), "{}: {} sets {k} to {v}", m.id, s.name);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn tempo_sync_maths() {
-        assert!((note_ms(120.0, 0.75) - 375.0).abs() < 1e-3);
-        assert_eq!(note_of(120.0, 375.0).map(|i| NOTES[i].0), Some("1/8 dotted"));
-        assert_eq!(note_of(120.0, 300.0), None);
-        let r = rate_range("tremolo", "speed").unwrap();
-        let d = dial_for_hz(r, 4.0);
-        assert!((hz_for_dial(r, d) - 4.0).abs() < 1e-3);
-        for m in MODELS {
-            for kd in m.knobs {
-                if rate_range(m.id, kd.key).is_some() {
-                    assert_eq!(kd.unit, Unit::Dial, "{}: {}", m.id, kd.key);
                 }
             }
         }

@@ -1,5 +1,5 @@
-//! The Tone page (port of settingsview.py `draw_tone`; "Raw guitar tone" until P35.3, D92): the tone you hear (the
-//! custom tone's knobs and the saved tones left it in P54.5, D209: the amp room is the one editor), then what As is
+//! The Tone page (port of settingsview.py `draw_tone`; "Raw guitar tone" until P35.3, D92): the tone outside songs, then
+//! what songs play: their own tone or that one (D1112). (The custom tone's knobs and the saved tones left it in P54.5, D209: the amp room is the one editor), then what As is
 //! means, folded. quickRS has tones more than the Python app (Bass, Acoustic, Pedalboard).
 
 use eframe::egui;
@@ -16,37 +16,22 @@ use super::{SettingsView, caption_lines, centre_y};
 use crate::state::AppState;
 use crate::tones;
 
-/// The tones Settings › Tone leads with (D138), as (key, label): the rig as the song's tone or your own sounds,
-/// and the three simple ones (on a bass: Bass and Clean).
+/// The tones Settings › Tone leads with (D138), as (key, label): your own rig, and the three simple ones (on a bass:
+/// Bass and Clean).
 pub fn main_tones(bass: bool) -> Vec<(&'static str, &'static str)> {
-    let mut v = vec![("song", "Song's tone")];
+    let mut v = vec![("board", "Your sound")];
     if bass {
         v.extend([("bass", "Bass"), ("clean", "Clean")]);
     } else {
         v.extend([("clean", "Clean"), ("crunch", "Crunch"), ("lead", "Lead")]);
     }
-    v.push(("mine", "My sounds"));
     v
-}
-
-/// The key of the main row's (or the other tones') option the tone playing is: the rig reads as Song's tone while
-/// it follows the song, My sounds when it doesn't.
-pub fn tone_choice_key(cur: &str, follow: bool) -> &str {
-    match cur {
-        "board" if follow => "song",
-        "board" => "mine",
-        c => c,
-    }
 }
 
 impl SettingsView {
     /// The tone page's actions (keys, clicks, knobs).
     pub(super) fn tone_act(&mut self, st: &mut AppState, verb: &str, arg: &str) {
         let engine = st.audio.as_ref().map(|a| a.engine.clone());
-        let current = match &engine {
-            Some(e) => tones::name_of(&e.tone()),
-            None => tones::name_of(&tones::current(&st.config)),
-        };
         let apply = |st: &mut AppState, spec: ToneSpec| {
             tones::store(&mut st.config, &spec);
             if let Some(e) = &engine {
@@ -55,19 +40,15 @@ impl SettingsView {
         };
         match verb {
             "tone" => {
-                // the main row's Song's tone and My sounds (D138): the rig, following the song's tones or not
-                let arg = match arg {
-                    "song" | "mine" => {
-                        crate::pedalboard::set_follow(&mut st.config, arg == "song");
-                        "board"
-                    }
-                    a => a,
-                };
+                // (picked by hand: it plays in songs too, until their own is asked for, D1112)
                 let spec = tones::spec_for(&st.config, arg);
                 apply(st, spec);
+                tones::set_songs_own(&mut st.config, false);
             }
+            // (an open song's engine is `Rack::tone_picked`'s)
+            "tonesongs" => tones::set_songs_own(&mut st.config, arg == "own"),
             "tonecycle" => {
-                let next = tones::next(current);
+                let next = tones::next(tones::outside(&st.config));
                 let spec = tones::spec_for(&st.config, next);
                 apply(st, spec);
                 self.say(format!("Tone: {}", tones::label(next)));
@@ -77,37 +58,33 @@ impl SettingsView {
     }
 
     pub(super) fn draw_tone(&mut self, ui: &mut Ui, st: &mut AppState, body: Rect) -> f32 {
-        let cur = match &st.audio {
-            Some(a) => tones::name_of(&a.engine.tone()),
-            None => tones::name_of(&tones::current(&st.config)),
-        };
+        // (not the engine's: an open song or the amp room may have it on the rig)
+        let cur = tones::outside(&st.config);
         // (P54.5, D209: the Custom tone's knobs and saved tones left this page; the amp room is the one editor, D142)
         let y = self.draw_tone_choice(ui, st, body, cur);
         self.draw_tone_more(ui, st, body, y)
     }
 
-    /// One tone story (P37.6b, D138): the sounds a beginner picks from first (the song's own tone, Clean, Crunch,
-    /// Lead, My sounds: your rig from the amp room), the amp room as the place for everything else, then the other
+    /// One tone story (P37.6b, D138): the sounds a beginner picks from first (Your sound: your rig from the amp room;
+    /// Clean, Crunch, Lead), what songs play (D1112), the amp room as the place for everything else, then the other
     /// tones (As is, Acoustic, Custom; Bass on a guitar) as a quieter row. Returns where the page goes on.
-    fn draw_tone_choice(&mut self, ui: &mut Ui, st: &AppState, body: Rect, cur: &str) -> f32 {
+    fn draw_tone_choice(&mut self, ui: &mut Ui, st: &AppState, body: Rect, now: &str) -> f32 {
         let th = t();
         let p = ui.painter().clone();
         let ctx = ui.ctx().clone();
         text::draw(
             &p,
-            "Tone",
+            "Tone outside songs",
             pos2(body.min.x, body.min.y + px(2.0)),
             Align2::LEFT_TOP,
             Style::new(22.0, 800, th.text),
             None,
         );
-        let follow = crate::pedalboard::follow(&st.config);
-        let now = tone_choice_key(cur, follow);
         let main = main_tones(st.instrument().is_bass());
         let ty = caption_lines(
             &p,
-            "The sound you play through. Song's tone follows the song's own amps and pedals as it changes; My sounds \
-             is your own rig, set up in the amp room.",
+            "What you play through in the menus, on Home and when no song is open. Your sound is your own rig, set up \
+             in the amp room.",
             body.min.x,
             body.min.y + px(34.0),
             body.width(),
@@ -118,9 +95,7 @@ impl SettingsView {
         let others: Vec<(&str, &str)> = tones::TONES
             .iter()
             // (Custom only while it's the tone: its knobs aren't on this page any more, P54.5)
-            .filter(|n| {
-                !main.iter().any(|m| m.0 == **n) && **n != "board" && (**n != "custom" || now == "custom")
-            })
+            .filter(|n| !main.iter().any(|m| m.0 == **n) && (**n != "custom" || now == "custom"))
             .map(|n| (*n, tones::label(n)))
             .collect();
         let other_now = others.iter().find(|o| o.0 == now);
@@ -146,10 +121,20 @@ impl SettingsView {
         so.size = 15.0;
         so.widths = Some(widths);
         so.pad = 5.0;
-        let (_, clicked) = widgets::segmented(ui, seg, "set-tone-main", &so);
+        let (rects, clicked) = widgets::segmented(ui, seg, "set-tone-main", &so);
+        let acts: Vec<String> = main.iter().map(|m| format!("tone:{}", m.0)).collect();
+        if let (Some(first), Some(last), Some(more)) =
+            (rects.first(), rects.get(main.len() - 1), rects.last())
+        {
+            let r = first.union(*last).expand(px(2.0));
+            self.choice("tone-main", r, sel.filter(|&i| i < main.len()), acts.clone());
+            // (the ▾ is a row of its own: ← → pick the tone, ↓ then Enter opens the others)
+            let ctl = super::cursor::Ctl::Press("toneothers".into());
+            self.row("toneothers", more.expand(px(2.0)), px(16.0), ctl);
+        }
         if let Some(i) = clicked {
             if i < main.len() {
-                self.acts.push(format!("tone:{}", main[i].0));
+                self.acts.push(acts[i].clone());
                 self.tone_others = false;
             } else {
                 self.tone_others = !self.tone_others;
@@ -163,13 +148,19 @@ impl SettingsView {
             11.0,
             CapOn::Material,
         );
+        // the other tones, quieter, right under their ▾, only while it has them open
+        let mut y = seg.max.y;
+        if self.tone_others {
+            y = self.draw_tone_others(ui, body, y + px(14.0), &others, now);
+        }
+        let y = self.draw_tone_songs(ui, st, body, y + px(26.0));
         // everything else is the amp room's
-        let bw = widgets::button_width(&ctx, "Edit in the amp room", "A", 14.0, false);
-        let b = Rect::from_min_size(pos2(body.min.x, seg.max.y + px(18.0)), vec2(bw, px(44.0)));
+        let bw = widgets::button_width(&ctx, "Open the amp room", "", 14.0, true);
+        let b = Rect::from_min_size(pos2(body.min.x, y + px(24.0)), vec2(bw, px(44.0)));
         self.button(
             ui,
             b,
-            "Edit in the amp room",
+            "Open the amp room",
             "",
             "amproom",
             ButtonStyle {
@@ -181,19 +172,69 @@ impl SettingsView {
         );
         caption_lines(
             &p,
-            "Amps, pedals, cabs, NAM captures, scenes and the song's tones: the amp room has them all (A on Home, or \
-             the Rig tile's expand key in a song).",
+            "Your rigs, gear and captures live there. F3 opens it from Home, your songs and in a song.",
             b.max.x + px(18.0),
             b.min.y + px(4.0),
             body.max.x - b.max.x - px(18.0),
             13.0,
             2,
         );
-        // the other tones, quieter, only while the ▾ has them open
-        if !self.tone_others {
-            return b.max.y + px(24.0);
+        b.max.y + px(24.0)
+    }
+
+    /// What songs play (D1112): their own tones, or the tone picked above.
+    fn draw_tone_songs(&mut self, ui: &mut Ui, st: &AppState, body: Rect, y: f32) -> f32 {
+        let th = t();
+        let p = ui.painter().clone();
+        text::draw(
+            &p,
+            "In songs",
+            pos2(body.min.x, y),
+            Align2::LEFT_TOP,
+            Style::new(17.0, 800, th.text),
+            None,
+        );
+        let same = format!("{} too", tones::outside_label(&st.config));
+        let labels = ["The song's own tone", same.as_str()];
+        let widths = segment_widths(ui.ctx(), &labels, 14.0, 16.0);
+        let w = widths.iter().sum::<f32>() + px(4.0) + 2.0 * px(4.0);
+        let seg = Rect::from_min_size(pos2(body.min.x, y + px(32.0)), vec2(w, px(44.0)));
+        let sel = Some(usize::from(!tones::songs_own(&st.config)));
+        let mut so = Segmented::new(&labels, sel);
+        so.size = 14.0;
+        so.widths = Some(widths);
+        so.pad = 4.0;
+        let acts = vec!["tonesongs:own".to_string(), "tonesongs:same".to_string()];
+        self.choice("tone-songs", seg, sel, acts.clone());
+        let (_, clicked) = widgets::segmented(ui, seg, "set-tone-songs", &so);
+        if let Some(i) = clicked {
+            self.acts.push(acts[i].clone());
         }
-        let oy = b.max.y + px(22.0);
+        let cy = caption_lines(
+            &p,
+            "The song's own: its amps and pedals, changing as it does. Picking a tone above plays it in songs too; the \
+             Rig card in a song goes back to the song's own.",
+            body.min.x,
+            seg.max.y + px(10.0),
+            body.width(),
+            13.0,
+            3,
+        );
+        cy.max(seg.max.y)
+    }
+
+    /// The other tones' row (As is, Bass, Acoustic). Returns its foot.
+    fn draw_tone_others(
+        &mut self,
+        ui: &mut Ui,
+        body: Rect,
+        oy: f32,
+        others: &[(&str, &str)],
+        now: &str,
+    ) -> f32 {
+        let th = t();
+        let p = ui.painter().clone();
+        let ctx = ui.ctx().clone();
         let cr = text::caps(
             &p,
             "OTHER TONES",
@@ -211,9 +252,16 @@ impl SettingsView {
         oso.size = 13.0;
         oso.widths = Some(owidths);
         oso.pad = 4.0;
+        let acts: Vec<String> = others.iter().map(|o| format!("tone:{}", o.0)).collect();
+        self.choice(
+            "tone-other",
+            oseg,
+            others.iter().position(|o| o.0 == now),
+            acts.clone(),
+        );
         let (_, oclicked) = widgets::segmented(ui, oseg, "set-tone-other", &oso);
         if let Some(i) = oclicked {
-            self.acts.push(format!("tone:{}", others[i].0));
+            self.acts.push(acts[i].clone());
             self.tone_others = false;
         }
         caption_lines(
@@ -225,7 +273,7 @@ impl SettingsView {
             12.0,
             2,
         );
-        oseg.max.y + px(24.0)
+        oseg.max.y
     }
 
     /// Under the tone choice: what As is means (folded), and the amp captures (NAM builds; folded until opened, its
@@ -284,7 +332,7 @@ impl SettingsView {
                     if n == 1 { "" } else { "s" }
                 ),
                 Some(false) => format!(
-                    "off: songs play on quickRS's own amps  \u{b7}  {n} capture{} in the amp room",
+                    "off: songs play on quickRS's models  \u{b7}  {n} capture{} in the amp room",
                     if n == 1 { "" } else { "s" }
                 ),
                 None => "real amps and pedals, recorded: a short setup shows how".into(),
@@ -314,13 +362,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_main_tones_lead_and_the_rig_reads_as_song_or_mine() {
+    fn your_sound_and_the_simple_tones_lead() {
         let keys: Vec<&str> = main_tones(false).iter().map(|m| m.0).collect();
-        assert_eq!(keys, ["song", "clean", "crunch", "lead", "mine"]);
+        assert_eq!(keys, ["board", "clean", "crunch", "lead"]);
         assert_eq!(main_tones(true)[1].0, "bass");
-        assert_eq!(tone_choice_key("board", true), "song");
-        assert_eq!(tone_choice_key("board", false), "mine");
-        assert_eq!(tone_choice_key("clean", true), "clean");
-        assert_eq!(tone_choice_key("as is", false), "as is");
     }
 }

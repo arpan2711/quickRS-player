@@ -2,7 +2,7 @@
 
     python -I tools/ampface/prep.py
 
-Reads work/gen/{tolex,grille,panel}.png (from gen.py), writes work/tex/<name>.png:
+Reads work/gen/<name>.png (from gen.py; tolex, grille, panel; the racks' anod, crinkle, hammer, steel, card), writes work/tex/<name>.png:
 1. flatten the light falloff: divide by a wide Gaussian blur (sigma = 1/8 of the width), times the mean;
 2. pull the texture's contrast to a set spread around its mean (the art lead: big areas within about +-10 levels, the
    contrast goes in the bands, not the grain);
@@ -21,6 +21,8 @@ OUT = HERE / "work" / "tex"
 
 # name -> spread: the luminance's std over its mean after flattening (the grain's strength; the bump reads it too)
 SPREAD = {"tolex": 0.14, "grille": 0.22, "panel": 0.07}
+# the studio rack faces (P57.27, blender_rack.py; jobs_racks.json)
+SPREAD |= {"anod": 0.07, "crinkle": 0.18, "hammer": 0.09, "steel": 0.08, "card": 0.025}
 
 
 def blur(a: np.ndarray, sigma: float) -> np.ndarray:
@@ -52,6 +54,8 @@ def periodic(u: np.ndarray) -> np.ndarray:
 def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
     for name, spread in SPREAD.items():
+        if not (SRC / f"{name}.png").exists():
+            continue
         a = np.asarray(Image.open(SRC / f"{name}.png").convert("RGB"), dtype=np.float64) / 255.0
         lo = blur(a, a.shape[1] / 8)
         mean = a.reshape(-1, 3).mean(0)

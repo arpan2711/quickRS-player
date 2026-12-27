@@ -1,8 +1,8 @@
-//! Fonts and text: Manrope (bundled, SIL OFL) at weights 500 / 600 / 700 / 800, sized in points (= the Python
+//! Fonts and text: Manrope (bundled, SIL OFL) at weights 500 / 600 / 700 / 800 (and the amp room's two, P63.3), sized in points (= the Python
 //! app's scale-1 pixels; egui's font size is the em, as pygame's), letter-spaced small caps, ellipsis and word
-//! wrapping. Port of the text half of rsplay/ui.py. A line with a character Manrope lacks (★ ✓ ♪ ♭ ♯ ▶ ...) is drawn
-//! in Segoe UI Symbol, the whole line, as the Python app does (the system's font, not bundled; without it, egui's
-//! own fonts fill the gaps).
+//! wrapping. Port of the text half of rsplay/ui.py. A character Manrope lacks (★ ✓ ♪ ♭ ♯ ▶ ...) is drawn in Segoe UI
+//! Symbol, that character only (D931; the Python app switched the whole line). A line with no words of Manrope's (an
+//! icon on its own) is all the symbol font's. (The system's font, not bundled; without it, egui's own fill the gaps.)
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -23,6 +23,15 @@ const EXTRABOLD: &[u8] = include_bytes!("../../../assets/fonts/Manrope-ExtraBold
 /// Bravura (Steinberg, SIL OFL 1.1, assets/fonts/Bravura-OFL.txt): the SMuFL music symbols for the staff (D181), cut
 /// to the 38 glyphs staff.rs draws and renamed "quickRS Music", as "Bravura" is a Reserved Font Name (P54.4, D211).
 const BRAVURA: &[u8] = include_bytes!("../../../assets/fonts/quickRS-Music.otf");
+/// The amp room's two (P63.3; SIL OFL 1.1, assets/fonts/room-fonts-OFL.txt): Barlow Semi Condensed SemiBold for its
+/// engraved captions, IBM Plex Mono Medium for its numbers. Asked for as a weight (`CAPTION`, `MONO`).
+const BARLOW: &[u8] = include_bytes!("../../../assets/fonts/BarlowSemiCondensed-SemiBold.ttf");
+const PLEX: &[u8] = include_bytes!("../../../assets/fonts/IBMPlexMono-Medium.ttf");
+
+/// The amp room's caption face, as a `Style`'s weight: `Style::new(11.5, CAPTION, c).tracked(0.13)`, in capitals.
+pub const CAPTION: u16 = 1600;
+/// The amp room's face for numbers, as a `Style`'s weight.
+pub const MONO: u16 = 1500;
 
 /// The music font (SMuFL code points; its em is four staff spaces), at `size` points.
 pub fn music(size: f32) -> FontId {
@@ -39,7 +48,14 @@ pub fn install(ctx: &egui::Context) {
         .get(&FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
-    for (w, bytes) in [(500u16, MEDIUM), (600, SEMIBOLD), (700, BOLD), (800, EXTRABOLD)] {
+    for (w, bytes) in [
+        (500u16, MEDIUM),
+        (600, SEMIBOLD),
+        (700, BOLD),
+        (800, EXTRABOLD),
+        (MONO, PLEX),
+        (CAPTION, BARLOW),
+    ] {
         let name = format!("manrope-{w}");
         defs.font_data.insert(
             name.clone(),
@@ -126,23 +142,47 @@ fn hhea(b: &[u8]) -> Option<(u16, u16, u16)> {
     Some((asc.max(0) as u16, (-desc).max(0) as u16, u16_at(head + 18)?))
 }
 
-/// The line is drawn in Segoe UI Symbol (Manrope lacks one of its characters, by its character map: every weight
-/// has the same), as `ui.Fonts._font_for`.
-fn symbol_line(_ctx: &egui::Context, text: &str) -> bool {
+/// A line cut where its font changes (D931): (byte range, drawn in Segoe UI Symbol). Only the characters Manrope
+/// lacks (by its character map: every weight has the same) take the symbol font; a line with nothing else to show
+/// but spaces is all symbols, so an icon and the gap beside it stay as they were.
+fn runs(text: &str) -> Vec<(std::ops::Range<usize>, bool)> {
+    let whole = |symbol| vec![(0..text.len(), symbol)];
     if text.is_ascii() || SYMBOL.load(Ordering::Relaxed) == 0 {
-        return false;
+        return whole(false);
     }
     let m = face(500);
-    text.chars().any(|c| !m.has(c))
+    let (mut ours, mut theirs) = (false, false);
+    for c in text.chars().filter(|c| !c.is_whitespace()) {
+        if m.has(c) {
+            ours = true;
+        } else {
+            theirs = true;
+        }
+    }
+    if !theirs || !ours {
+        return whole(theirs);
+    }
+    let mut out: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
+    for (i, c) in text.char_indices() {
+        let symbol = !c.is_whitespace() && !m.has(c);
+        let end = i + c.len_utf8();
+        match out.last_mut() {
+            Some((r, s)) if *s == symbol => r.end = end,
+            _ => out.push((i..end, symbol)),
+        }
+    }
+    out
 }
 
-/// The nearest bundled weight.
+/// The nearest bundled weight (or one of the room's two faces, which are asked for as weights).
 pub fn snap_weight(w: u16) -> u16 {
     match w {
         0..=549 => 500,
         550..=649 => 600,
         650..=749 => 700,
-        _ => 800,
+        750..=1499 => 800,
+        1500..=1599 => MONO,
+        _ => CAPTION,
     }
 }
 
@@ -157,15 +197,40 @@ pub fn font(size: f32, weight: u16) -> FontId {
 /// The text size setting (Settings › Display, config.json `text_size`, a percent: 100 = the look as it was; P54.7,
 /// D241). It scales text only, not the layout around it.
 static TEXT_PCT: AtomicU32 = AtomicU32::new(100);
-/// Inside `fixed`: lettering that is part of a picture (pedal and amp faces, the tuner's dial, the note widget)
-/// keeps the size it was drawn for.
-static FIXED: AtomicU32 = AtomicU32::new(0);
+thread_local! {
+    /// Inside `fixed`: lettering that is part of a picture (pedal and amp faces, the tuner's dial, the note widget)
+    /// keeps the size it was drawn for. Per thread, as drawing is: process-wide, a face drawn on one thread changed
+    /// another's text between laying it out and checking it (a flaky test, P61).
+    static FIXED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Inside `steady`: readouts get digits of equal width.
+    static STEADY: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// While it lives, readouts (a line of figures and units) drawn or measured here have digits of equal width (D935,
+/// D978): for numbers that change while watched (the score, a clock, a tuner, a meter, a speed being turned) or
+/// stand in a column. Everything else keeps the font's own spacing.
+#[must_use]
+pub fn steady() -> Steady {
+    STEADY.set(STEADY.get() + 1);
+    Steady(std::marker::PhantomData)
+}
+
+/// The guard `steady` returns.
+pub struct Steady(std::marker::PhantomData<*const ()>);
+
+impl Drop for Steady {
+    fn drop(&mut self) {
+        STEADY.set(STEADY.get() - 1);
+    }
+}
 
 /// The text sizes Settings › Display offers, in percent.
 pub const TEXT_SIZES: [u32; 3] = [100, 112, 125];
 /// The smallest text in whole pixels (D241): 10, where the Python app's was 8 (at 1366 x 768 its 9 pt captions
 /// came out at 8 px). `fixed` lettering keeps 8.
 pub const FLOOR_PX: f64 = 10.0;
+/// How much of the text size setting the floor follows.
+const FLOOR_GROWS: f64 = 0.8;
 
 /// Set the text size (a percent; snapped to one of `TEXT_SIZES`).
 pub fn set_text_size(pct: u32) {
@@ -189,6 +254,9 @@ fn nearest_size(pct: u32) -> u32 {
 /// large, and set in boxes made for them) keep their size.
 fn font_pixels(size: f32, s: f64, k: f64, floor: f64) -> f64 {
     let fade = ((28.0 - size as f64) / 12.0).clamp(0.0, 1.0);
+    // (the floor grows with the text size: in a small window every caption sits on it, and "larger text" left them
+    // exactly as they were: 10 px at 100%, 11 at 112, 12 at 125, D1053)
+    let floor = (floor * (1.0 + (k - 1.0) * FLOOR_GROWS)).round();
     let k = 1.0 + (k - 1.0) * fade;
     (size as f64 * s * k).floor().max(floor)
 }
@@ -202,17 +270,17 @@ pub fn fixed<R>(f: impl FnOnce() -> R) -> R {
     struct Guard;
     impl Drop for Guard {
         fn drop(&mut self) {
-            FIXED.fetch_sub(1, Ordering::Relaxed);
+            FIXED.set(FIXED.get() - 1);
         }
     }
-    FIXED.fetch_add(1, Ordering::Relaxed);
+    FIXED.set(FIXED.get() + 1);
     let _g = Guard;
     f()
 }
 
 /// (text size, floor in pixels) for text drawn now.
 fn sizing() -> (f64, f64) {
-    if FIXED.load(Ordering::Relaxed) > 0 {
+    if FIXED.get() > 0 {
         (1.0, 8.0)
     } else {
         (TEXT_PCT.load(Ordering::Relaxed) as f64 / 100.0, FLOOR_PX)
@@ -290,17 +358,18 @@ fn format(st: Style, ppp: f32, symbol: bool) -> TextFormat {
 }
 
 /// One line in one style (tracked text is placed glyph by glyph by `draw`, so the job has no letter spacing).
-pub fn job(text: &str, st: Style, ppp: f32, symbol: bool) -> LayoutJob {
+pub fn job(text: &str, st: Style, ppp: f32) -> LayoutJob {
     let mut job = LayoutJob::default();
-    job.append(text, 0.0, format(st, ppp, symbol));
+    for (r, symbol) in runs(text) {
+        job.append(&text[r], 0.0, format(st, ppp, symbol));
+    }
     job.wrap.max_width = f32::INFINITY;
     job
 }
 
 pub fn galley(ctx: &egui::Context, text: &str, st: Style) -> Arc<Galley> {
     let ppp = ctx.pixels_per_point();
-    let symbol = symbol_line(ctx, text);
-    ctx.fonts_mut(|f| f.layout_job(job(text, st, ppp, symbol)))
+    ctx.fonts_mut(|f| f.layout_job(job(text, st, ppp)))
 }
 
 // -- the Python app's text boxes (pygame / SDL_ttf) ---------------------------------------------------------
@@ -314,9 +383,11 @@ fn font_px(st: Style, ppp: f32) -> f64 {
     (quantize(st.size, ppp) as f64 * ppp as f64).round()
 }
 
-fn faces() -> &'static [pyfont::Face; 4] {
-    static F: OnceLock<[pyfont::Face; 4]> = OnceLock::new();
-    F.get_or_init(|| [MEDIUM, SEMIBOLD, BOLD, EXTRABOLD].map(|b| pyfont::Face::new(b).expect("bundled font")))
+fn faces() -> &'static [pyfont::Face; 6] {
+    static F: OnceLock<[pyfont::Face; 6]> = OnceLock::new();
+    F.get_or_init(|| {
+        [MEDIUM, SEMIBOLD, BOLD, EXTRABOLD, PLEX, BARLOW].map(|b| pyfont::Face::new(b).expect("bundled font"))
+    })
 }
 
 fn face(weight: u16) -> &'static pyfont::Face {
@@ -324,28 +395,43 @@ fn face(weight: u16) -> &'static pyfont::Face {
         500 => 0,
         600 => 1,
         700 => 2,
-        _ => 3,
+        800 => 3,
+        MONO => 4,
+        _ => 5,
     }]
 }
 
 /// Segoe UI Symbol, when installed.
 static SYMBOL_FACE: OnceLock<pyfont::Face> = OnceLock::new();
 
+/// A readout: a line of figures and, at most, their units (a score, a time, a tempo, a percent, a level in dB), drawn
+/// inside `steady`. Its digits are all one width (D935). Lettering in pictures keeps its own.
+fn readout(text: &str) -> bool {
+    const UNITS: [&str; 7] = ["dB", "BPM", "bpm", "ms", "s", "x", "Hz"];
+    STEADY.get() > 0
+        && FIXED.get() == 0
+        && text.bytes().any(|b| b.is_ascii_digit())
+        && text
+            .split(|c: char| !c.is_alphabetic())
+            .all(|w| w.is_empty() || UNITS.contains(&w))
+}
+
 /// A line as pygame lays it out (cached; letter-spaced text glyph by glyph, as `ui.Fonts.render` with `track`).
 fn py_line(ctx: &egui::Context, text: &str, st: Style) -> Arc<pyfont::Line> {
     let px = font_px(st, ctx.pixels_per_point()) as i32;
-    let symbol = symbol_line(ctx, text);
+    let steady = readout(text);
     let key = (
         text_hash(text),
         snap_weight(st.weight),
         px,
         st.track.to_bits(),
-        symbol,
+        steady,
     );
     if let Some(l) = PY_LINES.with_borrow_mut(|c| c.get(&key, text)) {
         return l;
     }
-    let (f, bold) = match SYMBOL_FACE.get() {
+    let runs = runs(text);
+    let pick = |symbol: bool| match SYMBOL_FACE.get() {
         Some(sym) if symbol => (sym, st.weight >= 700),
         _ => (face(st.weight), false),
     };
@@ -354,16 +440,23 @@ fn py_line(ctx: &egui::Context, text: &str, st: Style) -> Arc<pyfont::Line> {
         let gap = st.track as f64 * px as f64;
         let (mut x, mut adv, mut glyphs, mut n) = (0.0f64, 0.0f64, Vec::new(), 0usize);
         let mut buf = [0u8; 4];
-        for (i, c) in text.chars().enumerate() {
+        for (i, (at, c)) in text.char_indices().enumerate() {
+            let (f, bold) = pick(runs.iter().any(|(r, s)| *s && r.contains(&at)));
             let one = f.layout(c.encode_utf8(&mut buf), px, bold);
             if let Some(&(_, o)) = one.glyphs.first() {
                 glyphs.push((i, x.trunc() as i32 + o));
             }
-            let a = f.advance_px(c, px, bold) as f64;
+            let mut a = f.advance_px(c, px, bold) as f64;
+            if c == ' ' {
+                // (a word gap takes the tracking too, in whole pixels: D930, D978)
+                a = (a + gap).ceil() - gap;
+            }
             x += a + gap;
             adv += a;
             n += 1;
         }
+        // (the box is the first run's font's: an all-symbol line its symbol font's, any other Manrope's)
+        let (f, _) = pick(runs.iter().all(|r| r.1));
         let (asc, _, h) = f.metrics(px);
         pyfont::Line {
             w: ((adv + gap * (n as f64 - 1.0) + 0.5).trunc() as i32 + 1).max(1),
@@ -371,8 +464,27 @@ fn py_line(ctx: &egui::Context, text: &str, st: Style) -> Arc<pyfont::Line> {
             base: asc,
             glyphs,
         }
+    } else if let [(_, symbol)] = runs[..] {
+        let (f, bold) = pick(symbol);
+        f.layout_digits(text, px, bold, steady && !symbol)
     } else {
-        f.layout(text, px, bold)
+        // several fonts: each run laid out in its own, one after another; the box's height and baseline are
+        // Manrope's, so the line sits as its neighbours do
+        let mut line = pyfont::Line::default();
+        let mut chars = 0;
+        for (r, symbol) in &runs {
+            let (f, bold) = pick(*symbol);
+            let one = f.layout_digits(&text[r.clone()], px, bold, steady && !symbol);
+            line.glyphs
+                .extend(one.glyphs.iter().map(|&(c, x)| (chars + c, line.w + x)));
+            line.w += one.w;
+            chars += text[r.clone()].chars().count();
+            if !symbol {
+                line.h = line.h.max(one.h);
+                line.base = line.base.max(one.base);
+            }
+        }
+        line
     };
     let line = Arc::new(line);
     PY_LINES.with_borrow_mut(|c| c.put(key, text, line.clone()));
@@ -447,7 +559,7 @@ impl<K: std::hash::Hash + Eq + Copy, V: Clone> TextCache<K, V> {
 }
 
 type LineKey = (u64, u16, i32, u32, bool);
-type MovedKey = (u64, u16, u32, u32, u32);
+type MovedKey = (u64, u16, u32, u32, u32, bool);
 
 thread_local! {
     static PY_LINES: std::cell::RefCell<TextCache<LineKey, Arc<pyfont::Line>>> =
@@ -552,7 +664,10 @@ fn check_atlas(ctx: &egui::Context) {
 }
 
 fn tracked(text: &str, st: Style) -> bool {
-    st.track > 0.0 && text.chars().nth(1).is_some()
+    // (tracking is for spaced capitals: a lower-case label keeps the font's own spacing and kerning, R2 M3)
+    let lower = text.chars().filter(|c| c.is_lowercase()).count();
+    let upper = text.chars().filter(|c| c.is_uppercase()).count();
+    st.track > 0.0 && text.chars().nth(1).is_some() && lower <= upper
 }
 
 /// The width of a line of text in pixels, as pygame makes it.
@@ -571,8 +686,30 @@ pub fn width(ctx: &egui::Context, text: &str, st: Style) -> f32 {
 
 /// The height of a line in this style (the font's height, as pygame's `get_height`).
 pub fn line_height(ctx: &egui::Context, st: Style) -> f32 {
-    let ppp = ctx.pixels_per_point();
+    height_at(ctx.pixels_per_point(), st)
+}
+
+fn height_at(ppp: f32, st: Style) -> f32 {
     (face(st.weight).metrics(font_px(st, ppp) as i32).2 as f64 / ppp as f64) as f32
+}
+
+/// The step from one wrapped line to the next: `nominal`, or 1.25 of the font where the readable floor made the text
+/// larger than the step was drawn for (R3 M6: 10 px captions on 10 px lines touched at 980).
+pub fn line_step(ctx: &egui::Context, st: Style, nominal: f32) -> f32 {
+    let ppp = ctx.pixels_per_point();
+    nominal.max((font_px(st, ppp) * 1.25).round() as f32 / ppp)
+}
+
+/// How far apart two lines' centres go: `nominal`, or their two half heights where larger text or the readable floor
+/// made them taller (R3: a card's two lines touched at 125%).
+pub fn apart(ctx: &egui::Context, a: Style, b: Style, nominal: f32) -> f32 {
+    nominal.max((line_height(ctx, a) + line_height(ctx, b)) / 2.0)
+}
+
+/// `apart` at the window's own scale: for a row's height, worked out before there's anything to draw on (D1088).
+pub fn apart_here(a: Style, b: Style, nominal: f32) -> f32 {
+    let ppp = crate::units::scale() as f32;
+    nominal.max((height_at(ppp, a) + height_at(ppp, b)) / 2.0)
 }
 
 /// Screenshot mode's layout checker wants to know what each "…" cut off (P54.13): `keep_cuts(true)` makes `fit`
@@ -681,6 +818,7 @@ fn moved(ctx: &egui::Context, text: &str, st: Style, line: &pyfont::Line, ppp: f
         quantize(st.size, ppp as f32).to_bits(),
         st.track.to_bits(),
         (ppp as f32).to_bits(),
+        readout(text),
     );
     if let Some(done) = MOVED.with_borrow_mut(|c| c.get(&key, text)) {
         return done;
@@ -818,7 +956,7 @@ fn line_at(p: &Painter, s: &str, st: Style, left: f64, top: f64, ppp: f64) {
                 color: Color32::PLACEHOLDER,
                 ..st
             };
-            let job = job(s, plain, ctx.pixels_per_point(), symbol_line(ctx, s));
+            let job = job(s, plain, ctx.pixels_per_point());
             a.push((s.to_string(), job, g.clone()));
         }
     });
@@ -1011,6 +1149,17 @@ pub fn draw_runs(p: &Painter, runs: &[(&str, Style)], pos: Pos2, anchor: Align2)
 mod tests {
     use super::*;
 
+    /// Art's own lettering on one thread leaves another thread's text as it asks to be.
+    #[test]
+    fn fixed_lettering_is_per_thread() {
+        fixed(|| {
+            assert_eq!(sizing().1, 8.0);
+            let other = std::thread::spawn(|| sizing().1).join().unwrap();
+            assert_eq!(other, FLOOR_PX);
+        });
+        assert_eq!(sizing().1, FLOOR_PX);
+    }
+
     /// P54.7 (D241): the text size multiplies, the floor is 10 px (8 in `fixed` lettering), 100% is the old sizes.
     #[test]
     fn text_sizes_scale_and_have_a_floor() {
@@ -1020,6 +1169,9 @@ mod tests {
         // 1366 x 768 maximised (scale ~0.86): a 9 pt caption was 7 -> 8 px, now 10
         assert_eq!(font_pixels(9.0, 0.86, 1.0, 8.0), 8.0);
         assert_eq!(font_pixels(9.0, 0.86, 1.0, FLOOR_PX), 10.0);
+        // a caption on the floor grows with the setting too (D1053)
+        assert_eq!(font_pixels(11.0, 0.7, 1.12, FLOOR_PX), 11.0);
+        assert_eq!(font_pixels(11.0, 0.7, 1.25, FLOOR_PX), 12.0);
         // larger text: 13 pt at scale 1 is 13, 14 and 16 px
         assert_eq!(font_pixels(13.0, 1.0, 1.0, FLOOR_PX), 13.0);
         assert_eq!(font_pixels(13.0, 1.0, 1.12, FLOOR_PX), 14.0);
@@ -1140,6 +1292,118 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// P63.3: the room's two faces are asked for as weights, measure as themselves and ink; Plex's figures are all one
+    /// width, and what the room writes in each is in its font.
+    #[test]
+    fn the_rooms_two_faces_draw_as_weights() {
+        assert_eq!(
+            (snap_weight(900), snap_weight(MONO), snap_weight(CAPTION)),
+            (800, MONO, CAPTION)
+        );
+        assert!(
+            "GUITARPEDLOUTNSFYV 0123456789"
+                .chars()
+                .all(|c| face(CAPTION).has(c))
+        );
+        assert!("0123456789.+-\u{2212}% dB:".chars().all(|c| face(MONO).has(c)));
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let st = |w| Style::new(14.0, w, Color32::WHITE);
+            let line = |s: &str, w| py_line(ui.ctx(), s, st(w)).w;
+            assert_eq!(line("111", MONO), line("888", MONO));
+            assert!(
+                line("EFFECT", CAPTION) < line("EFFECT", 800),
+                "the caption face is condensed"
+            );
+            for w in [MONO, CAPTION] {
+                let l = py_line(ui.ctx(), "OUT 42", st(w));
+                let g = moved(ui.ctx(), "OUT 42", st(w), &l, ui.ctx().pixels_per_point() as f64);
+                assert!(inked(&ui.ctx().fonts(|f| f.image()), &g));
+            }
+        });
+        out.textures_delta.clear();
+    }
+
+    /// D931: one character Manrope lacks doesn't move its line into the symbol font.
+    #[test]
+    fn only_the_missing_glyph_leaves_manrope() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        if SYMBOL.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let st = Style::new(14.0, 600, Color32::WHITE);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx();
+            let fonts: Vec<(String, FontFamily)> = job("Other \u{25be}", st, 1.0)
+                .sections
+                .iter()
+                .map(|s| (s.byte_range.clone(), s.format.font_id.family.clone()))
+                .map(|(r, f)| ("Other \u{25be}"[r.start.0..r.end.0].to_string(), f))
+                .collect();
+            let symbol = FontFamily::Name("symbol".into());
+            assert_eq!(
+                fonts,
+                [
+                    ("Other ".to_string(), family(600)),
+                    ("\u{25be}".to_string(), symbol)
+                ]
+            );
+            // the words are laid out as they are alone, the arrow after them, on the words' baseline
+            let (plain, mixed) = (py_line(ctx, "Other ", st), py_line(ctx, "Other \u{25be}", st));
+            assert_eq!(mixed.glyphs[..plain.glyphs.len()], plain.glyphs[..]);
+            assert_eq!((mixed.h, mixed.base), (plain.h, plain.base));
+            assert_eq!(mixed.glyphs.len(), 7);
+            assert_eq!(mixed.glyphs[6].0, 6);
+            assert!(mixed.glyphs[6].1 >= plain.w);
+            // an icon on its own stays the symbol font's line, spaces and all
+            assert_eq!(runs("\u{2605} "), [(0..4, true)]);
+        });
+        out.textures_delta.clear();
+    }
+
+    /// D935: in a readout every digit takes the same room, so "111" and "000" measure the same; words with numbers in
+    /// them are set as before.
+    #[test]
+    fn a_readout_holds_still() {
+        let held = steady();
+        for yes in ["111", "3,100", "70%", "1:02 / 3:45", "-7.6 dB", "120 BPM", "x4"] {
+            assert!(readout(yes), "{yes}");
+        }
+        drop(held);
+        assert!(!readout("111"), "only inside `steady`");
+        let _steady = steady();
+        for no in ["Level 29 of 29", "Riff 2", "Sum 41", "dB", "Verse"] {
+            assert!(!readout(no), "{no}");
+        }
+        fixed(|| assert!(!readout("111")));
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for (size, weight) in [(11.0, 500), (13.0, 600), (22.0, 700), (40.0, 800)] {
+                let st = Style::new(size, weight, Color32::WHITE);
+                let w = |s: &str| py_line(ui.ctx(), s, st).w;
+                for (a, b) in [("111", "000"), ("1:11", "4:00"), ("17%", "80%")] {
+                    assert!(
+                        (w(a) - w(b)).abs() <= 1,
+                        "{size} {weight}: {a} {} {b} {}",
+                        w(a),
+                        w(b)
+                    );
+                }
+                // no wider cell than a zero's own: zeros keep their room
+                let z = py_line(ui.ctx(), "000", st);
+                let own = face(weight).advance_px('0', font_px(st, 1.0) as i32, false);
+                assert_eq!(z.glyphs[2].1 - z.glyphs[1].1, own, "{size} {weight}");
+                // and each digit stands where the one before it stood
+                let x = |s: &str| py_line(ui.ctx(), s, st).glyphs[2].1;
+                assert!((x("111") - x("001")).abs() <= 1);
+            }
+        });
+        out.textures_delta.clear();
     }
 
     #[test]

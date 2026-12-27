@@ -76,10 +76,11 @@ to feedpaks" (it needs the keys for that one run; about 2-3 seconds a song, and 
 quickRS takes the guitar from your desktop's sound system (PipeWire or PulseAudio), the same as any other app:
 
   1. In your desktop's Sound settings, pick your audio interface as the INPUT device.
-  2. In quickRS, Settings (F2) > Sound: "System default input" should be picked.
+  2. In quickRS, Settings (F2) > Sound: "Automatic" or "System default input" should be picked. Automatic takes a
+     Real Tone Cable directly, whatever the desktop's input is.
      Your interface may also be listed as "<its name> (direct)": that takes it straight from the hardware, which
-     can be quicker, but only while nothing else uses it. If it says the device is busy, go back to the system
-     default.
+     can be quicker, but only while nothing else uses it. If it says the device is busy, close the other program or
+     go back to the system default.
   3. With a 2-input interface (Scarlett Solo and the like) the guitar goes in the instrument jack with INST on;
      quickRS finds the right channel from the signal, so strum a little.
   4. Calibrate (part of the first-time setup): guitar volume and tone knobs all the way up, hands off for 2

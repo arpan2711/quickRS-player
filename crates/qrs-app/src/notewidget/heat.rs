@@ -234,6 +234,21 @@ impl HeatStrip {
         self.you.keep(t);
     }
 
+    /// What the strip draws, into the widget's fingerprint (P57.4): the glow fades with each neck's clock, so the
+    /// clock counts only while something on that neck is lit.
+    pub fn picture(&self, h: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        self.song.hash(h);
+        for (heat, now) in [(&self.tab, self.played), (&self.you, self.heard)] {
+            let lit = heat.lit(now);
+            lit.hash(h);
+            if lit > 0 {
+                now.to_bits().hash(h);
+                heat.hits.len().hash(h);
+            }
+        }
+    }
+
     /// The newest note on either neck (what a following neck follows, D401).
     pub fn newest(&self) -> Option<i32> {
         match (self.tab.newest(self.played), self.you.newest(self.heard)) {

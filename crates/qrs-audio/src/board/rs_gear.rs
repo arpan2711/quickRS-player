@@ -1478,7 +1478,8 @@ fn matched(g: &Gear, tone: &RigTone) -> (Option<Vec<Block>>, Match) {
 }
 
 /// A clean or low-gain tone (P41.1): no drive or fuzz on before the amp, and the amp itself clean (a clean, tweed,
-/// chime or bass voice under 5, any other under `LOW_GAIN`). Such a tone gets no automatic gate.
+/// chime or bass voice under 5, any other under `LOW_GAIN`). Such a tone gets at most as much gate as its idle noise
+/// needs (`finish`).
 pub fn clean_tone(b: &Board) -> bool {
     let Some(i) = b
         .blocks
@@ -1551,9 +1552,24 @@ pub fn board_for(tone: &RigTone) -> Board {
     board_keyed(tone).0
 }
 
+/// `board_for` with the caller's own `measure` (`finish::song_tone_with`).
+pub fn board_with(
+    tone: &RigTone,
+    measure: &mut dyn FnMut(&Board, &super::played::Di) -> super::finish::Measured,
+) -> Board {
+    keyed_with(tone, measure).0
+}
+
 /// The board for an RS tone and, for each block, the gear key it stands for (None for what the board adds:
 /// a gate, an acoustic sim and its room). For the NAM picker (P33.2), which swaps gear for captures of it.
 pub fn board_keyed(tone: &RigTone) -> (Board, Vec<Option<String>>) {
+    keyed_with(tone, &mut super::finish::measure_kept)
+}
+
+fn keyed_with(
+    tone: &RigTone,
+    measure: &mut dyn FnMut(&Board, &super::played::Di) -> super::finish::Measured,
+) -> (Board, Vec<Option<String>>) {
     let mut blocks: Vec<Block> = Vec::new();
     let mut keys: Vec<(u32, String)> = Vec::new();
     for g in &tone.gear {
@@ -1618,30 +1634,15 @@ pub fn board_keyed(tone: &RigTone) -> (Board, Vec<Option<String>>) {
         blocks,
         level_db: 0.0,
     };
-    // high gain hisses between notes: a gate, as a player would put one (RS gates its own amps). (P41.1, D162: none on
-    // a clean or low-gain tone, whose decays it would choke; the gate after the amp, keyed on the DI)
-    let hiss = if board.blocks.len() < MAX_BLOCKS
-        && !board.blocks.iter().any(|b| b.def().id == "gate")
-        && !clean_tone(&board)
-    {
-        super::hiss_gain_db(&board)
-    } else {
-        0.0
-    };
     // (RS's own gate pedal, where RS put it before the amp: after the amp, keyed on the input, like ours)
     if let Some(i) = board.blocks.iter().position(|b| b.def().id == "gate") {
         let g = board.blocks.remove(i);
         let at = super::gate_slot(&board);
         board.blocks.insert(at, g);
     }
-    if hiss > super::GATE_HISS_DB {
-        // (P38.2: a crunch from 20 dB gets a gentle gate, only closing on the guitar's idle noise; high gain a firm one)
-        let gate = super::new_gate(hiss > 28.0);
-        let at = super::gate_slot(&board);
-        board.blocks.insert(at, gate);
-    }
-    // (P41.1, D161) every tone at one loudness, then RS's own volume within 3 dB
-    board.level_db = super::level::song_level(&board, bass, tone.volume_db);
+    // a gate where the board is noisy between notes (D162, D706), and every tone at one loudness on what
+    // the song plays on it (D161, D920)
+    super::finish::song_tone_with(&mut board, &super::played::Di::of(tone), measure);
     let keyed = board
         .blocks
         .iter()
@@ -1669,6 +1670,7 @@ mod tests {
             descriptors: desc.iter().map(|d| d.to_string()).collect(),
             volume_db: 0.0,
             gear,
+            played: None,
         }
     }
 
@@ -1890,6 +1892,8 @@ mod tests {
                 gear("Cabinet", "Cab_PA600C", &[]),
             ],
         );
+        // (a quiet guitar: no gate for its idle noise, P56.1)
+        super::super::set_noise_floor(Some(-85.0));
         let b = board_for(&acoustic);
         assert_eq!(ids(&b.blocks), vec!["acoustic", "studio_comp", "room"]);
         let bass = tone(
@@ -1901,6 +1905,7 @@ mod tests {
         );
         // (P38.2: a bass into a PA gets a bass cab, mostly DI)
         assert_eq!(ids(&board_for(&bass).blocks), vec!["amp_bass", "cab_4x10"]);
+        super::super::set_noise_floor(None);
     }
 
     #[test]

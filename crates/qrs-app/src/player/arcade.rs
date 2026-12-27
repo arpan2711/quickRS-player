@@ -180,6 +180,12 @@ impl Arcade {
         }
     }
 
+    /// The panel isn't shown: its confetti goes, and a perfect pass's throw with it.
+    pub fn hide(&mut self) {
+        self.particles.clear();
+        self.burst = 0;
+    }
+
     /// A pass ended at `acc`; `best_before` the best pass before it.
     pub fn pass(&mut self, acc: f64, best_before: Option<f64>) {
         let now = Instant::now();
@@ -337,6 +343,7 @@ impl PlayerView {
 
     /// The panel, its left edge at `x` and its foot at `bottom`; the confetti over `view`.
     pub(super) fn draw_arcade(&mut self, ui: &Ui, x: f32, bottom: f32, view: Rect) {
+        let _steady = qrs_ui::text::steady();
         if !self.continuous || self.loop_a.zip(self.loop_b).is_none() {
             self.arcade.particles.clear();
             return;

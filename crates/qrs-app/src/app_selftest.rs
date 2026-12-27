@@ -116,6 +116,38 @@ impl SelfTest {
         self.phase = phase;
         self.at = Instant::now();
     }
+
+    /// The run is over: its line, its exit code, and the window closed.
+    fn report(&self, ctx: &egui::Context) {
+        let (w, h) = self.screen;
+        let scales: Vec<String> = self.scales.iter().map(|s| format!("{s:.3}")).collect();
+        let line = if self.failures.is_empty() {
+            format!(
+                "selftest: ok (screen {w}x{h}, scales {}, {}, {} player frames, {} frames, {} lines of text, {:.1} s)",
+                scales.join(" -> "),
+                if self.setup_seen {
+                    format!("{} setup pages", self.pages + 1)
+                } else {
+                    "setup done before".to_string()
+                },
+                self.player_frames,
+                self.frames,
+                self.texts,
+                self.began.elapsed().as_secs_f32()
+            )
+        } else {
+            format!(
+                "selftest: FAIL (screen {w}x{h}, scales {}): {}",
+                scales.join(" -> "),
+                self.failures.join("; ")
+            )
+        };
+        println!("{line}");
+        crate::applog::write(&line);
+        EXIT.store(i32::from(!self.failures.is_empty()), Ordering::Relaxed);
+        qrs_ui::text::audit(false);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
 }
 
 impl QuickRs {
@@ -124,7 +156,12 @@ impl QuickRs {
         let Some(mut t) = self.selftest.take() else {
             return;
         };
+        let was = t.phase;
         self.selftest_run(ctx, &mut t);
+        // (told here, whichever way the step ended: without songs it returned early and never said it was done, P61)
+        if was != Phase::Done && t.phase == Phase::Done {
+            t.report(ctx);
+        }
         self.selftest = Some(t);
     }
 
@@ -267,36 +304,6 @@ impl QuickRs {
                 }
             }
             Phase::Done => {}
-        }
-        if t.phase == Phase::Done {
-            let (w, h) = t.screen;
-            let scales: Vec<String> = t.scales.iter().map(|s| format!("{s:.3}")).collect();
-            let line = if t.failures.is_empty() {
-                format!(
-                    "selftest: ok (screen {w}x{h}, scales {}, {}, {} player frames, {} frames, {} lines of text, {:.1} s)",
-                    scales.join(" -> "),
-                    if t.setup_seen {
-                        format!("{} setup pages", t.pages + 1)
-                    } else {
-                        "setup done before".to_string()
-                    },
-                    t.player_frames,
-                    t.frames,
-                    t.texts,
-                    t.began.elapsed().as_secs_f32()
-                )
-            } else {
-                format!(
-                    "selftest: FAIL (screen {w}x{h}, scales {}): {}",
-                    scales.join(" -> "),
-                    t.failures.join("; ")
-                )
-            };
-            println!("{line}");
-            crate::applog::write(&line);
-            EXIT.store(i32::from(!t.failures.is_empty()), Ordering::Relaxed);
-            qrs_ui::text::audit(false);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 }

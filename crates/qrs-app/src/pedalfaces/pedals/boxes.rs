@@ -7,6 +7,7 @@ use eframe::egui::{Align2, Color32, Stroke};
 use super::super::Lettering;
 use super::face::{Lab, LabPos, Led, Look, Pr, RED, Spec, Sw, kn, led};
 use super::kit::{self, C, Cv, Finish, Ks};
+use super::metal;
 
 /// A plain box's spec: its size, look and corner radius; jacks out of the side walls at `jack_y` (fraction of
 /// the height).
@@ -158,7 +159,14 @@ fn squeeze() -> Spec {
             Ks::Mxr,
             below(6.2, 0x111111).gap(3.0),
         ),
-        kn(1, 0.5 * MW, 0.3 * MH, 7.2, Ks::Mxr, below(5.6, 0x111111).gap(2.0)),
+        kn(
+            1,
+            0.5 * MW,
+            0.34 * MH,
+            7.2,
+            Ks::Mxr,
+            below(5.6, 0x111111).gap(2.5),
+        ),
     ];
     s.led = led(0.5 * MW, 0.062 * MH, 2.3);
     s.switch = Sw::Stomp(0.5 * MW, 0.82 * MH, 16.5);
@@ -167,32 +175,23 @@ fn squeeze() -> Spec {
 
 fn squeeze_body(cv: &mut Cv, s: &Spec) {
     shell(cv, s, 0.22);
-    cv.rect(
-        0.1 * MW,
-        0.415 * MH,
-        0.44 * MW,
-        2.2,
-        0.0,
-        &kit::col(0x111111, 1.0),
-    );
 }
 
 fn squeeze_art(pr: &Pr) {
-    pr.t(
-        "QRS",
-        0.1 * MW,
-        0.4 * MH - 6.0,
-        Align2::LEFT_CENTER,
-        17.0,
-        0x111111,
-        Lettering::Heavy,
-        60.0,
-    );
+    // the script's swash, following it up
+    let swash: Vec<_> = (0..=16)
+        .map(|i| i as f32 / 16.0)
+        .map(|t| pr.f.p(25.0 + 85.0 * t, 160.0 - 15.0 * t + 5.0 * t * (t - 1.0)))
+        .collect();
+    pr.p.add(eframe::egui::Shape::line(
+        swash,
+        Stroke::new(pr.f.s(1.9).max(0.8), kit::c32(0x111111)),
+    ));
     pr.rot(
         "squeeze",
-        MW / 2.0 + 2.0,
-        0.55 * MH,
-        30.0,
+        MW / 2.0,
+        0.545 * MH,
+        35.0,
         0x111111,
         Lettering::Brush,
         -7.0,
@@ -200,9 +199,9 @@ fn squeeze_art(pr: &Pr) {
     pr.t(
         "COMPRESSOR",
         MW / 2.0,
-        0.645 * MH,
+        0.685 * MH,
         Align2::CENTER_CENTER,
-        6.4,
+        8.0,
         0x111111,
         Lettering::Condensed,
         MW * 0.8,
@@ -217,7 +216,7 @@ fn low_lock() -> Spec {
         "bass_comp",
         LW,
         LH,
-        look(0x39424d, 0xb8c4d0, Finish::Grain),
+        look(0x26384a, 0xdfe8f0, Finish::Grain),
         low_lock_body,
         low_lock_art,
     );
@@ -225,10 +224,10 @@ fn low_lock() -> Spec {
     let lab = |c: C| below(6.0, c).gap(3.0);
     let cyan = 0x38c6e8;
     s.knobs = vec![
-        kn(0, 0.27 * LW, 0.17 * LH, 20.0, Ks::Modern(cyan), lab(0xb8c4d0)),
-        kn(3, 0.73 * LW, 0.17 * LH, 20.0, Ks::Modern(0xffffff), lab(0xb8c4d0)),
-        kn(1, 0.27 * LW, 0.41 * LH, 20.0, Ks::Modern(cyan), lab(0xb8c4d0)),
-        kn(2, 0.73 * LW, 0.41 * LH, 20.0, Ks::Modern(0xffffff), lab(0xb8c4d0)),
+        kn(0, 0.27 * LW, 0.17 * LH, 20.0, Ks::Modern(cyan), lab(0xdfe8f0)),
+        kn(3, 0.73 * LW, 0.17 * LH, 20.0, Ks::Modern(0xffffff), lab(0xdfe8f0)),
+        kn(1, 0.27 * LW, 0.41 * LH, 20.0, Ks::Modern(cyan), lab(0xdfe8f0)),
+        kn(2, 0.73 * LW, 0.41 * LH, 20.0, Ks::Modern(0xffffff), lab(0xdfe8f0)),
     ];
     s.led = Some(Led {
         x: 0.5 * LW,
@@ -237,6 +236,7 @@ fn low_lock() -> Spec {
         c: 0xeaf6ff,
         jewel: false,
         bezel: true,
+        slit: false,
     });
     s.switch = Sw::Stomp(0.5 * LW, 0.87 * LH, 21.0);
     s
@@ -244,25 +244,62 @@ fn low_lock() -> Spec {
 
 fn low_lock_body(cv: &mut Cv, s: &Spec) {
     shell(cv, s, 0.22);
-    cv.rect(
-        0.14 * LW,
-        0.585 * LH,
-        0.72 * LW,
-        0.6,
-        0.0,
-        &kit::col(0xcfd8e2, 0.5),
-    );
-    cv.rect(
-        0.14 * LW,
-        0.705 * LH,
-        0.72 * LW,
-        0.6,
-        0.0,
-        &kit::col(0xcfd8e2, 0.5),
-    );
+    // a padlock: its shackle stands round the meter, its body carries the name (P61 R3, D1082)
+    let (cx, r, top, foot) = (LW / 2.0, 17.0, 34.0, PADLOCK.1 + 8.0);
+    let hoop = |dx: f32, dy: f32, r: f32| {
+        let mut pts = vec![(cx - r + dx, foot + dy)];
+        pts.extend(kit::arc_pts(cx + dx, top + dy, r, 180.0, 360.0, 30));
+        pts.push((cx + r + dx, foot + dy));
+        qrs_ui::raster::polyline(&pts)
+    };
+    for (dx, dy, r, c, a, w) in [
+        (1.6, 3.0, r, 0x000000, 0.35, 11.0),
+        (0.0, 0.0, r, 0x14181d, 1.0, 10.0),
+        (0.0, 0.0, r, 0x5d6873, 1.0, 7.6),
+        (-0.6, -0.4, r, 0x8b97a3, 1.0, 3.6),
+        (-1.0, -0.8, r + 0.6, 0xdfe7ee, 0.8, 1.0),
+    ] {
+        if let Some(p) = hoop(dx, dy, r) {
+            cv.stroke(&p, &kit::col(c, a), w);
+        }
+    }
+    let (x, y, w, h) = PADLOCK;
+    cv.rect(x + 1.0, y + 3.0, w, h, 8.0, &kit::col(0, 0.45));
+    if let Some(p) = kit::rrect(x, y, w, h, 8.0) {
+        cv.fill(
+            &p,
+            &kit::lin(
+                0.0,
+                y,
+                0.0,
+                y + h,
+                &[(0.0, 0xf3bd4b, 1.0), (0.45, 0xdd9a22, 1.0), (1.0, 0xa96a10, 1.0)],
+            ),
+        );
+        cv.stroke(&p, &kit::col(0x4a2c06, 1.0), 1.4);
+    }
+    if let Some(p) = kit::rrect(x + 1.6, y + 1.6, w - 3.2, h - 3.2, 6.6) {
+        cv.stroke(&p, &kit::col(0xfff0c0, 0.55), 0.8);
+    }
+    // the keyhole
+    let (kx, ky) = (x + w - 17.0, y + h * 0.42);
+    cv.circle(kx, ky, 5.6, &kit::col(0x241503, 1.0));
+    if let Some(p) = kit::poly(&[
+        (kx - 2.2, ky + 2.0),
+        (kx + 2.2, ky + 2.0),
+        (kx + 4.2, y + h * 0.82),
+        (kx - 4.2, y + h * 0.82),
+    ]) {
+        cv.fill(&p, &kit::col(0x241503, 1.0));
+    }
 }
 
+/// The padlock's body: x, y, width, height.
+const PADLOCK: (f32, f32, f32, f32) = (22.0, 149.0, LW - 44.0, 41.0);
+
 fn low_lock_art(pr: &Pr) {
+    pr.keep(LW / 2.0 - 22.0, 12.0, 44.0, 138.0);
+    pr.keep(PADLOCK.0, PADLOCK.1, PADLOCK.2, PADLOCK.3);
     // the gain-reduction bar: amber and green lit while it's on
     let (bx, by) = (LW / 2.0 - 4.0, 0.12 * LH);
     for (i, (c, lit)) in [(0xf0645a, false), (0xf2b53c, true), (0x3ec46d, true)]
@@ -285,32 +322,32 @@ fn low_lock_art(pr: &Pr) {
     pr.t(
         "GR",
         LW / 2.0,
-        by + 84.0,
+        by + 86.0,
         Align2::CENTER_CENTER,
-        5.5,
+        7.0,
         0x8fa0b0,
         Lettering::Condensed,
         20.0,
     );
     pr.t(
         "LOW LOCK",
-        LW / 2.0,
-        0.645 * LH - 5.0,
+        PADLOCK.0 + (PADLOCK.2 - 26.0) / 2.0,
+        PADLOCK.1 + 17.5,
         Align2::CENTER_CENTER,
-        15.0,
-        0xf1f4f7,
-        Lettering::Wide,
-        LW * 0.72,
+        19.0,
+        0x241503,
+        Lettering::Heavy,
+        PADLOCK.2 - 42.0,
     );
     pr.t(
         "MULTIBAND BASS COMPRESSOR",
-        LW / 2.0,
-        0.685 * LH,
+        PADLOCK.0 + (PADLOCK.2 - 26.0) / 2.0,
+        PADLOCK.1 + 32.5,
         Align2::CENTER_CENTER,
-        5.6,
-        0x8fa0b0,
+        7.6,
+        0x4a2c06,
         Lettering::Condensed,
-        LW * 0.72,
+        PADLOCK.2 - 42.0,
     );
 }
 
@@ -353,6 +390,7 @@ fn echo_pre() -> Spec {
         c: 0x3aa0ff,
         jewel: false,
         bezel: true,
+        slit: false,
     });
     s.switch = Sw::Stomp(0.5 * EW, 0.855 * EH, 14.5);
     s
@@ -371,9 +409,9 @@ fn echo_pre_art(pr: &Pr) {
     pr.t(
         "ECHO",
         EW / 2.0,
-        0.622 * EH,
+        0.627 * EH,
         Align2::CENTER_CENTER,
-        15.0,
+        12.5,
         BROWN,
         Lettering::Condensed,
         EW * 0.76,
@@ -381,9 +419,9 @@ fn echo_pre_art(pr: &Pr) {
     pr.t(
         "PRE",
         EW / 2.0,
-        0.692 * EH,
+        0.688 * EH,
         Align2::CENTER_CENTER,
-        15.0,
+        12.5,
         BROWN,
         Lettering::Condensed,
         EW * 0.76,
@@ -495,55 +533,45 @@ const PW: f32 = 206.8;
 const PH: f32 = 259.6;
 const OX: C = 0x5a1a1a;
 
-const PEGASUS: &[(&str, f32, bool)] = &[
+/// The winged horse, rearing: solid shapes stamped into the lid (true) and the gap that frees the wing (false), about
+/// 100 units square. An original drawing.
+const PEGASUS: &[(&str, bool)] = &[
     (
-        "M44 44 C40 30 30 16 12 7 C14 14 18 18 16 22 C22 24 24 26 22 30 C28 31 30 33 28 37 C34 37 36 40 36 43 C40 43 42 44 44 44",
-        1.25,
+        "M33.0 57.0 C31.9 54.8 29.8 53.4 27.5 52.8 C25.0 52.1 22.4 52.3 20.0 53.4 C17.3 54.6 15.2 56.5 13.6 59.0 C12.0 61.6 11.7 64.4 11.2 67.5 C10.7 70.4 11.6 73.1 10.8 76.0 C9.9 79.4 7.8 83.0 6.6 85.0 C8.6 84.4 12.2 83.4 14.6 81.4 C16.6 79.7 17.9 72.5 18.6 75.0 C19.7 78.7 17.2 82.0 15.8 85.6 C15.1 87.5 13.5 89.5 12.6 90.6 C14.9 89.7 19.2 88.1 21.6 85.4 C24.0 82.7 24.6 79.4 25.6 76.0 C26.3 73.3 25.7 70.7 26.4 68.0 C26.9 66.2 27.4 64.4 29.0 63.4 C30.2 62.7 32.2 65.2 33.0 64.0 C34.3 61.9 34.1 59.2 33.0 57.0 Z",
         true,
     ),
     (
-        "M40 38 C34 28 26 20 16 12 M36 41 C30 34 24 28 18 22 M42 33 C37 25 30 18 22 13",
-        0.65,
+        "M44.0 68.0 C46.8 65.2 51.1 64.0 55.0 65.0 C57.8 65.7 58.9 69.2 59.4 72.0 C59.9 74.5 58.5 76.7 57.6 79.0 C57.0 80.6 54.9 81.3 55.0 83.0 C55.1 85.2 56.8 86.7 58.0 88.5 C58.9 89.8 59.8 90.9 61.0 92.0 C62.1 93.0 63.6 93.9 64.4 94.4 C62.4 94.9 59.8 95.7 57.8 96.2 C57.3 95.3 56.5 93.7 55.6 92.4 C54.3 90.4 52.8 89.0 51.6 87.0 C50.7 85.4 49.8 84.0 49.6 82.2 C49.4 80.4 51.1 78.8 50.6 77.0 C50.1 75.2 48.1 74.5 47.0 73.0 C45.8 71.4 42.6 69.4 44.0 68.0 Z",
+        true,
+    ),
+    (
+        "M63.0 13.0 C64.1 11.2 64.8 8.8 65.2 7.5 C65.6 8.8 66.3 11.1 67.6 12.6 C68.8 14.0 70.7 14.2 72.0 15.5 C73.8 17.2 74.9 19.1 76.5 21.0 C78.1 22.9 79.6 24.5 81.0 26.5 C81.6 27.3 82.2 28.2 82.2 29.2 C82.2 30.2 81.6 31.1 80.8 31.6 C79.8 32.2 78.7 32.3 77.6 32.0 C76.3 31.6 75.7 30.4 74.5 29.8 C73.2 29.1 72.0 28.0 70.5 28.2 C69.4 28.3 68.5 29.4 68.2 30.5 C67.7 32.4 68.0 34.1 68.4 36.0 C69.0 38.6 70.6 40.4 71.0 43.0 C71.3 45.4 71.4 47.6 70.4 49.8 C69.2 52.6 67.1 54.3 65.0 56.5 C62.9 58.6 60.8 60.1 58.5 62.0 C56.6 63.6 54.5 64.5 53.0 66.5 C52.0 67.8 52.3 69.5 51.5 71.0 C50.4 73.1 49.1 74.7 47.5 76.5 C46.1 78.1 44.0 78.7 43.0 80.6 C42.4 81.8 42.8 83.2 43.2 84.5 C43.9 86.7 45.1 88.4 46.2 90.5 C46.7 91.4 47.2 92.2 47.8 93.0 C48.7 94.3 49.9 95.8 50.6 96.6 C48.4 96.6 45.6 96.6 43.4 96.6 C43.1 95.8 42.6 94.2 42.0 93.0 C41.0 91.0 39.9 89.4 38.8 87.5 C37.6 85.5 36.3 83.9 35.6 81.6 C35.2 80.4 35.7 79.2 36.0 78.0 C36.4 76.4 38.0 75.0 37.4 73.5 C36.6 71.3 34.0 70.9 32.6 69.0 C31.1 66.9 29.8 65.0 29.4 62.5 C29.0 60.0 29.3 57.6 30.6 55.5 C32.1 52.8 34.6 51.4 37.0 49.5 C39.3 47.7 41.7 46.8 44.0 45.0 C46.3 43.3 48.4 41.9 50.0 39.5 C51.8 36.8 52.4 34.0 53.5 31.0 C54.7 27.9 55.2 25.0 56.5 22.0 C57.5 19.8 58.6 18.0 60.0 16.0 C60.9 14.8 62.2 14.3 63.0 13.0 Z",
+        true,
+    ),
+    (
+        "M62.0 42.0 C63.6 39.7 67.2 42.6 70.0 42.5 C72.5 42.4 74.6 42.0 77.0 41.5 C79.8 41.0 82.1 39.7 85.0 39.6 C86.2 39.5 87.7 39.9 88.2 41.0 C88.8 42.3 88.0 43.6 87.6 45.0 C87.0 47.0 86.0 48.6 85.4 50.6 C85.1 51.5 85.0 52.4 85.2 53.4 C85.5 54.9 86.2 56.7 86.6 57.6 C85.0 57.1 82.8 56.5 81.2 56.0 C81.3 55.1 81.4 53.4 81.6 52.0 C81.9 50.2 82.5 48.8 82.6 47.0 C82.6 46.5 82.5 45.5 82.0 45.6 C79.7 46.2 78.1 47.6 76.0 48.6 C73.6 49.8 71.5 51.0 69.0 52.0 C66.6 52.9 63.5 56.1 62.0 54.0 C59.6 50.6 59.6 45.4 62.0 42.0 Z",
+        true,
+    ),
+    (
+        "M60.0 50.0 C61.6 48.1 64.7 49.7 67.0 50.6 C69.4 51.5 70.9 53.5 73.0 55.0 C75.3 56.6 77.7 57.4 79.6 59.4 C80.4 60.2 80.6 61.6 80.0 62.6 C79.1 64.1 77.4 64.6 76.0 65.6 C74.5 66.6 73.0 67.3 71.6 68.4 C70.9 69.0 70.3 69.6 70.0 70.4 C69.5 71.7 69.4 73.5 69.4 74.4 C68.1 73.3 66.3 71.7 65.0 70.6 C65.4 69.8 66.1 68.3 67.0 67.4 C68.6 65.8 70.3 64.8 72.0 63.4 C72.5 63.0 74.0 62.4 73.4 62.0 C71.6 60.9 69.6 61.3 67.6 60.8 C64.9 60.2 61.6 61.2 60.0 59.0 C58.2 56.4 58.0 52.4 60.0 50.0 Z",
+        true,
+    ),
+    (
+        "M64.4 11.6 C63.7 9.0 59.7 9.6 57.0 9.6 C54.6 9.6 52.8 11.5 50.4 11.6 C48.3 11.7 45.9 10.7 44.6 10.2 C45.3 11.3 46.6 13.3 48.0 14.6 C49.2 15.7 52.9 15.8 52.0 17.2 C50.8 19.0 48.1 17.9 46.0 17.6 C44.0 17.3 41.8 16.2 40.6 15.6 C41.1 16.9 41.9 19.2 43.4 20.6 C45.2 22.3 48.6 21.7 49.6 24.0 C50.3 25.5 46.6 24.5 45.0 24.2 C43.4 23.9 41.7 22.9 40.8 22.4 C41.3 23.7 42.2 26.0 43.6 27.4 C45.5 29.3 47.6 30.3 50.0 31.6 C52.0 32.7 53.8 34.6 56.0 34.0 C58.8 33.1 61.0 30.8 62.0 28.0 C64.0 22.6 65.9 17.2 64.4 11.6 Z",
+        true,
+    ),
+    (
+        "M63.0 44.0 C62.8 41.3 61.7 39.1 60.0 37.0 C57.7 34.2 55.1 32.4 52.0 30.5 C48.7 28.5 45.6 27.4 42.0 26.0 C37.9 24.4 33.9 24.1 30.0 22.0 C26.1 19.9 23.1 17.3 20.0 14.0 C17.4 11.2 16.9 7.4 14.0 5.0 C12.4 3.6 9.4 2.4 8.0 4.0 C5.6 6.7 6.0 10.4 6.0 14.0 C6.0 18.3 6.5 22.0 8.0 26.0 C9.4 29.8 11.4 32.8 14.0 36.0 C16.4 38.9 19.0 40.8 22.0 43.0 C25.3 45.4 28.3 47.2 32.0 49.0 C36.1 51.0 39.6 52.7 44.0 54.0 C47.4 55.0 50.5 56.1 54.0 55.5 C56.9 55.0 59.2 53.3 61.0 51.0 C62.6 49.0 63.2 46.5 63.0 44.0 Z",
         false,
     ),
     (
-        "M30 52 C32 44 48 42 60 45 C66 46 70 50 69 56 C66 62 50 64 40 62 C34 61 30 58 30 52 Z",
-        1.25,
-        false,
+        "M60.6 45.0 C60.4 42.5 59.3 40.4 57.6 38.6 C55.4 36.2 52.8 34.9 50.0 33.4 C46.9 31.7 43.9 31.0 40.6 29.6 C37.2 28.2 34.1 27.3 31.0 25.4 C27.9 23.5 25.4 21.4 23.0 18.6 C20.3 15.4 18.7 12.0 16.6 8.4 C15.2 6.1 13.8 3.2 13.0 1.6 C12.5 3.5 11.5 7.0 11.6 10.0 C11.7 12.7 12.4 15.1 13.4 17.6 C14.2 19.5 18.7 22.8 16.6 22.6 C13.1 22.2 10.1 18.8 8.4 17.0 C8.4 18.8 8.5 22.1 9.6 24.6 C10.8 27.2 12.5 29.1 14.6 31.0 C16.2 32.4 22.1 33.7 20.0 34.0 C16.7 34.5 12.9 32.6 10.8 31.6 C11.5 33.2 12.8 36.1 14.6 38.0 C16.4 39.9 18.6 40.9 21.0 42.0 C22.8 42.8 28.4 42.5 26.6 43.4 C23.8 44.9 19.8 44.2 17.6 43.8 C18.9 44.8 21.3 46.6 23.6 47.6 C26.1 48.6 28.4 49.1 31.0 49.4 C32.7 49.6 37.2 47.7 36.0 49.0 C34.1 51.1 30.5 51.7 28.6 52.0 C30.3 52.6 33.3 53.8 36.0 54.0 C38.8 54.3 41.2 53.6 44.0 53.4 C46.8 53.2 49.3 53.6 52.0 53.0 C54.5 52.4 56.7 51.7 58.6 50.0 C60.0 48.7 60.8 46.9 60.6 45.0 Z",
+        true,
     ),
-    (
-        "M60 45 C64 38 68 30 72 25 C74 21 77 18 80 17 L82 12.5 L83.4 17 C86 17 89 19 92 23 C94 25 93 28 90 28 C87 28 85 27 83 28 C81 30 79 33 78 37 C76 42 72 48 69 52",
-        1.25,
-        false,
-    ),
-    (
-        "M72 24 C70 28 68 30 66 34 M75 22 C72 27 71 31 68 36 M70 30 C67 34 65 37 63 41",
-        0.75,
-        false,
-    ),
-    (
-        "M64 58 C70 60 74 58 76 54 C77 51 80 50 81.5 52.5 M76 54 L80.5 55.5",
-        1.25,
-        false,
-    ),
-    ("M58 61 C62 66 66 70 70 70 C72 70 73 68 72 66", 1.25, false),
-    ("M36 60 C34 66 32 72 30 78 L28 84 L33 84", 1.25, false),
-    ("M44 62 C46 68 46 74 43 80 L42 85 L47 85", 1.25, false),
-    (
-        "M30 53 C22 50 16 56 14 66 C13 72 10 76 8 78 C14 76 18 70 20 64 C22 59 26 57 30 56",
-        1.25,
-        false,
-    ),
-    (
-        "M36 58 L40 54 M40.5 60.5 L45.5 55 M45.5 61.5 L50.5 56 M50.5 61.5 L55.5 56.5 M55.5 61 L60.5 56.5 M60.5 59.5 L64.5 56",
-        0.55,
-        false,
-    ),
-    ("M20 86 L80 86", 0.7, false),
 ];
 
 fn gold_pegasus() -> Spec {
-    let mut l = look(0xc9a54c, OX, Finish::Brushed);
+    let mut l = look(0xc9a54c, OX, Finish::None);
     l.style = Lettering::Engraved;
     let mut s = boxed("gold", PW, PH, l, gold_body, gold_art);
     s.radius = PW * 0.05;
@@ -576,57 +604,29 @@ fn gold_body(cv: &mut Cv, s: &Spec) {
             (1.0, 0x8f7230, 1.0),
         ],
     );
-    kit::enclosure(cv, &p, (0.0, 0.0, PW, PH), &gold, Finish::Brushed);
-    // the winged horse in a ring, engraved
-    let sc = 0.82;
-    let (dx, dy) = (0.27 * PW - 50.0 * sc, 0.5 * PH - 46.0 * sc);
-    let ink = kit::col(OX, 1.0);
-    cv.ring(dx + 50.0 * sc, dy + 46.0 * sc, 47.0 * sc, &ink, 1.4 * sc);
-    cv.ring(dx + 50.0 * sc, dy + 46.0 * sc, 43.5 * sc, &ink, 0.6 * sc);
-    for &(d, w, fill) in PEGASUS {
-        if let Some(path) = kit::svg_path(d, dx, dy, sc) {
-            if fill {
-                cv.fill(&path, &kit::col(OX, 0.12));
-            }
-            cv.stroke(&path, &ink, w * sc);
-        }
-    }
-    cv.circle(dx + 84.5 * sc, dy + 20.5 * sc, 0.9 * sc, &ink);
-    cv.rect(0.53 * PW, 0.465 * PH, 0.38 * PW, 0.7, 0.0, &ink);
-    cv.rect(0.53 * PW, 0.555 * PH, 0.38 * PW, 0.7, 0.0, &ink);
+    kit::enclosure(cv, &p, (0.0, 0.0, PW, PH), &gold, Finish::None);
+    metal::blasted(cv, &p, (0.0, 0.0, PW, PH));
+    metal::stamped(cv, PEGASUS, (6.0, 74.0, 1.05), OX, 0xfff0bd);
+    cv.rect(0.52 * PW, 144.0, 0.42 * PW, 0.9, 0.0, &kit::col(OX, 1.0));
 }
 
 fn gold_art(pr: &Pr) {
-    pr.t(
-        "GOLD",
-        0.72 * PW,
-        0.415 * PH,
-        Align2::CENTER_CENTER,
-        19.0,
-        OX,
-        Lettering::Engraved,
-        0.38 * PW,
-    );
-    pr.t(
-        "PEGASUS",
-        0.72 * PW,
-        0.512 * PH,
-        Align2::CENTER_CENTER,
-        12.5,
-        OX,
-        Lettering::Engraved,
-        0.38 * PW,
-    );
-    pr.ta(
-        "transparent overdrive",
-        0.72 * PW,
-        0.6 * PH,
-        Align2::CENTER_CENTER,
-        6.4,
-        OX,
-        Lettering::Engraved,
-        0.4 * PW,
-    );
+    let x = 0.73 * PW;
+    let line = |s: &str, y: f32, size: f32| {
+        pr.t(
+            s,
+            x,
+            y,
+            Align2::CENTER_CENTER,
+            size,
+            OX,
+            Lettering::Engraved,
+            0.43 * PW,
+        );
+    };
+    line("GOLD", 107.0, 27.0);
+    line("PEGASUS", 131.0, 16.5);
+    line("OVERDRIVE", 154.0, 9.5);
 }
 
 const CREAM: C = 0xefe3c6;
@@ -636,7 +636,7 @@ fn copper_top() -> Spec {
         "germanium",
         PW,
         261.8,
-        look(0xb45a2e, CREAM, Finish::Hammer),
+        look(0xb45a2e, CREAM, Finish::None),
         copper_body,
         copper_art,
     );
@@ -655,6 +655,7 @@ fn copper_top() -> Spec {
         c: 0xffb000,
         jewel: false,
         bezel: true,
+        slit: false,
     });
     s.switch = Sw::Stomp(0.5 * PW, 0.855 * h, 21.0);
     s
@@ -663,6 +664,10 @@ fn copper_top() -> Spec {
 fn copper_body(cv: &mut Cv, s: &Spec) {
     shell(cv, s, 0.22);
     let (w, h) = (s.w, s.h);
+    if let Some(p) = kit::rrect(1.0, 1.0, w - 2.0, h - 2.0, s.radius - 1.0) {
+        metal::hammered(cv, &p, (0.0, 0.0, w, h), 6.5, 0.38, 0xffd8bc, Some(0x5fa88c));
+        cv.stroke(&p, &kit::col(0xffe2cc, 0.35), 0.9);
+    }
     screws4(cv, w, h, 9.0, 3.0);
     let (lx, ly, lw, lh) = (0.15 * w, 0.40 * h, 0.70 * w, 0.23 * h);
     cv.rect(lx + 0.6, ly + 1.6, lw, lh, 3.0, &kit::col(0, 0.4));
@@ -811,7 +816,7 @@ fn bass_pilot() -> Spec {
         "bass_drive",
         BW,
         BH,
-        look(0xb9bcbf, 0x151515, Finish::Brushed),
+        look(0xbfc1c2, 0x151515, Finish::None),
         bass_pilot_body,
         bass_pilot_art,
     );
@@ -828,17 +833,120 @@ fn bass_pilot() -> Spec {
     s
 }
 
+const NAVY: C = 0x182c5c;
+const BRASS: C = 0xb0863a;
+
+/// The badge's right wing, longest feather first, and the bass clef in its roundel: about its centre.
+const FEATHERS: [&str; 5] = [
+    "M12.0 -17.7 C18.4 -18.8 30.2 -20.8 40.0 -22.1 C51.2 -23.7 60.8 -24.5 72.0 -25.9 C78.0 -26.6 83.0 -28.8 89.0 -28.1 C90.9 -27.9 92.5 -25.5 92.0 -23.7 C91.5 -21.7 88.9 -21.3 87.0 -20.6 C80.5 -18.2 74.8 -16.3 68.0 -14.8 C56.9 -12.3 47.3 -10.6 36.0 -9.2 C27.7 -8.1 17.5 -7.9 12.0 -7.8 C12.0 -10.7 12.0 -14.7 12.0 -17.7 Z",
+    "M12.0 -9.8 C17.6 -10.6 27.9 -12.2 36.5 -13.2 C46.3 -14.2 54.7 -14.7 64.5 -15.4 C69.6 -15.8 74.0 -17.2 79.0 -16.4 C80.7 -16.1 82.5 -14.0 82.0 -12.4 C81.4 -10.4 78.9 -10.1 77.0 -9.5 C71.5 -7.7 66.7 -6.5 61.0 -5.5 C51.3 -3.8 42.8 -2.7 33.0 -1.7 C25.7 -1.0 16.8 -0.8 12.0 -0.8 C12.0 -3.5 12.0 -7.1 12.0 -9.8 Z",
+    "M12.0 -2.5 C16.5 -3.2 24.9 -4.5 31.9 -5.1 C39.9 -5.8 46.8 -5.9 54.8 -6.1 C58.7 -6.2 62.2 -7.0 66.0 -5.9 C67.6 -5.4 69.5 -3.7 69.0 -2.1 C68.4 -0.2 65.9 0.0 64.0 0.6 C59.9 1.8 56.2 2.5 51.9 3.1 C44.0 4.2 37.1 4.8 29.1 5.4 C23.1 5.9 15.9 6.0 12.0 6.0 C12.0 3.4 12.0 0.0 12.0 -2.5 Z",
+    "M12.0 4.2 C15.4 3.7 21.7 2.6 27.0 2.3 C33.1 1.9 38.2 1.9 44.2 2.1 C47.0 2.2 49.5 2.0 52.0 3.1 C53.5 3.7 55.5 5.1 55.0 6.6 C54.4 8.5 51.9 8.6 50.0 9.1 C47.3 9.9 44.9 10.2 42.1 10.5 C36.1 11.2 30.9 11.6 24.9 11.9 C20.4 12.2 14.9 12.2 12.0 12.2 C12.0 9.8 12.0 6.6 12.0 4.2 Z",
+    "M12.0 10.6 C14.3 10.1 18.6 9.3 22.1 9.1 C26.2 8.9 29.7 9.0 33.8 9.4 C35.3 9.6 36.7 9.9 38.0 10.7 C39.3 11.5 41.5 12.5 41.0 13.9 C40.3 15.7 37.8 15.6 36.0 16.2 C34.8 16.6 33.6 16.8 32.3 16.9 C28.3 17.3 24.8 17.5 20.7 17.7 C17.7 17.8 14.0 17.8 12.0 17.8 C12.0 15.6 12.0 12.7 12.0 10.6 Z",
+];
+const CLEF: &str = "M-5.5 -2.6 C-6.8 -2.9 -7.0 -5.1 -6.6 -6.4 C-6.1 -8.2 -4.8 -9.6 -3.2 -10.6 C-1.6 -11.5 0.2 -11.9 2.0 -11.4 C4.0 -10.9 5.8 -9.8 6.8 -8.0 C7.8 -6.1 7.5 -4.0 7.0 -2.0 C6.3 0.5 5.1 2.6 3.4 4.6 C1.7 6.7 -0.4 7.9 -2.6 9.4 C-4.4 10.6 -6.7 11.8 -8.0 12.4 C-6.8 11.4 -4.5 9.7 -2.8 8.0 C-1.1 6.4 0.6 5.1 1.8 3.0 C2.8 1.2 3.2 -0.6 3.4 -2.6 C3.5 -4.3 3.5 -5.9 2.6 -7.4 C1.9 -8.5 0.7 -9.2 -0.6 -9.2 C-1.7 -9.2 -2.7 -8.5 -3.4 -7.6 C-3.8 -7.0 -2.9 -6.2 -3.2 -5.6 C-3.7 -4.4 -4.2 -2.3 -5.5 -2.6 Z";
+
+/// The enamel wings: navy between brass, a cream roundel with the bass clef.
+fn pilot_badge(cv: &mut Cv, cx: f32, cy: f32, k: f32) {
+    let brass = || {
+        kit::lin(
+            cx,
+            cy - 30.0 * k,
+            cx,
+            cy + 26.0 * k,
+            &[
+                (0.0, 0xf6dd9c, 1.0),
+                (0.45, BRASS, 1.0),
+                (0.75, 0x7c5a20, 1.0),
+                (1.0, 0xd2a856, 1.0),
+            ],
+        )
+    };
+    let wings: Vec<tiny_skia::Path> = FEATHERS
+        .iter()
+        .rev()
+        .filter_map(|d| kit::svg_path(d, 0.0, 0.0, k))
+        .flat_map(|p| {
+            [1.0f32, -1.0].map(|side| {
+                p.clone()
+                    .transform(tiny_skia::Transform::from_row(side, 0.0, 0.0, 1.0, cx, cy))
+            })
+        })
+        .flatten()
+        .collect();
+    // its shadow, then the brass back plate
+    for p in &wings {
+        if let Some(sh) = p
+            .clone()
+            .transform(tiny_skia::Transform::from_translate(0.8, 2.2))
+        {
+            cv.stroke(&sh, &kit::col(0, 0.16), 4.4 * k);
+            cv.fill(&sh, &kit::col(0, 0.3));
+        }
+    }
+    cv.circle(cx + 0.8, cy + 2.4, 24.6 * k, &kit::col(0, 0.35));
+    for p in &wings {
+        cv.stroke(p, &brass(), 3.6 * k);
+    }
+    // each feather's enamel, light along its top, and the brass wire round it
+    let enamel = kit::lin(
+        cx,
+        cy - 28.0 * k,
+        cx,
+        cy + 20.0 * k,
+        &[(0.0, 0x3d5fae, 1.0), (0.4, 0x213c7c, 1.0), (1.0, 0x122146, 1.0)],
+    );
+    for p in &wings {
+        cv.fill(p, &enamel);
+        let m = cv.mask(p);
+        if let Some(hl) = p
+            .clone()
+            .transform(tiny_skia::Transform::from_translate(0.0, 1.3 * k))
+        {
+            cv.stroke_in(&hl, &kit::col(0xbcd0ff, 0.3), 0.8 * k, &m);
+        }
+        cv.stroke(p, &brass(), 1.1 * k);
+    }
+    // the roundel
+    cv.circle(cx, cy, 23.4 * k, &brass());
+    cv.circle(cx, cy, 21.4 * k, &kit::col(NAVY, 1.0));
+    cv.circle(cx, cy, 18.4 * k, &brass());
+    cv.circle(
+        cx,
+        cy,
+        17.2 * k,
+        &kit::rad(
+            cx - 5.0 * k,
+            cy - 6.0 * k,
+            25.0 * k,
+            25.0 * k,
+            &[(0.0, 0xfffaf0, 1.0), (0.6, 0xf1e6ca, 1.0), (1.0, 0xcdbb92, 1.0)],
+        ),
+    );
+    let ink = kit::col(NAVY, 1.0);
+    if let Some(p) = kit::svg_path(CLEF, cx, cy, k) {
+        cv.fill(&p, &ink);
+    }
+    for (x, y, r) in [(-3.6, -4.2, 2.9), (10.4, -6.2, 1.6), (10.4, 0.4, 1.6)] {
+        cv.circle(cx + x * k, cy + y * k, r * k, &ink);
+    }
+}
+
 fn bass_pilot_body(cv: &mut Cv, s: &Spec) {
     shell(cv, s, 0.22);
+    let Some(p) = kit::rrect(0.5, 0.5, BW - 1.0, BH - 1.0, s.radius) else {
+        return;
+    };
+    metal::blasted(cv, &p, (0.0, 0.0, BW, BH));
+    // the painted band under the knobs
+    let m = cv.mask(&p);
+    for (y, h, c) in [(61.0, 11.0, NAVY), (74.0, 2.2, 0x8c2f2a)] {
+        if let Some(b) = kit::rrect(0.0, y, BW, h, 0.0) {
+            cv.fill_in(&b, &kit::col(c, 1.0), &m);
+        }
+    }
     screws4(cv, BW, BH, 9.0, 3.0);
-    cv.rect(
-        0.12 * BW,
-        0.545 * BH,
-        0.76 * BW,
-        5.0,
-        2.5,
-        &kit::col(0x7b6748, 1.0),
-    );
+    pilot_badge(cv, BW / 2.0, 114.0, 0.93);
     // the XLR socket
     let (cx, cy, r) = (0.74 * BW, 0.815 * BH, 15.0);
     cv.rect(
@@ -874,31 +982,21 @@ fn bass_pilot_body(cv: &mut Cv, s: &Spec) {
 
 fn bass_pilot_art(pr: &Pr) {
     pr.t(
-        "BASS",
+        "BASS PILOT",
         BW / 2.0,
-        0.37 * BH,
+        156.0,
         Align2::CENTER_CENTER,
-        25.0,
+        24.0,
         0x151515,
         Lettering::Rounded,
-        BW * 0.7,
-    );
-    pr.t(
-        "PILOT",
-        BW / 2.0,
-        0.475 * BH,
-        Align2::CENTER_CENTER,
-        25.0,
-        0x151515,
-        Lettering::Rounded,
-        BW * 0.7,
+        BW * 0.82,
     );
     pr.t(
         "TUBE-STYLE BASS PREAMP \u{b7} DI",
         BW / 2.0,
-        0.595 * BH,
+        175.0,
         Align2::CENTER_CENTER,
-        5.8,
+        8.4,
         0x222222,
         Lettering::Condensed,
         BW * 0.8,
@@ -906,12 +1004,12 @@ fn bass_pilot_art(pr: &Pr) {
     pr.t(
         "DI OUT",
         0.74 * BW,
-        0.815 * BH + 28.0,
+        0.815 * BH + 29.0,
         Align2::CENTER_CENTER,
-        5.6,
+        8.0,
         0x222222,
         Lettering::Condensed,
-        40.0,
+        50.0,
     );
 }
 
@@ -1156,7 +1254,16 @@ fn graphite_body(cv: &mut Cv, s: &Spec) {
 
 fn graphite_art(pr: &Pr) {
     // the modulation LED
-    kit::led_lens(pr.p, &pr.f, MW / 2.0, 66.0, 1.8, RED, pr.on() && pr.u(3) > 0.02);
+    kit::led_lens(
+        pr.p,
+        &pr.f,
+        MW / 2.0,
+        66.0,
+        1.8,
+        RED,
+        pr.on() && pr.u(3) > 0.02,
+        false,
+    );
     pr.t(
         "GRAPHITE",
         MW / 2.0,
@@ -1197,7 +1304,7 @@ fn mod_delay() -> Spec {
         "mod_delay",
         DW,
         DH,
-        look(0xc9ccce, 0x111111, Finish::Brushed),
+        look(0xc9ccce, 0x111111, Finish::None),
         mod_delay_body,
         mod_delay_art,
     );
@@ -1223,68 +1330,69 @@ fn mod_delay() -> Spec {
     s
 }
 
+/// The echoes on the lid: a wave and its repeats, each lower, thinner and further from red to blue, all dying away to
+/// the right.
+fn echo_waves(cv: &mut Cv, m: &tiny_skia::Mask) {
+    const N: usize = 5;
+    for i in (0..N).rev() {
+        let n = i as f32;
+        let at = |x: f32| {
+            let swing = 25.0 * (-x / 200.0).exp() * (1.0 - 0.12 * n);
+            122.0 + 11.0 * n + swing * (x / 94.0 * std::f32::consts::TAU - 0.7).sin()
+        };
+        let half = |x: f32| 4.9 * (1.0 - 0.17 * n) * (1.0 - 0.62 * x / DW);
+        // (a ribbon as thick across its slope as on the level)
+        let edge = |x: f32, side: f32| {
+            let dy = at(x + 0.5) - at(x - 0.5);
+            let k = side * half(x) / (1.0 + dy * dy).sqrt();
+            (x - dy * k, at(x) + k)
+        };
+        let xs = || (-4..=DW as i32 / 2 + 4).map(|n| n as f32 * 2.0);
+        let mut pts: Vec<(f32, f32)> = xs().map(|x| edge(x, -1.0)).collect();
+        pts.extend(xs().rev().map(|x| edge(x, 1.0)));
+        if let Some(p) = kit::poly(&pts) {
+            let c = kit::mix(0xd02020, 0x1f4a92, n / (N - 1) as f32);
+            let ink = kit::lin(0.0, 0.0, DW, 0.0, &[(0.0, c, 1.0), (0.4, c, 0.95), (1.0, c, 0.3)]);
+            cv.fill_in(&p, &ink, m);
+        }
+    }
+}
+
 fn mod_delay_body(cv: &mut Cv, s: &Spec) {
     shell_v(cv, s, 0.3);
+    if let Some(p) = kit::rrect(0.5, 0.5, DW - 1.0, DH - 1.0, s.radius) {
+        metal::blasted(cv, &p, (0.0, 0.0, DW, DH));
+        let m = cv.mask(&p);
+        echo_waves(cv, &m);
+    }
     screws4(cv, DW, DH, 12.0, 4.5);
-    cv.rect(
-        0.0,
-        104.0,
-        DW,
-        12.0,
-        0.0,
-        &kit::lin(
-            0.0,
-            104.0,
-            0.0,
-            116.0,
-            &[(0.0, 0x3d6fc4, 1.0), (0.6, 0x2a58a6, 1.0), (1.0, 0x1d437f, 1.0)],
-        ),
-    );
-    cv.rect(0.0, 116.0, DW, 1.0, 0.0, &kit::col(0xffffff, 0.5));
-    kit::led_bezel(cv, 326.0, 151.0, 3.0);
+    kit::led_bezel(cv, 337.0, 206.0, 3.0);
 }
 
 fn mod_delay_art(pr: &Pr) {
-    pr.t(
-        "MOD",
-        24.0,
-        149.0,
-        Align2::LEFT_CENTER,
-        34.0,
-        0xc81e1e,
-        Lettering::Heavy,
-        100.0,
-    );
-    pr.t(
-        "DELAY",
-        118.0,
-        149.0,
-        Align2::LEFT_CENTER,
-        34.0,
-        0x141414,
-        Lettering::Heavy,
-        170.0,
-    );
-    pr.t(
-        "ECHO WITH CHORUS ON THE REPEATS",
-        26.0,
-        181.0,
-        Align2::LEFT_CENTER,
-        8.5,
-        0x3a3d40,
-        Lettering::Condensed,
-        260.0,
-    );
-    kit::led_lens(pr.p, &pr.f, 326.0, 151.0, 3.0, RED, pr.on());
+    for (s, y, c) in [("MOD", 206.0, 0xc81e1e), ("DELAY", 232.0, 0x141414)] {
+        pr.t(s, 26.0, y, Align2::LEFT_CENTER, 29.0, c, Lettering::Heavy, 130.0);
+    }
+    kit::led_lens(pr.p, &pr.f, 337.0, 206.0, 3.0, RED, pr.on(), false);
     pr.t(
         "LFO",
-        326.0,
-        165.0,
-        Align2::CENTER_CENTER,
-        7.5,
-        0x3a3d40,
+        328.0,
+        206.0,
+        Align2::RIGHT_CENTER,
+        9.0,
+        0x2c2f32,
         Lettering::Condensed,
         30.0,
+    );
+    pr.t(
+        "CHORUS ON THE REPEATS",
+        342.0,
+        224.0,
+        Align2::RIGHT_CENTER,
+        9.0,
+        0x2c2f32,
+        Lettering::Condensed,
+        96.0,
     );
 }
 
@@ -1310,7 +1418,7 @@ fn room() -> Spec {
         kn(1, 103.5, 54.0, 19.0, Ks::Mxr, lab),
         kn(2, 167.0, 54.0, 19.0, Ks::Mxr, lab),
     ];
-    s.led = led(OW / 2.0, 13.0, 2.6);
+    s.led = led(OW / 2.0, 10.0, 2.6);
     s.switch = Sw::Stomp(OW / 2.0, 234.0, 16.0);
     s
 }
@@ -1471,8 +1579,8 @@ fn hall_art(pr: &Pr) {
         )
     };
     if pr.on() {
-        let glow = pr.f.rect(HW / 2.0 - 64.0, 104.0, 98.0, 38.0);
-        pr.p.rect_filled(glow, 8.0, Color32::from_rgba_unmultiplied(255, 40, 20, 16));
+        let glow = pr.f.rect(HW / 2.0 - 76.0, 84.0, 122.0, 74.0);
+        super::super::light::pool(pr.p, glow, Color32::from_rgba_unmultiplied(255, 40, 20, 34));
     }
     seven_seg(pr, &secs, HW / 2.0 - 56.0, 104.0, 34.0, on, off);
     pr.t(

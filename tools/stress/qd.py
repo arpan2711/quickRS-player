@@ -92,6 +92,8 @@ class App:
                 txt = ""
             if want in txt:
                 return time.time() - t
+            if f"error {self.n} " in txt:
+                raise ValueError(f"the app doesn't know {line!r}")
             if not self.alive():
                 raise RuntimeError(f"quickrs exited ({self.p.returncode}) during {line!r}")
             time.sleep(0.01)

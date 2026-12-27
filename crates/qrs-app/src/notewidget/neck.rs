@@ -28,7 +28,7 @@ pub const LABEL_PX: f32 = 6.0;
 pub const TEXT_MIN: f32 = 9.0;
 
 /// What a strip's neck shows: 12 frets following, or the whole neck.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Span {
     #[default]
     Follow,
@@ -258,7 +258,8 @@ impl Neck {
             );
         }
         for s in 0..self.n {
-            let thick = [1.6, 1.4, 1.2, 1.0, 0.9, 0.8][s.min(5)];
+            // (a 7- or 8-string's extra strings as thick as the low E, P62.18)
+            let thick = [1.6, 1.4, 1.2, 1.0, 0.9, 0.8][s.saturating_sub(self.n.max(6) - 6).min(5)];
             p.line_segment(
                 [at(x0, self.sy(s)), at(x1, self.sy(s))],
                 Stroke::new(thick * u, pal().string),

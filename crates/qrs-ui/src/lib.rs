@@ -14,6 +14,7 @@ pub mod knob_art;
 pub mod knobs;
 pub mod liquid;
 pub mod material;
+pub mod molten;
 pub mod paint;
 pub mod pyfont;
 pub mod quiet;
@@ -21,6 +22,7 @@ pub mod raster;
 pub mod streak;
 pub mod text;
 pub mod theme;
+pub mod tip;
 pub mod units;
 pub mod widgets;
 

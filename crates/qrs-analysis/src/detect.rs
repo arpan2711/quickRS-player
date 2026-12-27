@@ -10,6 +10,11 @@
 //!   dt  >  PERFECT    late  (yellow)
 //!   dt  < -PERFECT    early (yellow)
 //!   nothing by +LATE  miss  (red)
+//! PERFECT is real (wall-clock) time at every playback speed, as a take's report counts it (D30): half speed doesn't
+//! double it (`Scorer::set_speed`). EARLY and LATE, which decide whether a note counts at all, stay in chart time.
+//!
+//! A song tuned off A440 (its `cent_offset`) is heard at its own tuning and at concert pitch, whichever the player
+//! tuned to; a whole octave in the offset (-1200) lets the note be played as written or an octave away.
 //!
 //! Note by note (P15.2, new in quickRS): the player holds the song at a note still to be played and `wait_on`
 //! checks every pluck against that note alone, whenever it came, until one is right.
@@ -103,6 +108,10 @@ pub struct NoteGroup {
 
 /// Seconds after a moving note's sustain that its pitch may still be off (a bend let down, a slide's ring).
 pub const MOVING_TAIL: f64 = 0.3;
+
+/// Seconds apart under which a legato note (no pluck of its own) yields a pluck to the picked note before it, and
+/// how much further it's taken to be (`Scorer::candidates`).
+const LEGATO_YIELD: f64 = 0.1;
 
 /// Whether a note whose pitch moves (`NoteGroup::moves`) is sounding at chart time `now`, or ended under
 /// `MOVING_TAIL` ago: the tuner's reading then isn't the guitar's tuning (the out-of-tune warning skips it).
@@ -301,7 +310,7 @@ fn band_lo(binhz: f64, f: f64, tol: f64) -> usize {
 
 fn peak(mag: &[f64], binhz: f64, f: f64, tol: f64) -> f64 {
     let lo = band_lo(binhz, f, tol);
-    let hi = (f * (1.0 + tol) / binhz) as usize + 1;
+    let hi = ((f * (1.0 + tol) / binhz) as usize).saturating_add(1);
     if hi >= mag.len() || lo < 1 {
         return 0.0;
     }
@@ -313,8 +322,8 @@ fn peak(mag: &[f64], binhz: f64, f: f64, tol: f64) -> f64 {
 /// main lobe is +-24 Hz, more than a semitone below 400 Hz), a skirt that `peak` alone takes for the note.
 fn sharp_peak(mag: &[f64], binhz: f64, f: f64, tol: f64) -> f64 {
     let lo = band_lo(binhz, f, tol);
-    let hi = (f * (1.0 + tol) / binhz) as usize + 1;
-    if hi + 1 >= mag.len() || lo < 2 {
+    let hi = ((f * (1.0 + tol) / binhz) as usize).saturating_add(1);
+    if hi.saturating_add(1) >= mag.len() || lo < 2 {
         return 0.0;
     }
     let (i, &p) = mag[lo..hi]
@@ -643,14 +652,6 @@ fn foreign_impl(mag: &[f64], binhz: f64, midis: &[i32], ringing: &[i32], prev: O
     if total > 0.0 { foreign / total } else { 0.0 }
 }
 
-pub fn group_matches(sp: &mut Spectra, x: &[f32], rate: u32, g: &NoteGroup, before: Option<&[f32]>) -> bool {
-    let (mag, binhz) = sp.spectrum(x, rate);
-    let prev = before
-        .filter(|b| b.len() == x.len())
-        .map(|b| sp.spectrum(b, rate).0);
-    group_matches_in(&mag, binhz, g, prev.as_deref())
-}
-
 /// How many of a group's pitches must sound (D46). A single note: itself; two (a double stop, a power chord's root
 /// and fifth): both; a chord of three or more: half of them, at least two. RS counts a chord whose strings
 /// weren't all struck (its developers eased off requiring every note; players get chords with a few strings), and
@@ -660,7 +661,7 @@ pub fn need(g: &NoteGroup) -> usize {
     if n <= 2 { n.max(1) } else { n.div_ceil(2).max(2) }
 }
 
-/// `group_matches` on spectra already made. A single note (port of rsplay/detect.py): present (and got louder),
+/// Whether a group sounds, on spectra already made. A single note (port of rsplay/detect.py): present (and got louder),
 /// no more than `FOREIGN_MAX` of the strong peaks unexplained, and stronger than its neighbours (`beats_neighbours`).
 /// A chord (D46): `need` of its pitches present (and got louder, unless the chord before had them), each a real peak
 /// rather than the skirt of a note a semitone away, and its shape stronger than the same shape moved
@@ -703,29 +704,31 @@ pub struct Verdict {
     /// Expected pitches present (and got louder).
     pub present: usize,
     pub foreign: f64,
+    /// A guitar's chord that passed the other tests: `second_string` (None: no test could tell).
+    pub second: Option<f64>,
     pub ok: bool,
 }
 
 impl Verdict {
     pub fn describe(&self) -> String {
         format!(
-            "{} {}/{} present, need {}, foreign {:.2}",
+            "{} {}/{} present, need {}, foreign {:.2}{}",
             if self.ok { "yes" } else { "no" },
             self.present,
             self.expected,
             self.need,
-            self.foreign
+            self.foreign,
+            match self.second {
+                Some(w) if w < SECOND_STRING_MIN => format!(", one string alone ({w:.3})"),
+                Some(w) => format!(", second string {w:.3}"),
+                None => String::new(),
+            }
         )
     }
 }
 
-/// The group's pitches that are present (and got louder, unless a repeat), as `group_matches_in` counts them: for
-/// a chord each must be a real peak.
-pub fn group_present_in(mag: &[f64], binhz: f64, g: &NoteGroup, prev: Option<&[f64]>) -> Vec<i32> {
-    group_present_as(mag, binhz, g, prev, g.midis.len() >= 2, false)
-}
-
-/// `group_present_in`, each pitch a real peak when `chord` (a chord's test; a bass's for every note).
+/// The group's pitches that are present (and got louder, unless a repeat), as `group_matches_in` counts them, each a real
+/// peak when `chord` (a chord's test; a bass's for every note).
 fn group_present_as(
     mag: &[f64],
     binhz: f64,
@@ -756,7 +759,7 @@ fn group_present_as(
     }
 }
 
-/// Whether `present` (of `group_present_in`) is enough of the group: `need` of its pitches, and for a chord of
+/// Whether `present` (of `group_present_as`) is enough of the group: `need` of its pitches, and for a chord of
 /// two or more pitch classes, two of them (a power chord's root and its octave alone are one note, not the chord).
 /// The same chord struck again needs that too: letting its root and octave do (`again`, for repeats whose fifth
 /// showed no peak of its own) was dropped in the 2026-11-28 audit, as on the players' takes it earned 2 right chords
@@ -781,6 +784,7 @@ pub fn explain_bass(mag: &[f64], binhz: f64, g: &NoteGroup, prev: Option<&[f64]>
             need: 1,
             present: ok as usize,
             foreign: 0.0,
+            second: None,
             ok,
         };
     }
@@ -855,7 +859,7 @@ fn explain_as(mag: &[f64], binhz: f64, g: &NoteGroup, prev: Option<&[f64]>, stri
     } else {
         foreign_share_in(mag, binhz, &g.midis, &g.ringing)
     };
-    let ok = enough(g, &present)
+    let mut ok = enough(g, &present)
         && if strict {
             foreign <= FOREIGN_MAX
         } else if g.midis.len() >= 2 {
@@ -863,13 +867,140 @@ fn explain_as(mag: &[f64], binhz: f64, g: &NoteGroup, prev: Option<&[f64]>, stri
         } else {
             foreign <= FOREIGN_MAX && beats_neighbours(mag, binhz, g)
         };
+    // a guitar's chord: more than one of its strings must have sounded (D960)
+    let second = if ok && !strict && g.midis.len() >= 2 {
+        second_string(mag, binhz, g)
+    } else {
+        None
+    };
+    if second.is_some_and(|w| w < SECOND_STRING_MIN) && !ONE_STRING_PASSES.get() {
+        ok = false;
+        LONE.set(true);
+    }
     Verdict {
         expected: g.midis.len(),
         need: need(g),
         present: present.len(),
         foreign,
+        second,
         ok,
     }
+}
+
+/// How strong (of the chord's strongest peak) the second string's own peak must be for a chord (`second_string`).
+/// Measured on real strings (the study, ../quickRS-polish-2026-12/study-chord-hearing.md; `quickrs-cli chords --real`).
+/// Above what the window leaks from a strong neighbour (2.7%). At 5% strings 22 dB under the root lost 6.5 points of
+/// right chords, at 4% one (P61.33).
+pub const SECOND_STRING_MIN: f64 = 0.04;
+/// Hz either side of a string's partial that a peak is still that partial (a 110 ms window's main lobe is 18 Hz
+/// either side; with the guard, a peak the lobe of a strong partial could hold up isn't taken for another string's).
+/// At most a third of the string's fundamental, so a fifth (halfway between two partials) stays clear of both on a
+/// string below D2 (heard through a 170 ms window, its lobe 12 Hz either side).
+const SERIES_GUARD: f64 = 24.0;
+/// The stiffest string allowed for: partial k of a string at f0 sounds between k f0 and k f0 sqrt(1 + STIFFEST k^2)
+/// (a wound low E is 1.6e-4 open and doubles every six frets: Barbancho et al., IEEE TASLP 2012, table II).
+const STIFFEST: f64 = 6e-4;
+/// Hz up to which, and how many of a note's partials, are looked at for a second string.
+const SECOND_TOP: f64 = 2000.0;
+const SECOND_PARTIALS: usize = 4;
+/// How far a partial may sit from its place: as far as the presence test takes a note (51 cents). At 2% (34 cents) a
+/// guitar 40 cents out lost 14 points of right chords, its second string's peaks being looked for beside where they were.
+const SECOND_TOL: f64 = 0.03;
+
+thread_local! {
+    /// Whether a chord failed only for one string sounding (`explain_as`) since the scorer last cleared it.
+    static LONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The scorer's switch for the benches' "before" column (`Scorer::one_string_passes`).
+    static ONE_STRING_PASSES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether `f` (Hz) can be a partial of a string whose fundamental is `f0`, however stiff the string.
+fn on_series(f: f64, f0: f64) -> bool {
+    within_series(f, f0, SERIES_GUARD.min(f0 / 3.0))
+}
+
+fn within_series(f: f64, f0: f64, guard: f64) -> bool {
+    let k = (f / f0).round().max(1.0);
+    [k - 1.0, k, k + 1.0]
+        .into_iter()
+        .filter(|&k| k >= 1.0)
+        .any(|k| f >= k * f0 - guard && f <= k * f0 * (1.0 + STIFFEST * k * k).sqrt() + guard)
+}
+
+/// The loudest true peak (a local maximum) within `tol` of `f` that isn't on the series of a string at `off` (Hz),
+/// if given: its magnitude.
+fn true_peak(mag: &[f64], binhz: f64, f: f64, tol: f64, off: Option<f64>) -> Option<f64> {
+    let lo = band_lo(binhz, f, tol).max(2);
+    let hi = (f * (1.0 + tol) / binhz) as usize + 1;
+    if hi + 1 >= mag.len() {
+        return None;
+    }
+    (lo..=hi)
+        .filter(|&i| mag[i] >= mag[i - 1] && mag[i] >= mag[i + 1])
+        .filter(|&i| off.is_none_or(|f0| !on_series(refined_bin(mag, i) * binhz, f0)))
+        .map(|i| mag[i])
+        .max_by(f64::total_cmp)
+}
+
+/// How surely more than one of a chord's strings sounds (D960). One string alone passes the other tests of a chord:
+/// a root's 3rd harmonic is its fifth's 2nd, its 2nd, 4th and 5th are its octaves and (nearly) its major third, so
+/// "half the notes, two pitch classes" are all there in one string's series. What one string can't make is a peak
+/// off its own series: its fifth's fundamental and 3rd harmonic are at 1.5 and 4.5 times its own, a third's
+/// fundamental at 1.19 or 1.26. So for each note of the chord, taken as the only string sounding, this finds the
+/// strongest true peak at a partial of any other of its notes (the first `SECOND_PARTIALS`, to `SECOND_TOP`) that
+/// is not on that string's series, as a share of the strongest of all those peaks; and returns the least of them: the
+/// evidence against the one-string reading that fits best. Under `SECOND_STRING_MIN` the chord is one string (or one
+/// note with strings on its own series: an octave or a twelfth above a string has every partial on that string's
+/// series, so they can't be told from the string alone in a window this short, and are judged as it). Only a note
+/// whose own fundamental shows is taken as the one string. None when no reading could be tested (a chord of
+/// octaves). A string still ringing from the chord before is a second string: what can't be told goes the
+/// player's way.
+pub fn second_string(mag: &[f64], binhz: f64, g: &NoteGroup) -> Option<f64> {
+    let shift = LEARNED.get().map_or(1.0, |c| (c / 1200.0).exp2());
+    let notes: BTreeSet<i32> = g.midis.iter().copied().collect();
+    // the chord's own strongest peak, not the spectrum's: a louder string still ringing from the chord before
+    // doesn't make a soft chord's strings small
+    let reference = notes
+        .iter()
+        .flat_map(|&m| (1..=SECOND_PARTIALS).map(move |h| h as f64 * midi_to_hz(m as f64) * shift))
+        .filter(|&f| f <= SECOND_TOP)
+        .filter_map(|f| true_peak(mag, binhz, f, SECOND_TOL, None))
+        .fold(0.0, f64::max);
+    if reference <= 0.0 {
+        return None;
+    }
+    let mut least: Option<f64> = None;
+    for &r in &notes {
+        let nominal = midi_to_hz(r as f64) * shift;
+        // a string that is the only one sounding shows its fundamental: without it the peaks on its series are
+        // higher strings' (the top B and E strings of an E chord are its low E's 3rd and 4th harmonics)
+        if true_peak(mag, binhz, nominal, SECOND_TOL, None).is_none_or(|p| p < SECOND_STRING_MIN * reference)
+        {
+            continue;
+        }
+        let fr = tuned_f0(mag, binhz, nominal);
+        let (mut best, mut testable) = (0.0f64, false);
+        for &j in notes.iter().filter(|&&j| j != r) {
+            let fj = midi_to_hz(j as f64) * shift;
+            for h in 1..=SECOND_PARTIALS {
+                let f = h as f64 * fj;
+                if f > SECOND_TOP {
+                    break;
+                }
+                // (well clear: two low strings a semitone apart are only 27 Hz apart at the 4th partial, and pull
+                // each other's peaks in)
+                testable |= !within_series(f, nominal, 1.25 * SERIES_GUARD.min(nominal / 3.0));
+                if let Some(p) = true_peak(mag, binhz, f, SECOND_TOL, Some(fr)) {
+                    best = best.max(p);
+                }
+            }
+        }
+        if testable {
+            let w = best / reference;
+            least = Some(least.map_or(w, |l| l.min(w)));
+        }
+    }
+    least
 }
 
 /// How much of a single note's own series of true peaks (`salience`) it must show against the note a fret or two
@@ -886,7 +1017,7 @@ pub const NEIGHBOUR_MIN: f64 = 0.7;
 /// its own playing: wrong single notes credited 597 -> 412 of 2114, for 3 of 1192 right ones (15 cents: 393, for
 /// 8); the synth with the whole guitar 35 flat to 35 sharp kept 299-315 of 318 single notes.
 pub const TUNE_LEEWAY: f64 = 25.0;
-/// Credited single notes the guitar's tuning is the median of (`Scorer::learned_tuning`), and how many it needs.
+/// Credited notes and chords the guitar's tuning is the median of (`Scorer::learned_tuning`), and how many it needs.
 pub const TUNE_KEEP: usize = 21;
 pub const TUNE_MIN: usize = 6;
 
@@ -1085,15 +1216,86 @@ pub struct Scorer {
     plucked: HashMap<usize, u64>,
     /// Groups a pluck was checked against and refused (a wrong or muted strike): `between_hits` mustn't credit them.
     refused: HashSet<usize>,
+    /// The pluck (capture index) each refused group was refused at nearest its time (seconds off): where a take's
+    /// card looks for what was played instead (`outcome`; a stray pluck refused before the note's own isn't it).
+    refused_at: HashMap<usize, (u64, f64)>,
+    /// A chord whose pluck was refused only for one string sounding, and that pluck: a roll's first string (`roll`).
+    rolled: Option<(usize, Pluck)>,
+    /// Note by note: when a chord's first string was heard alone (wall time), not called wrong yet (`wait_on`).
+    held_lone: Option<f64>,
+    /// Plucks that played no group (capture index, oldest first; at most `STRAYS_KEPT`): a take's extra notes.
+    strays: std::collections::VecDeque<u64>,
     /// Groups `between_hits` heard no restrike at, once their audio was in: not measured again every frame (its
     /// string test runs ~40 FFTs).
     no_rise: HashSet<usize>,
-    /// Where the latest credited single notes sounded (cents off their pitch): `learned_tuning`.
+    /// Where the latest credited notes and chords sounded (cents off their pitch): `learned_tuning`.
     readings: std::collections::VecDeque<f64>,
+    /// Chords judged as before D960, one string passing for the chord (the benches' "before" column; the app never
+    /// sets it).
+    pub one_string_passes: bool,
+    /// The song's playback speed (chart seconds a wall second): `set_speed`.
+    speed: f64,
+    /// The chart's `cent_offset`: whole octaves (in semitones), and the cents left over (`song_offset`).
+    song_octave: i32,
+    song_cents: f64,
+    /// The input was gone up to here (chart time): what was played before it wasn't heard (`deafen`).
+    deaf_until: f64,
+    /// Notes that passed with no input to hear them: not judged, not missed.
+    unheard: std::collections::BTreeSet<usize>,
+    /// The latest misses (group, the streak each broke), so one that turns out unheard gives its streak back.
+    broke: std::collections::VecDeque<(usize, u32)>,
+}
+
+/// Misses remembered with the streak they broke (more than pass before a lost input is noticed).
+const BROKE_KEPT: usize = 64;
+
+/// How sharp (cents) a struck string is taken to sound on a guitar in tune, over the scorer's window: 1 to 14 by
+/// string on EGFxSet, about 0 on Guitar-TECHS. Notes are looked for here, not at 0 (D977): the tolerance is about 51
+/// cents either way, so a guitar 40 sharp used to lose a quarter of its chords (one 40 flat none), and with the chart
+/// a fret up it passed 81%. Of 0, 3, 5, 7, 8 and 10: at 3 a chart a fret up still passed more than before, at 8 a
+/// guitar 40 flat lost 13% of Guitar-TECHS's right chords (at 5, 6%). A guitar 50 out either way can't be told from
+/// one a fret off and 50 out the other way.
+const STRUCK_SHARP: f64 = 5.0;
+/// Once the guitar's tuning is learned and is this far (cents) from `STRUCK_SHARP`, notes are looked for at it...
+const RETUNED: f64 = 10.0;
+/// ...to at most this far from concert pitch: further is a fret off.
+const RETUNED_MAX: f64 = 60.0;
+
+/// A song offset under this (cents) needs no second reference: the presence test and `learned_tuning` cover it.
+const SONG_CENTS_MIN: f64 = 15.0;
+/// A song offset this far out can't share a tolerance with concert pitch: once the guitar's tuning is learned, only
+/// the nearer of the two is tried (else a fret off would pass as the other).
+const SONG_CENTS_APART: f64 = 35.0;
+
+/// A chart's `cent_offset` as whole octaves (in semitones) and the cents left (dropped if over a semitone: no such
+/// tuning). Nothing for a value no chart means (not a number, or more than two octaves off): it came from a damaged
+/// file, and a pitch moved that far has harmonics without end.
+fn song_offset(cents: f64) -> (i32, f64) {
+    if !cents.is_finite() || cents.abs() > 2400.0 {
+        return (0, 0.0);
+    }
+    let octaves = (cents / 1200.0).round();
+    let rest = cents - 1200.0 * octaves;
+    (12 * octaves as i32, if rest.abs() <= 100.0 { rest } else { 0.0 })
+}
+
+/// `g` with every pitch moved `d` semitones.
+fn moved(g: &NoteGroup, d: i32) -> NoteGroup {
+    let mut g = g.clone();
+    for m in g.midis.iter_mut().chain(g.ringing.iter_mut()) {
+        *m += d;
+    }
+    g.repeats = g.repeats.iter().map(|m| m + d).collect();
+    g
 }
 
 /// Seconds after a chord's pluck that further plucks are taken as the same strum.
 pub const STRUM: f64 = 0.07;
+
+/// Seconds after a chord's first string that its next may still come (a slow roll, `Scorer::roll`).
+const ROLL: f64 = 0.25;
+/// The same while the song is held at the chord (note by note): it's worked out string by string, in no hurry.
+const ROLL_HELD: f64 = 1.0;
 
 /// Seconds between strikes of the same shape under which one between two heard strikes counts without a pluck of
 /// its own (`Scorer::between_hits`).
@@ -1228,6 +1430,34 @@ pub enum Held {
     Played,
 }
 
+/// Plucks that played nothing kept for `Scorer::outcome` (a few minutes of playing).
+const STRAYS_KEPT: usize = 2048;
+
+/// What the scorer judged over a stretch (`Scorer::outcome`): a take's result is this, so its card and the
+/// highway agree.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LiveTake {
+    pub groups: Vec<LiveGroup>,
+    /// Plucks that played no chart note (samples of the take).
+    pub strays: Vec<usize>,
+}
+
+/// One chart group in a take, as the scorer judged it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiveGroup {
+    /// Its index in the scorer's groups (the tab's marks).
+    pub gi: usize,
+    pub t: f64,
+    /// Never `None`: a group the take ended before judging is a miss.
+    pub state: Judgement,
+    /// Seconds (chart) from its time to the pluck that played it (+ late).
+    pub dt: f64,
+    /// The take sample of the pluck that played it (None: heard without one, or missed).
+    pub sample: Option<usize>,
+    /// The take sample of the first pluck it was checked against and refused: a wrong note there.
+    pub refused_at: Option<usize>,
+}
+
 /// Whether a pluck played a note group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Check {
@@ -1243,6 +1473,7 @@ impl Scorer {
     pub fn new(arr: &Arrangement) -> Scorer {
         let groups = build_groups(arr);
         let times = groups.iter().map(|g| g.t).collect();
+        let (song_octave, song_cents) = song_offset(arr.cent_offset);
         Scorer {
             groups,
             times,
@@ -1264,13 +1495,57 @@ impl Scorer {
             raked: HashMap::new(),
             plucked: HashMap::new(),
             refused: HashSet::new(),
+            refused_at: HashMap::new(),
+            rolled: None,
+            held_lone: None,
+            strays: std::collections::VecDeque::new(),
             no_rise: HashSet::new(),
             readings: std::collections::VecDeque::new(),
+            one_string_passes: false,
+            speed: 1.0,
+            song_octave,
+            song_cents,
+            deaf_until: f64::NEG_INFINITY,
+            unheard: Default::default(),
+            broke: Default::default(),
         }
     }
 
-    /// The guitar's tuning (cents) as heard so far: the median of where the latest `TUNE_KEEP` credited single notes
-    /// sounded (not bent or slid), once there are `TUNE_MIN`. A wrong note or a slip doesn't move it.
+    /// There was no input from chart time `from` to `now` (each frame while it's gone): a note whose window reaches
+    /// into that is passed over, neither judged nor missed, and one already called missed in it is taken back with
+    /// the streak it broke.
+    pub fn deafen(&mut self, from: f64, now: f64) {
+        self.deaf_until = self.deaf_until.max(now);
+        let lo = self.times.partition_point(|&t| t + LATE <= from);
+        let hi = self.times.partition_point(|&t| t - EARLY < now).max(lo);
+        let wrong: Vec<usize> = (lo..hi)
+            .filter(|&i| self.groups[i].state == Some(Judgement::Miss))
+            .collect();
+        for &i in &wrong {
+            self.groups[i].state = None;
+            self.unheard.insert(i);
+        }
+        if let Some(k) = self.broke.iter().position(|b| wrong.contains(&b.0)) {
+            self.streak = self.streak.max(self.broke[k].1);
+            self.best_streak = self.best_streak.max(self.streak);
+            self.broke.truncate(k);
+        }
+    }
+
+    /// How many notes passed unheard.
+    pub fn unheard(&self) -> usize {
+        self.unheard.len()
+    }
+
+    /// Whether a note in chart time [lo, hi) passed unheard.
+    pub fn unheard_in(&self, lo: f64, hi: f64) -> bool {
+        self.unheard
+            .iter()
+            .any(|&i| lo <= self.times[i] && self.times[i] < hi)
+    }
+
+    /// The guitar's tuning (cents) as heard so far: the median of where the latest `TUNE_KEEP` credited notes and
+    /// chords sounded (not bent or slid), once there are `TUNE_MIN`. A wrong note or a slip doesn't move it.
     pub fn learned_tuning(&self) -> Option<f64> {
         if self.readings.len() < TUNE_MIN {
             return None;
@@ -1289,6 +1564,16 @@ impl Scorer {
 
     pub fn instrument(&self) -> Instrument {
         self.inst
+    }
+
+    /// The speed the song plays at (1.0 as recorded), so on time stays `PERFECT` wall seconds either way.
+    pub fn set_speed(&mut self, speed: f64) {
+        self.speed = if speed > 0.0 { speed } else { 1.0 };
+    }
+
+    /// `PERFECT` in chart seconds at the song's speed.
+    fn perfect(&self) -> f64 {
+        PERFECT * self.speed
     }
 
     /// The analysis window for group `gi`. On a bass it stops before the next note starts (D176: the next note in a
@@ -1311,8 +1596,8 @@ impl Scorer {
     /// closer pluck has it back. On real takes, notes called early 310 -> 90 (on the three newest 134 -> 40, where the
     /// recordings say 16 were), for 9 of about 1,600 right notes and no more wrong ones in the null tests.
     fn early_to_retake(&self, st: f64, nearest: Option<usize>) -> Option<usize> {
-        let lo = self.times.partition_point(|&t| t < st - PERFECT);
-        let hi = self.times.partition_point(|&t| t <= st + PERFECT);
+        let lo = self.times.partition_point(|&t| t < st - self.perfect());
+        let hi = self.times.partition_point(|&t| t <= st + self.perfect());
         let gi = (lo..hi)
             .filter(|&i| self.groups[i].state == Some(Judgement::Early))
             .min_by(|&a, &b| {
@@ -1326,49 +1611,84 @@ impl Scorer {
             .then_some(gi)
     }
 
-    /// Whether `x` (with `before`) plays group `g`; a bass on a guitar part may play it an octave down.
-    fn matches(&mut self, x: &[f32], rate: u32, g: &NoteGroup, before: Option<&[f32]>) -> bool {
-        if !self.inst.is_bass() {
-            let (mag, binhz) = self.sp.spectrum(x, rate);
-            let prev = before
-                .filter(|b| b.len() == x.len())
-                .map(|b| self.sp.spectrum(b, rate).0);
-            LEARNED.set(self.learned_tuning());
-            let ok = live_matches_in(&mag, binhz, g, prev.as_deref());
-            LEARNED.set(None);
-            // a single note heard tells the guitar's tuning, unless its pitch moves (a bend, a slide, vibrato)
-            if let [m] = g.midis[..]
-                && ok
-                && !g.moves
-                && g.bends.iter().all(|&b| b == 0)
-            {
-                let f = midi_to_hz(m as f64);
-                let r = tuned_f0(&mag, binhz, f) / f;
-                if r != 1.0 {
-                    if self.readings.len() == TUNE_KEEP {
-                        self.readings.pop_front();
-                    }
-                    self.readings.push_back(1200.0 * r.log2());
-                }
+    /// The tunings (cents off A440) a note is looked for at: concert pitch as a struck string sounds, or the guitar's
+    /// own once it's learned; for a song with its own tuning, concert pitch and the song's.
+    fn references(&self) -> Vec<f64> {
+        let song = self.song_cents;
+        if song.abs() < SONG_CENTS_MIN {
+            if self.inst.is_bass() {
+                return vec![0.0];
             }
-            return ok;
+            return match self.learned_tuning() {
+                Some(c) if (c - STRUCK_SHARP).abs() >= RETUNED => vec![c.clamp(-RETUNED_MAX, RETUNED_MAX)],
+                _ => vec![STRUCK_SHARP],
+            };
         }
+        let Some(c) = self.learned_tuning() else {
+            return vec![0.0, song];
+        };
+        let mut refs = vec![0.0, song];
+        refs.sort_by(|a: &f64, b: &f64| (a - c).abs().total_cmp(&(b - c).abs()));
+        if song.abs() >= SONG_CENTS_APART {
+            refs.truncate(1);
+        }
+        refs
+    }
+
+    /// Whether `x` (with `before`) plays group `g`, at any of the song's `references` and octaves; a bass on a guitar
+    /// part may play it an octave down.
+    fn matches(&mut self, x: &[f32], rate: u32, g: &NoteGroup, before: Option<&[f32]>) -> bool {
         let (mag, binhz) = self.sp.spectrum(x, rate);
         let prev = before
             .filter(|b| b.len() == x.len())
             .map(|b| self.sp.spectrum(b, rate).0);
-        if explain_bass(&mag, binhz, g, prev.as_deref()).ok {
-            return true;
+        let prev = prev.as_deref();
+        let refs = self.references();
+        let mut shifts = vec![0];
+        if self.song_octave != 0 {
+            shifts.push(self.song_octave);
         }
-        if !self.octave_down {
-            return false;
+        for &r in &refs {
+            // (a guitar `r` cents up, read with narrower bins, is one at concert pitch)
+            let binhz = binhz / (r / 1200.0).exp2();
+            for &d in &shifts {
+                if self.matches_at(&mag, binhz, &moved(g, d), prev, r) {
+                    return true;
+                }
+            }
         }
-        let mut low = g.clone();
-        for m in low.midis.iter_mut().chain(low.ringing.iter_mut()) {
-            *m -= 12;
+        false
+    }
+
+    /// `matches` at one reference: `binhz` already reads `r` cents as concert pitch.
+    fn matches_at(&mut self, mag: &[f64], binhz: f64, g: &NoteGroup, prev: Option<&[f64]>, r: f64) -> bool {
+        if !self.inst.is_bass() {
+            LEARNED.set(self.learned_tuning().map(|c| c - r));
+            ONE_STRING_PASSES.set(self.one_string_passes);
+            let ok = live_matches_in(mag, binhz, g, prev);
+            ONE_STRING_PASSES.set(false);
+            LEARNED.set(None);
+            // what's heard tells the guitar's tuning, unless its pitch moves (a bend, a slide, vibrato): a chord by the
+            // middle of its strings, so a song of chords only is learned too (D977)
+            if ok && !g.moves && g.bends.iter().all(|&b| b == 0) {
+                let mut v: Vec<f64> = (g.midis.iter())
+                    .map(|&m| midi_to_hz(m as f64))
+                    .map(|f| tuned_f0(mag, binhz, f) / f)
+                    .filter(|&t| t != 1.0)
+                    .map(|t| 1200.0 * t.log2())
+                    .collect();
+                v.sort_by(f64::total_cmp);
+                if let Some(&c) = v.get(v.len() / 2) {
+                    if self.readings.len() == TUNE_KEEP {
+                        self.readings.pop_front();
+                    }
+                    self.readings.push_back(r + c);
+                }
+            }
+            return ok;
         }
-        low.repeats = g.repeats.iter().map(|m| m - 12).collect();
-        explain_bass(&mag, binhz, &low, prev.as_deref()).ok
+        explain_bass(mag, binhz, g, prev).ok
+            || (self.octave_down && explain_bass(mag, binhz, &moved(g, -12), prev).ok)
     }
 
     /// Expect every note `semitones` from where it's charted (the song plays pitch-shifted, and the player follows
@@ -1420,7 +1740,11 @@ impl Scorer {
         self.raked.retain(|_, gi| *gi < keep);
         self.plucked.retain(|gi, _| *gi < keep);
         self.refused.retain(|gi| *gi < keep);
+        self.refused_at.retain(|gi, _| *gi < keep);
+        self.rolled = self.rolled.filter(|r| r.0 < keep);
         self.no_rise.retain(|gi| *gi < keep);
+        self.unheard.retain(|gi| *gi < keep);
+        self.broke.retain(|b| b.0 < keep);
         dropped
     }
 
@@ -1454,10 +1778,6 @@ impl Scorer {
         } else {
             (c.hit as f64 + 0.5 * (c.late + c.early) as f64) / judged as f64
         }
-    }
-
-    pub fn multiplier(&self) -> u32 {
-        multiplier(self.streak)
     }
 
     /// The streak and best streak worked out again from the judgements as they stand, in time order (a hit adds one,
@@ -1511,13 +1831,21 @@ impl Scorer {
         self.raked.clear();
         self.plucked.clear();
         self.refused.clear();
+        self.refused_at.clear();
+        self.rolled = None;
+        self.held_lone = None;
+        self.strays.clear();
         self.no_rise.clear();
+        self.deaf_until = f64::NEG_INFINITY;
+        let times = &self.times;
+        self.unheard.retain(|&i| times[i] < t - EARLY);
+        self.broke.clear();
     }
 
     fn judge(&mut self, gi: usize, dt: f64, now_wall: f64) {
-        let state = if dt > PERFECT {
+        let state = if dt > self.perfect() {
             Judgement::Late
-        } else if dt < -PERFECT {
+        } else if dt < -self.perfect() {
             Judgement::Early
         } else {
             Judgement::Hit
@@ -1526,7 +1854,8 @@ impl Scorer {
         g.dt = dt;
         g.judged_wall = now_wall;
         g.state = Some(state);
-        let string = g.strings.iter().copied().min().unwrap_or(0);
+        self.unheard.remove(&gi);
+        let string = self.groups[gi].strings.iter().copied().min().unwrap_or(0);
         if state == Judgement::Hit {
             self.streak += 1;
             self.best_streak = self.best_streak.max(self.streak);
@@ -1546,6 +1875,10 @@ impl Scorer {
         g.state = Some(Judgement::Miss);
         g.judged_wall = now_wall;
         let string = g.strings.iter().copied().min().unwrap_or(0);
+        if self.broke.len() == BROKE_KEPT {
+            self.broke.pop_front();
+        }
+        self.broke.push_back((gi, self.streak));
         self.streak = 0;
         self.popup("Miss", Judgement::Miss, string, now_wall);
     }
@@ -1566,8 +1899,8 @@ impl Scorer {
         });
     }
 
-    /// Advance to chart time `now` (the now-line). `live` is None when there's no guitar input: notes are still
-    /// marked missed as they pass (so the song can be played along without scoring the input).
+    /// Advance to chart time `now` (the now-line). `live` is None when there's no guitar input: notes passing are
+    /// still marked missed, unless `deafen` said the input is gone.
     pub fn update(&mut self, now: f64, live: Option<&Live>, now_wall: f64) {
         if let Some(live) = live {
             let mut pending = std::mem::take(&mut self.pending);
@@ -1615,11 +1948,17 @@ impl Scorer {
                 }))
                 || (g.legato && !g.muted && heard.is_some_and(|h| h <= t + LEGATO_LATE));
             if self.groups[i].state.is_none() && !waiting {
-                self.miss(i, now_wall);
+                if t - EARLY < self.deaf_until {
+                    self.unheard.insert(i);
+                } else {
+                    self.miss(i, now_wall);
+                }
             }
             i += 1;
         }
-        while self.ptr < self.groups.len() && self.groups[self.ptr].state.is_some() {
+        while self.ptr < self.groups.len()
+            && (self.groups[self.ptr].state.is_some() || self.unheard.contains(&self.ptr))
+        {
             self.ptr += 1;
         }
         self.popups.retain(|p| now_wall - p.created < 0.8);
@@ -1682,11 +2021,23 @@ impl Scorer {
         let lo = self.times.partition_point(|&t| t < st - LATE);
         let hi = self.times.partition_point(|&t| t <= st + EARLY);
         let mut c: Vec<usize> = (lo..hi).filter(|&i| self.groups[i].state.is_none()).collect();
-        c.sort_by(|&a, &b| {
-            (self.groups[a].t - st)
-                .abs()
-                .total_cmp(&(self.groups[b].t - st).abs())
-        });
+        // nearest first; a hammer-on, pull-off or tap (no pluck of its own) after a picked note not yet judged
+        // yields to it: a pluck a little late for a grace note's picked note is that note's (it was taken by the
+        // grace note, and the picked note, right, counted as missed)
+        let picked: Vec<usize> = c.iter().copied().filter(|&j| !self.groups[j].legato).collect();
+        let key = |i: usize| {
+            let g = &self.groups[i];
+            let mut d = (g.t - st).abs();
+            if g.legato
+                && picked
+                    .iter()
+                    .any(|&j| j < i && g.t - self.groups[j].t < LEGATO_YIELD)
+            {
+                d += LEGATO_YIELD;
+            }
+            d
+        };
+        c.sort_by(|&a, &b| key(a).total_cmp(&key(b)));
         c.truncate(2);
         c
     }
@@ -1711,6 +2062,7 @@ impl Scorer {
         self.before.resize(n, 0.0);
         let have_before = index >= n as u64 && src.read(index - n as u64, &mut self.before);
         let g = self.groups[gi].clone();
+        LONE.set(false);
         let mut x = std::mem::take(&mut self.buf);
         let before = std::mem::take(&mut self.before);
         let mut out = if self.matches(&x, rate, &g, have_before.then_some(&before[..])) {
@@ -1737,6 +2089,40 @@ impl Scorer {
         self.buf = x;
         self.before = before;
         out
+    }
+
+    /// A chord rolled so slowly that its next string comes after the first one's window (over about 170 ms a string):
+    /// the first pluck was refused as one string alone, and at the next one that string is no louder than it was, so
+    /// it wouldn't count either. Called when `p` was refused too: heard against the sound before the first pluck,
+    /// both strings are new. `within`: how long (s) after the first pluck this one may come. Returns that first pluck,
+    /// the chord's own time. Two plucks of the root are still one string.
+    fn roll(&mut self, gi: usize, p: Pluck, src: &dyn SampleSource, within: f64) -> Option<Pluck> {
+        let lone = LONE.replace(false);
+        let first = self
+            .rolled
+            .filter(|&(j, a)| {
+                j == gi && a.index < p.index && p.index - a.index <= (within * src.rate() as f64) as u64
+            })
+            .map(|(_, a)| a);
+        let Some(first) = first else {
+            if lone {
+                self.rolled = Some((gi, p));
+            }
+            return None;
+        };
+        let rate = src.rate();
+        let n = self.window(gi, rate);
+        let (mut x, mut before) = (vec![0.0; n], vec![0.0; n]);
+        if first.index < n as u64 || !src.read(first.index - n as u64, &mut before) {
+            return None;
+        }
+        let g = self.groups[gi].clone();
+        let heard = [0.0, 0.03, 0.06].iter().any(|later| {
+            src.read(p.index + ((ATTACK_SKIP + later) * rate as f64) as u64, &mut x)
+                && self.matches(&x, rate, &g, Some(&before))
+        });
+        LONE.set(false);
+        heard.then_some(first)
     }
 
     /// After group `gi` was played by pluck `p`: the single notes (or muted strings) that follow it on other strings
@@ -1814,6 +2200,7 @@ impl Scorer {
         }
         if cands.is_empty() {
             self.used.insert(p.index);
+            self.stray(p.index);
             return Place::None;
         }
         for gi in cands {
@@ -1836,12 +2223,60 @@ impl Scorer {
                     return Place::None;
                 }
                 Check::No => {
+                    if let Some(first) = self.roll(gi, p, src, ROLL) {
+                        self.used.insert(p.index);
+                        self.strum_end = p.index + (STRUM * src.rate() as f64) as u64;
+                        self.judge(gi, first.song_time - self.groups[gi].t, now_wall);
+                        self.plucked.insert(gi, first.index);
+                        return Place::Judged;
+                    }
                     self.refused.insert(gi);
+                    let off = (p.song_time - self.groups[gi].t).abs();
+                    let e = self.refused_at.entry(gi).or_insert((p.index, off));
+                    if off < e.1 {
+                        *e = (p.index, off);
+                    }
                 }
             }
         }
         self.used.insert(p.index); // a pluck that matched nothing (wrong note)
+        self.stray(p.index);
         Place::None
+    }
+
+    fn stray(&mut self, index: u64) {
+        if self.strays.len() == STRAYS_KEPT {
+            self.strays.pop_front();
+        }
+        self.strays.push_back(index);
+    }
+
+    /// What was judged in the chart stretch [`from`, `to`) (a take's), for its card: each group with its judgement
+    /// and its pluck, and the plucks that played nothing, as samples of a recording that starts at capture index
+    /// `start`. A group not judged yet counts as missed (the take is over).
+    pub fn outcome(&self, from: f64, to: f64, start: u64) -> LiveTake {
+        let sample = |i: u64| i.checked_sub(start).map(|d| d as usize);
+        let lo = self.groups.partition_point(|g| g.t < from - 1e-3);
+        let hi = self.groups.partition_point(|g| g.t < to);
+        let groups = (lo..hi)
+            .map(|gi| {
+                let g = &self.groups[gi];
+                LiveGroup {
+                    gi,
+                    t: g.t,
+                    state: g.state.unwrap_or(Judgement::Miss),
+                    dt: g.dt,
+                    sample: g
+                        .state
+                        .filter(|&j| j != Judgement::Miss)
+                        .and(self.plucked.get(&gi).copied())
+                        .and_then(sample),
+                    refused_at: self.refused_at.get(&gi).and_then(|&(i, _)| sample(i)),
+                }
+            })
+            .collect();
+        let strays = self.strays.iter().filter_map(|&i| sample(i)).collect();
+        LiveTake { groups, strays }
     }
 
     /// A pluck heard at song time `from` or later whose sound isn't read yet (it may still play the next note).
@@ -1904,13 +2339,31 @@ impl Scorer {
                 Check::No => {
                     self.raked.remove(&p.index);
                     self.used.insert(p.index);
+                    let before = self.rolled.map(|r| r.1.index);
+                    if self.roll(gi, p, live.source, ROLL_HELD).is_some() {
+                        self.judge(gi, 0.0, now_wall);
+                        out = Held::Played;
+                        break;
+                    }
                     if p.index >= since && raked.is_none() {
-                        out = Held::Wrong;
+                        if self.rolled.map(|r| r.1.index) != before {
+                            // one string of the chord, maybe the first of a roll: not wrong until no other comes
+                            self.held_lone = Some(now_wall);
+                        } else {
+                            self.held_lone = None;
+                            out = Held::Wrong;
+                        }
                     }
                 }
             }
         }
         self.pending.extend(rest);
+        if out == Held::Played {
+            self.held_lone = None;
+        } else if self.held_lone.is_some_and(|t| now_wall - t >= ROLL) {
+            self.held_lone = None;
+            out = Held::Wrong;
+        }
         if out == Held::Played || !legato || !live_ok {
             return out;
         }
@@ -1945,7 +2398,7 @@ impl Scorer {
                 || !g.legato
                 || g.muted
                 || heard > g.t + LEGATO_LATE
-                || now - g.last_check < 0.02
+                || now - g.last_check < 0.02 * self.speed
             {
                 continue;
             }
@@ -1958,8 +2411,9 @@ impl Scorer {
                 let ok = self.matches(&x, rate, &g, None);
                 self.buf = x;
                 if ok {
-                    let heard_at = heard - n as f64 / rate as f64 / 2.0;
-                    self.judge(gi, (heard_at - g.t).max(-PERFECT), now_wall);
+                    // (half the window, real time, in chart seconds)
+                    let heard_at = heard - n as f64 / rate as f64 / 2.0 * self.speed;
+                    self.judge(gi, (heard_at - g.t).max(-self.perfect()), now_wall);
                 }
             }
         }
@@ -2221,6 +2675,73 @@ mod tests {
         assert!((c - 30.0).abs() < 6.0, "learned {c:.1} c");
     }
 
+    /// Power chords on a guitar whose strings sound `cents` off, the last three `last` off: how many of 12 are credited
+    /// with the chart `up` frets from what's played, and the tuning learned.
+    fn power_chords_heard(cents: f64, last: f64, up: i32) -> (usize, Option<f64>) {
+        let rate = 48000;
+        let frets = [3, 5, 7, 8, 5, 3, 10, 7, 5, 8, 3, 7];
+        let shape = |f: i32| [(1, f), (2, f + 2), (3, f + 2)];
+        let shapes: Vec<_> = frets.iter().map(|&f| shape(f + up)).collect();
+        let list: Vec<(f64, &[(i32, i32)])> = (shapes.iter().enumerate())
+            .map(|(i, s)| (1.0 + 0.6 * i as f64, &s[..]))
+            .collect();
+        let mut x = vec![0.0f32; rate as usize * 10];
+        for (i, &f) in frets.iter().enumerate() {
+            let cents = if i < 9 { cents } else { last };
+            for (k, &(s, f)) in shape(f).iter().enumerate() {
+                let m = ([40, 45, 50, 55][s as usize] + f) as f64 + cents / 100.0;
+                let y =
+                    testsig::additive_pluck(m, rate, 0.55, 0.2, &[1.0, 0.8, 0.6, 0.5, 0.4, 0.3], 0.005, 1.0);
+                let at = 1.0 + 0.6 * i as f64 + 0.008 * k as f64;
+                testsig::mix_at(&mut x, (at * rate as f64) as usize, &y);
+            }
+        }
+        let mut s = Scorer::new(&chords(&list));
+        s.feed(list.iter().map(|&(t, _)| Pluck {
+            index: (t * rate as f64) as u64,
+            song_time: t,
+        }));
+        let src = Rec { rate, x };
+        let live = Live {
+            source: &src,
+            level: 0.1,
+            latency: 0.0,
+        };
+        s.update(9.5, Some(&live), 9.5);
+        let heard = s
+            .groups
+            .iter()
+            .filter(|g| g.state == Some(Judgement::Hit))
+            .count();
+        (heard, s.learned_tuning())
+    }
+
+    /// Struck strings sound sharp, so the tolerance sits round where they sound (D977): chords sounding 54 cents
+    /// up are heard, and those a fret under the chart and 48 sharp are not.
+    #[test]
+    fn a_sharp_guitar_is_heard_like_a_flat_one() {
+        for cents in [-40.0, 0.0, 30.0, 54.0] {
+            let (heard, _) = power_chords_heard(cents, cents, 0);
+            assert_eq!(heard, 12, "{cents:+} c");
+        }
+        for (cents, up) in [(48.0, 1), (-35.0, -1)] {
+            let (heard, _) = power_chords_heard(cents, cents, up);
+            assert_eq!(heard, 0, "{cents:+} c, the chart {up:+} fret");
+        }
+    }
+
+    /// A song of chords only tells the guitar's tuning too.
+    #[test]
+    fn chords_alone_tell_the_guitars_tuning() {
+        for cents in [-30.0, 5.0, 35.0] {
+            let c = power_chords_heard(cents, cents, 0).1.expect("learned");
+            assert!((c - cents).abs() < 6.0, "learned {c:.1} c of {cents}");
+        }
+        // ...and the tolerance then sits round it: chords further out than a guitar in tune may be are still heard
+        assert_eq!(power_chords_heard(-36.0, -52.0, 0).0, 12);
+        assert!(power_chords_heard(-52.0, -52.0, 0).0 < 12);
+    }
+
     #[test]
     fn a_note_a_fret_lower_is_outside_the_band() {
         // a single note's spectrum (16384 bins at 48 kHz): G2 sounding, peaking in bin 34 (99.6 Hz), nothing at G#2
@@ -2397,6 +2918,37 @@ mod tests {
         assert_eq!(s.groups.len(), 3);
         s.update(7.0, None, 102.0);
         assert_eq!(s.counts().judged(), 3);
+    }
+
+    /// P61 H3: with the input gone notes pass unheard: no miss, the streak stands; what was called missed before the
+    /// loss was noticed is taken back; from its return on, and played again after a seek, they're judged.
+    #[test]
+    fn a_note_the_input_wasnt_there_for_isnt_missed() {
+        let times: Vec<(f64, i32, i32)> = (1..=8).map(|k| (k as f64, 0, 3)).collect();
+        let mut s = Scorer::new(&arr(&times));
+        s.streak = 5;
+        s.groups[0].state = Some(Judgement::Hit);
+        s.update(1.5, None, 1.0);
+        // (gone from 1.6 s on, noticed at 3.9: the note at 2 and 3 were called missed)
+        s.update(3.9, None, 3.4);
+        assert_eq!((s.counts().miss, s.streak), (2, 0));
+        s.deafen(1.6, 3.9);
+        assert_eq!((s.counts().miss, s.unheard(), s.streak), (0, 2, 5));
+        s.deafen(1.6, 5.0);
+        s.update(5.0, None, 4.5);
+        // (back at 5: the note there may have been struck before it was)
+        s.update(6.5, None, 6.0);
+        assert_eq!(
+            (s.counts().miss, s.unheard()),
+            (1, 4),
+            "2, 3, 4 and 5 unheard, 6 missed"
+        );
+        assert_eq!(s.counts().hit, 1);
+        assert!(s.unheard_in(2.0, 3.0) && !s.unheard_in(6.0, 9.0));
+        s.reset_from(2.5);
+        assert_eq!(s.unheard(), 1, "played again");
+        s.update(4.5, None, 9.0);
+        assert_eq!(s.counts().miss, 2);
     }
 
     #[test]
@@ -2654,6 +3206,54 @@ mod tests {
         assert_eq!(s.wait_on(0, 0, &live, 1.2), Held::Wrong);
         s.feed([pluck(2.5)]);
         assert_eq!(s.wait_on(0, 0, &live, 2.7), Held::Played);
+    }
+
+    /// A held chord rolled slowly, 200 and 600 ms a string: played at its second string, and not called wrong for its
+    /// first if the next comes in time. Its root alone is wrong a moment later, and again when picked again.
+    #[test]
+    fn a_held_chord_may_be_rolled() {
+        let rate = 48000;
+        let a = chords(&[(1.0, &A5)]);
+        // (what wait_on said, called every 10 ms with the sound so far)
+        let said = |second: (i32, i32), gap: f64| {
+            let mut x = vec![0.0f32; rate as usize * 4];
+            add_strum(&mut x, rate, 1.0, &A5[..1], 0.0);
+            add_strum(&mut x, rate, 1.0 + gap, &[second], 0.0);
+            let mut s = Scorer::new(&a);
+            let (mut out, mut fed) = (vec![], 0);
+            for k in 90..350 {
+                let now = k as f64 / 100.0;
+                for at in [1.0, 1.0 + gap].into_iter().skip(fed) {
+                    if at + 0.01 <= now {
+                        s.feed([Pluck {
+                            index: (at * rate as f64) as u64,
+                            song_time: 1.0,
+                        }]);
+                        fed += 1;
+                    }
+                }
+                let src = Rec {
+                    rate,
+                    x: x[..(now * rate as f64) as usize].to_vec(),
+                };
+                let live = Live {
+                    source: &src,
+                    level: 0.1,
+                    latency: 0.0,
+                };
+                match s.wait_on(0, 0, &live, now) {
+                    Held::Waiting => {}
+                    h => out.push(h),
+                }
+                if out.last() == Some(&Held::Played) {
+                    break;
+                }
+            }
+            out
+        };
+        assert_eq!(said(A5[1], 0.2), [Held::Played]);
+        assert_eq!(said(A5[1], 0.6), [Held::Wrong, Held::Played]);
+        assert_eq!(said(A5[0], 0.6), [Held::Wrong, Held::Wrong]);
     }
 
     /// A held hammer-on is heard from the live signal without a pluck; a picked note isn't (a pluck is needed).
@@ -2917,6 +3517,153 @@ mod tests {
         assert!(!enough(&gs[1], &[45, 57]));
     }
 
+    // -- one string is not the chord (D960) -------------------------------------------------------------------
+
+    /// `played` struck once where `shape` is charted; `before`: judged as before D960.
+    fn strike(shape: &[(i32, i32)], played: &[(i32, i32)], before: bool) -> Option<Judgement> {
+        let rate = 48000;
+        let mut x = vec![0.0f32; rate as usize * 3];
+        add_strum(&mut x, rate, 1.0, played, 0.02);
+        let a = chords(&[(1.0, shape)]);
+        let mut s = Scorer::new(&a);
+        s.one_string_passes = before;
+        let src = Rec { rate, x };
+        s.feed([Pluck {
+            index: rate as u64,
+            song_time: 1.0,
+        }]);
+        let live = Live {
+            source: &src,
+            level: 0.1,
+            latency: 0.0,
+        };
+        s.update(30.0, Some(&live), 30.0);
+        s.groups[0].state
+    }
+
+    /// The root string alone has its fifth's 2nd harmonic (its own 3rd) and its octaves (its 2nd and 4th), so it
+    /// passed for a power chord, a barre and an open chord (the 2026-12-22 review: 144 of 144 each). It is one
+    /// string: a miss. Any two strings that aren't octaves of each other are still the chord (D46).
+    #[test]
+    fn one_string_is_not_the_chord() {
+        let (hit, miss) = (Some(Judgement::Hit), Some(Judgement::Miss));
+        let e5 = [(0, 0), (1, 2), (2, 2)];
+        let g_barre = [(0, 3), (1, 5), (2, 5), (3, 4), (4, 3), (5, 3)];
+        for shape in [&A5[..], &e5, &A5[..2], &E_OPEN, &g_barre, &BM] {
+            assert_eq!(strike(shape, shape, false), hit, "{shape:?} whole");
+            assert_eq!(
+                strike(shape, &shape[..1], true),
+                hit,
+                "{shape:?}: its root passed before"
+            );
+            assert_eq!(
+                strike(shape, &shape[..1], false),
+                miss,
+                "{shape:?}: its root alone"
+            );
+            assert_eq!(
+                strike(shape, &shape[..2], false),
+                hit,
+                "{shape:?}: root and fifth"
+            );
+        }
+        // a power chord's root and octave, the fifth left out: one note twice, not the chord
+        assert_eq!(strike(&A5, &[A5[0], A5[2]], false), miss);
+        assert_eq!(strike(&e5, &[e5[0], e5[2]], false), miss);
+        // the fifth and the octave without the root: two notes of the chord
+        assert_eq!(strike(&A5, &A5[1..], false), hit);
+    }
+
+    /// A guitar 40 cents out, its tuning not learned yet (only single notes teach it): its chords are heard, so their
+    /// second string must be too, and the root alone is still one string.
+    #[test]
+    fn a_guitar_40_cents_out_still_has_a_second_string() {
+        let rate = 48000;
+        let mut wrong = Vec::new();
+        for cents in [-40.0f64, 40.0] {
+            for f in 0..10 {
+                let shape = [(1, f), (2, f + 2), (3, f + 2)];
+                for (played, want) in [(&shape[..], true), (&shape[..1], false)] {
+                    let mut x = vec![0.0f32; rate as usize / 2];
+                    add_strum(&mut x, rate, 0.2, played, 0.02);
+                    let r = (cents / 1200.0).exp2();
+                    let at = |i: usize| {
+                        let p = i as f64 * r;
+                        let k = p as usize;
+                        let b = x.get(k + 1).copied().unwrap_or(0.0);
+                        x[k] + (b - x[k]) * (p - k as f64) as f32
+                    };
+                    let g = build_groups(&chords(&[(1.0, &shape)]))[0].clone();
+                    let from = ((0.2 / r + ATTACK_SKIP) * rate as f64) as usize;
+                    let w: Vec<f32> = (from..from + window_for(&g, rate)).map(at).collect();
+                    let (mag, binhz) = Spectra::new().spectrum(&w, rate);
+                    let second = second_string(&mag, binhz, &g);
+                    if second.is_none_or(|w| w >= SECOND_STRING_MIN) != want {
+                        wrong.push(format!("{cents:+} c, {played:?} of {shape:?}: {second:?}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A chord rolled 200 ms a string: its first string's window has only itself, its second's has a root that got
+    /// no louder. Heard from before the roll, both are new. The root picked twice is still one string.
+    #[test]
+    fn a_slow_roll_is_heard_from_its_first_string() {
+        let rate = 48000;
+        let a = chords(&[(1.0, &A5)]);
+        let judged = |second: (i32, i32)| {
+            let mut x = vec![0.0f32; rate as usize * 3];
+            add_strum(&mut x, rate, 1.0, &A5[..1], 0.0);
+            add_strum(&mut x, rate, 1.2, &[second], 0.0);
+            score_strums(&a, x, &[1.0, 1.2])[0]
+        };
+        // (on time: the chord is where its first string is)
+        assert_eq!(judged(A5[1]), Some(Judgement::Hit));
+        assert_eq!(judged(A5[0]), Some(Judgement::Miss));
+    }
+
+    /// What can't be told goes the player's way: a string an octave above another has every partial on the lower
+    /// one's series, so the lower string alone still passes for the two; the upper one alone doesn't (the lower
+    /// string's fundamental is missing).
+    #[test]
+    fn an_octave_above_a_string_cannot_be_told_from_it() {
+        let octave = [(1, 0), (3, 2)]; // A2 A3
+        assert_eq!(strike(&octave, &octave, false), Some(Judgement::Hit));
+        assert_eq!(strike(&octave, &octave[..1], false), Some(Judgement::Hit));
+        assert_eq!(strike(&octave, &octave[1..], false), Some(Judgement::Miss));
+        // nothing to test in a group of one pitch twice
+        let g = NoteGroup {
+            midis: vec![45, 45],
+            ..build_groups(&chords(&[(1.0, &octave)]))[0].clone()
+        };
+        assert_eq!(
+            second_string(&spectrum_of(&[(110, 1.0), (220, 0.5)]), 1.0, &g),
+            None
+        );
+    }
+
+    /// A stiff string's upper partials are sharp of whole multiples (a low E's 12th by 11 Hz, more up the neck):
+    /// still its own. Its fifth's fundamental, halfway between two of its partials, never is, down to a seven-string's low A.
+    #[test]
+    fn a_stiff_strings_sharp_partials_are_its_own() {
+        for (f0, b) in [
+            (82.4, 1.6e-4),
+            (110.0, 9.0e-5),
+            (164.8, 5.0e-4),
+            (65.4, 2.0e-4),
+            (55.0, 2.0e-4),
+        ] {
+            for k in 1..=(SECOND_TOP / f0) as usize {
+                let f = k as f64 * f0 * (1.0 + b * (k * k) as f64).sqrt();
+                assert!(on_series(f, f0), "partial {k} of {f0} Hz at {f:.1} Hz");
+            }
+            assert!(!on_series(1.5 * f0, f0), "the fifth over {f0} Hz");
+            assert!(!on_series(4.5 * f0, f0), "the fifth's 3rd harmonic over {f0} Hz");
+        }
+    }
+
     /// A slow strum can make a second pluck 50 ms in (its later strings); it is the same strum, not an early
     /// strum of the chord after.
     #[test]
@@ -3017,6 +3764,33 @@ mod tests {
                     let misses = got.iter().filter(|g| **g == miss).count();
                     assert_eq!(misses, 16, "tuning {tuning} ks {ks} amp {amp}: {got:?}");
                 }
+            }
+        }
+    }
+
+    /// P62.18: an 8-string guitar's part in Drop E (public issue #31's tuning), open to the 7th fret on every string:
+    /// the right notes are hits down to E1, a semitone off on the low strings is a miss.
+    #[test]
+    fn eight_strings_are_scored_on_a_guitar() {
+        let chart: Vec<(f64, i32, i32)> = (0..32)
+            .map(|k| (1.0 + 0.4 * k as f64, (k / 4) as i32, [0, 3, 5, 7][k % 4]))
+            .collect();
+        let mut a = arr(&chart);
+        a.tuning = vec![-12, -10, -10, -10, -9, -9, -5, 0];
+        let opens = a.open_string_midi();
+        assert_eq!(opens, [28, 35, 40, 45, 50, 55, 59, 64]);
+        let right: Vec<(f64, f64)> = chart
+            .iter()
+            .map(|&(t, st, f)| ((opens[st as usize] + f) as f64, t))
+            .collect();
+        for ks in [true, false] {
+            for amp in [0.05f32, 0.3] {
+                let got = score_played(&a, Instrument::Guitar, &right, amp, ks);
+                assert_eq!(got, vec![Some(Judgement::Hit); 32], "ks {ks} amp {amp}");
+                let wrong: Vec<(f64, f64)> = right.iter().map(|&(m, t)| (m + 1.0, t)).collect();
+                let got = score_played(&a, Instrument::Guitar, &wrong, amp, ks);
+                // (the low strings: higher up, a wrong note can be the right one still ringing from before)
+                assert_eq!(got[..12], [Some(Judgement::Miss); 12], "ks {ks} amp {amp}");
             }
         }
     }
@@ -3138,6 +3912,105 @@ mod tests {
             s.counts()
         };
         play(inst)
+    }
+
+    /// On time is 100 ms of the player's time at any speed (P61.30): at half speed a strike 80 ms off (40 ms of the
+    /// song) is a hit and one 140 ms off (70 ms of the song) is late, not a hit; at 150% the same.
+    #[test]
+    fn on_time_is_real_time_at_any_speed() {
+        for speed in [0.25, 0.5, 1.0, 1.5] {
+            for (real, want) in [
+                (0.08, Judgement::Hit),
+                (-0.08, Judgement::Hit),
+                (0.13, Judgement::Late),
+                (-0.13, Judgement::Early),
+            ] {
+                let mut s = Scorer::new(&arr(&[(2.0, 2, 5)]));
+                s.set_speed(speed);
+                s.judge(0, real * speed, 0.0);
+                assert_eq!(s.groups[0].state, Some(want), "speed {speed}, {real} s");
+            }
+        }
+    }
+
+    /// A song tuned off A440: the right note is heard whether the guitar is tuned to the record or to concert pitch,
+    /// and a fret off is still a miss. An octave in the offset takes the note as written or an octave down.
+    #[test]
+    fn the_songs_own_tuning_reaches_the_scorer() {
+        let chart: Vec<(f64, i32, i32)> = (0..24)
+            .map(|k| {
+                (
+                    1.0 + 0.4 * k as f64,
+                    1 + (k % 4) as i32,
+                    [0, 3, 5, 7, 8, 10][k % 6],
+                )
+            })
+            .collect();
+        let count = |offset: f64, cents: f64, semis: f64| {
+            let mut a = arr(&chart);
+            a.cent_offset = offset;
+            let opens = a.open_string_midi();
+            let played: Vec<(f64, f64)> = chart
+                .iter()
+                .map(|&(t, st, f)| ((opens[st as usize] + f) as f64 + semis + cents / 100.0, t))
+                .collect();
+            score_played(&a, Instrument::Guitar, &played, 0.1, true)
+                .iter()
+                .filter(|&&j| j == Some(Judgement::Hit))
+                .count()
+        };
+        for offset in [-50.0, -35.0, 35.0, 50.0] {
+            assert!(count(offset, offset, 0.0) >= 23, "{offset}: tuned to the record");
+            assert!(count(offset, 0.0, 0.0) >= 23, "{offset}: tuned to concert pitch");
+            for semis in [-1.0, 1.0] {
+                let wrong = count(offset, offset, semis);
+                assert!(wrong <= 4, "{offset}: {wrong} notes a fret {semis:+} off counted");
+            }
+        }
+        assert!(count(-1200.0, 0.0, 0.0) >= 23, "as written");
+        assert!(count(-1200.0, 0.0, -12.0) >= 23, "an octave down");
+        assert!(count(-1235.0, -35.0, -12.0) >= 23, "an octave and 35 cents down");
+        assert_eq!(song_offset(-1210.0), (-12, -10.0));
+        assert_eq!(song_offset(1200.0), (12, 0.0));
+        assert_eq!(song_offset(300.0), (0, 0.0));
+    }
+
+    /// P61 H2: a chart's tuning offset comes from the song file; a damaged one must not crash at a pluck.
+    #[test]
+    fn a_broken_tuning_offset_is_no_offset() {
+        let broken = [
+            1e12,
+            -36000.0,
+            100000.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        // (checked first: without the limit the plucks below ask for more memory than the PC has)
+        for c in broken {
+            assert_eq!(song_offset(c), (0, 0.0), "{c}");
+        }
+        assert_eq!(song_offset(-2400.0), (-24, 0.0));
+        let chart = [(1.0, 1, 3), (2.0, 1, 3), (2.0, 2, 5)];
+        for c in broken {
+            let mut a = arr(&chart);
+            a.cent_offset = c;
+            let opens = a.open_string_midi();
+            let played: Vec<(f64, f64)> = chart
+                .iter()
+                .map(|&(t, st, f)| ((opens[st as usize] + f) as f64, t))
+                .collect();
+            score_played(&a, Instrument::Guitar, &played, 0.1, true);
+        }
+    }
+
+    #[test]
+    fn a_band_far_above_the_spectrum_is_empty() {
+        let mag = spectrum_of(&[(100, 1.0)]);
+        for f in [1e30, f64::MAX, f64::INFINITY] {
+            assert_eq!(peak(&mag, 1.0, f, 0.03), 0.0);
+            assert_eq!(sharp_peak(&mag, 1.0, f, 0.03), 0.0);
+        }
     }
 
     /// A guitar can play a bass part (an octave up, on its low strings): hits, as before. A bass on a guitar part

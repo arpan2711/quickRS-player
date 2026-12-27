@@ -107,6 +107,7 @@ impl Covers {
             *used = tick;
             return Some(t.id());
         }
+        let _piece = crate::perf::piece("cover sized");
         let s = base
             .smoothscale(size as i32, size as i32)
             .smoothscale(w as i32, h as i32);

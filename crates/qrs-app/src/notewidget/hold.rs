@@ -1,6 +1,6 @@
 //! The note widget's HOLD strip (P52, new in quickRS; D188), in the drawer: how to hold what the open song plays
 //! right now, the shape the fretting hand keeps down while it picks, a finger on each note. Two rows (each can be
-//! switched off in Settings > Display's quickRS Widget card): RS, the chart's own hand shapes with its fingers, and quickRS, the holds
+//! switched off in Settings > Widget): RS, the chart's own hand shapes with its fingers, and quickRS, the holds
 //! `qrs_analysis::hold::deduce` works out from the notes. Each row: the shape's name, where the hand sits and what
 //! comes next, then a neck (12 frets from just below the hand) with the shape held as dots, each in its finger's
 //! colour with the finger's number on it (a barre as a bar behind its strings), the riff's other notes as rings with
@@ -34,7 +34,7 @@ const MINI: f32 = 5.0;
 pub const PER_PAGE: usize = 4;
 
 /// What the strip shows: the song as it plays, one shape at a time, or four (P52.4).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Mode {
     #[default]
     Live,
@@ -208,6 +208,15 @@ pub struct HoldStrip {
 }
 
 impl HoldStrip {
+    /// What the strip draws, into the widget's fingerprint (P57.4). The chart time moves it (a note glows after it
+    /// passes the now-line), so it changes every listen while a song plays.
+    pub fn picture(&self, h: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        (self.mode as u8, self.cur, self.off, self.agree).hash(h);
+        (self.of.as_ref().map(|o| o.2), self.rs.len(), self.ours.len()).hash(h);
+        self.now.map(f64::to_bits).hash(h);
+    }
+
     /// Every listen while the strip is shown: the open part (worked out once a part) and where it is.
     pub fn song(&mut self, song: Option<(&Arrangement, f64, bool)>) {
         let Some((arr, t, _)) = song else {

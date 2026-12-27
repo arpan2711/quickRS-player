@@ -117,6 +117,7 @@ impl WaveNet {
             }
         };
 
+        crate::limits::check(model)?;
         check_unsupported_features(cfg)?;
 
         // A top-level model is mono-output. With no post-stack head, a last-array

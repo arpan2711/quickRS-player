@@ -20,10 +20,23 @@ use qrs_ui::keys::{CapOn, keycap};
 use qrs_ui::paint::{self, Fill};
 use qrs_ui::text::{self, Style};
 use qrs_ui::theme::t;
+use qrs_ui::tip::Tip;
 use qrs_ui::units::px;
 use qrs_ui::widgets::interact;
 
 use super::hud::Lit;
+use crate::recording::Badge;
+
+/// The keys' row's items and their slots, planned for this frame.
+pub(super) struct KeysRow {
+    pub items: Vec<Item>,
+    pub slots: Vec<Slot>,
+    /// Whether the song's total stays after the clock.
+    pub total: bool,
+}
+
+/// How far the groove and its words move up when a second line sits under it (points, D1051).
+pub(super) const LIFT: f32 = 13.0;
 
 /// The footer's height (points).
 pub(super) const FOOT_H: f32 = 76.0;
@@ -93,67 +106,103 @@ impl ChipW {
     }
 }
 
-/// How much of the row shows (P54.39a, D561), tried in order until the row fits its span: the order things go
-/// when it's narrow is the chips' whole words (to their short form), the badge's keys, the gaps, then the keys'
-/// names (their tips name them), then the chips' short words (to their tag). "bar 13 of 62" goes before the
-/// keys' names do (draw_footer, with `KEEP_BAR`).
+/// How much of the row says (P54.39a, D561; D1051), tried in order until it fits: a chip's whole words go to their
+/// short form, the badge drops its keys, the gaps close, "note by note" says "notes", the chips say their tag, the
+/// badge drops "REC". The three keys are always named: their lenses alone can't be told apart, and when the chips
+/// leave no room for the names, the chips and the badge take a line of their own under the seek bar (`plan`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Fit {
     pub chips: Form,
-    pub named: bool,
-    pub badge_whole: bool,
+    /// "note by note" (and its words while it waits), else the short "notes".
+    pub long: bool,
+    pub badge: Badge,
     pub gap: f32,
 }
 
-pub(super) const FITS: [Fit; 6] = [
+pub(super) const FITS: [Fit; 7] = [
     Fit {
         chips: Form::Full,
-        named: true,
-        badge_whole: true,
+        long: true,
+        badge: Badge::Whole,
         gap: ROW_GAP,
     },
     Fit {
         chips: Form::Short,
-        named: true,
-        badge_whole: true,
+        long: true,
+        badge: Badge::Whole,
         gap: ROW_GAP,
     },
     Fit {
         chips: Form::Short,
-        named: true,
-        badge_whole: false,
+        long: true,
+        badge: Badge::Short,
         gap: ROW_GAP,
     },
     Fit {
         chips: Form::Short,
-        named: true,
-        badge_whole: false,
+        long: true,
+        badge: Badge::Short,
         gap: ROW_GAP - 6.0,
     },
     Fit {
         chips: Form::Short,
-        named: false,
-        badge_whole: false,
-        gap: ROW_GAP - 4.0,
+        long: false,
+        badge: Badge::Short,
+        gap: ROW_GAP - 8.0,
     },
     Fit {
         chips: Form::Tag,
-        named: false,
-        badge_whole: false,
-        gap: ROW_GAP - 6.0,
+        long: false,
+        badge: Badge::Short,
+        gap: ROW_GAP - 10.0,
+    },
+    Fit {
+        chips: Form::Tag,
+        long: false,
+        badge: Badge::Tiny,
+        gap: ROW_GAP - 10.0,
     },
 ];
+
+/// The least a footer control takes the pointer in, each way: window pixels, at every size (P61.16, D945). The art
+/// doesn't change; only where a press counts does.
+pub(super) const HIT_MIN: f32 = 24.0;
+/// How far a row item's hit reaches under the row's line, before the seek bar's begins (points).
+pub(super) const ROW_BELOW: f32 = 14.0;
+
+/// `HIT_MIN` in points (a hair over, so rounding never leaves it under).
+pub(super) fn hit_min() -> f32 {
+    qrs_ui::units::pixels(HIT_MIN) + 0.1
+}
+
+/// Where a press counts for a row item drawn from `x`, `w` wide, on the line `y`: at least `HIT_MIN` each way,
+/// more of it above the line than below (the seek bar is below). Items `gap_of` apart never overlap.
+pub(super) fn row_hit(x: f32, w: f32, y: f32) -> Rect {
+    let wide = (w + px(4.0)).max(hit_min());
+    let high = (2.0 * px(ROW_HALF)).max(hit_min());
+    let below = (high / 2.0).min(px(ROW_BELOW));
+    let x0 = x + w / 2.0 - wide / 2.0;
+    Rect::from_min_max(pos2(x0, y + below - high), pos2(x0 + wide, y + below))
+}
+
+/// The gap between the row's items at fit `f` (pixels). (Every item is wider than its least hit, so no two hits
+/// meet.)
+pub(super) fn gap_of(f: Fit) -> f32 {
+    px(f.gap).max(px(6.0))
+}
 
 /// The fit "bar 13 of 62" is kept for: while the row still fits beside it with the keys' names, it stays.
 pub(super) const KEEP_BAR: usize = 3;
 
 /// The row's width at fit `f` (pixels).
 pub(super) fn row_w(ctx: &egui::Context, items: &[Item], f: Fit) -> f32 {
-    items.iter().map(|i| i.width_at(ctx, f)).sum::<f32>() + px(f.gap) * items.len().saturating_sub(1) as f32
+    items.iter().map(|i| i.width_at(ctx, f)).sum::<f32>() + gap_of(f) * items.len().saturating_sub(1) as f32
 }
 
 /// The restart key's socket across (points).
 pub(super) const RESTART_D: f32 = 22.0;
+/// A key's glyph across (points): 10 read as a 5 px smudge at 980 (D1051).
+const GLYPH_D: f32 = 13.0;
 /// The review lens across, and its socket's rim.
 const LENS_D: f32 = 16.0;
 const LENS_RIM: f32 = 2.0;
@@ -161,7 +210,8 @@ const LENS_RIM: f32 = 2.0;
 pub(super) const RECENT: usize = 3;
 /// The lamps' row (P37.11): the gap between its items, a name's gap to its lamp or key, half an item's hit height.
 pub(super) const ROW_GAP: f32 = 18.0;
-const NAME_GAP: f32 = 7.0;
+// (close to its own key, so "rec" between two lenses is plainly the next one's: the row's gaps are 12 or more, R2 M8)
+const NAME_GAP: f32 = 4.0;
 pub(super) const ROW_HALF: f32 = 9.0;
 /// A mode's chip (P54.6, D220), drawn as the header's chips (`hud::chip`) with a × at its end: its height, the
 /// padding before its name, the gap to the ×, the ×'s size and the padding after it.
@@ -174,6 +224,10 @@ pub(super) const CHIP_END: f32 = 8.0;
 pub(super) const NBN_NAME: &str = "note by note";
 pub(super) const NBN_WAITS: &str = "your note  \u{b7}  Enter skips";
 pub(super) const NBN_WRONG: &str = "not that one";
+/// The same, short (D1051).
+pub(super) const NBN_NAME_SHORT: &str = "notes";
+pub(super) const NBN_WAITS_SHORT: &str = "your note";
+pub(super) const NBN_WRONG_SHORT: &str = "not that";
 /// A key's name on the row, as wide as it gets (lit, bold); measured with this.
 pub(super) fn key_name_style(color: Color32) -> Style {
     Style::new(12.0, 800, color)
@@ -183,6 +237,8 @@ pub(super) fn key_name_style(color: Color32) -> Style {
 /// there became chips that appear only while their mode is on; count-in left the row, Controls › Practise has it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
+    /// Not a mode: what stands in the way of playing (sign.rs).
+    Sign,
     Loop,
     Ear,
     Take,
@@ -190,11 +246,12 @@ pub(super) enum Mode {
 }
 
 impl Mode {
-    pub const ALL: [Mode; 4] = [Mode::Loop, Mode::Ear, Mode::Take, Mode::Synth];
+    pub const ALL: [Mode; 5] = [Mode::Sign, Mode::Loop, Mode::Ear, Mode::Take, Mode::Synth];
 
     /// Its plain name (the chip's at rest; the loop's adds its bars).
     pub fn name(self) -> &'static str {
         match self {
+            Mode::Sign => "no guitar input",
             Mode::Loop => "loop",
             Mode::Ear => "ear mode",
             Mode::Take => "take",
@@ -204,6 +261,7 @@ impl Mode {
 
     pub fn key(self) -> &'static str {
         match self {
+            Mode::Sign => "input",
             Mode::Loop => "loop",
             Mode::Ear => "ear",
             Mode::Take => "take",
@@ -222,13 +280,13 @@ pub(super) fn chip_width(name_w: f32) -> f32 {
 pub(super) enum Item {
     /// A mode that's on, and its chip's widths in each form.
     Chip(Mode, ChipW),
-    /// The note-by-note key (P54.26), and its name's width (its widest words while it's on, so it doesn't jump while
-    /// it waits).
-    Nbn(f32),
+    /// The note-by-note key (P54.26), and its name's width, long and short (its widest words while it's on, so it
+    /// doesn't jump while it waits).
+    Nbn([f32; 2]),
     Rec,
     Review,
-    /// The recording's badge while R records (its width whole, and short: lamp, word and time, without the keys).
-    Badge(f32, f32),
+    /// The recording's badge while R records (its width in each form: whole, short, tiny).
+    Badge([f32; 3]),
 }
 
 impl Item {
@@ -239,7 +297,7 @@ impl Item {
             Item::Nbn(_) => NBN_NAME,
             Item::Rec => "rec",
             Item::Review => "review",
-            Item::Badge(..) => "",
+            Item::Badge(_) => "",
         }
     }
 
@@ -249,7 +307,7 @@ impl Item {
             Item::Nbn(_) => Some("nbn"),
             Item::Rec => Some(super::hud::REC_ACT),
             Item::Review => Some("review"),
-            Item::Chip(..) | Item::Badge(..) => None,
+            Item::Chip(..) | Item::Badge(_) => None,
         }
     }
 
@@ -258,45 +316,39 @@ impl Item {
         LENS_D + 2.0 * LENS_RIM
     }
 
-    /// Its width on the row at fit `f` (pixels).
+    /// Its width on the row at fit `f` (pixels): a chip's words in the fit's form, the badge's, a key's name and lens.
     pub fn width_at(self, ctx: &egui::Context, f: Fit) -> f32 {
-        match self {
-            Item::Badge(w, short) => {
-                if f.badge_whole {
-                    w
-                } else {
-                    short
-                }
-            }
-            Item::Chip(_, w) => w.of(f.chips),
-            _ => self.width(ctx, !f.named),
-        }
-    }
-
-    /// A key's width on the row (pixels): its name (as wide as it gets, lit) and its key; compact, the key alone.
-    /// (A chip: its whole words, or its tag when compact; the badge whole or short.)
-    pub fn width(self, ctx: &egui::Context, compact: bool) -> f32 {
-        match self {
-            Item::Badge(w, short) => return if compact { short } else { w },
-            Item::Chip(_, w) => return if compact { w.tag } else { w.full },
-            _ => {}
-        }
-        let key = px(self.key_w());
-        if compact {
-            return key;
-        }
         let name = match self {
-            Item::Nbn(w) => w,
+            Item::Badge(w) => return w[f.badge as usize],
+            Item::Chip(_, w) => return w.of(f.chips),
+            Item::Nbn(w) => w[usize::from(!f.long)],
             _ => text::width(ctx, self.name(), key_name_style(t().caption)),
         };
-        name + px(NAME_GAP) + key
+        name + px(NAME_GAP) + px(self.key_w())
+    }
+
+    /// Whether it's one of the three keys (the rest are states that are on: chips and the recording's badge).
+    pub fn is_key(self) -> bool {
+        matches!(self, Item::Nbn(_) | Item::Rec | Item::Review)
     }
 }
 
 /// A mode's chip in `r` (P54.6, D220): a pill tinted in its colour `col` (as the header's chips), its name (in
-/// whichever form fits, D561) and a ×. A click anywhere on it turns the mode off. Returns its response.
-pub(super) fn mode_chip(ui: &Ui, r: Rect, id: &str, name: &str, name_col: Color32, col: Color32) -> Response {
-    let resp = interact(ui, r, ("mode-chip", id), Sense::click());
+/// whichever form fits, D561) and `icon` (a ×). A click anywhere on it turns the mode off. Returns its response.
+pub(super) fn mode_chip(
+    ui: &Ui,
+    r: Rect,
+    id: &str,
+    name: &str,
+    (name_col, col): (Color32, Color32),
+    icon: Icon,
+) -> Response {
+    let resp = interact(
+        ui,
+        row_hit(r.min.x, r.width(), r.center().y),
+        ("mode-chip", id),
+        Sense::click(),
+    );
     crate::layoutcheck::expect_label(ui.ctx(), r, id);
     let hot = resp.hovered();
     let p = ui.painter();
@@ -337,7 +389,8 @@ pub(super) fn mode_chip(ui: &Ui, r: Rect, id: &str, name: &str, name_col: Color3
         Some(room.max(0.0)),
     );
     let xc = pos2(r.max.x - px(CHIP_END) - px(CHIP_X) / 2.0, r.center().y);
-    icons::icon(p, Icon::X, xc, CHIP_X, if hot { th.text } else { col });
+    // (the × in the words' grey: amber on the chip's amber tint all but vanished, QA P57.28)
+    icons::icon(p, icon, xc, CHIP_X, if hot { th.text } else { th.text_2 });
     if hot {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
@@ -364,39 +417,103 @@ pub(super) fn row_xs(widths: &[f32], gap: f32, centre: f32, lo: f32, hi: f32) ->
     )
 }
 
-/// The lamps' row: each item's slot (left, width), centred on `centre` within [lo, hi], at the first of `FITS`
-/// that fits, and that fit. Too narrow even so, the last fit from `lo`.
+/// One line of the row: each item's slot (left, width), centred on `centre` within [lo, hi], at the first of `FITS`
+/// that fits, and that fit; None when not even the last does.
 pub(super) fn row_layout(
     ctx: &egui::Context,
     items: &[Item],
     centre: f32,
     lo: f32,
     hi: f32,
-) -> (Vec<(f32, f32)>, Fit) {
-    for f in FITS {
+) -> Option<(Vec<(f32, f32)>, Fit)> {
+    FITS.iter().find_map(|&f| {
         let widths: Vec<f32> = items.iter().map(|i| i.width_at(ctx, f)).collect();
-        if let Some(xs) = row_xs(&widths, px(f.gap), centre, lo, hi) {
-            return (xs.into_iter().zip(widths).collect(), f);
+        row_xs(&widths, gap_of(f), centre, lo, hi).map(|xs| (xs.into_iter().zip(widths).collect(), f))
+    })
+}
+
+/// Where the row can go: (lo, hi, centre) of the label line with the song's total at its end, without it, and of the
+/// line under the seek bar.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Spans {
+    pub whole: (f32, f32, f32),
+    pub no_total: (f32, f32, f32),
+    pub below: (f32, f32, f32),
+}
+
+/// An item's place: its left and width, and whether it's on the line under the seek bar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Slot {
+    pub x: f32,
+    pub w: f32,
+    pub below: bool,
+}
+
+/// The row laid out (D1051): one line if all of it fits there with the keys named (the time gives up its total
+/// first); else the keys on the label line and what's on (chips, badge) under the seek bar; else everything under
+/// it. Returns the slots and whether the total stays.
+pub(super) fn plan(ctx: &egui::Context, items: &[Item], at: Spans) -> (Vec<Slot>, bool) {
+    let line = |items: &[Item], (lo, hi, c): (f32, f32, f32), below: bool| {
+        row_layout(ctx, items, c, lo, hi).map(|(s, _)| {
+            s.into_iter()
+                .map(|(x, w)| Slot { x, w, below })
+                .collect::<Vec<_>>()
+        })
+    };
+    for (span, total) in [(at.whole, true), (at.no_total, false)] {
+        if let Some(s) = line(items, span, false) {
+            return (s, total);
         }
     }
-    let f = FITS[FITS.len() - 1];
-    let mut x = lo;
-    let slots = items
-        .iter()
-        .map(|i| {
-            let (at, w) = (x, i.width_at(ctx, f));
-            x += w + px(ROW_GAP - 8.0);
-            (at, w)
-        })
-        .collect();
-    (slots, f)
+    let (keys, on): (Vec<Item>, Vec<Item>) = items.iter().partition(|i| i.is_key());
+    let merge = |k: Vec<Slot>, o: Vec<Slot>| {
+        let (mut k, mut o) = (k.into_iter(), o.into_iter());
+        items
+            .iter()
+            .filter_map(|i| if i.is_key() { k.next() } else { o.next() })
+            .collect::<Vec<_>>()
+    };
+    // (too many even for their own line: from its start, still in order)
+    let packed = |items: &[Item], (lo, ..): (f32, f32, f32)| {
+        let f = FITS[FITS.len() - 1];
+        let mut x = lo;
+        items
+            .iter()
+            .map(|i| {
+                let s = Slot {
+                    x,
+                    w: i.width_at(ctx, f),
+                    below: true,
+                };
+                x += s.w + gap_of(f);
+                s
+            })
+            .collect::<Vec<_>>()
+    };
+    let states = line(&on, at.below, true).unwrap_or_else(|| packed(&on, at.below));
+    for (span, total) in [(at.whole, true), (at.no_total, false)] {
+        if let Some(k) = line(&keys, span, false) {
+            return (merge(k, states), total);
+        }
+    }
+    let all = line(items, at.below, true).unwrap_or_else(|| packed(items, at.below));
+    (all, true)
 }
 
 /// Where the restart key sits: just off the cradle's top right corner, on the » stone's shoulder, below the lamps'
 /// row and left of the seek bar's line (the owner's mark).
 pub(super) fn restart_rect(cradle: Rect) -> Rect {
     let d = px(RESTART_D);
-    Rect::from_min_size(pos2(cradle.max.x - px(1.0), cradle.min.y + px(0.5)), vec2(d, d))
+    // (2 pt further out than it was: its socket sat on the cradle's rim, QA P57.28)
+    Rect::from_min_size(pos2(cradle.max.x + px(1.0), cradle.min.y - px(1.5)), vec2(d, d))
+}
+
+/// Where a press counts for the restart key in `socket`: `HIT_MIN` square, reaching up and left of it (the section's
+/// name is just right of it, the » stone's circle below left).
+pub(super) fn restart_hit(socket: Rect) -> Rect {
+    let d = socket.width().max(hit_min());
+    let max = pos2(socket.max.x + px(0.5), socket.max.y);
+    Rect::from_min_max(max - vec2(d, d), max)
 }
 
 /// The review key's menu for the key's hit rect: the card above it, and its rows (up to `RECENT` of `n`).
@@ -437,18 +554,19 @@ pub(super) fn parse_recent(name: &str) -> Option<usize> {
 /// The restart key at `rect`: a round socket sunk in the panel, the restart arrow engraved in it (a light lip under
 /// dim ink); on hover the arrow lights amber and throws a little light; held, it sits a hair lower.
 pub(super) fn restart_key(ui: &Ui, rect: Rect) -> Response {
-    let resp = interact(ui, rect, "t-restart", Sense::click());
+    let resp = interact(ui, restart_hit(rect), "t-restart", Sense::click());
     let hot = resp.hovered();
     let down = hot && resp.is_pointer_button_down_on();
     let p = ui.painter();
     let th = t();
     let r = rect.width() / 2.0;
     paint::inset(p, rect, Some(r), if down { 2.5 } else { 1.5 }, Fill::Base);
-    // obsidian: the socket's floor darker than the panel (every theme: one set of art, P54.17, D291)
+    // obsidian: the socket's floor darker than the panel (every theme: one set of art, P54.17, D291; Daylight's a
+    // shade, not the near-black blob it was on the light footer, QA P57.28)
     p.circle_filled(
         rect.center(),
         r - px(2.0),
-        Color32::from_black_alpha(if th.dark { 70 } else { 150 }),
+        Color32::from_black_alpha(if th.dark { 70 } else { 34 }),
     );
     let c = rect.center() + vec2(0.0, if down { px(0.6) } else { 0.0 });
     if hot {
@@ -463,8 +581,10 @@ pub(super) fn restart_key(ui: &Ui, rect: Rect) -> Response {
     }
     let (lip, ink) = if hot {
         (Color32::TRANSPARENT, Lit::Amber.color())
-    } else {
+    } else if th.dark {
         (Color32::from_black_alpha(160), Color32::from_rgb(152, 158, 168))
+    } else {
+        (Color32::from_white_alpha(150), th.text_2)
     };
     if lip.a() > 0 {
         // engraved: a shadow above the cut
@@ -581,25 +701,28 @@ pub(super) fn lens_key(p: &Painter, c: Pos2, k: KeyState, glyph: Glyph, ink: Opt
         );
         p.circle_filled(c + vec2(0.0, r * 0.12 * kk), r * (1.0 - 0.72 * kk), col);
     }
-    // the glyph, cut into the glass (or, the recording's dot, a light in it)
-    let cut = if lit > 0.3 {
-        Color32::from_rgba_unmultiplied(58, 30, 4, 230)
+    // the glyph, cut into the glass (or, the recording's dot, a light in it): pale on the glass at rest, dark on it
+    // lit through, so it reads either way (the key is often all that says which it is, D1051)
+    let cut = if lit > 0.6 {
+        Color32::from_rgba_unmultiplied(48, 24, 2, 245)
+    } else if lit > 0.3 {
+        Color32::from_rgb(255, 232, 196)
     } else {
-        Color32::from_rgba_unmultiplied(150, 140, 128, 150)
+        Color32::from_rgba_unmultiplied(176, 166, 154, 200)
     };
     let gc = c + vec2(0.0, px(0.3));
     match glyph {
         Glyph::Tick => {
-            icons::icon(p, Icon::Check, gc, 10.0, ink.unwrap_or(cut));
+            icons::icon(p, Icon::Check, gc, GLYPH_D, ink.unwrap_or(cut));
         }
         Glyph::Note => {
-            icons::icon(p, Icon::Note, gc, 10.0, ink.unwrap_or(cut));
+            icons::icon(p, Icon::Note, gc, GLYPH_D, ink.unwrap_or(cut));
         }
         Glyph::Pause => {
-            icons::icon(p, Icon::Pause, gc, 9.0, ink.unwrap_or(cut));
+            icons::icon(p, Icon::Pause, gc, GLYPH_D - 1.0, ink.unwrap_or(cut));
         }
         Glyph::Dot => {
-            let dr = r * 0.34;
+            let dr = r * 0.44;
             if let Some(col) = ink {
                 // a light: a soft bloom, the dot, a bright point in it
                 p.circle_filled(gc, dr + px(1.2), col.gamma_multiply(0.35));
@@ -655,21 +778,17 @@ pub(super) struct RowKey<'a> {
     pub on: bool,
 }
 
-/// A row key in its slot (`x`, `w` wide, at `y`): its name right-aligned before its lens (none when `compact`), the
+/// A row key in its slot (`x`, `w` wide, at `y`): its name right-aligned before its lens, the
 /// whole slot its hit. Returns its response.
-pub(super) fn row_key(ui: &Ui, x: f32, w: f32, y: f32, compact: bool, k: &RowKey) -> Response {
+pub(super) fn row_key(ui: &Ui, x: f32, w: f32, y: f32, k: &RowKey) -> Response {
     let th = t();
     let p = ui.painter();
     let d = px(LENS_D + 2.0 * LENS_RIM);
     let key = Rect::from_center_size(pos2(x + w - d / 2.0, y), vec2(d, d));
-    let hit = Rect::from_min_max(
-        pos2(x - px(2.0), y - px(ROW_HALF)),
-        pos2(x + w + px(2.0), y + px(ROW_HALF)),
-    );
-    let resp = interact(ui, hit, k.id, Sense::click());
+    let resp = interact(ui, row_hit(x, w, y), k.id, Sense::click());
     let hot = resp.hovered();
     let down = hot && resp.is_pointer_button_down_on();
-    if !compact {
+    {
         let col = if k.on {
             k.name_col
         } else if hot && k.ready {
@@ -747,8 +866,7 @@ impl super::PlayerView {
                 "Restart the song"
             };
             self.tip = Some((
-                what.into(),
-                "Home".into(),
+                Tip::new(what).keys("Home"),
                 pos2(rect.min.x, rect.min.y - px(4.0)),
                 Align2::LEFT_BOTTOM,
             ));
@@ -760,7 +878,7 @@ impl super::PlayerView {
 
     /// The review key in its slot on the lamps' row (`x`, `w` wide, at `y`): "review" and its lens. Its menu is
     /// drawn later, over everything (`draw_review_menu`).
-    pub(super) fn draw_review_key(&mut self, ui: &Ui, x: f32, w: f32, y: f32, compact: bool) {
+    pub(super) fn draw_review_key(&mut self, ui: &Ui, x: f32, w: f32, y: f32) {
         self.ensure_runs();
         // (no saved run: E reviews the notes judged so far, so those count too)
         let judged = self.scorer.groups.iter().any(|g| g.state.is_some());
@@ -776,21 +894,19 @@ impl super::PlayerView {
             ready: has,
             on: false,
         };
-        let resp = row_key(ui, x, w, y, compact, &key);
+        let resp = row_key(ui, x, w, y, &key);
         let hit = resp.rect;
         self.review_rect = hit;
         if resp.hovered() {
             if !has {
                 self.tip = Some((
-                    "Play the song (or some of it) to get a review".into(),
-                    "E".into(),
+                    Tip::new("Play the song (or some of it) to get a review").keys("E"),
                     pos2(x, hit.min.y - px(4.0)),
                     Align2::LEFT_BOTTOM,
                 ));
             } else if self.runs.is_empty() {
                 self.tip = Some((
-                    "Review this run: the spots to practise".into(),
-                    "E".into(),
+                    Tip::new("Review this run: the spots to practise").keys("E"),
                     pos2(x, hit.min.y - px(4.0)),
                     Align2::LEFT_BOTTOM,
                 ));
@@ -874,7 +990,7 @@ impl super::PlayerView {
                 &pc,
                 pos2(row.max.x - px(10.0), row.center().y),
                 Align2::RIGHT_CENTER,
-                Style::new(13.0, 800, acc_color(run.acc)),
+                Style::new(13.0, 800, super::runstats::acc_color(run.acc)),
                 None,
             );
             text::draw(
@@ -890,18 +1006,6 @@ impl super::PlayerView {
                 self.acts.push(review_act_for(Some(k)));
             }
         }
-    }
-}
-
-/// A run's accuracy in the review's colours.
-fn acc_color(a: f64) -> Color32 {
-    let th = t();
-    if a >= 0.9 {
-        th.hit
-    } else if a >= 0.6 {
-        th.warn
-    } else {
-        th.miss
     }
 }
 
@@ -1023,63 +1127,68 @@ mod tests {
     use super::*;
     use egui::Event;
 
-    /// P54.37 (D549) and P54.39a (D561): in the footer's label line the row is centred between the words either
-    /// side and keeps clear of them; a chip's whole words go to its short ones before the keys' names go, and a chip
-    /// never ends as a bare × (round 3, H2).
+    /// P54.37 (D549), P54.39a (D561) and D1051: in the footer's label line the row is centred between the words
+    /// either side and keeps clear of them; its words shorten in order, a chip never ends as a bare ×, the three keys
+    /// keep their names, and what has no room beside them goes under the seek bar.
     #[test]
-    fn the_label_line_row_drops_words_in_order_and_chips_keep_theirs() {
+    fn the_row_shortens_in_order_and_keys_keep_their_names() {
         let (lo, hi, c) = label_line_span(300.0, 700.0);
         assert_eq!((lo, hi, c), (316.0, 684.0, 500.0));
         let (lo, hi, _) = label_line_span(300.0, 310.0);
         assert!(hi >= lo, "never inside out");
         let ctx = egui::Context::default();
         qrs_ui::text::install(&ctx);
-        let mut out = Vec::new();
         let mut o = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let items = every_item(ui.ctx());
+            let ctx = ui.ctx();
+            let items = every_item(ctx);
+            let mut last = f32::INFINITY;
             for (k, f) in FITS.iter().enumerate() {
-                let w = row_w(ui.ctx(), &items, *f);
-                let (slots, got) = row_layout(
-                    ui.ctx(),
-                    &items,
-                    500.0,
-                    500.0 - w / 2.0 - 1.0,
-                    500.0 + w / 2.0 + 1.0,
-                );
-                out.push((k, w, slots, got, items.clone()));
-            }
-            // narrower than the narrowest: the chips still say their tag
-            let (slots, got) = row_layout(ui.ctx(), &items, 500.0, 480.0, 520.0);
-            out.push((FITS.len(), 40.0, slots, got, items.clone()));
-        });
-        o.textures_delta.clear();
-        let mut last = f32::INFINITY;
-        for (k, w, slots, got, items) in out {
-            if k < FITS.len() {
-                // each fit is narrower than the one before, and a span just as wide gets it (or a wider one)
+                let w = row_w(ctx, &items, *f);
                 assert!(w <= last + 0.01, "fit {k}: {w} after {last}");
                 last = w;
+                let (_, got) = row_layout(ctx, &items, 500.0, 500.0 - w / 2.0 - 1.0, 500.0 + w / 2.0 + 1.0)
+                    .expect("its own width");
                 assert!(
-                    FITS.iter().position(|f| *f == got).unwrap() <= k,
+                    FITS.iter().position(|x| *x == got).unwrap() <= k,
                     "fit {k} got {got:?}"
                 );
-            }
-            for (item, (_, sw)) in items.iter().zip(&slots) {
-                if let Item::Chip(_, ws) = item {
-                    // a slot never narrower than the chip's tag with its words
-                    assert!(
-                        *sw >= ws.tag - 0.5 && ws.tag > chip_width(0.0) + px(10.0),
-                        "fit {k}"
-                    );
+                for i in &items {
+                    match i {
+                        Item::Chip(_, ws) => assert!(i.width_at(ctx, *f) >= ws.tag - 0.5),
+                        Item::Nbn(_) | Item::Rec | Item::Review => {
+                            assert!(
+                                i.width_at(ctx, *f) > px(LENS_D + 2.0 * LENS_RIM) + px(8.0),
+                                "bare: {i:?}"
+                            );
+                        }
+                        Item::Badge(_) => {}
+                    }
                 }
             }
-        }
-        // the order: chips' whole words first, then the keys' names, then the chips' short words
-        let named_after_short = FITS.iter().position(|f| f.chips == Form::Short).unwrap()
-            < FITS.iter().position(|f| !f.named).unwrap();
-        let tag_last = FITS.iter().position(|f| f.chips == Form::Tag).unwrap()
-            > FITS.iter().position(|f| !f.named).unwrap();
-        assert!(named_after_short && tag_last && FITS[KEEP_BAR].named);
+            // one line while it fits; else the keys stay up and what's on goes under
+            let keys: Vec<Item> = items.iter().copied().filter(|i| i.is_key()).collect();
+            let need = row_w(ctx, &keys, FITS[FITS.len() - 1]);
+            let spans = |w: f32, total: f32| {
+                let s = (100.0, 100.0 + w, 100.0 + w / 2.0);
+                Spans {
+                    whole: (s.0, s.1 - total, s.2),
+                    no_total: s,
+                    below: (0.0, 2000.0, 1000.0),
+                }
+            };
+            let (slots, total) = plan(ctx, &items, spans(3000.0, 40.0));
+            assert!(total && slots.iter().all(|s| !s.below));
+            let (slots, total) = plan(ctx, &items, spans(need + 4.0, 40.0));
+            assert!(!total, "the total goes before a key's name does");
+            for (i, s) in items.iter().zip(&slots) {
+                assert_eq!(s.below, !i.is_key(), "{i:?}");
+                assert!(s.w > 0.0, "{i:?} dropped");
+            }
+            // (no room even for the keys: all of it under the bar, nothing dropped)
+            let (slots, _) = plan(ctx, &items, spans(10.0, 4.0));
+            assert!(slots.iter().all(|s| s.below && s.w > 0.0));
+        });
+        o.textures_delta.clear();
     }
 
     #[test]
@@ -1182,14 +1291,14 @@ mod tests {
             .iter()
             .map(|s| text::width(ctx, s, key_name_style(t().caption)))
             .fold(0.0f32, f32::max);
-        items.extend([Item::Nbn(nbn), Item::Rec, Item::Review]);
+        items.extend([Item::Nbn([nbn, nbn * 0.5]), Item::Rec, Item::Review]);
         items
     }
 
     /// The lamps' row for a window `w` x `h` (the well's gap is the same under the tab and the highway), in the
     /// footer's label line (P54.37, D549: between the section / bar words and the time, about as draw_footer lays
-    /// them out): its items' hit rects, whether compact, and the well and the footer.
-    fn lamps_row_at(w: f32, h: f32, recording: bool) -> (Vec<Rect>, bool, Rect, Rect) {
+    /// them out): its items' hit rects, which are under the bar, and the well and the footer.
+    fn lamps_row_at(w: f32, h: f32, recording: bool) -> (Vec<Rect>, Vec<bool>, Rect, Rect) {
         let ctx = egui::Context::default();
         qrs_ui::text::install(&ctx);
         let mut out = None;
@@ -1204,21 +1313,33 @@ mod tests {
                 );
                 let mut items = every_item(ui.ctx());
                 if recording {
-                    items.push(Item::Badge(240.0, 110.0));
+                    items.push(Item::Badge([240.0, 110.0, 80.0]));
                 }
                 // (the label line: from the cradle and a section name, to the time before the knobs)
                 let x0 = cradle_in(foot).max.x + 24.0 + 150.0;
-                let x1 = foot.max.x - 2.0 * 112.0 - 24.0 - 24.0 - 70.0;
-                let (span, y) = (label_line_span(x0, x1), foot.center().y - 12.0);
-                let (slots, fit) = row_layout(ui.ctx(), &items, span.2, span.0, span.1);
-                let compact = !fit.named;
-                let hits = slots
+                let x1 = foot.max.x - 2.0 * 112.0 - 24.0 - 24.0;
+                let y = foot.center().y - 12.0;
+                let spans = Spans {
+                    whole: label_line_span(x0, x1 - 70.0),
+                    no_total: label_line_span(x0, x1 - 36.0),
+                    below: (x0 - 150.0, x1, (x0 - 150.0 + x1) / 2.0),
+                };
+                let (slots, _) = plan(ui.ctx(), &items, spans);
+                let hits: Vec<Rect> = slots
                     .iter()
-                    .map(|&(x, w)| {
-                        Rect::from_min_max(pos2(x - 2.0, y - ROW_HALF), pos2(x + w + 2.0, y + ROW_HALF))
+                    .map(|s| {
+                        // (a line under the bar moves the label line up by LIFT and sits under the bar)
+                        let y = if slots.iter().any(|s| s.below) {
+                            y - LIFT
+                        } else {
+                            y
+                        };
+                        let y = if s.below { y + 66.0 } else { y };
+                        Rect::from_min_max(pos2(s.x - 2.0, y - ROW_HALF), pos2(s.x + s.w + 2.0, y + ROW_HALF))
                     })
                     .collect();
-                out = Some((hits, compact, well, foot));
+                let below: Vec<bool> = slots.iter().map(|s| s.below).collect();
+                out = Some((hits, below, well, foot));
             });
             o.textures_delta.clear();
         }
@@ -1236,9 +1357,8 @@ mod tests {
                 for h in [574.0f32, 680.0, 768.0, 900.0, 1080.0, 1440.0] {
                     for recording in [false, true] {
                         let (hits, _, well, foot) = lamps_row_at(w, h, recording);
-                        let y = foot.center().y - 12.0;
                         let clip = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
-                        let band = row_band(well, foot, clip);
+                        let band = row_band(well, foot.expand2(vec2(0.0, BOTTOM_MARGIN)), clip);
                         assert!(
                             band.min.y > well.max.y && !band.intersects(well),
                             "{w}x{h}: {band:?}"
@@ -1258,7 +1378,7 @@ mod tests {
                             } else {
                                 (CHIP_H, CHIP_HALO)
                             };
-                            let drawn = Rect::from_center_size(pos2(r.center().x, y), vec2(r.width(), tall));
+                            let drawn = Rect::from_center_size(r.center(), vec2(r.width(), tall));
                             assert!(
                                 drawn.min.y >= well.max.y + 3.0,
                                 "{w}x{h} {highway}: item {k} {drawn:?} within 3 of the well {well:?}"
@@ -1266,6 +1386,7 @@ mod tests {
                             assert!(!drawn.expand(halo).intersects(well), "{w}x{h}: item {k}'s light");
                         }
                         if recording {
+                            let y = hits[n - 1].center().y;
                             let lamp = Rect::from_center_size(pos2(0.0, y), vec2(12.0, 12.0));
                             let lamp_light = lamp.expand(crate::recording::LAMP_HALO);
                             assert!(lamp_light.min.y >= well.max.y, "{w}x{h}: the badge's lamp");
@@ -1293,7 +1414,7 @@ mod tests {
             "{keys:?}"
         );
         assert_eq!(items.iter().filter(|i| matches!(i, Item::Nbn(_))).count(), 1);
-        assert_eq!(Item::Nbn(0.0).act(), Some("nbn"));
+        assert_eq!(Item::Nbn([0.0; 2]).act(), Some("nbn"));
         assert_eq!(Item::Rec.act(), Some(super::super::hud::REC_ACT));
         assert_eq!(Item::Review.act().map(String::from), Some(review_act_for(None)));
         assert_eq!(
@@ -1308,10 +1429,7 @@ mod tests {
             .act(),
             None
         );
-        assert_eq!(Item::Badge(1.0, 1.0).act(), None);
-        // the three keys are the same lens, so they're as wide (their names apart)
-        assert_eq!(Item::Nbn(0.0).width(&ctx, true), Item::Rec.width(&ctx, true));
-        assert_eq!(Item::Rec.width(&ctx, true), Item::Review.width(&ctx, true));
+        assert_eq!(Item::Badge([1.0; 3]).act(), None);
     }
 
     #[test]
@@ -1374,7 +1492,7 @@ mod tests {
                     ..Default::default()
                 };
                 let mut out = ctx.run_ui(input, |ui| {
-                    got |= row_key(ui, x, w, y, false, &key).clicked();
+                    got |= row_key(ui, x, w, y, &key).clicked();
                 });
                 out.textures_delta.clear();
             }

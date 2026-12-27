@@ -120,7 +120,7 @@ impl LibView {
         let e = st.song(g);
         if e.needs_keys {
             st.say(format!(
-                "{} needs RS's keys: add them in Settings > Library",
+                "{} needs RS's keys: add them in Settings › Library",
                 l.title
             ));
             return;
@@ -144,6 +144,7 @@ impl LibView {
             start: l.start,
             end: l.end,
             name: l.name.clone(),
+            speed: None,
         });
     }
 
@@ -168,15 +169,6 @@ impl LibView {
         let n = self.lick_items.len();
         let ctrl = m.command;
         match key {
-            Key::Backspace if !self.query.is_empty() => {
-                if ctrl {
-                    self.query.clear()
-                } else {
-                    self.query.pop();
-                }
-                self.sel = 0;
-                self.top = 0;
-            }
             Key::Escape if !self.query.is_empty() => self.query.clear(),
             Key::Escape | Key::Backspace => self.go(st, View::Home),
             Key::ArrowDown => self.sel = (self.sel + 1).min(n.saturating_sub(1)),
@@ -416,7 +408,7 @@ impl LibView {
             let msg = if !self.query.is_empty() {
                 "No licks match your search."
             } else {
-                "No saved licks yet: in a song, select some bars (drag across the tab) or set a loop with [ and ], then press Ctrl+S."
+                "No saved licks yet: in a song, select some bars (drag across the tab) or set a loop with [ and ], then press Ctrl S."
             };
             txt(
                 &p,

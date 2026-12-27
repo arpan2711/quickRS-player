@@ -106,7 +106,17 @@ impl StemSet {
         stems: Vec<StemAudio>,
         full: Option<EncodedAudio>,
     ) -> Result<StemSet, DecodeError> {
-        let one = |a: &EncodedAudio| crate::decode::decode_song(a, rate); // (D636)
+        Self::decode_while(rate, stems, full, &|| true)
+    }
+
+    /// The same for as long as `wanted` says so (`decode_song_while`).
+    pub fn decode_while(
+        rate: u32,
+        stems: Vec<StemAudio>,
+        full: Option<EncodedAudio>,
+        wanted: &(dyn Fn() -> bool + Sync),
+    ) -> Result<StemSet, DecodeError> {
+        let one = |a: &EncodedAudio| crate::decode::decode_song_while(a, rate, &|| wanted()); // (D636)
         let (decoded, full) = std::thread::scope(|s| {
             let hs: Vec<_> = stems.iter().map(|st| s.spawn(|| one(&st.audio))).collect();
             let fh = full.as_ref().map(|f| s.spawn(|| one(f)));

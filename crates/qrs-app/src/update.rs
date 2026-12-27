@@ -52,6 +52,10 @@ pub const SHARED: bool = matches!(env!("QUICKRS_PROFILE").as_bytes(), b"dist");
 const CHECK_EVERY_S: u64 = 24 * 3600;
 /// No asset is bigger than this (a guard against a runaway download).
 const MAX_DOWNLOAD: u64 = 512 * 1024 * 1024;
+/// No release unpacks to more than this, or holds more files (0.6.1: about 100 MB, a few hundred files): a zip that
+/// does is refused before it fills the disk (R3 L8).
+const MAX_UNPACKED: u64 = 1024 * 1024 * 1024;
+const MAX_ENTRIES: usize = 10_000;
 /// The staging folder in the install folder.
 const STAGING: &str = ".update";
 /// Lists the `.old` files a swap left behind (deleted on the next start).
@@ -384,6 +388,17 @@ fn mac_metadata(rel: &Path) -> bool {
 /// Unpack a zip into `dir` (emptied first). Entries that would land outside it are refused; macOS's metadata
 /// entries are left out (`mac_metadata`).
 pub fn extract_zip(bytes: &[u8], dir: &Path) -> Result<(), Failure> {
+    let done = extract_within(bytes, dir, MAX_UNPACKED, MAX_ENTRIES);
+    if done.is_err() {
+        let _ = std::fs::remove_dir_all(dir); // (nothing half unpacked left behind)
+    }
+    done
+}
+
+/// At most `room` bytes and `entries` entries, counted as they are unpacked: what the zip says of itself is not
+/// believed.
+fn extract_within(bytes: &[u8], dir: &Path, mut room: u64, entries: usize) -> Result<(), Failure> {
+    let too_big = || Failure::new(words::DAMAGED, "the zip unpacks to far more than a release holds");
     let disk =
         |e: std::io::Error, what: &Path| Failure::new(words::NO_SPACE, format!("{}: {e}", what.display()));
     let cut = |e: String| Failure::new(words::INCOMPLETE, format!("not a whole zip: {e}"));
@@ -392,6 +407,9 @@ pub fn extract_zip(bytes: &[u8], dir: &Path) -> Result<(), Failure> {
     }
     std::fs::create_dir_all(dir).map_err(|e| disk(e, dir))?;
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| cut(e.to_string()))?;
+    if zip.len() > entries {
+        return Err(too_big());
+    }
     for i in 0..zip.len() {
         let mut f = zip.by_index(i).map_err(|e| cut(e.to_string()))?;
         let rel = f.enclosed_name().ok_or_else(|| {
@@ -411,8 +429,12 @@ pub fn extract_zip(bytes: &[u8], dir: &Path) -> Result<(), Failure> {
         if let Some(parent) = out.parent() {
             std::fs::create_dir_all(parent).map_err(|e| disk(e, parent))?;
         }
-        let mut buf = Vec::with_capacity((f.size() as usize).min(MAX_DOWNLOAD as usize));
-        f.read_to_end(&mut buf).map_err(|e| cut(e.to_string()))?;
+        let mut buf = Vec::with_capacity(f.size().min(room).min(64 << 20) as usize);
+        (&mut f)
+            .take(room + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| cut(e.to_string()))?;
+        room = room.checked_sub(buf.len() as u64).ok_or_else(too_big)?;
         std::fs::write(&out, &buf).map_err(|e| disk(e, &out))?;
         #[cfg(unix)]
         if let Some(mode) = f.unix_mode() {
@@ -922,6 +944,7 @@ pub fn install_into_with(
 
 /// Start the (new) app; it waits for this one to close (`--after-update <pid>`).
 pub fn relaunch() -> std::io::Result<()> {
+    qrs_library::saver::flush(std::time::Duration::from_secs(5)); // (the new one reads these)
     let pid = std::process::id().to_string();
     let inst = Install::this();
     if let Some(bundle) = inst.as_ref().and_then(|i| i.bundle.as_ref()) {
@@ -944,15 +967,19 @@ pub fn relaunch() -> std::io::Result<()> {
     Ok(())
 }
 
-/// The new app's first step after an update: wait (at most 15 s) for the old one to have closed, so the sound
-/// devices and files are free.
+/// The longest the new app waits for the old one: its worst case is well under this (10 s to write what's queued,
+/// 10 s to stop the writer, a recording still being moved), and it goes on the moment the old one has gone.
+const OLD_EXIT_WAIT: Duration = Duration::from_secs(60);
+
+/// The new app's first step after an update: wait for the old one to have closed, so the sound devices and files are
+/// free.
 pub fn wait_for_exit(pid: u32) {
     #[cfg(windows)]
     unsafe {
         use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
         if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
-            WaitForSingleObject(h, 15_000);
+            WaitForSingleObject(h, OLD_EXIT_WAIT.as_millis() as u32);
             let _ = CloseHandle(h);
         }
     }
@@ -966,7 +993,7 @@ pub fn wait_for_exit(pid: u32) {
                 .is_ok_and(|s| s.success())
         };
         let t0 = std::time::Instant::now();
-        while alive() && t0.elapsed() < Duration::from_secs(15) {
+        while alive() && t0.elapsed() < OLD_EXIT_WAIT {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
@@ -990,10 +1017,10 @@ pub fn bug_report_url() -> String {
          **What you expected**
 
 
-**Your audio setup** (interface or cable, Settings > Sound: input / output)
+**Your audio setup** (interface or cable, Settings › Sound: input / output)
 
 
-         If quickRS crashed or showed an error, please attach quickrs.log (Settings > About > Show the log file).",
+         If quickRS crashed or showed an error, please attach quickrs.log (Settings › About › Show the log file).",
         Version::current(),
         std::env::consts::OS,
         std::env::consts::ARCH
@@ -1495,6 +1522,21 @@ pub fn notice(ui: &eframe::egui::Ui, st: &mut crate::state::AppState, area: efra
 mod tests {
     use super::*;
 
+    /// P61 L1: the old app can take longer than 15 s to go (saves, a recording being moved); the new one waits.
+    #[cfg(windows)]
+    #[test]
+    fn the_new_app_waits_for_a_slow_old_one() {
+        // (about 17 s of pings)
+        let mut old = std::process::Command::new("ping")
+            .args(["-n", "18", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_for_exit(old.id());
+        assert!(old.try_wait().unwrap().is_some(), "gave up while it still ran");
+        let _ = old.wait();
+    }
+
     /// A bug report opens a new issue on the public repo with the version filled in, the query encoded.
     #[test]
     fn a_bug_report_is_a_filled_in_issue() {
@@ -1813,6 +1855,23 @@ mod tests {
         let zip = zip_of(&[("../evil.txt", b"x")]);
         assert!(extract_zip(&zip, &d.join("out")).is_err());
         assert!(!d.join("evil.txt").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// R3 L8: a zip may not unpack to more, or into more files, than any release holds.
+    #[test]
+    fn a_zip_that_unpacks_without_end_is_refused() {
+        let d = tmp("bomb");
+        let out = d.join("out");
+        let zeros = vec![0u8; 40_000];
+        let zip = zip_of(&[("a/one.bin", &zeros), ("a/two.bin", &zeros)]);
+        assert!(extract_within(&zip, &out, 80_000, 10).is_ok());
+        assert!(extract_within(&zip, &out, 79_999, 10).is_err());
+        assert!(!out.join("a/two.bin").exists());
+        assert!(extract_within(&zip, &out, 80_000, 1).is_err());
+        // (a refused one leaves nothing half unpacked)
+        assert!(extract_zip(&zip[..zip.len() / 2], &out).is_err());
+        assert!(!out.exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -59,7 +59,11 @@ pub struct AudioPrefs {
     /// The guitar channel (0-based; -1 mixes all); None finds it by itself.
     pub channel: Option<i32>,
     pub output: Choice,
-    /// WASAPI exclusive mode (lowest latency; other programs go quiet meanwhile).
+    /// WASAPI exclusive mode (lowest latency; other programs go quiet meanwhile): on for new settings (it takes
+    /// Windows' mixer and its delay, most of 20-30 ms, out of the guitar's round trip); a config.json without it
+    /// reads false, so nobody's sound changes by itself. Only WASAPI reads it (ASIO, Core Audio and ALSA have no
+    /// shared mixer of quickRS's to skip); it falls back to shared when the device refuses.
+    #[serde(default)]
     pub exclusive: bool,
     /// Buffer in frames (ASIO / exclusive WASAPI); None = the driver's or device's default.
     pub buffer: Option<u32>,
@@ -112,7 +116,7 @@ pub struct Plan {
     pub route: Route,
     pub input: Option<RankedInput>,
     pub output: Option<DeviceInfo>,
-    /// Plain-language notes ("Line (NUX Audio) isn't connected, using …").
+    /// Plain-language notes ("Not connected: Line (NUX Audio) (using … until it's back)").
     pub notes: Vec<String>,
     /// The channel came from the user or the RS setup (not auto-detected).
     pub channel_fixed: bool,
@@ -159,11 +163,11 @@ pub fn plan(prefs: &AudioPrefs, devices: &[DeviceInfo], rs: Option<&RsSetup>) ->
                 let alt = best_auto();
                 notes.push(match &alt {
                     Some(a) => format!(
-                        "{} isn't connected; using {} until it is",
+                        "Not connected: {} (using {} until it's back)",
                         p.name,
                         a.device.label()
                     ),
-                    None => format!("{} isn't connected", p.name),
+                    None => format!("Not connected: {}", p.name),
                 });
                 alt
             }
@@ -337,7 +341,7 @@ fn hold_for_guitar(prev: Option<&RankedInput>, waiting: &mut Option<RankedInput>
         p.input = None;
         p.channel_fixed = false;
         p.notes.push(format!(
-            "{} isn't connected: waiting for it (or pick another input)",
+            "Not connected: waiting for {} (or pick another input)",
             w.device.label()
         ));
     }
@@ -352,11 +356,41 @@ pub struct Audio {
 }
 
 enum Msg {
-    Prefs(AudioPrefs),
+    /// The preferences (already in `State`) changed.
+    Prefs,
     Rescan,
     /// The folders RS's own setup is looked for beside, changed (an RS install found later).
     SetupDirs(Vec<PathBuf>),
     Stop,
+}
+
+/// List the devices and RS's setup again, then store them and re-plan. Listed without the lock: the app reads the
+/// state every frame, and a listing takes seconds with a slow ASIO driver (P61).
+fn rescan(
+    engine: &Engine,
+    state: &Mutex<State>,
+    events: &Sender<AudioEvent>,
+    scan: impl FnOnce(&[DeviceInfo], bool) -> Vec<DeviceInfo>,
+    setup: bool,
+    announce: bool,
+) {
+    let (previous, busy, dirs) = {
+        let s = state.lock();
+        (
+            s.devices.clone(),
+            route_uses_asio(&s.plan.route),
+            s.library_dirs.clone(),
+        )
+    };
+    let devices = scan(&previous, busy);
+    let rs = setup.then(|| rs_setup::find_setup(&dirs));
+    let mut s = state.lock();
+    s.devices = devices;
+    if let Some(rs) = rs {
+        s.rs_setup = rs;
+    }
+    apply(engine, &mut s, events, announce);
+    let _ = events.send(AudioEvent::DevicesChanged);
 }
 
 /// Devices, refreshing ASIO only when no ASIO stream is running (loading another ASIO driver can disturb it).
@@ -422,9 +456,11 @@ impl Audio {
         true
     }
 
-    /// New preferences: re-plan and reopen if the route changes.
+    /// New preferences: re-plan and reopen if the route changes. `prefs` says them from now on: the manager may be busy
+    /// for seconds (listing devices), and a second change is made on what `prefs` says, so it would undo the first.
     pub fn set_prefs(&self, p: AudioPrefs) {
-        let _ = self.tx.send(Msg::Prefs(p));
+        self.state.lock().prefs = p;
+        let _ = self.tx.send(Msg::Prefs);
     }
 
     pub fn rescan(&self) {
@@ -522,11 +558,18 @@ fn manager(engine: Arc<Engine>, state: Arc<Mutex<State>>, rx: Receiver<Msg>, eve
     crate::backend::wasapi::com_init();
     let (dev_tx, dev_rx) = unbounded::<DeviceEvent>();
     #[cfg(windows)]
-    let _watcher = crate::backend::wasapi::watch(dev_tx.clone());
+    let _watcher = (!backend::is_only_null())
+        .then(|| crate::backend::wasapi::watch(dev_tx.clone()))
+        .flatten();
     let _ = &dev_tx;
     let mut pending_since: Option<Instant> = None;
     let mut last_poll = Instant::now();
     let mut asio_names = backend::asio_driver_names();
+    // Linux has no notifications either: the sound cards and the default input are looked at now and then
+    let linux_snapshot =
+        || (cfg!(target_os = "linux") && !backend::is_only_null()).then(backend::linux::snapshot);
+    let mut linux_seen = linux_snapshot();
+    let mut linux_polled = Instant::now();
     let mut channel_votes: (i32, u32) = (i32::MIN, 0);
     // the first listing and route (`Audio::start`): the lock isn't held while the devices are listed
     let dirs = state.lock().library_dirs.clone();
@@ -543,9 +586,8 @@ fn manager(engine: Arc<Engine>, state: Arc<Mutex<State>>, rx: Receiver<Msg>, eve
     loop {
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(Msg::Stop) => return,
-            Ok(Msg::Prefs(p)) => {
+            Ok(Msg::Prefs) => {
                 let mut s = state.lock();
-                s.prefs = p;
                 s.waiting_for = None; // a choice you just made: take what's there now
                 apply(&engine, &mut s, &events, false);
             }
@@ -557,14 +599,7 @@ fn manager(engine: Arc<Engine>, state: Arc<Mutex<State>>, rx: Receiver<Msg>, eve
                 apply(&engine, &mut s, &events, false);
                 let _ = events.send(AudioEvent::DevicesChanged);
             }
-            Ok(Msg::Rescan) => {
-                let mut s = state.lock();
-                let busy = route_uses_asio(&s.plan.route);
-                s.devices = scan(&s.devices, busy);
-                s.rs_setup = rs_setup::find_setup(&s.library_dirs);
-                apply(&engine, &mut s, &events, false);
-                let _ = events.send(AudioEvent::DevicesChanged);
-            }
+            Ok(Msg::Rescan) => rescan(&engine, &state, &events, scan, true, false),
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
             Err(_) => return,
         }
@@ -589,13 +624,17 @@ fn manager(engine: Arc<Engine>, state: Arc<Mutex<State>>, rx: Receiver<Msg>, eve
                 pending_since = Some(Instant::now());
             }
         }
+        if linux_polled.elapsed() > Duration::from_secs(2) {
+            linux_polled = Instant::now();
+            let now = linux_snapshot();
+            if now != linux_seen {
+                linux_seen = now;
+                pending_since = Some(Instant::now());
+            }
+        }
         if pending_since.is_some_and(|t| t.elapsed() > Duration::from_millis(600)) {
             pending_since = None;
-            let mut s = state.lock();
-            let busy = route_uses_asio(&s.plan.route);
-            s.devices = scan(&s.devices, busy);
-            apply(&engine, &mut s, &events, true);
-            let _ = events.send(AudioEvent::DevicesChanged);
+            rescan(&engine, &state, &events, scan, false, true);
         }
         // the guitar channel, from the signal
         let mut s = state.lock();
@@ -711,6 +750,28 @@ mod tests {
         }
     }
 
+    /// P61: the state isn't locked while the devices are listed (the app reads it every frame).
+    #[test]
+    fn the_state_is_free_while_devices_are_listed() {
+        let engine = Engine::new();
+        let state = Mutex::new(State {
+            prefs: AudioPrefs::default(),
+            library_dirs: Vec::new(),
+            devices: Vec::new(),
+            rs_setup: None,
+            plan: Plan::default(),
+            channel_locked: false,
+            waiting_for: None,
+            ready: true,
+        });
+        let (tx, _rx) = unbounded();
+        let listing = |_: &[DeviceInfo], _| {
+            assert!(state.try_lock().is_some(), "locked during the listing");
+            Vec::new()
+        };
+        rescan(&engine, &state, &tx, listing, true, false);
+    }
+
     #[test]
     fn owner_setup_plans_like_rs() {
         let p = plan(&AudioPrefs::default(), &owner(), Some(&rs_asio()));
@@ -753,7 +814,7 @@ mod tests {
             ..Default::default()
         };
         let p = plan(&prefs, &owner(), None);
-        assert!(p.notes[0].contains("isn't connected"));
+        assert!(p.notes[0].starts_with("Not connected"));
         assert!(p.route.input.is_some());
     }
 
@@ -828,7 +889,7 @@ mod tests {
         b.input.as_mut().unwrap().channel = 1;
         assert!(same_but_channel(&b, &a));
         let mut c = b.clone();
-        c.exclusive = true;
+        c.exclusive = !a.exclusive;
         assert!(!same_but_channel(&c, &a));
         assert!(!same_but_channel(&Route::default(), &a));
     }
@@ -862,6 +923,37 @@ mod tests {
     }
 
     #[test]
+    fn two_changes_in_a_row_are_both_kept() {
+        // (P61: each change is made on what `prefs` says; it said the old ones until the manager got to the first)
+        let (tx, _rx) = unbounded(); // (a manager that never gets to them)
+        let (_ev, events) = unbounded();
+        let audio = Audio {
+            engine: Arc::new(Engine::new()),
+            state: Arc::new(Mutex::new(State {
+                prefs: AudioPrefs::default(),
+                library_dirs: Vec::new(),
+                devices: Vec::new(),
+                rs_setup: None,
+                plan: Plan::default(),
+                channel_locked: false,
+                waiting_for: None,
+                ready: false,
+            })),
+            tx,
+            events,
+            thread: None,
+        };
+        let was = audio.prefs().exclusive;
+        let mut p = audio.prefs();
+        p.exclusive = !was;
+        audio.set_prefs(p);
+        let mut p = audio.prefs();
+        p.buffer = Some(256);
+        audio.set_prefs(p);
+        assert_eq!((audio.prefs().exclusive, audio.prefs().buffer), (!was, Some(256)));
+    }
+
+    #[test]
     fn prefs_roundtrip_json() {
         let prefs = AudioPrefs {
             input: Choice::Device(DevicePref {
@@ -878,5 +970,9 @@ mod tests {
         assert_eq!(back, prefs);
         let partial: AudioPrefs = serde_json::from_str("{\"exclusive\": true}").unwrap();
         assert!(partial.exclusive && partial.input == Choice::Auto);
+        // low-latency output: off until it's switched on
+        assert!(!AudioPrefs::default().exclusive);
+        let old: AudioPrefs = serde_json::from_str("{\"buffer\": 256}").unwrap();
+        assert!(!old.exclusive && old.buffer == Some(256));
     }
 }

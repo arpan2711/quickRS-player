@@ -24,6 +24,30 @@ impl Gear {
     }
 }
 
+/// A note of `Played`: at `t` seconds into it, held `sus` seconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlayedNote {
+    pub t: f64,
+    pub string: i32,
+    pub fret: i32,
+    pub sus: f64,
+    pub tech: crate::model::Techs,
+    pub in_chord: bool,
+}
+
+/// What a part plays on one of its tones, in a few seconds: a tone is levelled on it (qrs-audio `board::played`, which
+/// makes it from the chart).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Played {
+    pub bass: bool,
+    /// The open strings (MIDI), low to high.
+    pub opens: Vec<i32>,
+    pub seconds: f64,
+    pub notes: Vec<PlayedNote>,
+    /// The notes and chords the part plays on the tone in the whole song (a tone hardly played on is levelled with care).
+    pub onsets: usize,
+}
+
 /// One tone of a part.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RigTone {
@@ -36,6 +60,8 @@ pub struct RigTone {
     pub volume_db: f32,
     /// In signal order: pre pedals, amp, post (loop) pedals, cab, racks.
     pub gear: Vec<Gear>,
+    /// What the part plays on it (None: not worked out, or too little to tell).
+    pub played: Option<std::sync::Arc<Played>>,
 }
 
 /// RS's slots in signal order.
@@ -59,6 +85,7 @@ fn num(v: Option<&Value>) -> Option<f32> {
             .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
     })
     .map(|f| f as f32)
+    .filter(|f| f.is_finite())
 }
 
 impl RigTone {
@@ -114,6 +141,7 @@ impl RigTone {
             descriptors,
             volume_db: num(v.get("Volume")).unwrap_or(0.0),
             gear,
+            played: None,
         })
     }
 

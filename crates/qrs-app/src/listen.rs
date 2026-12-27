@@ -79,7 +79,7 @@ impl Listen {
         self.lamp_until = hot.then(|| Instant::now() + Duration::from_secs(3600));
         self.level_db = level_db;
         self.peak_db = if hot { -0.4 } else { level_db + 9.0 };
-        self.hold_db = level_db + 11.0;
+        self.hold_db = self.peak_db;
         self.needle = vu_pos(level_db);
         self.midi = Some(midi);
     }
@@ -91,6 +91,12 @@ impl Listen {
             self.buf = vec![0.0; inst.pitch_window(48000)];
             self.hist.clear();
         }
+    }
+
+    /// The peak a figure shows (dBFS): the last second's highest, so it can be read; what the meters' bars show too
+    /// (D1089).
+    pub fn peak_shown(&self) -> f32 {
+        self.hold_db.max(self.peak_db)
     }
 
     /// Read the input (once a frame it's drawn). Returns whether it's live: sound coming in or the needle still
@@ -110,6 +116,7 @@ impl Listen {
         let Some(e) = e.filter(|e| e.status().input.is_some()) else {
             self.level_db = -120.0;
             self.peak_db = -120.0;
+            self.hold_db = -120.0;
             self.midi = None;
             let moving = self.settle(0.0, dt);
             return moving;

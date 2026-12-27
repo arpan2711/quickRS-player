@@ -1,7 +1,7 @@
 //! Solid keys: a key's face (the quiet well, or the glass plate for the main action), keys cut from a material, key
 //! caps engraved into a key, graphite thumbs, cut-gem round keys, the jewel lamp (new in quickRS: note by note's
 //! switch). Port of rsplay/neu.py (`_make_mat_key`, `_make_engraved`, `keycap`, `thumb`,
-//! `_make_gem`, `gem_key`, `_label`). The numpy recipes are run the same way (f32 masks); what the Python app
+//! `_make_gem`, `_label`). The numpy recipes are run the same way (f32 masks); what the Python app
 //! draws with pygame (the gems' facets, shadows and glow, the thumbs' smoothscale) goes through
 //! crate::raster::pg, pygame's own routines.
 
@@ -12,7 +12,7 @@ use crate::paint::{PxRect, Store, blit, inset_px, ipx, key_of, pt, pxr, radius_p
 use crate::raster::pg::{self, Surf};
 use crate::raster::{Image, Layers, Mask, rgbf};
 use crate::text::{self, Style};
-use crate::theme::{self, IVORY_KBD, t};
+use crate::theme::{self, t};
 
 /// The key's two shadows (or the one of a pressed key).
 fn key_shadows(l: &mut Layers, shape: &Mask, pressed: bool, s: f64) {
@@ -188,9 +188,8 @@ impl CapOn {
 
     fn engrave(self) -> Option<([f32; 3], f32, f32, f32)> {
         match self {
-            CapOn::Material => None,
-            CapOn::Ivory => Some(([80.0, 60.0, 30.0], 0.07, 0.3, 0.7)),
-            CapOn::Accent | CapOn::Fill => Some(([90.0, 50.0, 0.0], 0.1, 0.38, 0.4)),
+            CapOn::Material | CapOn::Ivory | CapOn::Accent => None,
+            CapOn::Fill => Some(([90.0, 50.0, 0.0], 0.1, 0.38, 0.4)),
             CapOn::Dark => Some(([0.0, 0.0, 0.0], 0.28, 0.4, 0.12)),
             CapOn::Metal => Some(([40.0, 40.0, 60.0], 0.07, 0.28, 0.7)),
         }
@@ -198,9 +197,10 @@ impl CapOn {
 
     fn ink(self) -> Color32 {
         match self {
-            CapOn::Material => t().text_2,
-            CapOn::Ivory => IVORY_KBD,
-            CapOn::Accent | CapOn::Fill => Color32::from_rgb(90, 52, 0),
+            CapOn::Material | CapOn::Ivory => t().text_2,
+            // (the main key's own label ink)
+            CapOn::Accent => key_ink(true),
+            CapOn::Fill => Color32::from_rgb(90, 52, 0),
             CapOn::Dark => Color32::from_rgb(236, 228, 218),
             CapOn::Metal => Color32::from_rgb(61, 70, 82),
         }
@@ -475,16 +475,10 @@ fn cap_layout(ctx: &egui::Context, label: &str, size: f32) -> CapLayout {
 /// A shortcut hint: a small cap for each chord, its keys together on it ("Ctrl ⇧ S", not a cap for each key;
 /// alternatives such as "PgUp PgDn" a cap each, 3 px apart; P54.19, D320), the names as [`cap_name`] has them, on one
 /// baseline (a symbol-font glyph sits on the words' line), placed by its anchor at `pos`. A cap is the lettering's
-/// line high (`size`, at least the text floor), 4 px each side, keys 3 px apart, at least square. Returns the caps'
-/// rect.
+/// line high (`size`, at least the text floor), 4 px each side, keys 3 px apart, at least square. One style (P61.22,
+/// D952): a recess with 4 px corners, never an outline. Returns the caps' rect.
 pub fn keycap(p: &Painter, label: &str, pos: Pos2, anchor: Align2, size: f32, on: CapOn) -> Rect {
-    // on a glass key (the dark themes): a thin outline in the key's ink, the name in it (P34.5)
-    let glass = matches!(on, CapOn::Ivory | CapOn::Accent);
-    let ink = if glass {
-        crate::glass::ink(on == CapOn::Accent).gamma_multiply(0.85)
-    } else {
-        on.ink()
-    };
+    let ink = on.ink();
     let st = Style::new(cap_text(size), 700, ink);
     let ctx = p.ctx();
     let ppp = p.pixels_per_point();
@@ -501,16 +495,16 @@ pub fn keycap(p: &Painter, label: &str, pos: Pos2, anchor: Align2, size: f32, on
         };
         cx += cap.w + lay.gap;
         let rr = pxr(4.0, s).min(r.h / 2);
-        if glass {
-            // (glass::cap's outline, with the caps' 4 px corners: a full pill crowds the lettering on a cap this low)
-            p.rect_stroke(
-                r.to_rect(ppp).shrink(0.5),
-                rr as f32 / ppp,
-                egui::Stroke::new(1.0, ink.gamma_multiply(0.55)),
-                egui::StrokeKind::Inside,
+        if matches!(on, CapOn::Material | CapOn::Ivory | CapOn::Accent) {
+            // (a shade of whatever it sits on, lit along its lower lip: it reads on a key, a card and the main key)
+            let (shade, lip) = if t().dark { (80, 24) } else { (20, 170) };
+            let cap = r.to_rect(ppp);
+            p.rect_filled(cap, rr as f32 / ppp, Color32::from_black_alpha(shade));
+            p.hline(
+                cap.shrink2(egui::vec2(rr as f32 / ppp, 0.0)).x_range(),
+                cap.max.y + 0.5 / ppp,
+                egui::Stroke::new(1.0 / ppp, Color32::from_white_alpha(lip)),
             );
-        } else if on == CapOn::Material {
-            inset_px(p, r, Some(4.0), 1.5, crate::paint::Fill::Base);
         } else {
             let key = key_of(("engraved", r.w, r.h, rr, on));
             let (tex, sz) = texture(ctx, Store::Small, key, || {
@@ -875,12 +869,7 @@ fn make_gem(d: i32, gem: Gem, pressed: bool) -> (Image, i32) {
     (under.image(), m)
 }
 
-/// A round cut-gem key's body at rect (no icon): ruby or emerald.
-pub fn gem_key(p: &Painter, rect: Rect, gem: Gem, pressed: bool) {
-    gem_key_px(p, PxRect::of(rect, p.pixels_per_point()), gem, pressed);
-}
-
-/// `gem_key` on a rect in whole pixels: the stone `min(w, h)` across, centred as pygame centres it.
+/// A round cut-gem key's body (no icon), ruby or emerald, on a rect in whole pixels: the stone `min(w, h)` across, centred as pygame centres it.
 pub(crate) fn gem_key_px(p: &Painter, pr: PxRect, gem: Gem, pressed: bool) {
     let d = pr.w.min(pr.h);
     if d < 6 {
@@ -994,7 +983,11 @@ pub fn jewel_lamp(p: &Painter, center: Pos2, d: f32, lit: f32, hot: bool) -> Rec
 /// The ink of a label on a key from `key_face`: the quiet key's text colour, or the glass key's amber on the main
 /// action.
 pub fn key_ink(accent: bool) -> Color32 {
-    if accent { crate::glass::ink(true) } else { t().text }
+    if accent {
+        crate::glass::primary_ink()
+    } else {
+        t().text
+    }
 }
 
 /// A label on a key; on a dark material with a soft shadow under it (`neu._label`: the black text at `shadow`
@@ -1185,64 +1178,5 @@ mod tests {
                 assert!(k.chars().all(text::can_draw), "{k}");
             }
         }
-    }
-
-    /// The parts pygame draws are compared with the Python app's own surfaces: QRS_NEU_DUMPS=<dir> of raw dumps
-    /// (u32 w, u32 h, RGBA) of rsplay.neu's `_make_gem`, `_make_mat_key` and `_make_engraved` at scale 36/35
-    /// (skipped without it).
-    #[test]
-    fn neu_parity_keys() {
-        let Ok(dir) = std::env::var("QRS_NEU_DUMPS") else {
-            return;
-        };
-        let _lock = crate::raster::THEME_LOCK.lock();
-        let s = 1440.0f64 / 1400.0;
-        let mut bad = Vec::new();
-        let mut n = 0;
-        for th in theme::ThemeName::ALL {
-            theme::set_theme(th);
-            for (gem, gname) in [(Gem::Ruby, "ruby"), (Gem::Emerald, "emerald")] {
-                for d in [29, 30, 31, 57, 58, 70] {
-                    for pressed in [false, true] {
-                        let name = format!("{}_gem_{gname}_{d}_{}", th.key(), pressed as u8);
-                        n += 1;
-                        let got = make_gem(d, gem, pressed).0;
-                        if let Some(e) = crate::raster::tests_cmp(&dir, &name, &got) {
-                            bad.push(e);
-                        }
-                    }
-                }
-            }
-            for (w, h, rr, mat, mname, pressed, seed) in [
-                (122, 45, 14, Mat::Tortoise, "tortoise", false, 0),
-                (144, 45, 14, Mat::Abalone, "abalone", false, 3),
-                (134, 45, 14, Mat::Aluminium, "aluminium", false, 1),
-                (58, 58, 29, Mat::Tortoise, "tortoise", true, 5),
-                (196, 41, 13, Mat::Tortoise, "tortoise", false, 2),
-                (16, 60, 8, Mat::Aluminium, "aluminium", false, 5),
-            ] {
-                let name = format!("{}_mat_{mname}_{w}_{h}_{rr}_{}_{seed}", th.key(), pressed as u8);
-                n += 1;
-                let got = make_mat_key(w, h, rr, mat, pressed, seed, s);
-                if let Some(e) = crate::raster::tests_cmp(&dir, &name, &got) {
-                    bad.push(e);
-                }
-            }
-            for (w, h, rr, kind, kname) in [
-                (30, 18, 6, CapOn::Ivory, "ivory"),
-                (41, 18, 6, CapOn::Accent, "accent"),
-                (24, 16, 6, CapOn::Dark, "dark"),
-                (24, 16, 6, CapOn::Metal, "metal"),
-            ] {
-                let name = format!("{}_engr_{kname}_{w}_{h}", th.key());
-                n += 1;
-                if let Some(e) = crate::raster::tests_cmp(&dir, &name, &make_engraved(w, h, rr, kind)) {
-                    bad.push(e);
-                }
-            }
-        }
-        theme::set_theme(theme::ThemeName::Midnight);
-        eprintln!("neu keys parity: {n} cases");
-        assert!(bad.is_empty(), "{} of {n} differ:\n{}", bad.len(), bad.join("\n"));
     }
 }

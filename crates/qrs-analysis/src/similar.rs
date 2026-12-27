@@ -1,5 +1,5 @@
 //! Similar bars and sections of a chart (new in quickRS, P18.1, D30): which parts of a song repeat, so a repeated
-//! verse is taught once, and which bars of a stretch are new compared with what earlier lesson items taught.
+//! verse is known for one.
 //!
 //! - Bars come from the chart's beats: a bar starts at each downbeat (a beat with a measure number) and holds the
 //!   beats up to the next. Notes before the first downbeat make a pickup bar (number 0).
@@ -14,7 +14,6 @@
 //!   12-bar's IV and V bars are the I bar's pattern moved up a 4th and a 5th: shift +5 / +7).
 //! - Stretches (sections, or any spans) are compared bar by bar with the best alignment (a verse with an extra bar
 //!   still lines up), giving a score and the bars that differ.
-//! - `novel_bars` marks the bars of a stretch that nothing in a set of learned stretches resembles ("new here").
 //!
 //! Pitches are compared as sounding pitches (string and fret don't matter: the same notes played elsewhere on the
 //! neck are the same music); bends, slides and sustains are not part of the fingerprint.
@@ -30,12 +29,6 @@ use crate::detect::build_groups;
 pub const STEPS_PER_BEAT: i32 = 12;
 /// Bars at least this similar are "the same".
 pub const SAME: f64 = 0.9;
-/// Bars of a stretch less covered than this by everything learned are "new here".
-pub const NOVEL_BELOW: f64 = 0.85;
-/// ... and so are bars whose likeness (symmetric, `bar_similarity`) to every learned bar is under this: a sparser
-/// version of a learned bar (a stop-time bar, a hit or two, against the shuffle bar it thins out) is covered by it
-/// but is something new to play.
-pub const NOVEL_SPARSE_BELOW: f64 = 0.6;
 /// Sections at least this similar are grouped as repeats.
 pub const SECTION_SAME: f64 = 0.75;
 /// An event this close before a downbeat belongs to the bar starting there.
@@ -562,98 +555,6 @@ fn position(bar: &Bar, t: f64) -> i32 {
     ((j as f64 + frac) * STEPS_PER_BEAT as f64).round() as i32
 }
 
-/// A bar of a stretch that nothing learned resembles.
-#[derive(Clone, Debug, PartialEq)]
-pub struct NovelBar {
-    /// The chart's measure number.
-    pub number: i32,
-    pub t0: f64,
-    pub t1: f64,
-    /// How much of the bar the most similar learned bar covers, 0..1: its events matched (by position and pitch)
-    /// over this bar's event count (0 when nothing was learned). A bar that is part of a learned bar is covered.
-    pub best_similarity: f64,
-    /// Where that bar starts (None when nothing was learned).
-    pub best_at: Option<f64>,
-    /// Chart times of the bar's events that bar doesn't have (all of them when nothing was learned).
-    pub new_events: Vec<f64>,
-}
-
-/// The bars of `span` (chart seconds) that no bar of `learned_spans` (each clipped to its span) covers to
-/// `NOVEL_BELOW`, or that are no more than `NOVEL_SPARSE_BELOW` alike (symmetric likeness) to any of them (a
-/// sparser version of a learned bar), with the events that make them new. Bars without notes are never new.
-pub fn novel_bars(arr: &Arrangement, learned_spans: &[(f64, f64)], span: (f64, f64)) -> Vec<NovelBar> {
-    novel_bars_in(&Bars::new(arr), learned_spans, span)
-}
-
-/// `novel_bars` with the bars already made.
-pub fn novel_bars_in(bars: &Bars, learned_spans: &[(f64, f64)], span: (f64, f64)) -> Vec<NovelBar> {
-    let learned: Vec<(usize, Fingerprint)> = learned_spans
-        .iter()
-        .flat_map(|&(a, b)| bars.in_span(a, b).map(move |i| (i, bars.prints[i].clipped(a, b))))
-        .filter(|(_, p)| !p.events.is_empty())
-        .collect();
-    let mut out = Vec::new();
-    for i in bars.in_span(span.0, span.1) {
-        let p = bars.prints[i].clipped(span.0, span.1);
-        if p.events.is_empty() {
-            continue;
-        }
-        let mut best: Option<(usize, BarMatch)> = None;
-        let mut alike = 0.0f64;
-        let n = p.events.len() as f64;
-        // the part of the bar the span covers (a span starting or ending mid-bar), in twelfths
-        let bar = &bars.bars[i];
-        let lo = position(bar, span.0.max(bar.t0)) - 1;
-        let hi = if span.1 < bar.t1 - EARLY_EPS {
-            position(bar, span.1)
-        } else {
-            i32::MAX
-        };
-        for (k, (_, q)) in learned.iter().enumerate() {
-            let mut m = match_bars(&p, q, Some(0));
-            // symmetric likeness over the larger bar's count, the learned bar cut to the same part
-            let part = Fingerprint {
-                beats: q.beats,
-                events: q
-                    .events
-                    .iter()
-                    .filter(|e| e.pos >= lo && e.pos < hi)
-                    .cloned()
-                    .collect(),
-            };
-            alike = alike.max(match_bars(&p, &part, Some(0)).score);
-            m.score = m.pairs.iter().map(|x| x.2).sum::<f64>() / n; // coverage of this bar
-            if best.as_ref().is_none_or(|b| m.score > b.1.score) {
-                best = Some((k, m));
-            }
-        }
-        let score = best.as_ref().map_or(0.0, |b| b.1.score);
-        if score >= NOVEL_BELOW && alike >= NOVEL_SPARSE_BELOW {
-            continue;
-        }
-        let new_events = p
-            .events
-            .iter()
-            .enumerate()
-            .filter(|(e, _)| {
-                best.as_ref()
-                    .is_none_or(|b| !b.1.pairs.iter().any(|&(x, _, w)| x == *e && w >= 0.5))
-            })
-            .map(|(_, ev)| ev.t)
-            .collect();
-        let bar = &bars.bars[i];
-        out.push(NovelBar {
-            number: bar.number,
-            t0: bar.t0,
-            t1: bar.t1,
-            best_similarity: score,
-            best_at: best.map(|b| bars.bars[learned[b.0].0].t0),
-            new_events,
-        });
-    }
-    out
-}
-
 /// A chart section with its bars.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SectionBars {
@@ -958,47 +859,6 @@ mod tests {
         assert!((score3 - 0.8).abs() < 1e-9, "{score3}"); // 4 of 5 bars
         assert_eq!(diff3.len(), 1);
         assert_eq!(groups[1].first, 1);
-    }
-
-    #[test]
-    fn novel_bars_against_learned_spans() {
-        let a = twelve_bar();
-        // learned: bars 1-4 (the I); the whole song: the IV and V bars are new, the I bars aren't
-        let novel = novel_bars(&a, &[(0.0, 8.0)], (0.0, 24.0));
-        let numbers: Vec<i32> = novel.iter().map(|n| n.number).collect();
-        assert_eq!(numbers, vec![5, 6, 9, 10]);
-        assert_eq!(novel[0].new_events.len(), 8);
-        assert!(novel[0].best_similarity < 0.1);
-        // learned the IV too: only the V is new
-        let novel = novel_bars(&a, &[(0.0, 8.0), (8.0, 12.0)], (0.0, 24.0));
-        assert_eq!(novel.iter().map(|n| n.number).collect::<Vec<_>>(), vec![9]);
-        // nothing learned: every bar with notes is new
-        assert_eq!(novel_bars(&a, &[], (0.0, 24.0)).len(), 12);
-        // a span starting mid-bar only counts the notes in it
-        let mut a2 = a.clone();
-        a2.chords.retain(|c| c.time < 2.0 || c.time >= 4.0);
-        let novel = novel_bars(&a2, &[(1.0, 2.0)], (0.0, 2.0));
-        assert_eq!(novel.len(), 1);
-        assert_eq!(novel[0].new_events.len(), 4, "{novel:?}");
-        // the other way round: half a learned bar is covered by it, and half alike (not new)
-        assert!(novel_bars(&a, &[(0.0, 2.0)], (1.0, 2.0)).is_empty());
-        // a stop-time bar (two hits of the shuffle bar learned) is covered by it but new to play
-        let mut a4 = a.clone();
-        a4.chords.retain(|c| {
-            c.time < 2.0 || c.time >= 4.0 || (c.time - 2.0).abs() < 1e-9 || (c.time - 3.0).abs() < 1e-9
-        });
-        let novel = novel_bars(&a4, &[(0.0, 2.0)], (2.0, 4.0));
-        assert_eq!(novel.len(), 1, "{novel:?}");
-        assert!(novel[0].best_similarity > 0.99 && novel[0].new_events.is_empty());
-        // a note pushed a hair ahead of the downbeat stays in its bar when the span starts on the downbeat
-        let mut a3 = a.clone();
-        for c in a3.chords.iter_mut().filter(|c| (c.time - 2.0).abs() < 1e-9) {
-            c.time = 1.99;
-            for n in &mut c.notes {
-                n.time = 1.99;
-            }
-        }
-        assert!(novel_bars(&a3, &[(0.0, 2.0)], (2.0, 4.0)).is_empty());
     }
 
     #[test]

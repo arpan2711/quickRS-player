@@ -1,11 +1,12 @@
 //! Takes from the command line (P18.3-P18.4, qrs-analysis take.rs):
 //!
 //!   quickrs-cli take take.wav song.feedpak --arr lead --from 10.7 --to 27.6 [--speed 1] [--offset-ms N] [--json out]
-//!       analyse a recording of the guitar against the chart: the report, the problems, both tabs.
+//!       a recording of the guitar scored by the live scorer (qrs_audio::replay, as the app scores a take while
+//!       it's played): the report, the problems, both tabs.
 //!       Sample 0 of the WAV is chart time --start (default --from); --offset-ms is the input latency to take off.
 //!       A take saved by the app has its timing in the .json beside it, used when --from/--to aren't given.
 //!   quickrs-cli take-check song.feedpak --arr lead --from 10.7 --to 27.6 [--speed 1] [--tone clean|dry]
-//!       the analysis checked on the synth: the passage played clean, then with wrong frets, dropped notes, extra
+//!       the take report (the live scorer's verdicts) checked on the synth: the passage played clean, then with wrong frets, dropped notes, extra
 //!       notes, notes 40-80 ms off, the whole take 30 ms late, hiss and a level drop, at half speed; how many of
 //!       the changes it reports, and how many right notes it calls wrong.
 //!   quickrs-cli transcribe recording.wav [--from s] [--to s]
@@ -13,7 +14,6 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use qrs_analysis::take::{self, Neck, Status, TakeInput, TakeTiming};
@@ -113,8 +113,8 @@ pub fn take(arr: Arrangement, a: TakeArgs) -> anyhow::Result<()> {
         samples,
         timing,
     };
-    let r = take::analyse(&input, &|_| {}, &AtomicBool::new(false))
-        .ok_or_else(|| anyhow::anyhow!("analysis cancelled"))?;
+    // (scored by the live scorer, as the app scores a take while it's played)
+    let r = qrs_audio::replay::take_report(&input, &Default::default());
     print!("{}", r.text(a.width));
     if let Some(p) = &a.json {
         let mut v = r.to_json();
@@ -411,7 +411,7 @@ pub fn check(arr: Arrangement, a: CheckArgs) -> anyhow::Result<()> {
             timing: TakeTiming::linear(48000, from, case.speed),
         };
         let t0 = Instant::now();
-        let r = take::analyse(&input, &|_| {}, &AtomicBool::new(false)).unwrap();
+        let r = qrs_audio::replay::take_report(&input, &Default::default());
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         let (mut ok_right, mut n_right, mut found, mut n_changes) = (0, 0, 0, 0);
         for e in &r.events {

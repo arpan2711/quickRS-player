@@ -1,5 +1,8 @@
 # Transport pack, HQ (6x)
 
+Since P62.12 (D1108) the pack has 25 pictures: the 11 the app never drew are gone (`gem_lit_*`, `gem_dark_play_*`, `gem_glow`,
+`gem_glow_dark`; the room pack's signs in `../hall/` and `halo` took their place in P34.5). They're in git before that.
+
 This is a drop-in for `quickRS-rust/assets/transport/`. It has the same 36 file names and the same manifest
 structure, with `"scale": 6` added at the top. Every `files[*].px_3x` is now `px_6x`, holding the 6x pixel size.
 `size_1x` and the anchors haven't changed. Everything is **6x of app size** except `panel_spill.png`, which stays

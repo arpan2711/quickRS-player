@@ -1,5 +1,5 @@
 //! The unit-test binary's allocator: it counts the allocator calls made on a thread while that thread is watched,
-//! so a test can hold audio-thread code to no allocation and no freeing (the pedalboard, the jam).
+//! so a test can hold audio-thread code to no allocation and no freeing (the pedalboard, the beat).
 
 use std::cell::Cell;
 

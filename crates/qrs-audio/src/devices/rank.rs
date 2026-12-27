@@ -83,6 +83,50 @@ const INTERFACE_BRANDS: [&str; 40] = [
     "headrush",
     "katana",
 ];
+/// Brands short enough to sit inside other words ("art" in "SmartAudio"): they count only on their own.
+const SHORT_BRANDS: [&str; 9] = ["art", "esi", "pod", "evo", "volt", "boss", "nux", "rme", "umc"];
+/// USB microphones by model, several from brands that make interfaces too: a model here is a microphone whatever
+/// its brand (P61.9b). Matched as whole words (`has_word`).
+const MIC_MODELS: [&str; 31] = [
+    // Audio-Technica
+    "at2020usb",
+    "at2020usbi",
+    "at2020 usb",
+    "at2005usb",
+    "at2040usb",
+    "atr2100",
+    "atr2100x",
+    "atr2500",
+    "atr2500x",
+    // Shure, Rode, Elgato, HyperX, Razer, Samson
+    "mv5",
+    "mv5c",
+    "mv6",
+    "mv7",
+    "mv51",
+    "mv88",
+    "nt-usb",
+    "podmic",
+    "wave:1",
+    "wave:3",
+    "quadcast",
+    "seiren",
+    "q2u",
+    // Behringer, Yamaha, Tascam, Zoom, Mackie, M-Audio, IK, Apogee
+    "c-1u",
+    "ycm01u",
+    "tm-250u",
+    "zum-2",
+    "em-usb",
+    "uber mic",
+    "irig mic",
+    "hypemic",
+    "apogee mic",
+];
+/// Names that cheap USB interfaces and cheap USB microphones share: which one is for the player to say (D940).
+const EITHER_NAMES: [&str; 3] = ["usb audio codec", "usb audio device", "usb pnp"];
+/// "Microphone" in the languages a system may name it in.
+const MIC_NAMES: [&str; 5] = ["microphone", "mikrofon", "microfono", "micrófono", "microfone"];
 const MIC_WORDS: [&str; 11] = [
     "webcam",
     "camera",
@@ -123,6 +167,32 @@ const GENERIC_ASIO: [&str; 5] = [
 
 fn has_any(s: &str, words: &[&str]) -> bool {
     words.iter().any(|w| s.contains(w))
+}
+
+/// `word` on its own in `s`: no letter or digit before it and no letter after it ("UMC202HD" has "umc").
+fn has_word(s: &str, word: &str) -> bool {
+    s.match_indices(word).any(|(i, _)| {
+        !s[..i].chars().next_back().is_some_and(char::is_alphanumeric)
+            && !s[i + word.len()..]
+                .chars()
+                .next()
+                .is_some_and(char::is_alphabetic)
+    })
+}
+
+fn has_brand(s: &str) -> bool {
+    INTERFACE_BRANDS.iter().any(|b| {
+        if SHORT_BRANDS.contains(b) {
+            has_word(s, b)
+        } else {
+            s.contains(b)
+        }
+    })
+}
+
+fn is_mic_model(s: &str) -> bool {
+    // (PreSonus's Revelator is a microphone; its Revelator io24 and io44 are interfaces)
+    MIC_MODELS.iter().any(|m| has_word(s, m)) || (has_word(s, "revelator") && !has_any(s, &["io24", "io44"]))
 }
 
 /// A device's name as one lowercase string (friendly name + adapter name).
@@ -167,6 +237,11 @@ pub fn rank_inputs(devices: &[DeviceInfo], rs: Option<&RsSetup>) -> Vec<RankedIn
             let (score, kind, reason): (i32, InputKind, String) = match d.id.backend {
                 Backend::Null => (-100, InputKind::Test, "test device".into()),
                 // the "System default" entry; macOS lists its real devices under System too, ranked by name below
+                Backend::System if d.id.id == "default-in" && d.hardware.microphone => (
+                    100,
+                    InputKind::Microphone,
+                    "the system's default input, a microphone".into(),
+                ),
                 Backend::System if d.id.id == "default-in" => {
                     (100, InputKind::SystemDefault, "the system's default input".into())
                 }
@@ -189,10 +264,19 @@ pub fn rank_inputs(devices: &[DeviceInfo], rs: Option<&RsSetup>) -> Vec<RankedIn
                         || t.contains("hi-z")
                         || t.contains("guitar")
                         || t.contains(" inst");
-                    let brand = has_any(&t, &INTERFACE_BRANDS);
-                    let mic = has_any(&t, &MIC_WORDS) || (t.starts_with("microphone") && !brand);
+                    let model = is_mic_model(&t);
+                    let brand = has_brand(&t);
+                    // (on the computer's own bus a "microphone" is one, whatever brand its sound chip carries)
+                    let called_mic = has_any(&t, &MIC_NAMES) && (!brand || d.hardware.bus == Bus::Pci);
+                    let mic = has_any(&t, &MIC_WORDS) || called_mic || model;
+                    let either = has_any(&t, &EITHER_NAMES)
+                        && !(desc_line || brand || model || has_any(&t, &MIC_WORDS));
                     let has_asio_twin = asio_names.iter().any(|n| !n.is_empty() && t.contains(n.as_str()));
-                    match (d.hardware.bus, desc_line || brand, mic) {
+                    // (a PCI "microphone" with a brand in its name is not a line input)
+                    let guitar =
+                        (desc_line || brand) && !model && !(called_mic && d.hardware.bus == Bus::Pci);
+                    match (d.hardware.bus, guitar, mic) {
+                        _ if either => (400, InputKind::Other, "USB audio: an interface or a mic".into()),
                         (_, true, _) if has_asio_twin => (
                             550,
                             InputKind::Interface,
@@ -213,13 +297,17 @@ pub fn rank_inputs(devices: &[DeviceInfo], rs: Option<&RsSetup>) -> Vec<RankedIn
                 }
             };
             // Linux (P28.3): a card taken directly is busy whenever the desktop's sound server is using it (for
-            // the song's sound, say), so the system default comes first and the cards after it, in their order
-            let score =
-                if cfg!(target_os = "linux") && d.id.backend == Backend::System && d.id.id != "default-in" {
-                    score.min(1000) / 20
-                } else {
-                    score
-                };
+            // the song's sound, say), so the system default comes first and the cards after it, in their order. The
+            // Real Tone Cable is the exception: it's only there for the guitar, so it's picked as on Windows
+            let behind_default = cfg!(target_os = "linux")
+                && d.id.backend == Backend::System
+                && d.id.id != "default-in"
+                && kind != InputKind::RealToneCable;
+            let score = if behind_default {
+                score.min(1000) / 20
+            } else {
+                score
+            };
             RankedInput {
                 device: d.clone(),
                 score: score + d.is_default_input as i32,
@@ -282,6 +370,7 @@ mod tests {
                 instance_paths: vec![path.into()],
                 adapter_name: adapter.into(),
                 bus,
+                microphone: false,
             },
         }
     }
@@ -322,6 +411,33 @@ mod tests {
                 "HDA Intel PCH, ALC897 Analog (direct)"
             ]
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn linux_picks_a_real_tone_cable_over_the_system_default() {
+        let mut default = dev(
+            Backend::System,
+            "System default input",
+            "",
+            Bus::Unknown,
+            None,
+            "",
+        );
+        default.id.id = "default-in".into();
+        default.hardware.microphone = true;
+        let mut cable = dev(
+            Backend::System,
+            "Rocksmith USB Guitar Adapter, USB Audio (direct)",
+            "",
+            Bus::Unknown,
+            None,
+            "",
+        );
+        cable.id.id = "plughw:CARD=Adapter,DEV=0".into();
+        let ranked = rank_inputs(&[default, cable], None);
+        assert_eq!(ranked[0].kind, InputKind::RealToneCable);
+        assert_eq!(ranked[1].kind, InputKind::Microphone);
     }
 
     /// The devices on the owner's PC (2026-10-14), plus a Real Tone Cable.
@@ -466,6 +582,142 @@ mod tests {
         let r = rank_inputs(&d, Some(&setup));
         assert_eq!(r[0].device.name, "NUX Audio");
         assert!(r[0].reason.contains("RS_ASIO"));
+    }
+
+    /// Real names and what each must be taken for (D940): (name, adapter, bus, kind).
+    #[test]
+    fn names_are_taken_for_what_they_are() {
+        use Bus::{Pci, Unknown, Usb};
+        use InputKind::{Interface as If, Microphone as Mic, Other as Ask};
+        #[rustfmt::skip]
+        let table: &[(&str, &str, Bus, InputKind)] = &[
+            // cheap interfaces and cheap USB mics share these names: ask
+            ("Microphone (USB Audio CODEC)", "USB Audio CODEC", Usb, Ask),
+            ("Microphone (2- USB Audio CODEC )", "USB Audio CODEC", Usb, Ask),
+            ("Microphone (USB Audio Device)", "USB Audio Device", Usb, Ask),
+            ("Microphone (USB PnP Sound Device)", "USB PnP Sound Device", Usb, Ask),
+            ("Microphone (USB PnP Audio Device)", "USB PnP Audio Device", Usb, Ask),
+            ("USB Audio CODEC", "", Unknown, Ask),
+            ("USB PnP Sound Device, USB Audio (direct)", "", Unknown, Ask),
+            // ... unless the name says more
+            ("Line (USB Audio CODEC)", "USB Audio CODEC", Usb, If),
+            ("Microphone (USB Audio Device) Camera", "", Usb, Mic),
+            // built-in and other microphones
+            ("Internal Microphone (Conexant 20672 SmartAudio HD)", "Conexant SmartAudio HD", Pci, Mic),
+            ("Internal Microphone (Conexant 20672 SmartAudio HD)", "Conexant SmartAudio HD", Unknown, Mic),
+            ("Microphone (Conexant SmartAudio HD)", "Conexant SmartAudio HD", Pci, Mic),
+            ("Microphone Array (Intel\u{ae} Smart Sound Technology)", "Intel Smart Sound Technology", Pci, Mic),
+            ("Microphone (Realtek(R) Audio)", "Realtek(R) Audio", Pci, Mic),
+            ("Internal Microphone (Cirrus Logic)", "Cirrus Logic", Pci, Mic),
+            ("Internal Microphone (Yamaha AC-XG)", "Yamaha AC-XG", Pci, Mic),
+            ("MacBook Pro Microphone", "", Unknown, Mic),
+            ("iMac Microphone", "", Unknown, Mic),
+            ("Studio Display Microphone", "", Unknown, Mic),
+            ("External Microphone", "", Unknown, Mic),
+            ("Built-in Audio Analog Stereo", "", Unknown, Mic),
+            ("Mikrofon (Realtek High Definition Audio)", "Realtek High Definition Audio", Unknown, Mic),
+            ("Microphone (Yeti Stereo Microphone)", "Yeti Stereo Microphone", Usb, Mic),
+            ("Microphone (HD Pro Webcam C920)", "HD Pro Webcam C920", Usb, Mic),
+            // the short brands, as whole words
+            ("Line (NUX Audio)", "NUX Audio", Usb, If),
+            ("IN 1-2 (BEHRINGER UMC202HD 192k)", "BEHRINGER UMC202HD 192k", Usb, If),
+            ("Microphone (UMC404HD 192k)", "UMC404HD 192k", Usb, If),
+            ("Microphone (ART USB Dual Pre)", "ART USB Dual Pre", Usb, If),
+            ("Microphone (ESI U22 XT)", "ESI U22 XT", Usb, If),
+            ("Microphone (POD HD500)", "POD HD500", Usb, If),
+            ("Microphone (EVO4)", "EVO4", Usb, If),
+            ("Microphone (Volt 276)", "Volt 276", Usb, If),
+            ("Microphone (BOSS GT-1)", "BOSS GT-1", Usb, If),
+            ("Microphone (RME Babyface)", "RME", Usb, If),
+            // known interfaces, unchanged
+            ("Analogue 1 + 2 (Focusrite USB Audio)", "Focusrite USB Audio", Usb, If),
+            ("Microphone (Focusrite USB Audio)", "Focusrite USB Audio", Usb, If),
+            ("Microphone (USB Guitar Link)", "USB Guitar Link", Usb, If),
+            ("Microphone (Line 6 Helix)", "Line 6 Helix", Usb, If),
+            ("Scarlett Solo USB", "", Unknown, If),
+        ];
+        let mut wrong = Vec::new();
+        for &(name, adapter, bus, want) in table {
+            let d = dev(Backend::Wasapi, name, adapter, bus, None, "");
+            let got = rank_inputs(&[d], None)[0].kind;
+            if got != want {
+                wrong.push(format!("{name} [{bus:?}]: {got:?}, not {want:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// P61.9b: USB microphones from brands that make interfaces too, and those brands' interfaces as before.
+    #[test]
+    fn usb_microphones_are_known_by_model() {
+        use InputKind::{Interface as If, Microphone as Mic};
+        #[rustfmt::skip]
+        let table: &[(&str, InputKind)] = &[
+            ("Microphone (AT2020USB+)", Mic),
+            ("Microphone (Audio-Technica AT2020USB+)", Mic),
+            ("Microphone (AT2020USB-X)", Mic),
+            ("AT2020 USB", Mic),
+            ("Microphone (Audio-Technica AT2005USB)", Mic),
+            ("Microphone (ATR2100x-USB Microphone)", Mic),
+            ("Audio-Technica ATR2100-USB", Mic),
+            ("Audio-Technica ATR2500x-USB", Mic),
+            ("Microphone (Shure MV7)", Mic),
+            ("Shure MV7+", Mic),
+            ("Shure MV5C", Mic),
+            ("RODE NT-USB", Mic),
+            ("RODE NT-USB Mini", Mic),
+            ("R\u{d8}DE PodMic USB", Mic),
+            ("Elgato Wave:3", Mic),
+            ("HyperX QuadCast S", Mic),
+            ("Razer Seiren Mini", Mic),
+            ("Samson Q2U Microphone", Mic),
+            ("Microphone (BEHRINGER C-1U)", Mic),
+            ("Microphone (Yamaha YCM01U)", Mic),
+            ("Microphone (TASCAM TM-250U)", Mic),
+            ("Microphone (ZOOM ZUM-2)", Mic),
+            ("Microphone (Mackie EM-USB)", Mic),
+            ("Microphone (M-Audio Uber Mic)", Mic),
+            ("Microphone (iRig Mic HD 2)", Mic),
+            ("Microphone (Apogee HypeMiC)", Mic),
+            ("Microphone (PreSonus Revelator)", Mic),
+            // the same brands' interfaces
+            ("Microphone (PreSonus Revelator io24)", If),
+            ("Microphone (PreSonus AudioBox USB 96)", If),
+            ("Microphone (Yamaha AG03)", If),
+            ("Microphone (BEHRINGER UMC202HD 192k)", If),
+            ("Microphone (TASCAM US-2x2)", If),
+            ("Microphone (ZOOM U-44)", If),
+            ("Microphone (Mackie Onyx Producer)", If),
+            ("Microphone (M-Audio M-Track Solo)", If),
+            ("Microphone (iRig HD 2)", If),
+            ("Microphone (Apogee Duet)", If),
+        ];
+        let mut wrong = Vec::new();
+        for &(name, want) in table {
+            let d = dev(Backend::Wasapi, name, "", Bus::Usb, None, "");
+            let got = rank_inputs(&[d], None)[0].kind;
+            if got != want {
+                wrong.push(format!("{name}: {got:?}, not {want:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// "art" is no part of "Smart", nor "pod" of "AirPods".
+    #[test]
+    fn a_short_brand_is_a_whole_word() {
+        for name in [
+            "SmartAudio",
+            "Intel Smart Sound",
+            "AirPods Pro",
+            "Revolt",
+            "Bossa",
+            "Thesis",
+            "Unux",
+        ] {
+            let d = dev(Backend::Wasapi, name, "", Bus::Pci, None, "");
+            assert_ne!(rank_inputs(&[d], None)[0].kind, InputKind::Interface, "{name}");
+        }
     }
 
     #[test]

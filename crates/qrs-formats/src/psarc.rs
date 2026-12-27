@@ -31,6 +31,20 @@ pub const FLAG_ENCRYPTED_TOC: u32 = 4;
 /// size, this keeps a crafted package (a deflated run of zeros inflates ~1000:1) from running the process out of
 /// memory, which aborts it past any `catch_unwind` (P54.1).
 pub const MAX_ENTRY: u64 = 512 << 20;
+/// The largest block size accepted (RS uses 64 KB): a header may claim up to 4 GB, allocated per block (P61).
+pub const MAX_BLOCK: u32 = 16 << 20;
+/// The list of entry names (entry 0): it is split into one item per line.
+const MAX_NAMES: u64 = 16 << 20;
+
+/// A read that came up short is a damaged archive; one the system refused (a lock) stays an I/O error, so the
+/// library reads the file again (P61).
+fn short(e: std::io::Error, why: String) -> Error {
+    if e.raw_os_error().is_some() {
+        Error::Io(e)
+    } else {
+        Error::Psarc(why)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Platform {
@@ -148,9 +162,8 @@ impl Psarc {
     fn from_source(mut src: Box<dyn Source>, key: Option<&Key>) -> Result<Self> {
         src.seek(SeekFrom::Start(0))?;
         let mut h = [0u8; HEADER_SIZE];
-        if src.read_exact(&mut h).is_err() {
-            return Err(Error::Psarc("file too short to be a PSARC archive".into()));
-        }
+        src.read_exact(&mut h)
+            .map_err(|e| short(e, "file too short to be a PSARC archive".into()))?;
         if &h[0..4] != b"PSAR" {
             return Err(Error::Psarc("not a PSARC archive (bad magic)".into()));
         }
@@ -170,6 +183,9 @@ impl Psarc {
             u32_at(24),
             u32_at(28),
         );
+        if block_size > MAX_BLOCK {
+            return Err(Error::Psarc(format!("unsupported block size {block_size}")));
+        }
         if entry_size != ENTRY_SIZE {
             return Err(Error::Psarc(format!("unsupported TOC entry size {entry_size}")));
         }
@@ -184,9 +200,8 @@ impl Psarc {
         src.seek(SeekFrom::Start(HEADER_SIZE as u64))?;
         let encrypted_toc = flags & FLAG_ENCRYPTED_TOC != 0;
         let mut toc = vec![0u8; toc_length - HEADER_SIZE];
-        if src.read_exact(&mut toc).is_err() {
-            return Err(Error::Psarc("truncated TOC".into()));
-        }
+        src.read_exact(&mut toc)
+            .map_err(|e| short(e, "truncated TOC".into()))?;
         if encrypted_toc {
             let key = key.ok_or_else(key_missing)?;
             toc = crypto::cfb_decrypt(&toc, key);
@@ -236,6 +251,9 @@ impl Psarc {
             length,
             offset,
         };
+        if manifest.length > MAX_NAMES {
+            return Err(Error::Psarc("the list of names is too large".into()));
+        }
         let names_blob = p.read_entry(&manifest)?;
         let names_text = String::from_utf8_lossy(&names_blob);
         let names: Vec<&str> = names_text.lines().collect();
@@ -330,10 +348,14 @@ impl Psarc {
                 }
                 out.extend_from_slice(&chunk[..n]);
             } else {
-                chunk.resize(zsize as usize, 0);
-                if self.src.read_exact(&mut chunk).is_err() {
-                    return Err(Error::Psarc(format!("{label}: unexpected end of file")));
+                // (a block that doesn't compress is stored as it is, so none is much larger than the block size)
+                if zsize > self.block_size.saturating_add(1024) {
+                    return Err(Error::Psarc(format!("{label}: a block of {zsize} bytes")));
                 }
+                chunk.resize(zsize as usize, 0);
+                self.src
+                    .read_exact(&mut chunk)
+                    .map_err(|e| short(e, format!("{label}: unexpected end of file")))?;
                 if looks_like_zlib(&chunk) {
                     // a block never inflates past the block size (P54.1: a bomb block is refused, not inflated)
                     match inflate_limited(&chunk, self.block_size as usize) {

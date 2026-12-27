@@ -3,7 +3,7 @@
 In quickRS (P34.8, `crates/qrs-ui/src/knob_art.rs`) the room uses the simple method (`manifest.<style>.radial`), so the
 `*_nm.png`, `*_mtint.png` and `vintage_ptr_nm.png` maps are left in the research folder and not shipped here.
 
-These are Blender renders of `qrs-ui/src/knobs.rs`'s four `KnobStyle`s: Amp gold, Chrome, Pedal black and Vintage
+These are Blender renders of `qrs-ui/src/knobs.rs`'s four `KnobStyle`s (a choice in Settings until P62.10; now each is drawn where it belongs): Amp gold, Chrome, Pedal black and Vintage
 chicken-head. All the numbers are in `manifest.json`, one entry per style. The tools that made the pack are in
 `../tools/`: `knob.py` (Blender), `bake.py` (passes to pack), `newknob.py` (a CPU model of the runtime recipe below)
 and `sheet.py`. Daylight and the classic look stay as they are; use this pack only when `t().dark`.

@@ -1,5 +1,5 @@
-//! The gear info behind the amp room's "i" dot (P37.14): for every catalogue model the real unit it's inspired by,
-//! its era, what the real unit is and how it works, its sound, famous players and records, and a line per front
+//! What the amp room's gear is found by (P37.14; its search reads `inspired_by`, `character` and `players`): for
+//! every catalogue model the real unit it's inspired by, its era, what the real unit is and how it works, its sound, famous players and records, and a line per front
 //! control of our model. New code (no Python source). Keyed by the catalogue's model ids and knob keys (D26).
 //!
 //! Brand names (D42, D58): only `real` carries them, and `inspired_by` is `real` only in the `brands` build
@@ -8,9 +8,9 @@
 
 use qrs_audio::board::catalog;
 
-/// What the "i" dot says about a model.
+/// What's known of a model's real unit.
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)] // (`real` and `inspired_by_generic` are read only by the tests)
+#[allow(dead_code)] // (the rest was the "i" dot's, gone at P63.12: written for every model, so kept, and tested)
 pub struct Info {
     pub id: &'static str,
     /// What the build may show as the real unit: "Marshall 1959 Super Lead (Plexi)" in the `brands` build, the
@@ -30,18 +30,6 @@ pub struct Info {
     pub players: &'static [&'static str],
     /// One short line per front control of our model: (knob key, what it does).
     pub controls: &'static [(&'static str, &'static str)],
-}
-
-impl Info {
-    /// "inspired by ..." as the build may show it.
-    pub fn inspired_line(&self) -> String {
-        format!("inspired by {}", self.inspired_by)
-    }
-
-    /// The line for a control of our model.
-    pub fn control(&self, key: &str) -> Option<&'static str> {
-        self.controls.iter().find(|(k, _)| *k == key).map(|(_, t)| *t)
-    }
 }
 
 /// The info for a model id.
@@ -1575,7 +1563,12 @@ mod tests {
                 assert!(kd.is_some_and(|kd| !kd.back), "{}: {k} is no front knob", m.id);
             }
             for kd in m.knobs.iter().filter(|k| !k.back) {
-                assert!(i.control(kd.key).is_some(), "{}: no line for {}", m.id, kd.key);
+                assert!(
+                    i.controls.iter().any(|(k, _)| *k == kd.key),
+                    "{}: no line for {}",
+                    m.id,
+                    kd.key
+                );
             }
         }
     }

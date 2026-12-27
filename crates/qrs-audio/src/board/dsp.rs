@@ -138,12 +138,6 @@ impl Svf {
             hp: x - self.k * v1 - v2,
         }
     }
-    /// The band-pass normalised to unity gain at the centre.
-    #[inline]
-    pub fn bp_norm(&mut self, x: f32) -> f32 {
-        let k = self.k;
-        self.tick(x).bp * k
-    }
     pub fn reset(&mut self) {
         self.ic1 = 0.0;
         self.ic2 = 0.0;
@@ -458,6 +452,39 @@ impl Lfo {
     }
 }
 
+/// The delay (whole samples, 0..`max`) for a DI with response `di` blended half and half with a cab of response
+/// `cab` that leaves the shallowest notch anywhere from 200 Hz to 8 kHz (P58.11, D887): the cab's speaker, box and
+/// mic delay it, an undelayed DI combs against it. Off the audio thread (a few hundred thousand multiplies).
+pub fn di_delay(cab: &[f32], di: &[f32], rate: f32, max: usize) -> usize {
+    let at = |h: &[f32], f: f64| {
+        let w = std::f64::consts::TAU * f / rate as f64;
+        h.iter().enumerate().fold((0.0f64, 0.0f64), |(re, im), (n, v)| {
+            let p = w * n as f64;
+            (re + *v as f64 * p.cos(), im - *v as f64 * p.sin())
+        })
+    };
+    let fs: Vec<f64> = (2..=80)
+        .map(|k| k as f64 * 100.0)
+        .filter(|f| *f < rate as f64 * 0.45)
+        .collect();
+    let resp: Vec<((f64, f64), (f64, f64))> = fs.iter().map(|&f| (at(cab, f), at(di, f))).collect();
+    let mag = |(re, im): (f64, f64)| (re * re + im * im).sqrt();
+    let notch = |d: usize| {
+        fs.iter()
+            .zip(&resp)
+            .map(|(&f, &(c, x))| {
+                let p = -std::f64::consts::TAU * f / rate as f64 * d as f64;
+                let xd = (x.0 * p.cos() - x.1 * p.sin(), x.0 * p.sin() + x.1 * p.cos());
+                let sum = mag((0.5 * (c.0 + xd.0), 0.5 * (c.1 + xd.1)));
+                (mag(c).min(mag(x)) / sum.max(1e-12)).ln()
+            })
+            .fold(f64::MIN, f64::max)
+    };
+    (0..=max)
+        .min_by(|a, b| notch(*a).total_cmp(&notch(*b)))
+        .unwrap_or(0)
+}
+
 /// A delay line of power-of-two length with linear and cubic (4-point Hermite) fractional reads.
 pub struct Line {
     buf: Vec<f32>,
@@ -552,6 +579,97 @@ impl Diffuser {
     }
     pub fn clear(&mut self) {
         self.line.clear();
+    }
+}
+
+/// Where `Limiter` starts to turn down (dBFS).
+pub const LIMIT_DB: f32 = -3.0;
+const LIMIT_ATTACK_MS: f32 = 0.2;
+/// A peak counts this long before its release starts: over half a cycle of a low E, so the gain doesn't follow the
+/// string's own waveform (that is distortion).
+const LIMIT_HOLD_MS: f32 = 15.0;
+const LIMIT_RELEASE_MS: f32 = 80.0;
+/// The slow envelope beside it: charged by sound that stays loud, let go slowly.
+const LIMIT_SLOW_ATTACK_MS: f32 = 30.0;
+const LIMIT_SLOW_RELEASE_MS: f32 = 800.0;
+
+/// The limiter at a board's end (P56.1, D705): what comes out over `LIMIT_DB` is turned down, not clipped. No lookahead,
+/// so no latency; `soft_limit` after it catches the first fraction of a millisecond. Under the threshold a sample passes
+/// bit for bit. Two envelopes: after a lone pick attack the gain is back within about a tenth of a second, while a chord
+/// held over the threshold is turned down steadily (one 80 ms release let the gain swing at the chord's own beat: more
+/// energy outside its partials than the old tanh made at 3 dB over).
+#[derive(Clone, Copy, Debug)]
+pub struct Limiter {
+    thr: f32,
+    att: f32,
+    rel: f32,
+    hold: u32,
+    slow_att: f32,
+    slow_rel: f32,
+    env: f32,
+    held: u32,
+    slow: f32,
+    gain: f32,
+}
+
+impl Limiter {
+    pub fn new(rate: f32) -> Limiter {
+        Limiter {
+            thr: db_to_gain(LIMIT_DB),
+            att: coef_ms(rate, LIMIT_ATTACK_MS),
+            rel: 1.0 - coef_ms(rate, LIMIT_RELEASE_MS),
+            hold: (rate * LIMIT_HOLD_MS * 1e-3) as u32,
+            slow_att: coef_ms(rate, LIMIT_SLOW_ATTACK_MS),
+            slow_rel: 1.0 - coef_ms(rate, LIMIT_SLOW_RELEASE_MS),
+            env: 0.0,
+            held: 0,
+            slow: 0.0,
+            gain: 1.0,
+        }
+    }
+
+    /// The same limiter starting at `db` dBFS, reaching its gain in `attack_ms` (the guitar's level in the output,
+    /// P58.3).
+    pub fn with_threshold(rate: f32, db: f32, attack_ms: f32) -> Limiter {
+        Limiter {
+            thr: db_to_gain(db),
+            att: coef_ms(rate, attack_ms),
+            ..Limiter::new(rate)
+        }
+    }
+
+    /// The gain for this sample (1 under the threshold).
+    #[inline]
+    pub fn gain(&mut self, x: f32) -> f32 {
+        let a = x.abs();
+        if a >= self.env {
+            self.env = a;
+            self.held = self.hold;
+        } else if self.held > 0 {
+            self.held -= 1;
+        } else {
+            self.env = flush(self.env * self.rel);
+        }
+        self.slow = if self.env > self.slow {
+            self.slow + (self.env - self.slow) * self.slow_att
+        } else {
+            flush(self.slow * self.slow_rel)
+        };
+        let e = self.env.max(self.slow);
+        let want = if e > self.thr { self.thr / e } else { 1.0 };
+        self.gain = if want < self.gain {
+            self.gain + (want - self.gain) * self.att
+        } else {
+            want
+        };
+        self.gain
+    }
+
+    pub fn reset(&mut self) {
+        self.env = 0.0;
+        self.held = 0;
+        self.slow = 0.0;
+        self.gain = 1.0;
     }
 }
 
@@ -832,7 +950,10 @@ mod tests {
         let db = 20.0 * (rms(&y[24000..]) / (1.0 / 2f32.sqrt())).log10();
         assert!((db + 3.01).abs() < 0.1, "{db}");
         let mut s = Svf::new(r, 800.0, 5.0);
-        let y: Vec<f32> = sine(r, 800.0, 48000, 1.0).iter().map(|&x| s.bp_norm(x)).collect();
+        let y: Vec<f32> = sine(r, 800.0, 48000, 1.0)
+            .iter()
+            .map(|&x| s.tick(x).bp * s.k)
+            .collect();
         assert!((rms(&y[24000..]) - 1.0 / 2f32.sqrt()).abs() < 0.01);
     }
 

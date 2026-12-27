@@ -39,8 +39,6 @@ pub enum Icon {
     Synth,
     Track,
     Gear,
-    /// A mortarboard: the Lessons page (new in quickRS, P13.4; not in rsplay.neu).
-    Lesson,
     /// The tab's bars wider or narrower: an arrow both ways between two bar lines (new in quickRS).
     Width,
     /// The tab's strings further apart or closer: the same, upright (new in quickRS).
@@ -61,60 +59,51 @@ pub enum Icon {
     Staff,
     /// Every keyboard shortcut (P54.13): a keyboard's outline with two rows of keys and a space bar.
     Keyboard,
+    /// Undo (P57.10, moved from the amp room's own set): a hook turning back, its head at the upper left.
+    Undo,
+    /// Redo: Undo mirrored.
+    Redo,
+    /// The amp room's Tutorial: a question mark in a ring.
+    Help,
+    /// Save: a floppy disk.
+    Save,
+    /// The whole library: records on a shelf, the last one leaning (P61).
+    Records,
+    /// Recently played: a clock (P61).
+    Clock,
+    /// Settings' Sound page: a speaker and its waves (P62.7, as the four under it).
+    Speaker,
+    /// Tone: an amp's knob, its marks round it.
+    Knob,
+    /// Display: a screen on its stand.
+    Screen,
+    /// The widget: a small window over a larger one.
+    Widget,
+    /// About: an i in a ring.
+    Info,
+    /// Experimental: a flask.
+    Flask,
 }
 
-impl Icon {
-    pub fn from_name(name: &str) -> Option<Icon> {
-        Some(match name {
-            "play" => Icon::Play,
-            "pause" => Icon::Pause,
-            "stop" => Icon::Stop,
-            "back" => Icon::Back,
-            "fwd" => Icon::Fwd,
-            "down" => Icon::Down,
-            "up" => Icon::Up,
-            "right" => Icon::Right,
-            "left" => Icon::Left,
-            "search" => Icon::Search,
-            "music" => Icon::Music,
-            "x" => Icon::X,
-            "x_bold" => Icon::XBold,
-            "check" => Icon::Check,
-            "plus" => Icon::Plus,
-            "minus" => Icon::Minus,
-            "grip" => Icon::Grip,
-            "star" => Icon::Star,
-            "star_off" => Icon::StarOff,
-            "lock" => Icon::Lock,
-            "note" => Icon::Note,
-            "home" => Icon::Home,
-            "sliders" => Icon::Sliders,
-            "grid" => Icon::Grid,
-            "restart" => Icon::Restart,
-            "expand" => Icon::Expand,
-            "arrow_left" => Icon::ArrowLeft,
-            "synth" => Icon::Synth,
-            "track" => Icon::Track,
-            "gear" => Icon::Gear,
-            "lesson" => Icon::Lesson,
-            "width" => Icon::Width,
-            "height" => Icon::Height,
-            "rows" => Icon::Rows,
-            "shrink" => Icon::Shrink,
-            "highway" => Icon::Highway,
-            "invert" => Icon::Invert,
-            "eye" => Icon::Eye,
-            "shuffle" => Icon::Shuffle,
-            "keyboard" => Icon::Keyboard,
-            _ => return None,
-        })
-    }
-}
+impl Icon {}
 
 /// neu.SS: icons are drawn at 4x and smoothed down.
 const SS: i32 = 4;
+/// Up to this many physical pixels square, an icon that closes up has a drawing of its own.
+const SMALL: i32 = 12;
+/// The thinnest line an icon draws, in physical pixels (D934: thinner ones went faint and uneven on small windows).
+const MIN_LINE: f64 = 1.25;
 
 /// The pen of `_icon_surface`: one SVG unit is `u` pixels of the 4x surface.
+/// A line's width on the supersampled canvas, never under `MIN_LINE` (0 stays 0: a filled shape).
+fn line_w(w: i32) -> i32 {
+    if w <= 0 {
+        w
+    } else {
+        w.max((MIN_LINE * SS as f64).ceil() as i32)
+    }
+}
+
 struct Pen {
     s: Surf,
     u: f64,
@@ -129,7 +118,7 @@ impl Pen {
 
     /// `stroke(points, width)`: lines `max(1, int(width * u))` wide with a disc on every point.
     fn stroke(&mut self, points: &[(f64, f64)], width: f64) {
-        let w = ((width * self.u) as i32).max(1);
+        let w = line_w(((width * self.u) as i32).max(1));
         let pts: Vec<(f64, f64)> = points.iter().map(|&(x, y)| self.P(x, y)).collect();
         for ab in pts.windows(2) {
             pg::line_f(&mut self.s, self.col, ab[0], ab[1], w);
@@ -141,13 +130,13 @@ impl Pen {
 
     fn polygon(&mut self, points: &[(f64, f64)], width: i32) {
         let pts: Vec<(f64, f64)> = points.iter().map(|&(x, y)| self.P(x, y)).collect();
-        pg::polygon(&mut self.s, self.col, &pts, width);
+        pg::polygon(&mut self.s, self.col, &pts, line_w(width));
     }
 
     /// `pygame.draw.circle(surf, col, P(x, y), r * u, width)`.
     fn circle(&mut self, x: f64, y: f64, r: f64, width: i32) {
         let c = self.P(x, y);
-        pg::circle(&mut self.s, self.col, c, r * self.u, width);
+        pg::circle(&mut self.s, self.col, c, r * self.u, line_w(width));
     }
 
     /// `pygame.draw.rect(surf, col, (*P(x, y), w * u, h * u), width, border_radius=radius)`.
@@ -157,7 +146,7 @@ impl Pen {
             &mut self.s,
             self.col,
             (px, py, w * self.u, h * self.u),
-            width,
+            line_w(width),
             radius,
         );
     }
@@ -170,7 +159,7 @@ impl Pen {
             (px, py, w * self.u, h * self.u),
             a0,
             a1,
-            width,
+            line_w(width),
         );
     }
 
@@ -294,6 +283,18 @@ pub fn icon_image(icon: Icon, size: u32, color: Color32) -> crate::raster::Image
                 p.rect(x, y, 7.0, 7.0, iu(2.2), iu(2.0));
             }
         }
+        Icon::Restart if size <= SMALL => {
+            // drawn for its size (at 12 px and under the full drawing closed up into a flame): a thin ring open
+            // a quarter at the top right, and a small head pointing on round
+            let ring: Vec<(f64, f64)> = (0..=36)
+                .map(|i| {
+                    let a = (90.0 + 7.5 * f64::from(i)).to_radians();
+                    (12.0 + 7.5 * a.cos(), 12.0 - 7.5 * a.sin())
+                })
+                .collect();
+            p.stroke(&ring, 2.5);
+            p.polygon(&[(20.0, 4.5), (11.0, 0.0), (11.0, 9.0)], 0);
+        }
         Icon::Restart => {
             // the owner's pick (mock-up 1, 2026-11-03): a circle open at the top right, run clockwise, a solid head at
             // the top pointing on round, the tail end rounded
@@ -349,16 +350,6 @@ pub fn icon_image(icon: Icon, size: u32, color: Color32) -> crate::raster::Image
             }
             p.circle(12.0, 12.0, 6.6, iu(2.2));
         }
-        Icon::Lesson => {
-            // the board, the cap under it, and the tassel
-            p.polygon(&[(1.5, 9.0), (12.0, 4.0), (22.5, 9.0), (12.0, 14.0)], 0);
-            p.stroke(
-                &[(6.0, 11.5), (6.0, 16.5), (12.0, 19.5), (18.0, 16.5), (18.0, 11.5)],
-                2.0,
-            );
-            p.stroke(&[(20.5, 10.0), (20.5, 16.0)], 1.6);
-            p.circle(20.5, 17.0, 1.6, 0);
-        }
         Icon::Width => {
             p.stroke(&[(3.0, 5.0), (3.0, 19.0)], 2.2);
             p.stroke(&[(21.0, 5.0), (21.0, 19.0)], 2.2);
@@ -409,6 +400,123 @@ pub fn icon_image(icon: Icon, size: u32, color: Color32) -> crate::raster::Image
                 p.stroke(&lid, 2.0);
             }
             p.circle(12.0, 12.0, 3.4, 0);
+        }
+        Icon::Undo | Icon::Redo => {
+            // an arc round (12, 13) from the upper left over the top to the lower right, the head on its start
+            let m = if icon == Icon::Undo { 1.0 } else { -1.0 };
+            let pt = |a: f64| (12.0 + m * 7.5 * a.cos(), 13.0 + 7.5 * a.sin());
+            let arc: Vec<(f64, f64)> = (0..=20).map(|i| pt(-2.7 + 3.6 * i as f64 / 20.0)).collect();
+            p.stroke(&arc, 2.2);
+            let (tx, ty) = arc[0];
+            let (nx, ny) = arc[3];
+            let (dx, dy) = (tx - nx, ty - ny);
+            let l = (dx * dx + dy * dy).sqrt().max(1e-6);
+            let (dx, dy) = (dx / l, dy / l);
+            let (ox, oy) = (-dy, dx);
+            let s_ = 4.2;
+            p.stroke(
+                &[
+                    (tx - dx * s_ + ox * s_, ty - dy * s_ + oy * s_),
+                    (tx, ty),
+                    (tx - dx * s_ - ox * s_, ty - dy * s_ - oy * s_),
+                ],
+                2.2,
+            );
+        }
+        Icon::Records => {
+            p.stroke(&[(4.0, 4.5), (4.0, 19.5)], 2.2);
+            p.stroke(&[(9.0, 4.5), (9.0, 19.5)], 2.2);
+            p.stroke(&[(14.0, 5.0), (20.0, 19.0)], 2.2);
+        }
+        Icon::Clock => {
+            p.circle(12.0, 12.0, 9.5, iu(2.0));
+            p.stroke(&[(12.0, 6.8), (12.0, 12.4), (15.8, 14.6)], 2.0);
+        }
+        Icon::Speaker => {
+            p.polygon(
+                &[
+                    (2.5, 9.0),
+                    (6.5, 9.0),
+                    (12.0, 4.5),
+                    (12.0, 19.5),
+                    (6.5, 15.0),
+                    (2.5, 15.0),
+                ],
+                0,
+            );
+            for (r, half) in [(4.2, 0.85), (8.2, 0.85)] {
+                let wave: Vec<(f64, f64)> = (0..=16)
+                    .map(|i| {
+                        let a = -half + 2.0 * half * i as f64 / 16.0;
+                        (12.6 + r * a.cos(), 12.0 + r * a.sin())
+                    })
+                    .collect();
+                p.stroke(&wave, 2.0);
+            }
+        }
+        Icon::Knob => {
+            p.circle(12.0, 13.4, 7.0, iu(2.1));
+            p.stroke(&[(12.6, 12.4), (15.0, 8.8)], 2.2);
+            // (the marks from seven o'clock over the top to five)
+            for i in 0..5 {
+                let a = PI * (0.75 + 1.5 * i as f64 / 4.0);
+                let at = |r: f64| (12.0 + r * a.cos(), 13.4 + r * a.sin());
+                p.stroke(&[at(10.2), at(11.4)], 1.9);
+            }
+        }
+        Icon::Screen => {
+            p.rect(2.5, 4.0, 19.0, 13.0, iu(2.0), iu(2.5));
+            p.stroke(&[(12.0, 17.0), (12.0, 20.5)], 2.0);
+            p.stroke(&[(8.0, 20.5), (16.0, 20.5)], 2.0);
+        }
+        Icon::Widget => {
+            // the larger window's edge stops where the small one stands
+            p.stroke(
+                &[(10.0, 18.5), (3.5, 18.5), (3.5, 4.5), (20.5, 4.5), (20.5, 10.0)],
+                2.0,
+            );
+            p.rect(12.5, 12.5, 9.5, 7.5, 0, iu(1.8));
+        }
+        Icon::Info => {
+            p.circle(12.0, 12.0, 9.5, iu(2.0));
+            p.circle(12.0, 7.6, 1.4, 0);
+            p.stroke(&[(12.0, 11.4), (12.0, 16.8)], 2.2);
+        }
+        Icon::Flask => {
+            // the lip, the glass, and what's in it
+            p.stroke(&[(8.0, 3.2), (16.0, 3.2)], 2.0);
+            p.stroke(
+                &[
+                    (9.7, 3.2),
+                    (9.7, 9.6),
+                    (4.2, 18.6),
+                    (5.6, 20.8),
+                    (18.4, 20.8),
+                    (19.8, 18.6),
+                    (14.3, 9.6),
+                    (14.3, 3.2),
+                ],
+                2.0,
+            );
+            p.stroke(&[(7.4, 15.2), (16.6, 15.2)], 2.0);
+        }
+        Icon::Help => {
+            p.circle(12.0, 12.0, 9.5, iu(2.0));
+            let hook: Vec<(f64, f64)> = (0..=12)
+                .map(|i| {
+                    let a = PI + 1.6 * PI * i as f64 / 12.0;
+                    (12.0 + 3.2 * a.cos(), 9.6 + 3.0 * a.sin())
+                })
+                .collect();
+            let mut hook = hook;
+            hook.push((12.0, 14.2));
+            p.stroke(&hook, 2.1);
+            p.circle(12.0, 17.4, 1.3, 0);
+        }
+        Icon::Save => {
+            p.rect(4.0, 4.0, 16.0, 16.0, iu(2.0), iu(2.5));
+            p.rect(8.0, 4.0, 7.0, 5.5, iu(1.8), 0);
+            p.rect(8.0, 13.0, 8.0, 5.0, 0, iu(1.0));
         }
         Icon::Shuffle => {
             // two lines swapping places on an S-curve, each with its arrowhead at the right
@@ -480,6 +588,26 @@ pub fn ink_icon(p: &Painter, ic: Icon, center: Pos2, size: f32, color: Color32, 
 mod tests {
     use super::*;
 
+    /// Settings' pages (P62.7): each draws, and no two alike.
+    #[test]
+    fn the_settings_symbols_draw_and_differ() {
+        let pages = [
+            Icon::Speaker,
+            Icon::Clock,
+            Icon::Knob,
+            Icon::Screen,
+            Icon::Widget,
+            Icon::Records,
+            Icon::Info,
+            Icon::Flask,
+        ]
+        .map(|i| icon_image(i, 20, Color32::WHITE).rgba);
+        for (i, a) in pages.iter().enumerate() {
+            assert!(a.chunks(4).filter(|px| px[3] > 128).count() > 20);
+            assert!(pages[..i].iter().all(|b| b != a));
+        }
+    }
+
     /// An infinite or huge size makes a bounded icon, not one of i32::MAX pixels (0.6.0's Linux QA's abort).
     #[test]
     fn icon_size_is_bounded() {
@@ -492,74 +620,14 @@ mod tests {
         assert_eq!((img.w, img.h), (1024, 1024));
     }
 
-    const ALL: [(Icon, &str); 30] = [
-        (Icon::Play, "play"),
-        (Icon::Pause, "pause"),
-        (Icon::Stop, "stop"),
-        (Icon::Back, "back"),
-        (Icon::Fwd, "fwd"),
-        (Icon::Down, "down"),
-        (Icon::Up, "up"),
-        (Icon::Right, "right"),
-        (Icon::Left, "left"),
-        (Icon::Search, "search"),
-        (Icon::Music, "music"),
-        (Icon::X, "x"),
-        (Icon::XBold, "x_bold"),
-        (Icon::Check, "check"),
-        (Icon::Plus, "plus"),
-        (Icon::Minus, "minus"),
-        (Icon::Grip, "grip"),
-        (Icon::Star, "star"),
-        (Icon::StarOff, "star_off"),
-        (Icon::Lock, "lock"),
-        (Icon::Note, "note"),
-        (Icon::Home, "home"),
-        (Icon::Sliders, "sliders"),
-        (Icon::Grid, "grid"),
-        (Icon::Restart, "restart"),
-        (Icon::Expand, "expand"),
-        (Icon::ArrowLeft, "arrow_left"),
-        (Icon::Synth, "synth"),
-        (Icon::Track, "track"),
-        (Icon::Gear, "gear"),
-    ];
-
+    /// A small icon's thinnest lines still cover `MIN_LINE` pixels (D934): the staff's top line at 12 px was 0.5.
     #[test]
-    fn names_round_trip() {
-        for (ic, name) in ALL {
-            assert_eq!(Icon::from_name(name), Some(ic));
-        }
-        // quickRS's own (no rsplay.neu dump to compare with, so not in ALL)
-        assert_eq!(Icon::from_name("lesson"), Some(Icon::Lesson));
-        for n in ["width", "height", "rows", "shrink", "eye"] {
-            assert!(Icon::from_name(n).is_some());
-        }
-        let img = icon_image(Icon::Lesson, 16, Color32::WHITE);
-        assert!(
-            img.rgba.chunks(4).any(|px| px[3] > 128),
-            "the lesson icon draws something"
-        );
-    }
-
-    /// Every icon against rsplay.neu's `_icon_surface` (QRS_NEU_DUMPS, see keys.rs).
-    #[test]
-    fn neu_parity_icons() {
-        let Ok(dir) = std::env::var("QRS_NEU_DUMPS") else {
-            return;
-        };
-        let mut bad = Vec::new();
-        let mut n = 0;
-        for (ic, name) in ALL {
-            for sz in [12u32, 14, 16, 21, 23, 27, 45] {
-                n += 1;
-                let got = icon_image(ic, sz, Color32::from_rgb(178, 192, 207));
-                if let Some(e) = crate::raster::tests_cmp(&dir, &format!("icon_{name}_{sz}"), &got) {
-                    bad.push(e);
-                }
-            }
-        }
-        eprintln!("neu icons parity: {n} cases");
-        assert!(bad.is_empty(), "{} of {n} differ:\n{}", bad.len(), bad.join("\n"));
+    fn icon_lines_are_never_under_a_pixel_and_a_quarter() {
+        let img = icon_image(Icon::Staff, 12, Color32::WHITE);
+        // the column left of the note head, over the top line (y = 5 of 24)
+        let ink: f32 = (0..4)
+            .map(|y| img.rgba[(y * img.w + 3) * 4 + 3] as f32 / 255.0)
+            .sum();
+        assert!(ink >= 1.2, "{ink}");
     }
 }

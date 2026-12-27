@@ -8,6 +8,7 @@ use egui::{Align2, Color32, Painter, Pos2, Rect, Stroke, StrokeKind, vec2};
 
 use crate::icons::{self, Icon};
 use crate::liquid::{self, Params};
+use crate::paint::{self, PxRect, pxr, sc};
 use crate::text::{self, Style};
 use crate::theme::t;
 
@@ -16,6 +17,9 @@ pub use crate::liquid::State;
 /// The dark themes' inks on glass: white, or amber on the main action.
 pub const INK_WHITE: Color32 = Color32::from_rgb(214, 220, 226);
 pub const INK_AMBER: Color32 = Color32::from_rgb(246, 190, 84);
+
+/// The dark themes' ink on the main action's glass (D932): paler than `INK_AMBER`, which was 3.7-4.4:1 on it.
+pub const INK_PRIMARY: Color32 = Color32::from_rgb(255, 214, 133);
 
 /// A plate's corner radius at full size (points) and the height from which it's full (smaller keys scale it down).
 const RADIUS: f32 = 16.0;
@@ -32,15 +36,71 @@ pub fn ink(amber: bool) -> Color32 {
     }
 }
 
-/// A primary key's ink: the amber ink, deeper on Daylight (its peach glass under the accent ink was 3.7:1, P54.13,
-/// D426; this is over 5:1).
+/// A primary key's ink: a pale amber on the dark themes' amber glass, a dark brown on Daylight's gold.
 pub fn primary_ink() -> Color32 {
-    let th = t();
-    if th.dark {
-        INK_AMBER
-    } else {
-        crate::raster::mix(th.accent_ink, Color32::BLACK, 0.38)
+    if t().dark { INK_PRIMARY } else { GOLD_INK }
+}
+
+/// Daylight's main key (P61 R2, D1031): solid gold, lit from above, where its glass came out a flat peach. The
+/// face top to bottom, the light along its top lip, its edge and its label (6.3:1 at the foot, 8.7:1 at the top).
+pub const GOLD: [Color32; 2] = [Color32::from_rgb(247, 184, 78), Color32::from_rgb(230, 148, 34)];
+const GOLD_LIP: Color32 = Color32::from_rgb(255, 226, 160);
+const GOLD_EDGE: Color32 = Color32::from_rgb(176, 104, 20);
+pub const GOLD_INK: Color32 = Color32::from_rgb(58, 30, 0);
+
+/// The gold's face in a state: a breath lighter under the pointer, deeper and unlit from above while pressed.
+fn gold_face(state: State) -> [Color32; 2] {
+    let k = |c: Color32, to: Color32, k: f32| crate::raster::mix(c, to, k);
+    match state {
+        State::Normal => GOLD,
+        State::Hover => GOLD.map(|c| k(c, GOLD_LIP, 0.22)),
+        State::Pressed => [k(GOLD[1], GOLD[0], 0.25), k(GOLD[1], GOLD[0], 0.45)],
     }
+}
+
+/// The gold key: one soft brown shadow, its edge, the lip's light, the face.
+fn gold(p: &Painter, plate: Rect, r: f32, state: State) {
+    let ppp = p.pixels_per_point();
+    let pr = PxRect::of(plate, ppp);
+    if pr.w < 4 || pr.h < 6 {
+        return;
+    }
+    let down = state == State::Pressed;
+    p.add(
+        egui::epaint::Shadow {
+            offset: [0, if down { 1 } else { 2 }],
+            blur: if down { 3 } else { 7 },
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(96, 54, 10, if down { 70 } else { 90 }),
+        }
+        .as_shape(plate, r),
+    );
+    let one = pxr(1.0, sc(ppp)).max(1);
+    let rr = r * ppp;
+    let shrunk = |d: i32, top: i32| PxRect {
+        x: pr.x + d,
+        y: pr.y + d + top,
+        w: pr.w - 2 * d,
+        h: pr.h - 2 * d - top,
+    };
+    let inner = (rr - one as f32).max(0.0);
+    paint::rrect_mesh(p, pr, rr, |_, _| GOLD_EDGE, None);
+    let [top, foot] = gold_face(state);
+    let lip = if down {
+        crate::raster::mix(top, GOLD_EDGE, 0.35)
+    } else {
+        GOLD_LIP
+    };
+    paint::rrect_mesh(p, shrunk(one, 0), inner, |_, _| lip, None);
+    let face = shrunk(one, one);
+    let (y0, h) = (face.y as f32, face.h.max(1) as f32);
+    paint::rrect_mesh(
+        p,
+        face,
+        inner,
+        |_, y| crate::raster::mix(top, foot, ((y - y0) / h).clamp(0.0, 1.0)),
+        None,
+    );
 }
 
 /// A plate's corner radius: a disc's half its size, a key's 16 points from 36 points high, less below.
@@ -77,12 +137,16 @@ pub fn plate(p: &Painter, plate: Rect, state: State, alpha: f32) {
     liquid::plate(p, plate, radius_of(plate), &faint(Params::key(state), alpha));
 }
 
-/// The main action's plate: amber-tinted glass with an amber rim (P54.7, D243, kept), a faint amber edge.
+/// The main action's plate: amber-tinted glass with an amber rim (P54.7, D243, kept), a faint amber edge; on a light
+/// theme a gold key.
 pub fn primary(p: &Painter, plate: Rect, state: State) {
     if plate.width() < 2.0 || plate.height() < 2.0 {
         return;
     }
     let r = radius_of(plate);
+    if !t().dark {
+        return gold(p, plate, r, state);
+    }
     liquid::plate(p, plate, r, &Params::primary(state));
     p.rect_stroke(
         plate,
@@ -184,6 +248,47 @@ mod tests {
         assert_eq!(ink(false), t().text);
         assert_eq!(ink(true), t().accent_ink);
         theme::set_theme(ThemeName::Midnight);
+    }
+
+    /// The main key's label over its own tinted glass, on the page and on a raised card (D932), 4.5:1 or more.
+    #[test]
+    fn the_primary_label_reads_on_its_glass() {
+        let _lock = crate::raster::THEME_LOCK.lock();
+        for n in [ThemeName::Midnight, ThemeName::Graphite, ThemeName::Black] {
+            theme::set_theme(n);
+            let th = t();
+            for state in [State::Normal, State::Hover] {
+                let tint = Params::primary(state).tint.to_srgba_unmultiplied();
+                for face in [th.base, crate::raster::mix(th.base, th.hilite, 0.05)] {
+                    let k = tint[3] as f32 / 255.0;
+                    let bg = crate::raster::mix(face, Color32::from_rgb(tint[0], tint[1], tint[2]), k);
+                    let c = crate::theme::contrast(primary_ink(), bg);
+                    // (hover lifts the glass a little: AA less a breath)
+                    let min = if state == State::Normal { 4.5 } else { 4.0 };
+                    assert!(c >= min, "{n:?} {state:?} {c:.2}");
+                }
+            }
+        }
+        theme::set_theme(ThemeName::Midnight);
+    }
+
+    /// Daylight's gold carries its label, and stands out from the page, a card and a well (the peach was 1.42:1).
+    #[test]
+    fn daylights_gold_key_reads() {
+        use crate::theme::contrast;
+        let th = ThemeName::Daylight.palette();
+        for state in [State::Normal, State::Hover, State::Pressed] {
+            for c in gold_face(state) {
+                assert!(
+                    contrast(GOLD_INK, c) >= 6.0,
+                    "{state:?} {:.2}",
+                    contrast(GOLD_INK, c)
+                );
+            }
+        }
+        for bg in [th.base, th.card, th.screen] {
+            assert!(contrast(GOLD_EDGE, bg) >= 2.5, "{:.2}", contrast(GOLD_EDGE, bg));
+        }
     }
 
     #[test]

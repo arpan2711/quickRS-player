@@ -498,8 +498,13 @@ mod tests {
         // the songs already there (as a run before would have left them): skipped, not converted again
         let first = qrs_library::feedpak_export::default_out(&src.join("one_p.psarc"), &test_keys(), None);
         let stem = first.file_stem().unwrap().to_string_lossy().into_owned();
-        for f in [format!("{stem}.feedpak"), format!("{stem} (2).feedpak")] {
-            std::fs::write(to.join(f), b"x").unwrap();
+        for (f, from) in [
+            (format!("{stem}.feedpak"), "one_p.psarc|"),
+            (format!("{stem} (2).feedpak"), "two_p.psarc|"),
+        ] {
+            let manifest = format!("title: T\nrocksmith:\n  rsplay_id: \"{from}\"\n");
+            let files = [("manifest.yaml".to_string(), manifest.into_bytes())].into();
+            qrs_library::feedpak_export::write_zip(&files, &to.join(f), None).unwrap();
         }
         let r = go(std::slice::from_ref(&src), &to, false);
         assert_eq!(

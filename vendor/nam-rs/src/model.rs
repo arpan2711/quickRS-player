@@ -628,6 +628,9 @@ struct RawWaveNetConfig {
 
 impl RawWaveNetConfig {
     fn normalize(self) -> Result<WaveNetConfig, String> {
+        if self.layers.len() > crate::limits::MAX_ARRAYS {
+            return Err("too many layer-arrays".into());
+        }
         let layers = self
             .layers
             .into_iter()
@@ -822,6 +825,17 @@ impl RawLayerArrayConfig {
         let n = self.dilations.len();
         if n == 0 {
             return Err("layer-array has no dilations".into());
+        }
+        if n > crate::limits::MAX_LAYERS {
+            return Err(format!("layer-array has {n} layers (at most 256)"));
+        }
+        // (a single activation or gating value is copied once per layer: a huge one, many times over)
+        let small = |v: &serde_json::Value| v.is_array() || v.to_string().len() <= 1024;
+        if !(small(&self.activation)
+            && self.gating_mode.as_ref().is_none_or(small)
+            && self.secondary_activation.as_ref().is_none_or(small))
+        {
+            return Err("layer-array activation is too long".into());
         }
 
         let kernel_sizes = match (self.kernel_size, self.kernel_sizes) {

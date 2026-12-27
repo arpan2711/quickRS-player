@@ -3,17 +3,13 @@
 //! "songs.psarc|WalkThisWay"), so they survive the library moving drive. New here: `aliases`, canonical song ids
 //! ("artist|title") pointing at every source id a song was played from, so a psarc and its converted feedpak share
 //! one history (PLAN.md section 5). Also new: `licks`, stretches of songs saved from the player (P11.1), and
-//! `lessons`, how far you've got with each lesson's riffs (P13.3), and `song_audio`, each song's pitch shift and
-//! stem mix (P20.3). Unknown keys survive a save.
+//! `song_audio`, each song's pitch shift and
+//! stem mix (P20.3). Unknown keys survive a save (the removed Lessons' `lessons` among them, D1110).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use serde_json::{Map, Value, json};
-
-use crate::lessons::RiffProgress;
-
-use crate::paths::write_atomic;
 
 /// Days since a song was last played before it's "due again" (`due_again`).
 pub const DUE_DAYS: f64 = 14.0;
@@ -155,23 +151,37 @@ pub struct StemSetting {
     pub solo: bool,
 }
 
-/// A song's own audio settings (P20.3): its pitch shift (semitones) and, for a stemmed feedpak, its stem mix by
-/// stem id (empty: the pack's own mix).
+/// A song's own audio settings (P20.3): its pitch shift (semitones), for a stemmed feedpak its stem mix by stem id
+/// (empty: the pack's own mix), and its chart sync (ms, + notes later than the music: for a song charted out of step
+/// with its own music; this song only, never the player's latency).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SongAudio {
     pub pitch: i32,
     pub stems: BTreeMap<String, StemSetting>,
+    pub sync_ms: i32,
+    /// The chart sync was set by the results card's "Fix this song" (once a song: offered again only after it's
+    /// moved by hand or the fix is undone).
+    pub sync_fixed: bool,
 }
+
+/// The most a song's chart sync may move its notes (ms).
+pub const SYNC_MAX_MS: i32 = 500;
 
 impl SongAudio {
     pub fn is_default(&self) -> bool {
-        self.pitch == 0 && self.stems.is_empty()
+        self.pitch == 0 && self.stems.is_empty() && self.sync_ms == 0 && !self.sync_fixed
     }
 
     fn from_json(v: &Value) -> Option<SongAudio> {
         let m = v.as_object()?;
         let mut a = SongAudio {
             pitch: m.get("pitch").and_then(Value::as_i64).unwrap_or(0).clamp(-24, 24) as i32,
+            sync_ms: m
+                .get("sync_ms")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .clamp(-SYNC_MAX_MS as i64, SYNC_MAX_MS as i64) as i32,
+            sync_fixed: m.get("sync_fixed").and_then(Value::as_bool).unwrap_or(false),
             ..Default::default()
         };
         if let Some(Value::Object(st)) = m.get("stems") {
@@ -198,6 +208,12 @@ impl SongAudio {
         let mut m = Map::new();
         if self.pitch != 0 {
             m.insert("pitch".into(), json!(self.pitch));
+        }
+        if self.sync_ms != 0 {
+            m.insert("sync_ms".into(), json!(self.sync_ms));
+        }
+        if self.sync_fixed {
+            m.insert("sync_fixed".into(), json!(true));
         }
         if !self.stems.is_empty() {
             let mut st = Map::new();
@@ -227,8 +243,6 @@ pub struct UserData {
     pub aliases: BTreeMap<String, BTreeSet<String>>,
     /// Saved licks, oldest first (as they were saved).
     pub licks: Vec<Lick>,
-    /// Lesson id -> its progress ({"riffs": {riff id -> `RiffProgress`}, and anything else kept as it was}).
-    pub lessons: Map<String, Value>,
     /// Song id -> its pitch shift and stem mix (only songs that were changed).
     pub song_audio: BTreeMap<String, SongAudio>,
     /// Keys this version doesn't use, kept as they were.
@@ -338,9 +352,6 @@ impl UserData {
         if let Some(Value::Array(l)) = d.remove("licks") {
             u.licks = l.iter().filter_map(Lick::from_json).collect();
         }
-        if let Some(Value::Object(l)) = d.remove("lessons") {
-            u.lessons = l;
-        }
         if let Some(Value::Object(a)) = d.remove("song_audio") {
             for (k, v) in a {
                 if let Some(sa) = SongAudio::from_json(&v).filter(|s| !s.is_default()) {
@@ -386,9 +397,6 @@ impl UserData {
                 Value::Array(self.licks.iter().map(Lick::to_json).collect()),
             );
         }
-        if !self.lessons.is_empty() {
-            doc.insert("lessons".into(), Value::Object(self.lessons.clone()));
-        }
         if !self.song_audio.is_empty() {
             let mut sa = Map::new();
             for (k, v) in &self.song_audio {
@@ -412,7 +420,7 @@ impl UserData {
         let fmt = serde_json::ser::PrettyFormatter::with_indent(b" ");
         let mut ser = serde_json::Serializer::with_formatter(&mut buf, fmt);
         if serde::Serialize::serialize(&self.to_json(), &mut ser).is_ok() {
-            let _ = write_atomic(&self.path, &buf);
+            let _ = crate::saver::save(&self.path, buf);
         }
     }
 
@@ -646,52 +654,6 @@ impl UserData {
                 .then(b.cmp(&a))
         });
         v
-    }
-
-    // -- lessons (P13.3) --------------------------------------------------------------------------------------
-
-    /// How far you've got with a lesson's riff (the default when it hasn't been opened).
-    pub fn riff_progress(&self, lesson: &str, riff: &str) -> RiffProgress {
-        self.lessons
-            .get(lesson)
-            .and_then(|l| l.get("riffs"))
-            .and_then(|r| r.get(riff))
-            .map(RiffProgress::from_json)
-            .unwrap_or_default()
-    }
-
-    /// Keep a riff's progress (saves).
-    pub fn set_riff_progress(&mut self, lesson: &str, riff: &str, p: &RiffProgress) {
-        let l = self
-            .lessons
-            .entry(lesson.to_string())
-            .or_insert_with(|| json!({}));
-        if !l.is_object() {
-            *l = json!({});
-        }
-        if let Some(lm) = l.as_object_mut() {
-            let riffs = lm.entry("riffs").or_insert_with(|| json!({}));
-            if !riffs.is_object() {
-                *riffs = json!({});
-            }
-            if let Some(rm) = riffs.as_object_mut() {
-                rm.insert(riff.to_string(), p.to_json());
-            }
-        }
-        self.save();
-    }
-
-    /// Start a riff again from its first step (saves).
-    pub fn forget_riff(&mut self, lesson: &str, riff: &str) {
-        if let Some(rm) = self
-            .lessons
-            .get_mut(lesson)
-            .and_then(|l| l.get_mut("riffs"))
-            .and_then(|r| r.as_object_mut())
-            && rm.remove(riff).is_some()
-        {
-            self.save();
-        }
     }
 
     // -- a song's pitch and stem mix ---------------------------------------------------------------------------
@@ -1091,6 +1053,17 @@ mod tests {
         let back = UserData::load(&p);
         assert_eq!(back.song_audio("a.feedpak|"), a);
         assert!(std::fs::read_to_string(&p).unwrap().contains("song_audio"));
+        // a song's chart sync alone is kept too, and read back within its limit
+        let synced = SongAudio {
+            sync_ms: -35,
+            sync_fixed: true,
+            ..Default::default()
+        };
+        u.set_song_audio("b.psarc|", synced.clone());
+        assert_eq!(UserData::load(&p).song_audio("b.psarc|"), synced);
+        let far = SongAudio::from_json(&json!({"sync_ms": 9000})).unwrap();
+        assert_eq!(far.sync_ms, SYNC_MAX_MS);
+        u.set_song_audio("b.psarc|", SongAudio::default());
         u.set_song_audio("a.feedpak|", SongAudio::default());
         let back = UserData::load(&p);
         assert!(back.song_audio.is_empty());
@@ -1155,7 +1128,7 @@ mod tests {
     }
 
     #[test]
-    fn lesson_progress_round_trips_and_keeps_other_keys() {
+    fn progress_in_the_removed_lessons_is_kept() {
         let p = tmp("lessons");
         std::fs::write(
             &p,
@@ -1165,26 +1138,11 @@ mod tests {
         )
         .unwrap();
         let mut u = UserData::load(&p);
-        let mut smoke = u.riff_progress("by-ear-1", "smoke");
-        assert_eq!((smoke.step.as_str(), smoke.listens), ("listen", 2));
-        assert_eq!(u.riff_progress("by-ear-1", "other"), RiffProgress::default());
-        assert_eq!(u.riff_progress("nope", "smoke"), RiffProgress::default());
-        smoke.step = "notes".into();
-        smoke.found = 3;
-        u.set_riff_progress("by-ear-1", "smoke", &smoke);
-        u.set_riff_progress("by-ear-2", "a", &RiffProgress::default());
-        let back = UserData::load(&p);
-        let s = back.riff_progress("by-ear-1", "smoke");
-        assert_eq!((s.step.as_str(), s.found), ("notes", 3));
-        assert_eq!(s.other.get("mood"), Some(&json!("good")));
-        assert_eq!(back.lessons["by-ear-1"]["note"], json!("mine"));
-        assert!(back.lessons.contains_key("by-ear-2"));
-        let mut u = back;
-        u.forget_riff("by-ear-1", "smoke");
-        assert_eq!(
-            UserData::load(&p).riff_progress("by-ear-1", "smoke"),
-            RiffProgress::default()
-        );
+        u.toggle_favorite(&["a.psarc|A".to_string()]);
+        let kept = UserData::load(&p).to_json();
+        assert_eq!(kept["lessons"]["by-ear-1"]["note"], json!("mine"));
+        assert_eq!(kept["lessons"]["by-ear-1"]["riffs"]["smoke"]["listens"], json!(2));
+        assert_eq!(kept["favorites"], json!(["a.psarc|A"]));
     }
 
     #[test]

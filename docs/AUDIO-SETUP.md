@@ -89,7 +89,8 @@ new guitar input is offered to you.
 
 On a Mac the first use of an input brings up macOS's microphone question. See
 [INSTALL](INSTALL.md#macos). On Linux, pick your interface in your desktop's
-sound settings and leave quickRS on *System default input*. See
+sound settings and leave quickRS on *Automatic*, which takes a Real Tone Cable
+directly and otherwise the system's default input. See
 [INSTALL](INSTALL.md#linux).
 
 

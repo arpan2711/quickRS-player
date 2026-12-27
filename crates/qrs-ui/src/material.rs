@@ -393,34 +393,6 @@ mod tests {
         assert_eq!(random(16807), 282475249);
     }
 
-    /// The sheets against rsplay.material's (QRS_NEU_DUMPS, see keys.rs): rounded to bytes, to within a level.
-    #[test]
-    fn neu_parity_sheets() {
-        let Ok(dir) = std::env::var("QRS_NEU_DUMPS") else {
-            return;
-        };
-        let s = 1440.0f64 / 1400.0;
-        let mut bad = Vec::new();
-        for (m, name) in [
-            (Mat::Tortoise, "tortoise"),
-            (Mat::Abalone, "abalone"),
-            (Mat::Aluminium, "aluminium"),
-        ] {
-            let sh = build_sheet64(m, s);
-            let mut img = crate::raster::Image::new(sh.w, sh.h);
-            for (i, c) in sh.rgb.iter().enumerate() {
-                for ch in 0..3 {
-                    img.rgba[i * 4 + ch] = (c[ch] + 0.5).clamp(0.0, 255.0) as u8;
-                }
-                img.rgba[i * 4 + 3] = 255;
-            }
-            if let Some(e) = crate::raster::tests_cmp(&dir, &format!("sheet_{name}"), &img) {
-                bad.push(e);
-            }
-        }
-        assert!(bad.is_empty(), "{}", bad.join("\n"));
-    }
-
     #[test]
     fn sheets_tile_and_stay_in_their_ramp() {
         for m in [Mat::Tortoise, Mat::Abalone, Mat::Aluminium] {

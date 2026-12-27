@@ -4,6 +4,7 @@
 //! something stands in the way of playing (P54.6; it was a strip summing up every Settings page). Laid out in the
 //! Python app's whole pixels, as the library (`px`, `snap`).
 
+use qrs_ui::tip::TipExt;
 use std::collections::HashMap;
 
 use chrono::{Datelike, Local, TimeZone};
@@ -24,6 +25,7 @@ use crate::library::{
 };
 use crate::player::history::{self, Gist};
 use crate::state::AppState;
+use crate::still;
 
 fn local(t: f64) -> Option<chrono::DateTime<Local>> {
     Local.timestamp_opt(t as i64, 0).single()
@@ -49,6 +51,13 @@ pub fn played_when(t: f64) -> String {
             format!("played {} {}{year}", lt.day(), lt.format("%b"))
         }
     }
+}
+
+/// The day alone: "today", "yesterday", "Monday", "13 Oct".
+pub fn day_word(t: f64) -> String {
+    let when = played_when(t);
+    let when = when.strip_prefix("played ").unwrap_or(&when);
+    when.split(", ").next().unwrap_or("").to_string()
 }
 
 /// When a run was played: "13 Oct 17:42" (with the year when asked, or when it isn't this year).
@@ -91,7 +100,7 @@ pub fn songs_note(st: &AppState) -> String {
         format!("put them in {}", dirs.join(" or "))
     };
     format!(
-        "Songs are RS 2014 song files (.psarc: the game's own songs and the ones you bought for it, or \
+        "Songs are RS2014 song files (.psarc: the game's own songs and the ones you bought for it, or \
          custom charts) or .feedpak files (an open format for charts and their audio). quickRS doesn't come with \
          songs: {put}, or drop a song file on the window."
     )
@@ -115,6 +124,8 @@ pub struct HomeView {
     review: Option<(String, u64, Option<LastReview>)>,
     /// The shelf's tab picked by hand: true for Good to start with (None: that one while little has been played).
     starters_tab: Option<bool>,
+    /// The welcome's "What are these?" (song files), opened.
+    what_open: bool,
 }
 
 impl HomeView {
@@ -152,6 +163,18 @@ impl HomeView {
             .collect();
         v.sort_by(|a, b| b.0.total_cmp(&a.0));
         v.into_iter().take(n).map(|x| x.1).collect()
+    }
+
+    /// The song setup and the welcome name: the first easy one (`starters`), else the easiest that plays (false).
+    pub(crate) fn first_song(st: &AppState) -> Option<(usize, bool)> {
+        if let Some(&g) = Self::starters(st, 1).first() {
+            return Some((g, true));
+        }
+        let bass = st.instrument().is_bass();
+        (0..st.groups.len())
+            .filter(|&g| st.listed(g) && st.song(g).playable())
+            .min_by_key(|&g| (levels::song_level(st.song(g), bass).unwrap_or(u8::MAX), g))
+            .map(|g| (g, false))
     }
 
     /// Songs good to start with (D137): the easy ones (level 1-3 for your instrument), those not played yet or
@@ -200,7 +223,7 @@ impl HomeView {
             if !out.contains(&g) && recent.first() != Some(&g) {
                 out.push(g);
                 title = if recent.len() > 1 {
-                    "Recently played & favourites".into()
+                    "Recent & favourites".into()
                 } else {
                     "Your favourites".into()
                 };
@@ -253,6 +276,8 @@ impl HomeView {
                             lv.skip_text = Some('l'); // the same key press also types "l": don't search for it
                         }
                     }
+                    // (no songs yet: Enter is the bright key's)
+                    Key::Enter if st.songs.is_empty() && !st.scanning() => self.reqs.push(Req::AddFolder),
                     Key::Enter => lv.go(st, View::All),
                     Key::F if modifiers.command => lv.go(st, View::All),
                     Key::A if !modifiers.command => self.reqs.push(Req::Room),
@@ -317,6 +342,7 @@ impl HomeView {
             &p,
             boxr,
             "",
+            &Default::default(),
             &format!("Search {}", songs(total)),
             &["Ctrl", "F"],
             (false, false),
@@ -346,7 +372,17 @@ impl HomeView {
         let top = hy + px(26.0) + px(24.0);
         let room = strip.min.y - px(24.0) - top; // for the hero and the row of covers under it
         let hero_h = trunc_px((220.0 * s).max((300.0 * s).min(ipx(room) - 300.0 * s)));
-        let hero = Rect::from_min_size(pos2(main.min.x, top), vec2(main.width(), hero_h));
+        // (no songs at all, so no shelf either: the welcome has the page, a taller card in the middle of it, R3 B4)
+        let alone = recent.is_empty() && shelf.is_empty() && starters.is_empty() && !st.whats_new;
+        let hero = if alone {
+            let h = snap((room * 0.72).clamp(px(220.0).min(room), px(460.0)));
+            Rect::from_min_size(
+                pos2(main.min.x, snap(top + (room - h) * 0.42)),
+                vec2(main.width(), h),
+            )
+        } else {
+            Rect::from_min_size(pos2(main.min.x, top), vec2(main.width(), hero_h))
+        };
         match recent.first() {
             Some(&g) => self.draw_carry_on(ui, lv, st, hero, g),
             None => self.draw_welcome(ui, lv, st, hero),
@@ -460,7 +496,7 @@ impl HomeView {
         let since = from.as_ref().map(|f| format!(" since {f}")).unwrap_or_default();
         let words = if setup {
             format!(
-                "Here's what changed{since}. Run the setup again to go through it? Your songs, scores and settings stay as they are."
+                "Here's what changed{since}. Go through the first-time setup again? Your songs, scores and settings stay as they are."
             )
         } else {
             format!("Here's what changed{since}. Your songs, scores and settings stay as they are.")
@@ -493,7 +529,7 @@ impl HomeView {
         let mut bx = x;
         let keys: &[(&str, &str, bool)] = if setup {
             &[
-                ("Run setup", "setup", true),
+                ("First-time setup", "setup", true),
                 ("Not now", "later", false),
                 ("Don't ask again", "never", false),
             ]
@@ -596,6 +632,16 @@ impl HomeView {
             return;
         };
         let ids = st.ids(g);
+        #[cfg(feature = "shots")]
+        if SHOT_LOOP.load(std::sync::atomic::Ordering::Relaxed)
+            && let Some(sid) = ids.first()
+        {
+            // (the shape `keep_left_loop` writes)
+            st.config.set(
+                crate::player::LEFT_LOOP,
+                serde_json::json!({"sid": sid, "part": arr.key, "a": 16.0, "b": 32.0, "bars": [2, 5]}),
+            );
+        }
         let runs_w = trunc_px((300.0 * scale()).min(ipx(r.width()) * 0.28));
         let runs = Rect::from_min_size(pos2(r.max.x - pad - runs_w, r.min.y + pad), vec2(runs_w, size));
         if self.draw_best_runs(ui, st, runs, &ids, &arr.name) {
@@ -698,6 +744,43 @@ impl HomeView {
                 self.reqs.push(Req::Settings(page));
             }
         }
+        // the loop you left, offered first in the row (quiet: Play still starts from the top; a chip that no longer
+        // fits beside it goes)
+        if warn.is_none()
+            && let Some((a, b, words)) = left_loop(st, &ids, &arr.key)
+        {
+            let lw = button_width(&ctx, &words, "", 13.0, false) + px(8.0);
+            let again = Rect::from_min_size(pos2(cx, y), vec2(lw.min(tw), px(34.0)));
+            if button(
+                ui,
+                again,
+                "home-loop",
+                &words,
+                "",
+                ButtonStyle {
+                    size: 13.0,
+                    r: Some(10.0),
+                    ..Default::default()
+                },
+            )
+            .clicked()
+            {
+                st.config.set("last_arrangement", arr.name.to_lowercase());
+                let speed = st
+                    .config
+                    .get(crate::player::LEFT_LOOP)
+                    .and_then(|l| l["speed"].as_f64());
+                self.reqs.push(Req::Lick {
+                    g,
+                    part: arr.key.clone(),
+                    start: a,
+                    end: b,
+                    name: String::new(),
+                    speed,
+                });
+            }
+            cx = again.max.x + px(10.0);
+        }
         for (label, value, weight) in chips.into_iter().filter(|_| warn.is_none()) {
             let lw = text::width(&ctx, label, Style::caps(10.0, th.caption).tracked(0.1));
             let chip = Rect::from_min_size(
@@ -798,6 +881,8 @@ impl HomeView {
                 .request_repaint_after(std::time::Duration::from_millis(100));
             return self.review.as_ref().and_then(|r| r.2.clone());
         };
+        // (the practice since counts too: D1074)
+        let stamp = stamp.wrapping_mul(1_000_003) ^ crate::player::progress::spots_stamp();
         if let Some((k, g, r)) = &self.review
             && *k == key
             && *g == stamp
@@ -822,7 +907,20 @@ impl HomeView {
                 Some(_) => {}
             }
         }
-        let r = newest;
+        let mut r = newest;
+        if let Some(run) = &mut r
+            && let Some(gist) = run.gist.take()
+        {
+            let progress = st.data.root.join("progress.json");
+            let mut spots = std::collections::HashMap::new();
+            for id in ids {
+                spots.extend(crate::player::progress::load_spots(
+                    &progress,
+                    &format!("{id}|{part}"),
+                ));
+            }
+            run.gist = Some(history::since_practice(gist, run.acc, run.at, &spots));
+        }
         self.review = Some((key, stamp, r.clone()));
         r
     }
@@ -832,20 +930,12 @@ impl HomeView {
     fn draw_best_runs(&mut self, ui: &Ui, st: &AppState, r: Rect, ids: &[String], part: &str) -> bool {
         let p = ui.painter().clone();
         let th = t();
-        paint::display(&p, r, Some(20.0), 5.0);
         let (x, w) = (r.min.x + px(18.0), r.width() - px(36.0));
         let wrap_w = w + pixels(0.01); // (whole pixels: a hair of room for f32, as blit_text's)
-        caps(
-            &p,
-            &format!("YOUR BEST RUNS  ·  {}", part.to_uppercase()),
-            pos2(x, r.min.y + px(16.0)),
-            11.0,
-            Align2::LEFT_TOP,
-            Some(w),
-        );
         // the last review's lines (text, size, weight, colour), wrapped
         let last = self.last_review(st, ids, part);
-        let mut rows: Vec<(String, f32, u16, egui::Color32)> = Vec::new();
+        // (each wrapped line, and which sentence it is of)
+        let mut rows: Vec<(String, f32, u16, egui::Color32, usize)> = Vec::new();
         match &last {
             Some(lr) => {
                 for (i, l) in history::gist_lines(lr.acc, lr.gist.as_ref()).iter().enumerate() {
@@ -855,7 +945,7 @@ impl HomeView {
                         _ => (13.0, 500, th.caption),
                     };
                     for w in text::wrap(&st.ctx, l, Style::new(size, weight, col), wrap_w) {
-                        rows.push((w, size, weight, col));
+                        rows.push((w, size, weight, col, i));
                     }
                 }
             }
@@ -866,23 +956,64 @@ impl HomeView {
                     Style::new(13.0, 500, th.caption),
                     wrap_w,
                 ) {
-                    rows.push((w, 13.0, 500, th.caption));
+                    rows.push((w, 13.0, 500, th.caption, 0));
                 }
             }
         }
-        let row_h = |size: f32| px(if size >= 14.0 { 20.0 } else { 18.0 });
+        // (a taller step with larger text: its lines touched at 125%, R3)
+        let step = text::line_step(&st.ctx, Style::new(12.0, 500, th.text), px(18.0));
+        let row_h = |size: f32| if size >= 14.0 { step + px(2.0) } else { step };
         let head_h = px(16.0) + px(8.0);
-        let bottom = r.max.y - px(14.0);
         let need = head_h + rows.iter().map(|x| row_h(x.1)).sum::<f32>();
-        let rev_y = snap((bottom - need).min(r.min.y + r.height() * 0.55)).max(r.min.y + px(96.0));
         // the best runs, compact, above it
         let top = st.userdata.top(ids, part);
+        // the card is as tall as what it says, in the middle of its place (R3 C9: with a run or two it was half empty)
+        let run_row = text::line_height(&st.ctx, Style::new(13.0, 800, th.text)) + px(9.0) + px(2.0);
+        let first_h = if top.is_empty() {
+            2.0 * px(18.0)
+        } else {
+            crate::player::runstats::collapse_runs(&top).len().min(3) as f32 * run_row
+        };
+        let h = snap((px(42.0) + first_h + px(14.0)).max(px(96.0)) + need + px(14.0));
+        let r = if h < r.height() {
+            Rect::from_min_size(
+                pos2(r.min.x, snap(r.min.y + (r.height() - h) / 2.0)),
+                vec2(r.width(), h),
+            )
+        } else {
+            r
+        };
+        paint::display(&p, r, Some(20.0), 5.0);
+        caps(
+            &p,
+            &format!("YOUR BEST RUNS  ·  {}", part.to_uppercase()),
+            pos2(x, r.min.y + px(16.0)),
+            11.0,
+            Align2::LEFT_TOP,
+            Some(w),
+        );
+        let bottom = r.max.y - px(14.0);
+        let rev_y = snap(bottom - need).max(r.min.y + px(96.0));
         let mut y = r.min.y + px(16.0) + px(16.0) + px(10.0);
+        // (with a run or two the review follows them: the blank goes to the card's foot, not its middle, R2)
+        let rev_y = if top.is_empty() {
+            rev_y
+        } else {
+            let rows_n = crate::player::runstats::collapse_runs(&top).len().min(3) as f32;
+            rev_y
+                .min(snap(y + rows_n * run_row + px(14.0)))
+                .max(r.min.y + px(96.0))
+        };
         let runs_end = rev_y - px(10.0);
         if top.is_empty() {
             for line in text::wrap(
                 &st.ctx,
-                "None yet: play the whole part at full speed and difficulty to set one.",
+                // (a reviewed run below it: say so, rather than "none" over it)
+                if last.is_some() {
+                    "No full-speed best yet. Your last run is reviewed below."
+                } else {
+                    "None yet: play the whole part at full speed and difficulty to set one."
+                },
                 Style::new(13.0, 500, th.caption),
                 wrap_w,
             ) {
@@ -902,21 +1033,52 @@ impl HomeView {
                 y += px(18.0);
             }
         }
-        for (i, run) in top.iter().take(3).enumerate() {
-            if ipx(y + px(24.0)) > ipx(runs_end) {
+        // (equal runs folded into one row, as on the results card; D979)
+        let best = crate::player::runstats::collapse_runs(&top);
+        let lh = text::line_height(&st.ctx, Style::new(13.0, 800, th.text));
+        for (i, row) in best.iter().take(3).enumerate() {
+            let run = &row.run;
+            if ipx(y + lh + px(6.0)) > ipx(runs_end) {
                 break;
             }
             let col = if i == 0 { th.accent_ink } else { th.text_2 };
-            txt(
+            // (the rank apart, "1." in the second ink: "1 77,000" read as 177,000. None for the only run, R2 M9)
+            let mut sx = x;
+            if best.len() > 1 {
+                let rank = txt(
+                    &p,
+                    &format!("{}.", i + 1),
+                    pos2(x, y),
+                    13.0,
+                    th.text_2,
+                    700,
+                    Align2::LEFT_TOP,
+                    None,
+                );
+                sx = rank.max.x + px(8.0);
+            }
+            let shown = txt(
                 &p,
-                &format!("{}   {}", i + 1, group_digits(run.score as usize)),
-                pos2(x, y),
+                &group_digits(run.score as usize),
+                pos2(sx, y),
                 13.0,
                 col,
                 800,
                 Align2::LEFT_TOP,
                 None,
             );
+            if row.times > 1 {
+                txt(
+                    &p,
+                    &format!("\u{d7}{} runs", row.times),
+                    pos2(shown.max.x + px(10.0), y + px(1.0)),
+                    12.0,
+                    th.caption,
+                    700,
+                    Align2::LEFT_TOP,
+                    None,
+                );
+            }
             txt(
                 &p,
                 &fmt_when(run.at, false),
@@ -927,25 +1089,21 @@ impl HomeView {
                 Align2::RIGHT_TOP,
                 None,
             );
-            let bar = Rect::from_min_size(pos2(x, y + px(19.0)), vec2(w, px(5.0)));
-            paint::inset(&p, bar, None, 2.0, Fill::Base);
+            // (4 px under the digits, not an underline of them; 8 px to the next row: D979)
+            let thick = px(2.0).max(pixels(2.0));
+            let bar = Rect::from_min_size(pos2(x, snap(y + lh + px(1.0))), vec2(w, thick));
+            p.rect_filled(bar, thick / 2.0, th.unlit);
             if let Some(acc) = run.acc
                 && acc > 0.0
             {
-                let m = px(1.0).max(pixels(1.0));
-                let fill = Rect::from_min_size(
-                    bar.min + vec2(m, m),
-                    vec2(
-                        trunc_px(ipx(bar.width() - 2.0 * m) * acc).max(bar.height() - 2.0 * m),
-                        bar.height() - 2.0 * m,
-                    ),
-                );
+                let fill =
+                    Rect::from_min_size(bar.min, vec2(trunc_px(ipx(bar.width()) * acc).max(thick), thick));
                 if i == 0 {
                     paint::glow(&p, fill, th.accent, 4.0, None, None);
                 }
                 paint::pill(&p, fill, if i == 0 { th.accent } else { th.bar_line });
             }
-            y += px(30.0);
+            y = snap(bar.max.y + px(8.0));
         }
         // the last review
         let area = Rect::from_min_max(
@@ -972,8 +1130,14 @@ impl HomeView {
             );
         }
         let mut y = rev_y + head_h;
-        for (i, (line, size, weight, col)) in rows.iter().enumerate() {
-            if ipx(y + row_h(*size)) > ipx(bottom + px(4.0)) {
+        for (i, (line, size, weight, col, para)) in rows.iter().enumerate() {
+            // (a sentence goes in whole or not at all: it stopped at "you'd be at about", R3)
+            let rest: f32 = rows[i..]
+                .iter()
+                .filter(|x| x.4 == *para)
+                .map(|x| row_h(x.1))
+                .sum();
+            if ipx(y + rest) > ipx(bottom + px(4.0)) {
                 break;
             }
             let col = if i == 0 && hovered { th.accent_ink } else { *col };
@@ -983,134 +1147,210 @@ impl HomeView {
         clicked
     }
 
+    /// The card on a Home with nothing played yet: a welcome, an easy song to start with, or with no songs at all a
+    /// crate of records and the way to add some. The keys always stay, on a second row in a narrow window: the crate
+    /// and then the words give way (D1046).
     fn draw_welcome(&mut self, ui: &Ui, lv: &mut LibView, st: &mut AppState, r: Rect) {
         let p = ui.painter().clone();
         let th = t();
         paint::raised(&p, r, Some(30.0), 8.0, Fill::Base, 0.0);
-        let (x, y) = (r.min.x + px(40.0), r.min.y + px(30.0));
+        let x = r.min.x + px(40.0);
         let msg = if st.scanning() {
             "Reading your library…"
         } else {
             "Welcome to quickRS"
         };
-        caps(&p, "START HERE", pos2(x, y), 12.0, Align2::LEFT_TOP, None);
-        txt(
-            &p,
-            msg,
-            pos2(x, y + px(22.0)),
-            40.0,
-            th.text,
-            800,
-            Align2::LEFT_TOP,
-            None,
-        );
-        let line = if st.songs.is_empty() && !st.scanning() {
+        // no songs at all: the main key adds a folder of them (P54.7), not easy songs there aren't
+        let empty = st.songs.is_empty() && !st.scanning();
+        let line = if !empty {
+            "Pick a song from your library to start. The last one you played will wait for you here.".into()
+        } else if self.what_open {
             songs_note(st)
         } else {
-            "Pick a song from your library to start. The last one you played will wait for you here.".into()
+            "No songs yet. You can still plug in and play: open the amp room. Songs are .psarc or .feedpak files."
+                .to_string()
         };
-        let lines = text::wrap(
-            &st.ctx,
-            &line,
-            Style::new(15.0, 600, th.text_2),
-            r.width() - px(80.0),
-        );
-        let mut ly = y + px(74.0);
-        for l in lines.iter().take(3) {
-            ly = text::draw(
-                &p,
-                l,
-                pos2(x, ly),
-                Align2::LEFT_TOP,
-                Style::new(15.0, 600, th.text_2),
-                None,
-            )
-            .max
-            .y;
-        }
-        // the newcomer's way in (P37.6b, D136): the lessons when the build has them, else the easy songs
-        let lessons = cfg!(feature = "lessons") && !st.lessons.is_empty();
+        // the newcomer's way in (P37.6b, D136): a named easy song (the setup's last page names the same one)
+        let song = if empty || st.scanning() {
+            None
+        } else {
+            Self::first_song(st).filter(|s| s.1).map(|s| s.0)
+        };
         // (P37.6a: named for what you play)
         let noun = st.instrument().noun();
-        let (new_label, new_view) = if lessons {
-            (format!("New to {noun}? Start with Lessons"), View::Lessons)
+        let (more_label, more_view) = if song.is_some() {
+            ("More easy songs".to_string(), View::Level(0))
         } else {
             (format!("New to {noun}? Start with easy songs"), View::Level(0))
         };
-        // no songs at all: the main key adds a folder of them (P54.7), not easy songs there aren't
-        let empty = st.songs.is_empty() && !st.scanning();
-        let new_label = if empty {
-            "Add a folder of songs…"
+        // the keys: what each is called, its key, and what it does
+        #[derive(Clone, Copy, PartialEq)]
+        enum Do {
+            Main,
+            Room,
+            More,
+            Library,
+            Setup,
+        }
+        let mut keys: Vec<(&str, &str, &str, Do)> = Vec::new();
+        if empty {
+            keys.push(("home-newcomer", "Add a folder of songs…", "", Do::Main));
+            keys.push(("home-second", "Open the amp room", "A", Do::Room));
+        } else if song.is_some() {
+            keys.push(("home-newcomer", "Play an easy song", "", Do::Main));
+            keys.push(("home-second", &more_label, "", Do::More));
         } else {
-            new_label.as_str()
-        };
-        let bh = px(52.0);
-        let by = r.max.y - px(30.0) - bh;
-        let nw = button_width(&st.ctx, new_label, "", 16.0, false);
-        let lw = button_width(&st.ctx, "Open the library", "L", 16.0, false);
-        let sw = button_width(&st.ctx, "Set up quickRS", "", 16.0, false);
-        let fits = nw + lw + sw + px(28.0) <= r.width() - px(80.0);
-        let nb = Rect::from_min_size(pos2(x, by), vec2(nw, bh));
-        if button(
-            ui,
-            nb,
-            "home-newcomer",
-            new_label,
-            "",
-            ButtonStyle {
-                primary: true,
-                size: 16.0,
-                r: Some(16.0),
-                ..Default::default()
-            },
-        )
-        .clicked()
-        {
-            if empty {
-                self.reqs.push(Req::AddFolder);
-            } else {
-                lv.go(st, new_view);
-            }
+            keys.push(("home-newcomer", &more_label, "", Do::Main));
         }
-        let b = Rect::from_min_size(pos2(nb.max.x + px(14.0), by), vec2(lw, bh));
-        if button(
-            ui,
-            b,
-            "home-open-lib",
-            "Open the library",
-            "L",
-            ButtonStyle {
-                size: 16.0,
-                r: Some(16.0),
-                ..Default::default()
-            },
-        )
-        .clicked()
-        {
-            lv.go(st, View::All);
-        }
-        if !fits {
-            return; // (a narrow window: the setup is in Settings, and on the sidebar's pick)
+        if !empty {
+            keys.push(("home-open-lib", "Open the library", "L", Do::Library));
         }
         // the first-time setup again (P23.14; the getting-started welcome's place, P20.2)
-        let g = Rect::from_min_size(pos2(b.max.x + px(14.0), b.min.y), vec2(sw, bh));
-        if button(
-            ui,
-            g,
-            "home-welcome",
-            "Set up quickRS",
-            "",
-            ButtonStyle {
-                size: 16.0,
-                r: Some(16.0),
-                // beside the one main action: a text key on the glass look (P34.5)
-                plain: true,
-                ..Default::default()
-            },
-        )
-        .clicked()
-        {
-            self.reqs.push(Req::Setup);
+        keys.push(("home-welcome", "Set up quickRS", "", Do::Setup));
+        let (bh, gap) = (px(52.0), px(14.0));
+        let widths: Vec<f32> = keys
+            .iter()
+            .map(|k| button_width(&st.ctx, k.1, k.2, 16.0, false))
+            .collect();
+        let all_w = widths.iter().sum::<f32>() + gap * (keys.len() - 1) as f32;
+        let inner = r.max.x - px(40.0) - x;
+        // (a crate of records at the card's right, where your songs' covers will be, D1033: only where it leaves the
+        // keys one row and the words a good line)
+        let pic_h = (r.height() - px(72.0))
+            .min(px(330.0))
+            .min(inner * 0.34 / still::CRATE)
+            // (smaller beside wide keys: larger text)
+            .min((inner - px(48.0) - all_w - 1.0) / still::CRATE);
+        let words_w = inner - pic_h * still::CRATE - px(48.0);
+        let pic = empty && pic_h >= px(120.0) && words_w >= all_w.max(px(420.0));
+        let words_w = if pic { words_w } else { inner };
+        let mut rows: Vec<Vec<(usize, f32)>> = vec![Vec::new()];
+        let mut at = 0.0;
+        for (i, w) in widths.iter().enumerate() {
+            let w = w.min(words_w);
+            if at > 0.0 && at + w > words_w {
+                rows.push(Vec::new());
+                at = 0.0;
+            }
+            if let Some(row) = rows.last_mut() {
+                row.push((i, w));
+            }
+            at += w + gap;
+        }
+        let keys_h = rows.len() as f32 * bh + (rows.len() - 1) as f32 * px(10.0);
+        // the easy song's name goes under its key: over the second row's when there's one
+        let name_h = if song.is_some() { px(24.0) } else { 0.0 };
+        // the words, as many lines as leave the keys whole
+        let lst = Style::new(15.0, 600, th.text_2);
+        let lh = text::line_height(&st.ctx, lst) + px(3.0);
+        let big = if words_w >= px(480.0) { 40.0 } else { 30.0 };
+        let title = Style::new(big, 800, th.text);
+        let title_h = text::line_height(&st.ctx, title);
+        let link = if self.what_open { "Less" } else { "What are these?" };
+        let link_w = text::width(&st.ctx, link, lst);
+        let mut lines = text::wrap(&st.ctx, &line, lst, words_w);
+        let fixed = px(16.0) + px(6.0) + title_h + px(14.0) + px(24.0) + keys_h + name_h;
+        let most = (((r.height() - px(36.0) - fixed) / lh) as usize).max(1);
+        let link_inline = |lines: &[String]| {
+            lines
+                .last()
+                .is_some_and(|l| text::width(&st.ctx, l, lst) + px(8.0) + link_w <= words_w)
+        };
+        if lines.len() + usize::from(empty && !link_inline(&lines)) > most {
+            // (cut at a line's end, the link kept: its tip has the whole of it)
+            let keep = most.saturating_sub(usize::from(empty)).max(1);
+            lines = text::wrap_max(&st.ctx, &line, lst, words_w, keep);
+        }
+        let inline = link_inline(&lines);
+        let n = lines.len() + usize::from(empty && !inline);
+        let block = fixed + n as f32 * lh;
+        let mut y = snap(r.min.y + ((r.height() - block) / 2.0).max(px(16.0)));
+        if pic {
+            let w = pic_h * still::CRATE;
+            let at = pos2(r.max.x - px(40.0) - w, r.center().y - pic_h / 2.0);
+            crate::drawn::crate_of_records(&p, Rect::from_min_size(at, vec2(w, pic_h)));
+        }
+        caps(&p, "START HERE", pos2(x, y), 12.0, Align2::LEFT_TOP, None);
+        y += px(16.0) + px(6.0);
+        text::draw(&p, msg, pos2(x, y), Align2::LEFT_TOP, title, Some(words_w));
+        y += title_h + px(14.0);
+        let mut end = pos2(x, y);
+        for l in &lines {
+            end = text::draw(&p, l, pos2(x, y), Align2::LEFT_TOP, lst, None).right_top();
+            y += lh;
+        }
+        if empty {
+            // (a link in the text, R3 M9: as a key it stood between the words and the real keys)
+            let at = if inline {
+                pos2(end.x + px(8.0), end.y)
+            } else {
+                y += lh;
+                pos2(x, y - lh)
+            };
+            let hit = Rect::from_min_size(at, vec2(link_w, lh)).expand2(vec2(px(6.0), px(4.0)));
+            let resp = interact(ui, hit, "home-whatsongs", Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            let col = if resp.hovered() || resp.has_focus() {
+                th.text
+            } else {
+                th.accent_ink
+            };
+            let lr = text::draw(&p, link, at, Align2::LEFT_TOP, Style { color: col, ..lst }, None);
+            p.hline(
+                lr.x_range(),
+                lr.max.y - px(1.0),
+                egui::Stroke::new(1.0 / p.pixels_per_point(), col.gamma_multiply(0.7)),
+            );
+            if resp.clicked() {
+                self.what_open = !self.what_open;
+            }
+        }
+        y = snap(y + px(24.0));
+        for (k, row) in rows.iter().enumerate() {
+            let mut bx = x;
+            for &(i, w) in row {
+                let (id, label, key, what) = keys[i];
+                let b = Rect::from_min_size(pos2(bx, y), vec2(w, bh));
+                bx = b.max.x + gap;
+                let style = ButtonStyle {
+                    primary: what == Do::Main,
+                    size: 16.0,
+                    r: Some(16.0),
+                    // beside the one main action: a text key on the glass look (P34.5)
+                    plain: what == Do::Setup,
+                    ..Default::default()
+                };
+                if !button(ui, b, id, label, key, style).clicked() {
+                    continue;
+                }
+                match what {
+                    Do::Main if empty => self.reqs.push(Req::AddFolder),
+                    Do::Main => match song {
+                        Some(g) => self.play(lv, st, g),
+                        None => lv.go(st, more_view.clone()),
+                    },
+                    Do::Room => self.reqs.push(Req::Room),
+                    Do::More => lv.go(st, more_view.clone()),
+                    Do::Library => lv.go(st, View::All),
+                    Do::Setup => self.reqs.push(Req::Setup),
+                }
+            }
+            y += bh;
+            if k == 0
+                && let Some(g) = song
+            {
+                let e = st.song(g);
+                text::draw(
+                    &p,
+                    &format!("{}  \u{b7}  {}", e.title, e.artist),
+                    pos2(x + px(4.0), y + px(6.0)),
+                    Align2::LEFT_TOP,
+                    Style::new(13.0, 600, th.text_2),
+                    Some(words_w),
+                );
+                y += name_h;
+            }
+            y += px(10.0);
         }
     }
 
@@ -1171,7 +1411,7 @@ impl HomeView {
                     st.ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
                 if *is_start {
-                    resp.clone().on_hover_text(
+                    resp.clone().tip(
                         "Easy songs (difficulty 1-3) you haven't played to 80% yet: the library's Difficulty \
                          column says how hard every song is",
                     );
@@ -1261,7 +1501,7 @@ impl HomeView {
                 let bc = pos2(tr.max.x + px(11.0), centery(tr));
                 draw_rank(&p, bc, *tier);
                 if hot && ui.rect_contains_pointer(Rect::from_center_size(bc, vec2(px(20.0), px(20.0)))) {
-                    resp.clone().on_hover_text(rank_tip(*acc, part));
+                    resp.clone().tip(rank_tip(*acc, part));
                 }
             }
             txt(
@@ -1275,18 +1515,20 @@ impl HomeView {
                 Some(tw),
             );
             let best = st.userdata.best(&st.ids(g), None);
-            let btxt = match best {
-                Some((score, acc, _)) => format!(
-                    "best {}  ·  {}%",
-                    group_digits(score as usize),
-                    (acc * 100.0).round() as i64
-                ),
-                None => "no score yet".into(),
-            };
-            let btxt = match levels::song_level(&e, st.instrument().is_bass()) {
-                Some(lv_) if start => format!("{} {lv_}/10  ·  {btxt}", qrs_library::PartLevel::word(lv_)),
-                _ => btxt,
-            };
+            let mut items = Vec::new();
+            if let Some(lv_) = levels::song_level(&e, st.instrument().is_bass())
+                && start
+            {
+                items.push(format!("{} {lv_}/10", qrs_library::PartLevel::word(lv_)));
+            }
+            match best {
+                Some((score, acc, _)) => {
+                    items.push(format!("best {}", group_digits(score as usize)));
+                    items.push(format!("{}%", (acc * 100.0).round() as i64));
+                }
+                None => items.push("no score yet".into()),
+            }
+            let btxt = whole_items(ui.ctx(), items, Style::new(12.0, 700, th.text_2), tw);
             txt(
                 &p,
                 &btxt,
@@ -1330,7 +1572,7 @@ impl HomeView {
         )
         .clicked()
         {
-            self.reqs.push(Req::Settings("sound"));
+            self.reqs.push(Req::Settings(crate::settings::nav::LAST));
         }
     }
 }
@@ -1341,6 +1583,14 @@ static SHOT_WARNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 #[cfg(feature = "shots")]
 pub fn shot_warning(on: bool) {
     SHOT_WARNING.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(feature = "shots")]
+static SHOT_LOOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "shots")]
+pub fn shot_loop(on: bool) {
+    SHOT_LOOP.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// What stands in the way of playing, for Home's hero, and the Settings page that fixes it: no audio engine, no
@@ -1424,9 +1674,7 @@ fn random_tool(ui: &Ui, ctx: &egui::Context, left: egui::Pos2) -> egui::Response
         11.0,
         CapOn::Material,
     );
-    resp.on_hover_text(
-        qrs_ui::text::os_keys("Open a random song from your whole library (Ctrl+R)").into_owned(),
-    )
+    resp.tip(qrs_ui::tip::Tip::new("Open a random song from your whole library").keys("Ctrl R"))
 }
 
 pub fn songs(n: usize) -> String {
@@ -1445,9 +1693,73 @@ pub fn group_digits(n: usize) -> String {
     out
 }
 
+/// `items` on one line, the last ones left off whole until it fits `w`: never a word cut (D1053: "no scor…").
+fn whole_items(ctx: &egui::Context, mut items: Vec<String>, st: Style, w: f32) -> String {
+    while items.len() > 1 && text::width(ctx, &items.join("  \u{b7}  "), st) > w {
+        items.pop();
+    }
+    items.join("  \u{b7}  ")
+}
+
+/// The loop left behind on this song's part (its seconds, and the button's words), if one was.
+fn left_loop(st: &AppState, ids: &[String], part: &str) -> Option<(f64, f64, String)> {
+    let l = st.config.get(crate::player::LEFT_LOOP)?;
+    if l["part"] != part || !ids.iter().any(|id| l["sid"] == id.as_str()) {
+        return None;
+    }
+    let (a, b) = l["a"].as_f64().zip(l["b"].as_f64())?;
+    let words = match (l["bars"][0].as_i64(), l["bars"][1].as_i64()) {
+        (Some(x), Some(y)) if x == y => format!("Loop bar {x} again"),
+        (Some(x), Some(y)) => format!("Loop bars {x}\u{2013}{y} again"),
+        _ => "Loop where you left off".to_string(),
+    };
+    Some((a, b, words))
+}
+
 #[cfg(test)]
 mod tests {
     use eframe::egui;
+
+    /// D1053 (R3 M7): a card's line loses its last item whole, never half a word.
+    #[test]
+    fn a_card_line_drops_whole_items() {
+        let ctx = egui::Context::default();
+        qrs_ui::text::install(&ctx);
+        let mut o = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let st = qrs_ui::text::Style::new(12.0, 700, egui::Color32::WHITE);
+            let items = || vec!["Easy 1/10".to_string(), "best 2,350".into(), "73%".into()];
+            let all = super::whole_items(ui.ctx(), items(), st, 1000.0);
+            assert_eq!(all, "Easy 1/10  \u{b7}  best 2,350  \u{b7}  73%");
+            let w = qrs_ui::text::width(ui.ctx(), &all, st);
+            assert_eq!(
+                super::whole_items(ui.ctx(), items(), st, w - 2.0),
+                "Easy 1/10  \u{b7}  best 2,350"
+            );
+            assert_eq!(super::whole_items(ui.ctx(), items(), st, 1.0), "Easy 1/10");
+        });
+        o.textures_delta.clear();
+    }
+
+    /// R4 Low 12: with no songs, Enter is the bright "Add a folder of songs" key.
+    #[test]
+    fn enter_on_an_empty_home_adds_a_folder() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = crate::state::AppState::for_test(&ctx, dir.path().to_path_buf(), Default::default());
+        st.songs = Default::default();
+        st.regroup();
+        let mut lv = crate::library::LibView::default();
+        let mut home = super::HomeView::default();
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        assert!(home.handle(&mut lv, &mut st, &enter));
+        assert!(matches!(home.reqs.as_slice(), [super::Req::AddFolder]));
+    }
 
     /// P54.6 (D223): Home's foot warns only when something stands in the way, and says which page fixes it.
     #[test]

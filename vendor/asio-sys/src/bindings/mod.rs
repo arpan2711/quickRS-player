@@ -74,6 +74,8 @@ struct DriverInner {
     // In the case that the driver has been manually destroyed this flag will be set to `true`
     // indicating to the `drop` implementation that there is nothing to be done.
     destroyed: bool,
+    // quickRS patch: which load of the SDK's one driver this is (`SDK`).
+    load: u64,
 }
 
 /// All possible states of an ASIO `Driver` instance.
@@ -386,7 +388,32 @@ static DRIVER_EVENT_CALLBACKS: Mutex<Vec<(DriverEventCallbackId, DriverEventCall
 /// quickRS patch: the drivers this process may see and load (None: all of them). A driver that crashes when it's
 /// loaded takes the whole process with it, so quickRS tries each one in a helper process first and shows only the
 /// ones that loaded there (issue #1: a Line 6 HX Stomp's driver closed quickRS whichever device was chosen).
-static SHOWN_DRIVERS: Mutex<Option<Vec<String>>> = Mutex::new(None);
+/// None may be loaded until the process says so (`show_only_drivers`): `cargo test` once loaded every driver
+/// installed on the PC, in parallel, and crashed in one of them (P61, D898).
+static SHOWN_DRIVERS: Mutex<Option<Vec<String>>> = Mutex::new(Some(Vec::new()));
+
+/// quickRS patch (P61, D898): the ASIO SDK keeps the one loaded driver in globals, so loading, starting and leaving
+/// it take turns. The number says which load is current: a driver object dropped late, after another load, leaves the
+/// newer driver alone.
+static SDK: Mutex<u64> = Mutex::new(0);
+
+fn sdk() -> MutexGuard<'static, u64> {
+    SDK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// quickRS patch (P61, D898): `ASIOInit`, and on failure the driver let go of on this thread. The SDK otherwise keeps
+/// its pointer after COM has unloaded the driver with the thread, and the next load releases that and crashes.
+///
+/// # Safety
+/// A driver has just been loaded with `load_asio_driver`, on this thread, with `SDK` held.
+unsafe fn init_or_unload() -> Result<(), AsioError> {
+    let mut info = std::mem::MaybeUninit::<ai::ASIODriverInfo>::zeroed();
+    let r = asio_result!(ai::ASIOInit(info.as_mut_ptr()));
+    if r.is_err() {
+        ai::remove_current_driver();
+    }
+    r.map(|_| ())
+}
 
 /// quickRS patch: let this process see and load only these drivers (None: all of them again).
 pub fn show_only_drivers(names: Option<Vec<String>>) {
@@ -490,15 +517,15 @@ impl Asio {
         // Make owned CString to send to load driver
         let driver_name_cstring =
             CString::new(driver_name).map_err(|_| LoadDriverError::LoadDriverFailed)?;
-        let mut driver_info = std::mem::MaybeUninit::<ai::ASIODriverInfo>::uninit();
 
+        let mut current = sdk();
         unsafe {
             match ai::load_asio_driver(driver_name_cstring.as_ptr() as *mut c_char) {
                 false => Err(LoadDriverError::LoadDriverFailed),
                 true => {
                     // Initialize ASIO.
-                    asio_result!(ai::ASIOInit(driver_info.as_mut_ptr()))?;
-                    let _driver_info = driver_info.assume_init();
+                    init_or_unload()?;
+                    *current += 1;
                     let mut rate: c_double = 0.0;
                     let _ = asio_result!(ai::get_sample_rate(&mut rate));
                     if rate > 0.0 {
@@ -515,6 +542,7 @@ impl Asio {
                         name,
                         state,
                         streams,
+                        load: *current,
                         destroyed,
                     });
                     *loaded = Arc::downgrade(&inner);
@@ -651,6 +679,7 @@ impl Driver {
         // unless the driver is fully exited and reloaded.
         {
             let mut state = self.inner.lock_state();
+            let _sdk = sdk();
             unsafe {
                 let _ = asio_result!(ai::ASIOExit());
                 ai::remove_current_driver();
@@ -664,8 +693,7 @@ impl Driver {
                 if !ai::load_asio_driver(name_cstring.as_ptr() as *mut c_char) {
                     return Err(AsioError::NoDrivers);
                 }
-                let mut driver_info = std::mem::MaybeUninit::<ai::ASIODriverInfo>::uninit();
-                asio_result!(ai::ASIOInit(driver_info.as_mut_ptr()))?;
+                init_or_unload()?;
             }
             *state = DriverState::Initialized;
 
@@ -1015,18 +1043,44 @@ impl DriverState {
     }
 
     fn destroy(&mut self) -> Result<(), AsioError> {
-        if let DriverState::Running = *self {
-            self.stop()?;
-        }
-        if let DriverState::Prepared = *self {
-            self.dispose_buffers()?;
-        }
+        let was = std::mem::replace(self, DriverState::Initialized);
         unsafe {
-            asio_result!(ai::ASIOExit())?;
-            ai::remove_current_driver();
+            leave(
+                was != DriverState::Initialized,
+                was == DriverState::Running,
+                || asio_result!(ai::ASIOStop()),
+                || asio_result!(ai::ASIODisposeBuffers()),
+                || asio_result!(ai::ASIOExit()),
+                || ai::remove_current_driver(),
+            )
         }
-        Ok(())
     }
+}
+
+/// quickRS patch (P61, D898): leave a driver, every step taken whatever the one before returned, and give the first
+/// error. A driver whose interface was unplugged may refuse to stop; giving up there left the SDK holding a driver
+/// COM then unloaded, and the next load released it and crashed.
+/// Public only for quickRS's test of it (`backend/asio.rs`).
+#[doc(hidden)]
+pub fn leave(
+    prepared: bool,
+    running: bool,
+    stop: impl FnOnce() -> Result<(), AsioError>,
+    dispose: impl FnOnce() -> Result<(), AsioError>,
+    exit: impl FnOnce() -> Result<(), AsioError>,
+    let_go: impl FnOnce(),
+) -> Result<(), AsioError> {
+    let mut first = Ok(());
+    if running {
+        first = stop();
+    }
+    if prepared {
+        let disposed = dispose();
+        first = first.and(disposed);
+    }
+    let left = exit();
+    let_go();
+    first.and(left)
 }
 
 impl DriverInner {
@@ -1045,20 +1099,29 @@ impl DriverInner {
     }
 
     fn destroy_inner(&mut self) -> Result<(), AsioError> {
-        {
+        let left = {
             let mut state = self.lock_state();
-            state.destroy()?;
+            // (quickRS patch: a newer load has already replaced this driver in the SDK)
+            let current = sdk();
+            if *current != self.load {
+                drop(current);
+                drop(state);
+                self.destroyed = true;
+                return Ok(());
+            }
+            let left = state.destroy();
 
             // Clear any existing stream callbacks.
             if let Ok(mut bcs) = BUFFER_CALLBACK.lock() {
                 bcs.clear();
             }
-        }
+            left
+        };
 
-        // Signal that the driver has been destroyed.
+        // Signal that the driver has been destroyed (quickRS patch: also when it returned an error, it's let go of).
         self.destroyed = true;
 
-        Ok(())
+        left
     }
 }
 

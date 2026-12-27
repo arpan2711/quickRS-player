@@ -636,34 +636,53 @@ fn a_nam_pedal_blends_its_dry_and_a_late_capture_is_picked_up() {
     nam::unregister(9311);
 }
 
+/// P58.11 (D887): a bass cab's DI blended half and half with the mic no longer comb-filters: the DI waits for the
+/// cab's own delay. The review measured a dip 8.6 dB under both ends (DI 0 and 100) at 4.25 kHz on the 8x10.
 #[test]
-#[ignore]
-fn print_wet_dry_ratios() {
-    let x: Vec<f32> = note(41.2, 0.5, 3.0, 0.3)
-        .iter()
-        .zip(crate::board::tests::guitar(3.0))
-        .map(|(a, b)| a * 0.5 + b * 0.5)
-        .collect();
-    let rms =
-        |y: &[f32]| (after(y, 0.5).iter().map(|v| v * v).sum::<f32>() / after(y, 0.5).len() as f32).sqrt();
-    for id in [
-        "green",
-        "blues",
-        "gold",
-        "germanium",
-        "treble_boost",
-        "orange",
-        "rodent",
-        "metal",
-        "round_fuzz",
-        "big_pi",
-        "bender",
-        "octave_fuzz",
-        "bass_grind",
-        "bass_muff",
-    ] {
-        let wet = run_block(&blk(id, &[("blend", 100.0)]), &x);
-        let dry = run_block(&blk(id, &[("blend", 0.0)]), &x);
-        eprintln!("{id:>14} wet/dry {:+.1} dB", db(rms(&wet), rms(&dry)));
+fn a_bass_cab_di_blend_does_not_comb() {
+    let rate = 48000.0f32;
+    // a cab that's a pure delay gets the DI delayed as much
+    let mut h = vec![0.0f32; 256];
+    h[37] = 1.0;
+    let mut d = vec![0.0f32; 256];
+    d[0] = 1.0;
+    assert_eq!(dsp::di_delay(&h, &d, rate, 120), 37);
+    for id in ["cab_8x10", "cab_4x10", "cab_2x10", "cab_4x15", "cab_1x15"] {
+        let m = catalog::find(id).unwrap();
+        let k = MODELS[m].knob_index("di").unwrap();
+        let response = |di: f32| {
+            let mut v = MODELS[m].defaults();
+            v[k] = di;
+            let mut x = vec![0.0f32; 4096];
+            x[0] = 1.0;
+            let y = run_model(m, v, &x);
+            move |f: f32| {
+                let w = std::f64::consts::TAU * f as f64 / rate as f64;
+                let (mut re, mut im) = (0.0f64, 0.0f64);
+                for (n, s) in y.iter().enumerate() {
+                    re += *s as f64 * (w * n as f64).cos();
+                    im -= *s as f64 * (w * n as f64).sin();
+                }
+                10.0 * (re * re + im * im).max(1e-20).log10()
+            }
+        };
+        let (a, b, c) = (response(0.0), response(50.0), response(100.0));
+        let worst = (10..160)
+            .map(|i| i as f32 * 50.0)
+            .map(|f| a(f).min(c(f)) - b(f))
+            .fold(f64::MIN, f64::max);
+        println!("{id}: DI 50 % under both ends by at most {worst:.1} dB");
+        assert!(worst < 3.0, "{id}: a {worst:.1} dB notch");
     }
+}
+
+fn run_model(model: usize, v: [f32; MAX_KNOBS], x: &[f32]) -> Vec<f32> {
+    let mut b = Block::new(model);
+    b.v = v;
+    let mut p = make_pedal(&b, 48000);
+    let mut y = x.to_vec();
+    for c in y.chunks_mut(128) {
+        p.process(c);
+    }
+    y
 }

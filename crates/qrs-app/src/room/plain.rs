@@ -1,15 +1,11 @@
 //! The amp room in plain words (P41.3, D171; the newcomer's review): what each unit is ("Overdrive pedal", "British
-//! crunch amp", "4x12 speaker box"), a rig as one line ("Overdrive pedal → Marshall-style amp → 4x12 speaker box"),
-//! the one-line "what is it" at the top of every info card, and the small glossary behind the room's hoverable
-//! words (cab, gate, IR, capture, scene, compare, DI, mic...). New code (no Python source).
+//! crunch amp", "4x12 speaker box") and a rig as one line ("Overdrive pedal → Marshall-style amp → 4x12 speaker box").
+//! New code (no Python source).
 //!
 //! Brands (D42/D58): "Marshall-style" only in the `brands` build (`catalog::SHOW_BRANDS`); the shared build says
 //! "British crunch amp".
 
-use eframe::egui;
 use qrs_audio::board::{Block, Board, Kind, MODELS, catalog};
-
-use super::stage::Entry;
 
 /// An amp model's style: (the maker, for the `brands` build; the style in words).
 fn amp_style(id: &str) -> Option<(&'static str, &'static str)> {
@@ -39,7 +35,7 @@ fn amp_words(id: &str) -> String {
 
 /// A cab model's size from its id ("cab_4x12" → "4x12").
 fn cab_size(id: &str) -> Option<&str> {
-    let s = id.strip_prefix("cab_")?;
+    let s = id.strip_prefix("cab_")?.split('_').next()?;
     s.contains('x').then_some(s)
 }
 
@@ -55,7 +51,8 @@ pub fn model_words(id: &str) -> String {
         (Kind::Amp, _) => return amp_words(id),
         (Kind::Cab, _) => {
             return match cab_size(id) {
-                Some(s) if super::rig::is_bass_model(id) => format!("bass {s} speaker box"),
+                Some(s) if is_bass_model(id) => format!("bass {s} speaker box"),
+                Some(s) if id.ends_with("_open") => format!("open-backed {s} speaker box"),
                 Some(s) => format!("{s} speaker box"),
                 None => "speaker box".into(),
             };
@@ -110,7 +107,7 @@ pub fn unit_words(b: &Block) -> String {
 
 /// Capitalised for the start of a line ("british crunch amp" never: the words start as written, a lower-case first
 /// word gets its capital).
-fn cap(s: &str) -> String {
+pub fn cap(s: &str) -> String {
     let mut c = s.chars();
     match c.next() {
         Some(f) => f.to_uppercase().chain(c).collect(),
@@ -132,167 +129,85 @@ pub fn chain_words(b: &Board) -> String {
     parts.join(" \u{2192} ")
 }
 
-// -- the glossary -----------------------------------------------------------------------------------------------------
-
-/// The room's words a newcomer meets, each in a line (the hover on a word, the top of an info card).
-pub const GLOSSARY: &[(&str, &str)] = &[
-    (
-        "amp",
-        "The amplifier: where most of a sound's character, and its crunch, comes from.",
-    ),
-    (
-        "cab",
-        "The speaker box. An amp needs one to sound like an amp, not a fizzy buzz.",
-    ),
-    (
-        "ir",
-        "An impulse response: a recording of a real speaker box and its mic, played as your cab.",
-    ),
-    (
-        "capture",
-        "A recording of a real amp or pedal at one setting (made with Neural Amp Modeler, NAM): it plays like that \
-         gear.",
-    ),
-    (
-        "gate",
-        "A noise gate silences hiss and hum while you're not playing, and opens as soon as you play.",
-    ),
-    (
-        "threshold",
-        "How loud your playing must be before the gate opens: lower lets softer notes through.",
-    ),
-    ("drive", "A pedal that pushes the amp into a warm crunch."),
-    ("fuzz", "A pedal that turns notes into a thick, buzzing wall."),
-    (
-        "dynamics",
-        "Compressors and gates: they even out loud and soft notes, or quiet the hiss.",
-    ),
-    (
-        "eq",
-        "Turns bands of the sound up or down: the lows, the mids, the highs.",
-    ),
-    (
-        "filter",
-        "Sweeps a band of the sound, like a wah pedal's \"wow\".",
-    ),
-    (
-        "modulation",
-        "Effects that move: chorus, phaser, flanger, tremolo.",
-    ),
-    ("delay", "Echoes of what you play."),
-    ("reverb", "The sound of a room, a hall or a spring around you."),
-    (
-        "scene",
-        "Up to 4 versions of this sound (verse, solo...), picked with keys 1-4.",
-    ),
-    (
-        "compare",
-        "Flips between the sound as you're changing it and as you last saved it (the key left of 1).",
-    ),
-    (
-        "di",
-        "The clean signal straight from the instrument, blended in as studios record bass.",
-    ),
-    (
-        "mic",
-        "The microphone in front of the speaker box: where it points, how far away and which kind all change the \
-         tone.",
-    ),
-    (
-        "modeller",
-        "A box (an amp modeller) that makes its own amp sound. Set it to a clean preset when quickRS's amps play.",
-    ),
-    ("dry", "Your instrument as it comes in: no amp, no effects."),
-    (
-        "input boost",
-        "Raises your input's level before the rig, so quiet pickups drive the amps like loud ones.",
-    ),
-    (
-        "calibrate",
-        "A few seconds of playing that set your input's level and say what kind of input it is.",
-    ),
-    (
-        "presence",
-        "The top of the treble on the amp's power stage: more bite, or less.",
-    ),
-    ("master", "The amp's overall volume after its gain."),
-    ("blend", "How much of the effect against your clean signal."),
-    (
-        "gain ladder",
-        "A capture recorded at several gain settings: its Gain knob steps between them.",
-    ),
-    (
-        "nam",
-        "Neural Amp Modeler: a free, open way to record real amps and pedals as captures.",
-    ),
-];
-
-/// A word's line from the glossary (any case; "cabinet", "impulse response", "noise gate" are their words).
-pub fn term(word: &str) -> Option<&'static str> {
-    let w = word.trim().to_lowercase();
-    let key = match w.as_str() {
-        "cabinet" | "cabs" | "speaker box" => "cab",
-        "impulse response" | "irs" => "ir",
-        "captures" | "nam capture" => "capture",
-        "noise gate" => "gate",
-        "a/b" | "ab" => "compare",
-        "modeler" | "amp modeller" => "modeller",
-        "comp" | "compressor" => "dynamics",
-        "overdrive" | "distortion" => "drive",
-        other => other,
+/// A capture's name, short (P41.3, D172): the gear without its year, and the setting in plain words when it has one
+/// ("1976 Fender Deluxe Reverb · edge SFDR Sweet Spot V4 T5 B5" → "Fender Deluxe Reverb · edge of breakup"). The
+/// rest (knob settings, size, licence) is in its info card.
+pub fn short_capture_name(n: &str) -> String {
+    let at = [" \u{b7} ", " - ", " | "]
+        .iter()
+        .filter_map(|s| n.find(s).map(|i| (i, s.len())))
+        .min();
+    let (gear, set) = match at {
+        Some((i, l)) => (&n[..i], &n[i + l..]),
+        None => (n, ""),
     };
-    GLOSSARY.iter().find(|(k, _)| *k == key).map(|(_, l)| *l)
-}
-
-/// A hoverable word (P41.3): while the pointer is on `r`, its glossary line is the room's tip (over it).
-pub(crate) fn hover(
-    tip: &mut Option<(String, String, egui::Pos2, egui::Align2)>,
-    ui: &egui::Ui,
-    r: egui::Rect,
-    word: &str,
-) -> bool {
-    if !ui.rect_contains_pointer(r) {
-        return false;
+    // (no bracketed tail, no leading year)
+    let gear = gear[..[" (", " [", ", "]
+        .iter()
+        .filter_map(|s| gear.find(s))
+        .min()
+        .unwrap_or(gear.len())]
+        .trim();
+    let gear = match gear.split_once(' ') {
+        Some((y, rest)) if y.len() == 4 && y.chars().all(|c| c.is_ascii_digit()) && !rest.is_empty() => rest,
+        _ => gear,
+    };
+    let set = setting_words(set);
+    let s = if set.is_empty() {
+        gear.to_string()
+    } else {
+        format!("{gear} \u{b7} {set}")
+    };
+    let s = if s.chars().count() > 44 {
+        gear.to_string()
+    } else {
+        s
+    };
+    if s.chars().count() > 40 {
+        format!("{}\u{2026}", s.chars().take(39).collect::<String>())
+    } else {
+        s
     }
-    let Some(line) = term(word) else { return false };
-    *tip = Some((
-        line.to_string(),
-        String::new(),
-        egui::pos2(r.center().x, r.min.y - 4.0),
-        egui::Align2::CENTER_BOTTOM,
-    ));
-    true
 }
 
-/// The one line at the top of an info card: what this kind of unit is.
-pub fn what_is(e: Entry) -> &'static str {
-    let key = match e {
-        Entry::Capture(id) => match crate::captures::with(|l| l.get(id).map(|i| i.kind)) {
-            Some(crate::captures::Kind::Ir) => "ir",
-            _ => "capture",
-        },
-        Entry::Model(m) => {
-            let d = &MODELS[m];
-            match d.id {
-                "amp_nam" | "pedal_nam" => "capture",
-                "cab_ir" => "ir",
-                "gate" => "gate",
-                _ => match d.family() {
-                    Kind::Amp => "amp",
-                    Kind::Cab => "cab",
-                    Kind::Drive => "drive",
-                    Kind::Fuzz => "fuzz",
-                    Kind::Dynamics => "dynamics",
-                    Kind::Eq => "eq",
-                    Kind::Filter => "filter",
-                    Kind::Modulation => "modulation",
-                    Kind::Delay => "delay",
-                    Kind::Reverb => "reverb",
-                },
-            }
-        }
-    };
-    term(key).unwrap_or("")
+/// A capture's setting in a player's words: the first character word it has ("edge" → "edge of breakup", "crunch",
+/// "clean"...), else nothing (a setting like "V4 T5 B5" or a pack's name says nothing to a newcomer).
+pub(crate) fn setting_words(s: &str) -> &'static str {
+    let l = s.to_lowercase();
+    [
+        ("edge", "edge of breakup"),
+        ("breakup", "edge of breakup"),
+        ("crunch", "crunch"),
+        ("clean", "clean"),
+        ("high gain", "high gain"),
+        ("hi gain", "high gain"),
+        ("hi-gain", "high gain"),
+        ("lead", "lead"),
+        ("dirty", "dirty"),
+        ("drive", "driven"),
+        ("boost", "boosted"),
+        ("fuzz", "fuzz"),
+    ]
+    .iter()
+    .filter_map(|(w, say)| l.find(w).map(|i| (i, *say)))
+    .min_by_key(|x| x.0)
+    .map_or("", |x| x.1)
+}
+
+/// A bass unit of ours (its id says so, or it's the bass cabs and the octaver).
+pub fn is_bass_model(id: &str) -> bool {
+    id.contains("bass")
+        || matches!(
+            id,
+            "amp_b15"
+                | "cab_8x10"
+                | "cab_1x15"
+                | "cab_4x10"
+                | "cab_2x10"
+                | "cab_4x15"
+                | "octaver"
+                | "env_filter"
+        )
 }
 
 #[cfg(test)]
@@ -327,11 +242,10 @@ mod tests {
     }
 
     #[test]
-    fn every_model_has_plain_words_and_every_kind_a_what_is() {
-        for (m, d) in MODELS.iter().enumerate() {
+    fn every_model_has_plain_words() {
+        for d in MODELS {
             let w = model_words(d.id);
             assert!(!w.is_empty() && w != "unit", "{}", d.id);
-            assert!(!what_is(Entry::Model(m)).is_empty(), "{}", d.id);
         }
         // no brand in the shared build's words
         if !catalog::SHOW_BRANDS {
@@ -342,35 +256,25 @@ mod tests {
     }
 
     #[test]
-    fn the_glossary_knows_the_rooms_words() {
-        for w in [
-            "cab",
-            "Cabinet",
-            "IR",
-            "capture",
-            "gate",
-            "Noise gate",
-            "scene",
-            "A/B",
-            "DI",
-            "mic",
-            "modeller",
-            "dry",
-            "input boost",
-            "calibrate",
-            "threshold",
-            "presence",
-            "master",
-            "blend",
-            "gain ladder",
-            "NAM",
-        ] {
-            assert!(term(w).is_some(), "{w}");
-        }
-        assert!(term("cab").unwrap().contains("speaker box"));
-        // RS, never the game's full name (D149); one line each
-        for (k, l) in GLOSSARY {
-            assert!(!l.contains("Rocksmith") && !l.contains('\n'), "{k}");
-        }
+    fn capture_names_are_short() {
+        assert_eq!(
+            short_capture_name("1976 Fender Deluxe Reverb \u{b7} edge SFDR Sweet Spot V4 T5 B5"),
+            "Fender Deluxe Reverb \u{b7} edge of breakup"
+        );
+        assert_eq!(
+            short_capture_name("AMPEG SVT-CL \u{b7} crunch SANS HAIRY DRIVE"),
+            "AMPEG SVT-CL \u{b7} crunch"
+        );
+        assert_eq!(
+            short_capture_name("Jekyll & Hyde - TONE3000 pack (v2)"),
+            "Jekyll & Hyde"
+        );
+        assert_eq!(short_capture_name("SVT-CL"), "SVT-CL");
+        assert!(
+            short_capture_name("A very long capture name without any separators at all")
+                .chars()
+                .count()
+                <= 40
+        );
     }
 }

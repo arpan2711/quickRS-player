@@ -217,7 +217,7 @@ pub fn run(out: &Path) -> anyhow::Result<()> {
                         nam_lost_ex.push(format!("{name} / {part} / {}", t.key));
                     }
                 }
-                // flipping the amp back to MODELLED keeps an amp and a cab (the song's own model there to flip to)
+                // going back to our amp keeps an amp and a cab (the song's own model there to flip to)
                 let ours_amp = ours
                     .blocks
                     .iter()

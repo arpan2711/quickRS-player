@@ -89,7 +89,11 @@ impl DevStatus {
         let Some(audio) = &st.audio else {
             return Vec::new();
         };
-        if matches!(st.audio_mode, AudioMode::Silent | AudioMode::Shots) {
+        #[cfg(feature = "shots")]
+        let told = crate::drive::on(); // (drive mode's stand-in is unplugged to see just this)
+        #[cfg(not(feature = "shots"))]
+        let told = false;
+        if matches!(st.audio_mode, AudioMode::Silent | AudioMode::Shots) && !told {
             let _ = audio.events();
             return Vec::new();
         }
@@ -213,6 +217,11 @@ impl DevStatus {
         );
     }
 
+    /// Whether no notice or offer is up.
+    pub fn quiet(&self) -> bool {
+        self.notice.is_none() && self.offer.is_none()
+    }
+
     pub fn notice(&mut self, msg: String, tail: String) {
         self.notice = Some((msg, tail, Instant::now()));
     }
@@ -237,14 +246,12 @@ impl DevStatus {
         let (pad, w) = (22.0, (400.0f32).min(area.width() - 40.0));
         let h = pad + 16.0 + 26.0 + 20.0 + 16.0 + 44.0 + pad;
         let card = Rect::from_min_size(pos2(area.max.x - 28.0 - w, area.max.y - 110.0 - h), vec2(w, h));
-        if let Some((msg, tail, _)) = &self.notice {
+        // (one at a time: the offer is what to do about it, so it stands in for the notice while it shows; 0.6.1
+        // QA saw "Input lost" on top of "Input plugged in", touching)
+        if let Some((msg, tail, _)) = self.notice.as_ref().filter(|_| self.offer.is_none()) {
             let tst = Style::new(16.0, 700, th.text);
             let tw = text::width(&ctx, msg, tst) + text::width(&ctx, tail, tst) + 44.0;
-            let bottom = if self.offer.is_some() {
-                card.min.y - 14.0
-            } else {
-                card.max.y
-            };
+            let bottom = card.max.y;
             let th_ = text::line_height(&ctx, tst) + 20.0;
             widgets::toast(
                 &p,

@@ -13,7 +13,10 @@ pub mod shotclock {
 /// The layout checker's record of drawn art (`crate::layoutcheck`): nothing to record.
 pub mod layoutcheck {
     pub fn art(_ctx: &eframe::egui::Context, _r: eframe::egui::Rect) {}
+    pub fn read_in_art(_ctx: &eframe::egui::Context, _r: eframe::egui::Rect) {}
+    pub fn soft(_tex: eframe::egui::TextureId) {}
     pub fn expect_label(_ctx: &eframe::egui::Context, _r: eframe::egui::Rect, _what: &str) {}
+    pub fn shortened(_ctx: &eframe::egui::Context, _r: eframe::egui::Rect, _shown: &str, _whole: &str) {}
     pub fn floating(
         _ctx: &eframe::egui::Context,
         _layer: eframe::egui::LayerId,
@@ -22,6 +25,16 @@ pub mod layoutcheck {
         _standing: bool,
     ) {
     }
+    pub fn control(
+        _ctx: &eframe::egui::Context,
+        _layer: eframe::egui::LayerId,
+        _r: eframe::egui::Rect,
+        _what: &str,
+    ) {
+    }
+    pub fn scroll_view(_ctx: &eframe::egui::Context, _r: eframe::egui::Rect) {}
+    pub fn popover(_ctx: &eframe::egui::Context, _r: eframe::egui::Rect, _what: &str) {}
+    pub fn whole_words(_ctx: &eframe::egui::Context, _r: eframe::egui::Rect) {}
     pub fn keep_clear(_ctx: &eframe::egui::Context, _r: eframe::egui::Rect, _what: &str) {}
 }
 

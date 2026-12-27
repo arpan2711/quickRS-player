@@ -21,7 +21,7 @@ from pathlib import Path
 import bpy
 
 HERE = Path(__file__).resolve().parent
-PH = Path(r"C:\Users\arpan\Desktop\new projects\art-tools\polyhaven")
+PH = Path(__file__).resolve().parents[4] / "art-tools" / "polyhaven"  # polyhaven.com textures (CC0)
 A = json.loads(sys.argv[sys.argv.index("--") + 1]) if "--" in sys.argv else {}
 CAP, TILE = 32.0, 128.0  # points: an end cap (corner, bevel, the bands' ends), the tiling middle
 WPT, HPT, SC = CAP * 2 + TILE, A.get("h", 124), A.get("scale", 4)

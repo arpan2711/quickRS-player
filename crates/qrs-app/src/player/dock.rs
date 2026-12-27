@@ -19,11 +19,13 @@ use qrs_ui::icons::{self, Icon};
 use qrs_ui::paint;
 use qrs_ui::text::{self, Style};
 use qrs_ui::theme::t;
+use qrs_ui::tip::Tip;
 use qrs_ui::units::px;
 use qrs_ui::widgets::interact;
 
 use super::PlayerView;
-use crate::library::{caps, txt};
+use super::tiles::caps_in;
+use crate::library::txt;
 use crate::state::AppState;
 
 /// Draws an open panel's content in `rect` (its width is the panel's; draw from its top) and returns the height used.
@@ -43,6 +45,9 @@ pub struct Panel {
     pub size: Vec2,
     pub draw: Draw,
     pub pill: Pill,
+    /// The longest things its pill can say in this song: the pill is as wide as the widest of them all along, so it
+    /// and its neighbours stay put while the words change (D1096).
+    pub longest: fn(&PlayerView) -> Vec<String>,
 }
 
 /// Which full screen.
@@ -66,10 +71,11 @@ pub fn open_key(page: Page, id: &str) -> String {
     format!("{}_full_{id}", page.prefix())
 }
 
-/// Open by default on the highway; on the tab, pills until opened (D562, kept by D683: pills are what floats over the
+/// Open by default on the highway, but for the Shapes (a pill there, so the stage shows: D1116); on the tab, pills until opened (D562, kept by D683: pills are what floats over the
 /// lower rows least).
 pub fn is_open(cfg: &Config, page: Page, id: &str) -> bool {
-    cfg.bool(&open_key(page, id), page == Page::Highway)
+    let first = page == Page::Highway && id != super::shapes_tile::KEY;
+    cfg.bool(&open_key(page, id), first)
 }
 
 pub fn set_open(cfg: &mut Config, page: Page, id: &str, open: bool) {
@@ -289,6 +295,8 @@ pub struct Dock {
     /// This frame's cards (id, rect, open), from [`PlayerView::place_dock`]: where they're going.
     pub cards: Vec<(&'static str, Rect, bool)>,
     clear: bool,
+    /// The rects the cards were placed clear of this frame.
+    avoid: Vec<Rect>,
     /// Open cards shown as pills this frame (open, no corner of the tab would be clear of the rows being read: D684).
     forced_pills: bool,
     /// Where the cards are drawn (P54.44, D682): they slide to `cards` within a corner, and when the corner changes
@@ -310,6 +318,8 @@ const REST_PLATE_DARK: f32 = 0.6;
 const REST_PLATE_LIGHT: f32 = 0.82;
 /// A resting card's words and marks.
 const REST_INK: f32 = 0.94;
+/// How far (points) a card is from its place for it to fade in there rather than be pushed there at once.
+const PUSH: f32 = 60.0;
 /// A card with no clear place: faded out of the way, letting clicks through (D684).
 const FADED: f32 = 0.12;
 
@@ -317,6 +327,12 @@ impl Dock {
     /// Where the cards are drawn this frame.
     pub fn rects(&self) -> impl Iterator<Item = Rect> + '_ {
         self.shown.iter().map(|c| c.1)
+    }
+
+    /// Where the cards are going (`rects` slides there): what the selection's bar keeps off, so it doesn't follow a
+    /// card on its way.
+    pub fn places(&self) -> impl Iterator<Item = Rect> + '_ {
+        self.cards.iter().map(|c| c.1)
     }
 
     /// No dock this frame (the full screen left, a sheet over it): next time the cards fade in where they're placed.
@@ -376,6 +392,24 @@ impl Dock {
                 moving = true;
             }
         }
+        // A card never stands on the rows being read (D681): the slide lags rows that move under it (the page
+        // following again, a long frame), and can cross them on the way to another room of the same corner. Then
+        // it's where it belongs at once: a little way, pushed there; a long way, faded in there.
+        let over = |r: Rect| self.avoid.iter().any(|a| r.intersects(*a));
+        if self.clear && self.shown.iter().any(|s| over(s.1)) {
+            let far = self
+                .shown
+                .iter()
+                .zip(&self.cards)
+                .any(|(s, c)| (c.1.min - s.1.min).length() > px(PUSH));
+            for (s, c) in self.shown.iter_mut().zip(&self.cards) {
+                s.1 = c.1;
+            }
+            if far {
+                self.vis = 0.0;
+            }
+            moving = true;
+        }
         moving
     }
 
@@ -409,15 +443,18 @@ pub const PILL_H: f32 = 34.0;
 /// The floating plate's margin around a card.
 const PLATE: f32 = 5.0;
 
-/// A pill's size for its title and summary.
-fn pill_size(ctx: &egui::Context, title: &str, summary: &str) -> Vec2 {
+/// A pill's size for its title and summary, with room kept for the `longest` summaries it can get (D1096).
+fn pill_size(ctx: &egui::Context, title: &str, summary: &str, longest: &[String]) -> Vec2 {
+    let _steady = text::steady();
     let th = t();
     let tw = text::width(ctx, &title.to_uppercase(), Style::caps(11.0, th.caption));
-    let sw = if summary.is_empty() {
-        0.0
-    } else {
-        px(10.0) + text::width(ctx, summary, Style::new(13.0, 700, th.text))
-    };
+    let widest = longest
+        .iter()
+        .map(String::as_str)
+        .chain([summary])
+        .map(|s| text::width(ctx, s, Style::new(13.0, 700, th.text)))
+        .fold(0.0, f32::max);
+    let sw = if widest > 0.0 { px(10.0) + widest } else { 0.0 };
     vec2(
         (px(16.0) + tw + sw + px(12.0 + 12.0 + 14.0)).clamp(px(110.0), px(280.0)),
         px(PILL_H),
@@ -445,6 +482,8 @@ impl PlayerView {
         let pl = place_in(spots, avoid, &sizes, flow, dock.corner);
         dock.corner = Some(pl.corner);
         dock.clear = pl.clear;
+        dock.avoid.clear();
+        dock.avoid.extend_from_slice(avoid);
         dock.cards = panels
             .iter()
             .zip(pl.rects)
@@ -474,7 +513,7 @@ impl PlayerView {
                         .map_or(p.size.y, |e| e.1);
                     vec2(p.size.x, h) + Vec2::splat(2.0 * px(PLATE))
                 } else {
-                    pill_size(ctx, p.title, &(p.pill)(self))
+                    pill_size(ctx, p.title, &(p.pill)(self), &(p.longest)(self))
                 }
             })
             .collect();
@@ -513,7 +552,17 @@ impl PlayerView {
         let ink_a = dock.vis * lerp(FADED, lerp(REST_INK, 1.0, solid), shown);
         self.hw_score_rect = Rect::NOTHING;
         let drawn: Vec<Rect> = dock.rects().collect();
+        let pop = if self.size_pop {
+            self.size_pop_rect
+        } else {
+            Rect::NOTHING
+        };
         for ((p, &(id, _, open)), r) in panels.iter().zip(&dock.cards.clone()).zip(drawn) {
+            // (a card the size card lands on steps aside while it's open: its words stuck out round the size card's
+            // edges, QA P57.28)
+            if pop.is_positive() && pop.expand(px(6.0)).intersects(r) {
+                continue;
+            }
             // the card takes the pointer, so a click on it doesn't reach the page under it (not when faded: D684)
             let resp = live.then(|| interact(ui, r, ("dock-card", page.prefix(), id), Sense::click()));
             let hovered = resp.as_ref().is_some_and(|r| r.hovered());
@@ -530,9 +579,22 @@ impl PlayerView {
                 c
             };
             // the glass plate at its own strength, the words and marks over it at theirs (as the tab's toolbar)
-            paint::floating(layer("plate", plate_a).painter(), r, Some(22.0));
+            // (a folded pill rests on a whole plate: its few words over the tab's barlines, bar numbers and section
+            // names read as one muddle through glass, QA P57.28; an open card stays glass, D681)
+            let plate_a = if open {
+                plate_a
+            } else {
+                dock.vis * lerp(FADED, 1.0, shown)
+            };
+            if open {
+                paint::floating(layer("plate", plate_a).painter(), r, Some(22.0));
+            } else {
+                paint::floating_opaque(layer("plate", plate_a).painter(), r, Some(22.0));
+            }
             let child = layer("ink", ink_a);
             let painter = child.painter().clone();
+            // on a streak the score's whole plate is the molten card (P62.8)
+            self.melt_dock = (id == "score").then_some((r, page == Page::Highway));
             if open {
                 let inner = r.shrink(px(PLATE));
                 let h = (p.draw)(self, &child, st, inner);
@@ -554,8 +616,7 @@ impl PlayerView {
                 if fresp.hovered() {
                     ctx.set_cursor_icon(CursorIcon::PointingHand);
                     self.tip = Some((
-                        format!("Fold the {} away", p.title.to_lowercase()),
-                        String::new(),
+                        Tip::new(format!("Fold the {} away", p.title.to_lowercase())),
                         pos2(fold.center().x, fold.max.y + px(6.0)),
                         Align2::CENTER_TOP,
                     ));
@@ -564,49 +625,51 @@ impl PlayerView {
                     set_open(&mut st.config, page, id, false);
                 }
             } else {
+                let _steady = text::steady();
                 let cy = r.center().y;
-                caps(
+                let summary = (p.pill)(self);
+                let tw = text::width(&ctx, &p.title.to_uppercase(), Style::caps(11.0, th.caption));
+                let x = r.min.x + px(16.0) + tw + px(10.0);
+                let mut ink = [th.caption, th.text, if hovered { th.text } else { th.caption }];
+                if id == "score" {
+                    let sw = text::width(&ctx, &summary, Style::new(13.0, 700, th.text));
+                    let glass = layer("melt", dock.vis * lerp(FADED, 1.0, shown));
+                    let words = x + sw - r.min.x;
+                    ink = self.melt_strip(glass.painter(), r, 22.0, words, qrs_ui::molten::Kind::Dock, ink);
+                }
+                caps_in(
                     &painter,
                     &p.title.to_uppercase(),
                     pos2(r.min.x + px(16.0), cy),
                     11.0,
+                    ink[0],
                     Align2::LEFT_CENTER,
                     None,
                 );
-                let summary = (p.pill)(self);
                 if !summary.is_empty() {
-                    let tw = text::width(&ctx, &p.title.to_uppercase(), Style::caps(11.0, th.caption));
-                    let x = r.min.x + px(16.0) + tw + px(10.0);
                     txt(
                         &painter,
                         &summary,
                         pos2(x, cy),
                         13.0,
-                        th.text,
+                        ink[1],
                         700,
                         Align2::LEFT_CENTER,
                         Some((r.max.x - px(34.0) - x).max(0.0)),
                     );
                 }
-                icons::icon(
-                    &painter,
-                    Icon::Down,
-                    pos2(r.max.x - px(20.0), cy),
-                    12.0,
-                    if hovered { th.text } else { th.caption },
-                );
+                icons::icon(&painter, Icon::Down, pos2(r.max.x - px(20.0), cy), 12.0, ink[2]);
                 if hovered {
                     ctx.set_cursor_icon(CursorIcon::PointingHand);
                     self.tip = Some((
-                        if dock.forced_pills {
+                        Tip::new(if dock.forced_pills {
                             format!(
                                 "No room to open the {} here without covering the row being played",
                                 p.title.to_lowercase()
                             )
                         } else {
                             format!("Open the {}", p.title.to_lowercase())
-                        },
-                        String::new(),
+                        }),
                         pos2(
                             r.center().x,
                             if dock.corner.is_some_and(Corner::bottom) {
@@ -623,6 +686,7 @@ impl PlayerView {
                 }
             }
         }
+        self.melt_dock = None;
         *self.dock_mut(page) = dock;
     }
 
@@ -695,13 +759,14 @@ impl PlayerView {
     /// The panels a full screen shows, in order (the first nearest its corner): the score, the Shapes panel
     /// (P54.30), the Teacher (P54.28: the song's level and the practice keys, `teacher.rs`).
     pub(super) fn dock_panels(&self, _page: Page) -> Vec<Panel> {
-        vec![
+        let mut panels = vec![
             Panel {
                 id: "score",
                 title: "Score",
                 size: vec2(px(340.0), px(170.0)), // (the height a first guess: the card drawn is about 164, D684)
                 draw: |v, ui, st, r| v.draw_score_tile(ui, st, r.min.x, r.min.y, r.width(), false) - r.min.y,
                 pill: |v| v.score_summary(),
+                longest: |_| vec!["888,888  ·  100%".to_string()],
             },
             Panel {
                 id: super::shapes_tile::KEY,
@@ -709,6 +774,7 @@ impl PlayerView {
                 size: super::shapes_tile::shapes_panel_size(),
                 draw: |v, ui, st, r| v.draw_shapes_panel(ui, st, r),
                 pill: |v| v.shapes_pill.clone(),
+                longest: |v| v.shapes.longest.clone(),
             },
             Panel {
                 id: super::teacher::DOCK_ID,
@@ -716,8 +782,12 @@ impl PlayerView {
                 size: super::teacher::dock_size(self),
                 draw: super::teacher::dock_draw,
                 pill: super::teacher::dock_pill,
+                longest: |_| vec!["100%".to_string()],
             },
-        ]
+        ];
+        // (off until asked for: Settings › Experimental, D1097)
+        panels.retain(|p| self.teacher_on || p.id != super::teacher::DOCK_ID);
+        panels
     }
 
     /// Before a full screen's dock is laid out: what its panels need worked out with the state at hand.
@@ -871,6 +941,65 @@ mod tests {
             None,
         );
         assert!(pl.rects[1].min.y >= pl.rects[0].max.y + GAP - 0.01);
+    }
+
+    /// P61.16: rows that move under a card (the page following again, a long frame) never leave it standing on them
+    /// while it slides out of the way.
+    #[test]
+    fn a_card_never_stands_on_a_row_that_moved_under_it() {
+        let at = |y: f32| Rect::from_min_size(pos2(800.0, y), vec2(360.0, 100.0));
+        let row = |y: f32| Rect::from_min_size(pos2(0.0, y), vec2(1200.0, 200.0));
+        // the row's foot comes down 30 points onto the card (pushed: it stays in sight), or it lands far off
+        for (from, to, row_at, seen) in [(400.0, 430.0, 220.0, true), (400.0, 40.0, 300.0, false)] {
+            let mut d = Dock {
+                corner: Some(Corner::BottomRight),
+                shown_corner: Some(Corner::BottomRight),
+                clear: true,
+                vis: 1.0,
+                shown: vec![("score", at(from))],
+                cards: vec![("score", at(to), true)],
+                avoid: vec![row(row_at)],
+                ..Default::default()
+            };
+            d.step(1.0 / 60.0);
+            for card in d.standing() {
+                assert!(!card.intersects(row(row_at)), "{card:?} on the row");
+            }
+            assert_eq!(!d.standing().is_empty(), seen, "to {to}");
+            for _ in 0..30 {
+                d.step(1.0 / 60.0);
+            }
+            assert_eq!(d.standing(), vec![at(to)]);
+        }
+    }
+
+    /// D1096: a pill keeps its width while what it says changes (the owner: the others moved as the score grew).
+    #[test]
+    fn a_pill_keeps_its_width_as_its_words_change() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let w = |title: &str, says: &str, longest: &[&str]| {
+                let longest: Vec<String> = longest.iter().map(|s| s.to_string()).collect();
+                pill_size(ui.ctx(), title, says, &longest).x
+            };
+            let score = ["888,888  ·  100%"];
+            let first = w("Score", "–", &score);
+            for says in [
+                "no input",
+                "100  ·  7%",
+                "16,100  ·  55%",
+                "111,111  ·  11%",
+                "999,900  ·  100%",
+            ] {
+                assert_eq!(w("Score", says, &score), first, "{says}");
+            }
+            let shapes = ["next F#m7", "next Position 12"];
+            let first = w("Shapes", "", &shapes);
+            for says in ["C", "F#m7", "next F#m7", "Position 12"] {
+                assert_eq!(w("Shapes", says, &shapes), first, "{says}");
+            }
+        });
+        out.textures_delta.clear();
     }
 
     #[test]

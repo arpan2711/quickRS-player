@@ -6,18 +6,26 @@
 //! brightness of both boards, CPU per board, and the tones that stand out: clipping, silence, far louder or
 //! quieter than ours), picks.csv, and WAVs of the first tones (ours and NAM, for listening).
 
+use std::collections::HashSet;
 #[cfg(feature = "shots")]
 use std::fmt::Write as _;
 #[cfg(feature = "shots")]
 use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(feature = "shots")]
 use std::time::Instant;
 
-use qrs_audio::board::{Board, BoardProcessor};
+use qrs_audio::board::{Block, Board, level, loudness, nam};
 #[cfg(feature = "shots")]
-use qrs_audio::board::{Kind, rs_gear};
+use qrs_audio::board::{BoardProcessor, Kind, rs_gear};
+#[cfg(feature = "shots")]
 use qrs_audio::rt::ToneProcessor;
 #[cfg(feature = "shots")]
 use qrs_formats::Package;
+use serde_json::Value;
+
+use crate::captures::{self, Item, Kind as CKind};
 
 const RATE: u32 = 48000;
 
@@ -42,8 +50,8 @@ fn riff(bass: bool) -> Vec<f32> {
     out
 }
 
-#[cfg_attr(not(feature = "shots"), allow(dead_code))]
-struct Heard {
+#[cfg(feature = "shots")]
+struct Played {
     rms_db: f32,
     peak_db: f32,
     /// The share of the energy above 2 kHz (dB under the total): brighter is nearer 0.
@@ -53,7 +61,8 @@ struct Heard {
     audio: Vec<f32>,
 }
 
-fn hear(board: &Board, x: &[f32]) -> Heard {
+#[cfg(feature = "shots")]
+fn hear(board: &Board, x: &[f32]) -> Played {
     let mut p = BoardProcessor::new(board, RATE);
     let mut y = x.to_vec();
     let t = Instant::now();
@@ -71,7 +80,7 @@ fn hear(board: &Board, x: &[f32]) -> Heard {
         eh += (v - lp) * (v - lp);
     }
     let db = |v: f32| 10.0 * v.max(1e-12).log10();
-    Heard {
+    Played {
         rms_db: db(e),
         peak_db: 20.0 * peak.max(1e-6).log10(),
         bright_db: db(eh / y.len().max(1) as f32) - db(e),
@@ -147,7 +156,7 @@ pub fn run(out: &Path, n: usize) -> anyhow::Result<()> {
                 }
                 tones += 1;
                 let ours = rs_gear::board_for(t);
-                let nam = crate::captures::with(|l| crate::captures::auto::nam_board(t, l));
+                let nam = captures::song_board_in(t, &Default::default());
                 let bass = rs_gear::is_bass_tone(t);
                 let x = if bass { &bass_riff } else { &gtr };
                 let ho = hear(&ours, x);
@@ -257,21 +266,76 @@ pub fn run(out: &Path, n: usize) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The level of `x` through these blocks (dB RMS).
-fn level(blocks: Vec<qrs_audio::board::Block>, x: &[f32]) -> f32 {
-    hear(&Board::new(blocks), x).rms_db
+/// `x` through these blocks, with nothing limited: the board's level all the way down, and the 24 dB put back after.
+fn through(blocks: Vec<Block>, x: &[f32]) -> Vec<f32> {
+    let mut b = Board::new(blocks);
+    b.level_db = -24.0;
+    let mut y = qrs_audio::board::render(&b, RATE, x);
+    let up = 10f32.powf(24.0 / 20.0);
+    y.iter_mut().for_each(|v| *v *= up);
+    y
 }
 
-/// A capture's trim (dB) to play as loud as the model of ours it stands in for, at the capture's gain: an amp or
-/// pedal against our model alone, an IR against our cab after one of our amps (P33). None without a skin.
-/// Returns the trim and the level it brings the capture to (our model's at the capture's gain), dB.
-fn measure(it: &crate::captures::Item) -> Option<(f32, f32)> {
-    use qrs_audio::board::Block;
-    let skin = Block::of(it.skin.as_deref()?)?;
-    if skin.def().file {
-        return None;
+/// The level of `x` through these blocks (dB RMS).
+fn level(blocks: Vec<Block>, x: &[f32]) -> f32 {
+    let y = through(blocks, x);
+    10.0 * (y.iter().map(|v| v * v).sum::<f32>() / y.len().max(1) as f32)
+        .max(1e-12)
+        .log10()
+}
+
+/// What measuring a capture found (`calibrate`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Heard {
+    pub id: u32,
+    pub trim: f32,
+    pub lufs: Option<f32>,
+    pub drive: Option<f32>,
+}
+
+/// Where an amp capture that stands in for none of our amps is trimmed to (LUFS on the reference DI, through its cab
+/// or ours): the middle of our amps' loudness at their defaults (`loudness::AMP_LUFS`).
+const MIDDLE_LUFS: f32 = -21.5;
+
+/// A capture alone (as captured), then the cab it needs: an amp without one gets the home cab of the amp it stands
+/// in for, a pedal none.
+fn alone(it: &Item) -> Option<Vec<Block>> {
+    let mut cap = Block::of(it.kind.model())?;
+    cap.asset = it.id;
+    let cab_in = it
+        .cab
+        .or_else(|| nam::capture_info(it.id).and_then(|i| i.includes_cab));
+    if it.kind != CKind::Nam || cab_in == Some(true) {
+        return Some(vec![cap]);
     }
-    let mut ours = skin;
+    let home = match it.skin.as_deref() {
+        Some(s) => loudness::home_cab(s),
+        None if it.bass => "cab_8x10",
+        None => "cab_4x12",
+    };
+    Some(vec![cap, Block::of(home)?])
+}
+
+/// A capture's trim (dB): to play as loud as the model of ours it stands in for, at the capture's gain: an amp or
+/// pedal against our model alone, an IR against our cab after one of our amps (P33). One that stands in for nothing
+/// (P56.2, D712): an amp to the middle of our amps' loudness, a pedal as a Tube Screamer of ours, an IR as our cab.
+/// `now`: the trim in force. Returns the trim and the level it brings the capture to (our model's at the capture's
+/// gain, dB; NaN with no model of ours to go by).
+pub fn measure_trim(it: &Item, now: f32) -> Option<(f32, f32)> {
+    let skin = it
+        .skin
+        .as_deref()
+        .and_then(Block::of)
+        .filter(|s| !s.def().file)
+        .or_else(|| match it.kind {
+            CKind::Nam => None,
+            CKind::Pedal => Block::of("green"),
+            CKind::Ir => Block::of(if it.bass { "cab_8x10" } else { "cab_4x12" }),
+        });
+    let Some(mut ours) = skin else {
+        let l = level::lufs(&through(alone(it)?, level::reference(it.bass)));
+        return (l.is_finite() && l > -69.0).then(|| ((now + MIDDLE_LUFS - l).clamp(-24.0, 24.0), f32::NAN));
+    };
     if let Some(g) = it.gain {
         for k in ["gain", "drive", "dist", "fuzz", "sustain", "volume"] {
             if ours.get(k).is_some() {
@@ -282,15 +346,55 @@ fn measure(it: &crate::captures::Item) -> Option<(f32, f32)> {
     }
     let mut cap = Block::of(it.kind.model())?;
     cap.asset = it.id;
-    qrs_audio::board::nam::set_trim(it.id, 0.0);
     let x = riff(it.bass);
-    let (a, b) = if it.kind == crate::captures::Kind::Ir {
+    let (a, b) = if it.kind == CKind::Ir {
         let amp = Block::of(if it.bass { "amp_bass" } else { "amp_crunch" })?;
         (level(vec![amp, ours], &x), level(vec![amp, cap], &x))
     } else {
         (level(vec![ours], &x), level(vec![cap], &x))
     };
-    (a.is_finite() && b.is_finite() && b > -90.0).then(|| ((a - b).clamp(-24.0, 24.0), a))
+    (a.is_finite() && b.is_finite() && b > -90.0).then(|| ((now + a - b).clamp(-24.0, 24.0), a))
+}
+
+/// A capture's loudness on the reference DI at trim 0 (`now`: the trim in force), and how hard it drives (P56.2).
+fn describe(it: &Item, now: f32) -> Option<(f32, f32)> {
+    let blocks = alone(it)?;
+    let x = level::reference(it.bass);
+    let loud = level::lufs(&through(blocks.clone(), x));
+    let drive = drive_of(squash(blocks, x)?);
+    (loud.is_finite() && loud > -69.0).then_some((loud - now, drive))
+}
+
+/// How much these blocks even out playing 20 dB apart (dB: 0 keeps the 20 dB, 20 plays both as loud).
+pub fn squash(blocks: Vec<Block>, x: &[f32]) -> Option<f32> {
+    let soft: Vec<f32> = x.iter().map(|v| v * 0.1).collect();
+    // (over the loudness gate's floor: 40 dB up, so a clean amp's quiet playing counts)
+    let lufs = |x: &[f32]| {
+        let y: Vec<f32> = through(blocks.clone(), x).iter().map(|v| v * 100.0).collect();
+        level::lufs(&y)
+    };
+    let (a, b) = (lufs(x), lufs(&soft));
+    (a.is_finite() && b.is_finite() && b > -69.0).then_some(20.0 - (a - b))
+}
+
+/// A gain, 0-10, from `squash`: the middle of the curated captures at each gain (216 of them: the Twin's, Plexi's,
+/// Recto's... own settings, December 2026).
+pub fn drive_of(squash: f32) -> f32 {
+    const AT: [(f32, f32); 9] = [
+        (0.0, 1.0),
+        (1.0, 2.5),
+        (4.4, 4.0),
+        (10.5, 5.0),
+        (15.0, 6.0),
+        (18.5, 7.0),
+        (19.2, 8.0),
+        (20.0, 9.0),
+        (21.0, 10.0),
+    ];
+    let s = squash.clamp(AT[0].0, AT[8].0);
+    AT.windows(2).find(|w| s <= w[1].0).map_or(10.0, |w| {
+        w[0].1 + (w[1].1 - w[0].1) * (s - w[0].0) / (w[1].0 - w[0].0)
+    })
 }
 
 /// A gain ladder's steps levelled against each other (P37.6c, D139): each capture trimmed to our model at its gain
@@ -315,57 +419,113 @@ pub fn level_ladder(steps: &[(u32, f32, f32, f32)]) -> Vec<(u32, f32)> {
         .collect()
 }
 
-/// Measure the trims the library lacks (or all, `every`), keep them in captures.json and in force: how many.
-pub fn calibrate(every: bool) -> usize {
-    crate::captures::ready();
-    let ladder = |i: &crate::captures::Item| {
-        (i.kind != crate::captures::Kind::Ir && i.gain.is_some())
+/// The captures on boards the player kept (edited song tones, saved sounds, your board), by id: their trims stay as
+/// those boards were set with.
+fn on_kept_boards() -> HashSet<u32> {
+    fn walk(v: &Value, out: &mut HashSet<u32>) {
+        match v {
+            Value::Object(m) => {
+                if let Some(a) = m.get("asset").and_then(Value::as_u64) {
+                    out.insert(a as u32);
+                }
+                m.values().for_each(|v| walk(v, out));
+            }
+            Value::Array(a) => a.iter().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
+    let data = qrs_library::paths::DataDir::locate();
+    let mut out = HashSet::new();
+    for p in [data.userdata(), data.config()] {
+        if let Some(v) = std::fs::read(p)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+        {
+            walk(&v, &mut out);
+        }
+    }
+    out
+}
+
+/// Measure what the library lacks (or all, `every`) on `jobs` threads, keep it in captures.json, and put the trims in
+/// force (one a song open now uses: from the next song): how many. A capture measured before keeps its trim unless it
+/// stood in for nothing and so got none.
+pub fn calibrate(every: bool, jobs: usize) -> usize {
+    captures::ready();
+    let ladder = |i: &Item| {
+        (i.kind != CKind::Ir && i.gain.is_some())
             .then_some(i.tone_id)
             .flatten()
             .map(|t| (t, i.kind.key()))
     };
-    let todo: Vec<crate::captures::Item> = crate::captures::with(|l| {
-        // (a capture needing it, and every step of a ladder one of whose steps needs it: they're levelled together)
-        let need = |i: &crate::captures::Item| {
-            every || i.trim.is_none() || (ladder(i).is_some() && i.trim_v < crate::captures::TRIM_V)
-        };
-        let ladders: Vec<_> = l.items.iter().filter(|i| need(i)).filter_map(ladder).collect();
-        l.items
-            .iter()
-            .filter(|i| need(i) || ladder(i).is_some_and(|k| ladders.contains(&k)))
-            .cloned()
-            .collect()
-    });
-    let mut done = Vec::new();
-    let mut levels: Vec<(u32, f32, f32, f32)> = Vec::new();
-    for it in &todo {
-        let (t, lv) = measure(it).unwrap_or((0.0, f32::NAN));
-        if it.gain.is_some() && lv.is_finite() {
-            levels.push((it.id, it.gain.unwrap_or(0.0), t, lv));
-        }
-        done.push((it.id, t));
+    let items: Vec<Item> = captures::with(|l| l.items.clone());
+    let stale = |i: &Item| i.kind != CKind::Ir && i.trim_v < captures::TRIM_V;
+    if !every && !items.iter().any(|i| i.trim.is_none() || stale(i)) {
+        return 0;
     }
+    let kept = on_kept_boards();
+    // (a trim wanted, and every step of a ladder one of whose steps wants one: they're levelled together)
+    let bare = |i: &Item| stale(i) && i.skin.is_none() && i.trim == Some(0.0) && !kept.contains(&i.id);
+    let lacks = |i: &Item| every || i.trim.is_none() || (ladder(i).is_some() && i.trim_v < 2) || bare(i);
+    let ladders: HashSet<_> = items.iter().filter(|i| lacks(i)).filter_map(ladder).collect();
+    let trims = |i: &Item| lacks(i) || ladder(i).is_some_and(|k| ladders.contains(&k));
+    let todo: Vec<&Item> = items.iter().filter(|i| trims(i) || stale(i)).collect();
+    let next = AtomicUsize::new(0);
+    let found: Mutex<Vec<(Heard, f32)>> = Mutex::new(Vec::with_capacity(todo.len()));
+    std::thread::scope(|s| {
+        for _ in 0..jobs.max(1) {
+            s.spawn(|| {
+                while let Some(it) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let now = captures::levels::trim_now(it.id);
+                    let (t, lv) = if trims(it) {
+                        measure_trim(it, now).unwrap_or((0.0, f32::NAN))
+                    } else {
+                        (it.trim.unwrap_or(0.0), f32::NAN)
+                    };
+                    let d = (it.kind != CKind::Ir).then(|| describe(it, now)).flatten();
+                    let h = Heard {
+                        id: it.id,
+                        trim: t,
+                        // (at trim 0 until the trims are settled)
+                        lufs: d.map(|d| d.0),
+                        drive: d.map(|d| d.1),
+                    };
+                    found.lock().unwrap_or_else(|e| e.into_inner()).push((h, lv));
+                }
+            });
+        }
+    });
+    let mut done = found.into_inner().unwrap_or_else(|e| e.into_inner());
+    done.sort_by_key(|d| d.0.id);
     // each ladder levelled
-    let mut keys: Vec<_> = todo.iter().filter_map(ladder).collect();
-    keys.sort();
-    keys.dedup();
-    for k in keys {
-        let steps: Vec<(u32, f32, f32, f32)> = levels
+    for k in ladders {
+        let steps: Vec<(u32, f32, f32, f32)> = done
             .iter()
-            .copied()
-            .filter(|s| todo.iter().any(|i| i.id == s.0 && ladder(i) == Some(k)))
+            .filter(|d| d.1.is_finite())
+            .filter_map(|(h, lv)| {
+                let i = items.iter().find(|i| i.id == h.id && ladder(i) == Some(k))?;
+                Some((h.id, i.gain?, h.trim, *lv))
+            })
             .collect();
         for (id, t) in level_ladder(&steps) {
-            if let Some(d) = done.iter_mut().find(|d| d.0 == id) {
-                d.1 = t;
+            if let Some(d) = done.iter_mut().find(|d| d.0.id == id) {
+                d.0.trim = t;
             }
         }
     }
-    for &(id, t) in &done {
-        qrs_audio::board::nam::set_trim(id, t);
-    }
-    if !done.is_empty() {
-        crate::captures::with(|l| l.set_trims(&done));
+    let done: Vec<Heard> = done
+        .into_iter()
+        .map(|(mut h, _)| {
+            // (as captures.json keeps it, so a board measured now has the same key after a restart)
+            h.trim = (h.trim * 10.0).round() / 10.0;
+            h.lufs = h.lufs.map(|l| l + h.trim);
+            h
+        })
+        .collect();
+    captures::with(|l| l.set_measured(&done));
+    for h in &done {
+        let was = items.iter().find(|i| i.id == h.id).and_then(|i| i.trim);
+        captures::levels::set_trim(h.id, was.unwrap_or(0.0), h.trim);
     }
     done.len()
 }
@@ -373,6 +533,36 @@ pub fn calibrate(every: bool) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P56.2 (D712): a capture that stands in for nothing is trimmed too, whatever its file says of its loudness.
+    #[test]
+    fn a_capture_with_no_skin_plays_in_the_middle_of_our_amps() {
+        for (id, up, md) in [
+            (920_001, 0.1, ""),
+            (920_002, 10.0, ""),
+            (920_003, 1.0, r#""metadata": {"loudness": -30},"#),
+        ] {
+            let json = format!(
+                r#"{{"version": "0.5.4", "architecture": "WaveNet", "sample_rate": 48000, {md}
+                "config": {{"layers": [{{"input_size": 1, "condition_size": 1, "channels": 1, "head_size": 1,
+                    "kernel_size": 1, "dilations": [1], "activation": "ReLU", "gated": false, "head_bias": false}}],
+                    "head": null, "head_scale": 1.0}},
+                "weights": [1.0, 2.0, 0.0, 0.0, 1.0, 0.0, 1.0, {up}]}}"#
+            );
+            nam::register_nam(id, &json).unwrap();
+            let mut it = captures::blank(CKind::Nam);
+            it.id = id;
+            let (trim, _) = measure_trim(&it, 0.0).unwrap();
+            let (lufs, drive) = describe(&it, 0.0).unwrap();
+            assert!((lufs + trim - MIDDLE_LUFS).abs() < 0.1, "{id}: {lufs} {trim}");
+            // (a straight line drives nothing)
+            assert!(drive < 2.0, "{drive}");
+            // measured again with the trim in force: the same
+            nam::set_trim(id, trim);
+            let (again, _) = measure_trim(&it, trim).unwrap();
+            assert!((again - trim).abs() < 0.1, "{trim} {again}");
+        }
+    }
 
     #[test]
     fn a_ladders_steps_sit_round_their_mean() {

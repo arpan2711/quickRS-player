@@ -205,43 +205,16 @@ fn your_tab_marks_each_chart_note_by_how_it_went() {
     );
 }
 
-#[cfg(feature = "lessons")]
-#[test]
-fn a_lesson_take_passes_by_the_reports_accuracy_at_full_speed() {
-    // 9 right of 10 checked (one not checked doesn't count): 90%
-    let mut v: Vec<(f64, Status, Option<f64>)> = (0..9).map(|i| (i as f64, Status::Hit, Some(0.0))).collect();
-    v.push((9.0, Status::Wrong, Some(0.0)));
-    v.push((9.5, Status::NotChecked, None));
-    let r = report_of(&v);
-    assert!((r.accuracy() - 0.9).abs() < 1e-12);
-    let pass =
-        |speed: f64, mark: f64| super::super::practise::take_outcome(Some(r.accuracy()), speed, mark).passed;
-    assert!(pass(1.0, 0.9));
-    assert!(pass(1.0, 0.85));
-    assert!(!pass(1.0, 0.95));
-    assert!(!pass(0.85, 0.8), "a slower take never finishes it");
-    assert_eq!(
-        r.passed(0.9),
-        pass(1.0, 0.9),
-        "the report's own rule agrees at full speed"
-    );
-    // nothing that could be checked: no accuracy, never a pass
-    let none = report_of(&[(1.0, Status::NotChecked, None), (2.0, Status::NotChecked, None)]);
-    assert_eq!(none.accuracy_checked(), None);
-    assert!(!super::super::practise::take_outcome(none.accuracy_checked(), 1.0, 0.0).passed);
-    assert!(!none.passed(0.0));
-}
-
 #[test]
 fn listen_back_mixes_the_take_over_the_song() {
     // the take alone: on both sides, brought up to a useful level
     let take = [0.1f32, -0.1, 0.0];
-    let alone = mix(&take, 1000, None, 1000);
+    let alone = mix(&take, 1000, None, 1000, true);
     assert_eq!(alone.len(), 6);
     assert!((alone[0] - 0.7).abs() < 1e-6 && (alone[1] - 0.7).abs() < 1e-6);
     // over the song: the song under it, as long as the longer of the two
     let song = [0.5f32, -0.5, 0.5, -0.5, 0.5, -0.5, 0.5, -0.5];
-    let both = mix(&take, 1000, Some(&song), 1000);
+    let both = mix(&take, 1000, Some(&song), 1000, true);
     assert_eq!(both.len(), 8);
     assert!((both[0] - (0.5 * SONG_UNDER + 0.7)).abs() < 1e-6);
     assert!(
@@ -285,4 +258,63 @@ fn a_badge_sits_on_its_string_beside_its_note() {
         assert!(r.max.x <= at.x + 30.0 - 6.0, "clear of the next fret's number");
         assert!(r.height() < gap, "inside its string's band ({gap})");
     }
+}
+
+/// P57.6 (D736): listening back plays the take's DI through the board it was played with, with the input gain and
+/// the board's trim in front, at the level it was heard (not raised); the same DI through another board differs.
+#[test]
+fn listen_back_goes_through_the_takes_board() {
+    use qrs_audio::board::{Block, Board};
+    use qrs_audio::tone::ToneSpec;
+    let rate = 48000;
+    // a plucked A string's worth of DI
+    let di: Vec<f32> = (0..rate as usize / 2)
+        .map(|i| {
+            let t = i as f32 / rate as f32;
+            0.2 * (-t * 4.0).exp() * (std::f32::consts::TAU * 110.0 * t).sin()
+        })
+        .collect();
+    let board = |gain: f32| {
+        Board::new(vec![
+            Block::of("amp_crunch").unwrap().with("gain", gain),
+            Block::of("cab_4x12").unwrap(),
+        ])
+    };
+    let sound = |b: Board| TakeSound {
+        tone: ToneSpec::Board { board: b },
+        gain: 1.0,
+        trim_db: 0.0,
+    };
+    let wet = through_sound(&sound(board(6.0)), rate, &di).expect("a board makes a sound");
+    assert_eq!(wet.len(), di.len());
+    assert_eq!(
+        wet,
+        qrs_audio::board::render(&board(6.0), rate, &di),
+        "the board, as played"
+    );
+    assert_ne!(wet, di);
+    let other = through_sound(&sound(board(1.0)), rate, &di).unwrap();
+    assert_ne!(wet, other, "its own board, not any board");
+    // the input gain goes in front of it
+    let mut louder = sound(board(6.0));
+    louder.gain = 2.0;
+    let doubled: Vec<f32> = di.iter().map(|s| s * 2.0).collect();
+    assert_eq!(
+        through_sound(&louder, rate, &di).unwrap(),
+        qrs_audio::board::render(&board(6.0), rate, &doubled)
+    );
+    // heard at its level: a quiet wet take isn't brought up as a DI is
+    let quiet = [0.1f32, -0.1];
+    assert!((mix(&quiet, 1000, None, 1000, false)[0] - 0.1).abs() < 1e-6);
+}
+
+/// P57.6: an "as is" take (an amp modeller or a microphone makes the sound) is heard as recorded.
+#[test]
+fn an_as_is_take_is_left_dry() {
+    let as_is = TakeSound {
+        tone: qrs_audio::tone::ToneSpec::AsIs,
+        gain: 1.0,
+        trim_db: 0.0,
+    };
+    assert!(through_sound(&as_is, 48000, &[0.1, 0.2]).is_none());
 }

@@ -4,7 +4,7 @@
 //! diamond grille), the Perspex 100 and Bletchley 800 Marshall-style heads (gold panel along the top, gold-capped
 //! knobs), the Petaluma Plate a chrome diamond-plate head, the Blue Line 300 a silver-panelled bass head. P41.2: the
 //! Lagunitas C+ a black head with a cane grille and its five graphic-EQ sliders on the panel, the Snakeskin 100 a
-//! chrome-panelled head in snakeskin, the Tangerine 50 an orange head with a cream panel and a basket-weave grille,
+//! dark-panelled head in snakeskin, the Clementine 50 an orange head with a cream panel and a basket-weave grille,
 //! the Surrey 103 a black head with a grey panel and the name on a plate on the grille.
 //!
 //! `Detail::Board` is the whole front at the unit's own proportions; `Detail::Full` is the same front with the panel
@@ -15,13 +15,14 @@
 
 use std::cell::RefCell;
 
-use eframe::egui::{self, Align2, Color32, Painter, Pos2, Rect, Shape, Stroke, Vec2, pos2, vec2};
+use eframe::egui::{self, Align, Align2, Color32, Painter, Pos2, Rect, Shape, Stroke, Vec2, pos2, vec2};
 use qrs_audio::board::{Block, KnobDef, Unit};
 use qrs_ui::raster::{self, Image};
 use qrs_ui::text::{self, Style};
 use qrs_ui::theme::t;
 use tiny_skia::{FillRule, Pixmap, Transform};
 
+use super::names::{self, Block as Keep, Grow, Name};
 use super::{Detail, Hot, Layout, Lettering};
 
 // -- colours ----------------------------------------------------------------------------------------------------------
@@ -438,6 +439,120 @@ pub(super) enum Cloth {
     BasketTan,
     /// Chrome diamond plate.
     Tread,
+    /// Perforated black steel (the modern bass cabs' grille): staggered round holes.
+    Holes,
+}
+
+impl Cloth {
+    /// Its repeat, across and down (points at scale 1). The tweed's are its two diagonals'.
+    fn repeat(self) -> (f32, f32) {
+        match self {
+            Cloth::SilverTurq => (3.4, 3.4),
+            Cloth::TweedGrille => (4.0, 3.2),
+            Cloth::Diamond => (14.0, 17.5),
+            Cloth::Cane => (7.0, 7.0),
+            Cloth::BasketTan => (4.5, 4.5),
+            Cloth::Basket | Cloth::SaltPepper | Cloth::SilverSparkle | Cloth::BlueCheck => (5.0, 5.0),
+            Cloth::BlackWeave => (2.6, 2.6),
+            Cloth::Sparkle => (13.0, 11.0),
+            Cloth::Tweed => (3.5 * std::f32::consts::SQRT_2, 4.0 * std::f32::consts::SQRT_2),
+            Cloth::Tread => (15.0, 15.0),
+            Cloth::Holes => (3.4, 6.8),
+        }
+    }
+}
+
+/// A cloth as a picture's pixels show it (P61 R3, D1041): one repeat, a whole number of pixels, each the mean of the
+/// threads it covers. Read point by point a small weave beat against the pixels and came out as tartan. A weave too
+/// fine for its pixels fades to the cloth's plain colour.
+pub(super) struct Weave {
+    n: (usize, usize),
+    s: f32,
+    px: Vec<[f32; 3]>,
+}
+
+/// `c` woven at scale `k` in a picture of `s` pixels a point.
+pub(super) fn weave(c: Cloth, k: f32, s: f32) -> Weave {
+    let (rx, ry) = c.repeat();
+    let at = (rx * k * s, ry * k * s);
+    let whole = |v: f32| v.round().max(4.0) as usize;
+    let (mut nx, mut ny) = (whole(at.0), whole(at.1));
+    let mut diag = None;
+    if c == Cloth::Tweed {
+        // (two diagonals: the tile is where both come round)
+        let ny_ = (nx + 1).max(ny);
+        diag = Some((nx as f32, ny_ as f32));
+        let gcd = |mut a: usize, mut b: usize| {
+            while b > 0 {
+                (a, b) = (b, a % b);
+            }
+            a
+        };
+        nx = nx * ny_ / gcd(nx, ny_);
+        ny = nx;
+    }
+    let sub = match nx.min(ny) {
+        0..=15 => 4,
+        16..=48 => 3,
+        _ => 2,
+    };
+    let mut px = Vec::with_capacity(nx * ny);
+    for y in 0..ny {
+        for x in 0..nx {
+            let mut m = [0.0f32; 3];
+            for i in 0..sub * sub {
+                let u = x as f32 + ((i % sub) as f32 + 0.5) / sub as f32;
+                let v = y as f32 + ((i / sub) as f32 + 0.5) / sub as f32;
+                let d = match diag {
+                    Some((a, b)) => tweed(((u + v) / a).fract() * 3.5, ((u - v) / b).rem_euclid(1.0) * 4.0),
+                    None => cloth(c, u / nx as f32 * rx, v / ny as f32 * ry),
+                };
+                for j in 0..3 {
+                    m[j] += d[j] / (sub * sub) as f32;
+                }
+            }
+            px.push(m);
+        }
+    }
+    let keep = ((at.0.min(at.1) - 1.8) / 2.6).clamp(0.0, 1.0);
+    if keep < 1.0 {
+        let n = px.len() as f32;
+        let mean = [0, 1, 2].map(|j| px.iter().map(|p| p[j]).sum::<f32>() / n);
+        for p in &mut px {
+            for j in 0..3 {
+                p[j] = mean[j] + (p[j] - mean[j]) * keep;
+            }
+        }
+    }
+    Weave { n: (nx, ny), s, px }
+}
+
+impl Weave {
+    /// Its colour at (x, y) points.
+    pub(super) fn at(&self, x: f32, y: f32) -> [f32; 3] {
+        let i = |v: f32, n: usize| ((v * self.s + 0.01).floor() as i64).rem_euclid(n as i64) as usize;
+        self.px[i(y, self.n.1) * self.n.0 + i(x, self.n.0)]
+    }
+}
+
+/// Where `v` points is in a brushed panel's lines `every` points apart, in a picture of `s` pixels a point: whole
+/// pixels, three at least, so the lines stay even. And how strong they are (fainter where they'd be finer than that).
+fn lines(v: f32, every: f32, s: f32) -> (f32, f32) {
+    let n = (every * s).round().max(3.0);
+    let i = (v * s + 0.01).floor().rem_euclid(n);
+    (i / n * every, (every * s / 3.0).min(1.0))
+}
+
+/// The lacquered tweed, by how far across its two diagonals.
+fn tweed(a: f32, b: f32) -> [f32; 3] {
+    let mut d = rgbf(0xcaa45c);
+    if a < 1.5 {
+        d = ov(d, 0x7a5a2a, 0.5);
+    }
+    if b < 1.0 {
+        d = ov(d, 0xfff0c8, 0.16);
+    }
+    d
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -460,9 +575,8 @@ fn basket(x: f32, y: f32, base: u32, light: u32, dark: u32, size: f32, la: f32, 
     }
 }
 
-/// A cloth's colour at (x, y) points; `k` scales the weave (1 = as the mockups at board size).
-pub(super) fn cloth(c: Cloth, x: f32, y: f32, k: f32) -> [f32; 3] {
-    let (x, y) = (x / k, y / k);
+/// A cloth's colour at (x, y) points, at the mockups' board size (`weave` for a picture).
+fn cloth(c: Cloth, x: f32, y: f32) -> [f32; 3] {
     match c {
         Cloth::SilverTurq => {
             let (tx, ty) = (x.rem_euclid(3.4) / 0.85, y.rem_euclid(3.4) / 0.85);
@@ -578,17 +692,23 @@ pub(super) fn cloth(c: Cloth, x: f32, y: f32, k: f32) -> [f32; 3] {
             }
             d
         }
-        Cloth::Tweed => {
-            let a = ((x + y) * std::f32::consts::FRAC_1_SQRT_2).rem_euclid(3.5);
-            let b = ((x - y) * std::f32::consts::FRAC_1_SQRT_2).rem_euclid(4.0);
-            let mut d = rgbf(0xcaa45c);
-            if a < 1.5 {
-                d = ov(d, 0x7a5a2a, 0.5);
-            }
-            if b < 1.0 {
-                d = ov(d, 0xfff0c8, 0.16);
-            }
-            d
+        Cloth::Tweed => tweed(
+            ((x + y) * std::f32::consts::FRAC_1_SQRT_2).rem_euclid(3.5),
+            ((x - y) * std::f32::consts::FRAC_1_SQRT_2).rem_euclid(4.0),
+        ),
+        Cloth::Holes => {
+            let s = 3.4;
+            let ox = if y.rem_euclid(2.0 * s) < s { 0.0 } else { s * 0.5 };
+            let tx = (x + ox).rem_euclid(s) - s * 0.5;
+            let ty = y.rem_euclid(s) - s * 0.5;
+            let d = (tx * tx + ty * ty).sqrt();
+            rgbf(if d < 1.05 {
+                0x060607
+            } else if d < 1.35 && ty > 0.0 {
+                0x55595e
+            } else {
+                0x2c2e31
+            })
         }
         Cloth::BlueCheck => {
             let (tx, ty) = (x.rem_euclid(5.0), y.rem_euclid(5.0));
@@ -636,8 +756,9 @@ pub(super) fn cloth(c: Cloth, x: f32, y: f32, k: f32) -> [f32; 3] {
 /// A cloth over a rect with its inner shading (darker round the edges, a bit lit at the top).
 pub(super) fn grille(cv: &mut Cv, q: Rect, rad: f32, c: Cloth, k: f32) {
     let (w, h) = (q.width(), q.height());
+    let c = weave(c, k, cv.s);
     cv.pattern(q, rad, |x, y| {
-        let d = cloth(c, x, y, k);
+        let d = c.at(x, y);
         let e = (x.min(w - x).min(y).min(h - y) / 9.0).clamp(0.0, 1.0);
         let lit = 0.06 * (1.0 - y / h * 3.0).max(0.0);
         let dark = (1.0 - e) * 0.38 + 0.18 * ((y / h - 0.6) * 2.5).max(0.0);
@@ -741,18 +862,20 @@ pub(super) fn knob(p: &Painter, c: Pos2, d: f32, u: f32, kind: Knob) {
             rgrad(p, c, r, &[(0.0, 0x3a3a3a), (0.6, 0x161616), (1.0, 0x040404)]);
             p.circle_stroke(c, r - 1.3, Stroke::new(0.8, Color32::from_white_alpha(30)));
             let v = 1.0 + 9.0 * u;
+            let numbers = d >= 30.0 && readable(p, d * 0.122);
             for num in 1..=10 {
                 let a = (num as f32 - v) * (300.0 / 9.0);
                 if a.abs() > 150.0 {
                     continue;
                 }
-                if d >= 30.0 {
+                if numbers {
                     text::draw(
                         p,
                         &num.to_string(),
-                        at(c, r * 0.76, a),
+                        at(c, r * 0.78, if num == 10 { a + 5.0 } else { a }),
                         Align2::CENTER_CENTER,
-                        Style::new(d * 0.13, 700, c32(0xededed)),
+                        // (the 10 is two figures wide: it ran into the 9 in a small window)
+                        Style::new(d * if num == 10 { 0.104 } else { 0.122 }, 700, c32(0xededed)),
                         None,
                     );
                 } else {
@@ -947,12 +1070,11 @@ pub(super) fn knob(p: &Painter, c: Pos2, d: f32, u: f32, kind: Knob) {
 }
 
 /// A jewel pilot lamp `d` across: chrome bezel, faceted glass, a glow round it when on.
-pub(super) fn jewel(p: &Painter, c: Pos2, d: f32, color: u32, on: bool) {
+/// (`light`: on a light panel).
+pub(super) fn jewel(p: &Painter, c: Pos2, d: f32, color: u32, on: bool, light: bool) {
     let r = d * 0.5;
     if on {
-        for (k, a) in [(2.5, 0.06), (1.9, 0.1), (1.45, 0.16), (1.15, 0.22)] {
-            p.circle_filled(c, r * k, ca(color, a));
-        }
+        super::light::lamp_glow(p, c, r, hx(color), light);
     }
     shadow(p, c, r);
     rgrad(
@@ -1041,9 +1163,7 @@ pub(super) fn bat(p: &Painter, c: Pos2, s: f32, up: bool) {
 pub(super) fn rocker(p: &Painter, c: Pos2, w: f32, h: f32, color: Option<u32>, lit: bool) {
     let q = Rect::from_center_size(c, vec2(w, h));
     if let (Some(cl), true) = (color, lit) {
-        for (k, a) in [(1.6, 0.08), (1.25, 0.14)] {
-            p.rect_filled(q.expand(w * (k - 1.0)), w * 0.4, ca(cl, a));
-        }
+        super::light::lamp_glow(p, c, h * 0.55, hx(cl), true);
     }
     p.rect_filled(
         q.translate(vec2(0.0, h * 0.05)),
@@ -1084,6 +1204,20 @@ pub(super) fn lab(
     max_w: f32,
     style: Lettering,
 ) {
+    // (P57.31: a label that would print under 70% of its size takes the panel's short form first, "INT" for
+    // "Intensity", "LO" for "Ultra Lo", never "INTEN\u{2026}" or "ULT\u{2026}"; cut only if even that doesn't fit)
+    let fits = |t: &str| {
+        let k = if style == Lettering::Condensed { 1.3 } else { 1.0 };
+        text::width(
+            p.ctx(),
+            &t.to_uppercase(),
+            text::Style::caps(size * k * 0.7, color),
+        ) <= max_w
+    };
+    let s = [s, super::abbrev(s), super::abbrev2(s)]
+        .into_iter()
+        .find(|t| fits(t))
+        .unwrap_or_else(|| super::abbrev2(s));
     if style == Lettering::Print {
         // (a label a little too wide for its knob prints smaller before it's cut: "TREB…", P37.6c)
         let up = s.to_uppercase();
@@ -1093,6 +1227,11 @@ pub(super) fn lab(
         } else {
             size
         };
+        // (no stub: "V\u{2026}" over a knob on the catalogue's small picture named nothing, P61 R3)
+        let cut = text::width(p.ctx(), &up, text::Style::caps(size, color)) > max_w + 0.5;
+        if cut || size * p.pixels_per_point() < super::SMUDGE_PX {
+            return;
+        }
         text::caps(p, &up, pos, size, color, anchor, Some(max_w.max(4.0)));
     } else {
         // (the display faces run small at a label's size: all capitals, little x-height)
@@ -1163,8 +1302,7 @@ impl Amp {
     }
 }
 
-/// The amps with a designed face (every amp has one now: `every_amp_has_a_designed_face`; the generic `legacy_*`
-/// face is the racks' and undrawn pedals' only, P54.3).
+/// The amps with a designed face (every amp has one: `every_amp_has_a_designed_face`, P54.3).
 #[cfg(test)]
 pub(super) fn designed(id: &str) -> bool {
     matches!(
@@ -1459,7 +1597,7 @@ fn dress(a: Amp) -> Dress {
         Amp::Gk => (Knob::Dome, 0xeeeeee, Lettering::Condensed, true, 0xd8401e),
         Amp::Orange | Amp::Tang => (Knob::BlackChicken, 0x161616, Lettering::Heavy, true, 0xe8761e),
         Amp::Mark => (Knob::Silver, 0xe9e6dc, Lettering::Condensed, false, 0xd02a1e),
-        Amp::Slo => (Knob::Silver, 0x141414, Lettering::Condensed, true, 0xd8261c),
+        Amp::Slo => (Knob::Silver, 0xe9e6dc, Lettering::Condensed, true, 0xd8261c),
         Amp::Hiwatt => (Knob::Silver, 0xe6e6e2, Lettering::Print, false, 0xc8102e),
     };
     Dress {
@@ -1508,7 +1646,14 @@ fn geo(a: Amp, r: Rect, detail: Detail) -> Geo {
         | Amp::Slo
         | Amp::Tang
         | Amp::Hiwatt => {
+            // (the control strip's share of the front: heads are told apart by it, P61 R3 B5)
             let f = match (a, full) {
+                (Amp::Hiwatt, _) => 0.40,
+                (Amp::Slo, _) => 0.44,
+                (Amp::Orange, _) => 0.47,
+                (Amp::Tang, _) => 0.42,
+                (Amp::Gk, _) => 0.64,
+                (Amp::Mark | Amp::Twin, true) => 0.47,
                 (_, true) => 0.56,
                 (Amp::Twin, false) => 0.3,
                 (a, false) if a.head() => 0.42,
@@ -1519,15 +1664,33 @@ fn geo(a: Amp, r: Rect, detail: Detail) -> Geo {
                 pos2(cab.min.x + side, cab.min.y),
                 pos2(cab.max.x - side, cab.max.y),
             );
-            let panel = Rect::from_min_size(
-                pos2(cab.min.x + b, cab.min.y + b),
-                vec2(cab.width() - 2.0 * b, ch * f - b),
-            );
+            // (the Citrus stands in a thick tolex frame)
+            let b = if a == Amp::Orange { b * 2.1 } else { b };
+            let strip = vec2(cab.width() - 2.0 * b, ch * f - b);
             let foot = if a == Amp::Twin { b * 1.6 } else { b * 1.2 };
-            let grille = Rect::from_min_max(
-                pos2(cab.min.x + b * 1.2, panel.max.y + b * 0.9),
-                pos2(cab.max.x - b * 1.2, cab.max.y - foot),
-            );
+            let (panel, grille) = if a == Amp::Tang {
+                // (the Tangerine's controls run along its foot, under the cloth and the name)
+                let panel = Rect::from_min_size(pos2(cab.min.x + b, cab.max.y - b - strip.y), strip);
+                let cloth = Rect::from_min_max(
+                    pos2(cab.min.x + b * 1.2, cab.min.y + foot),
+                    pos2(cab.max.x - b * 1.2, panel.min.y - b * 0.9),
+                );
+                (panel, cloth)
+            } else {
+                let panel = Rect::from_min_size(cab.min + vec2(b, b), strip);
+                let side = if a == Amp::Orange { b } else { b * 1.2 };
+                let cloth = Rect::from_min_max(
+                    pos2(
+                        cab.min.x + side,
+                        panel.max.y + b * if a == Amp::Orange { 0.5 } else { 0.9 },
+                    ),
+                    pos2(
+                        cab.max.x - side,
+                        cab.max.y - if a == Amp::Orange { b } else { foot },
+                    ),
+                );
+                (panel, cloth)
+            };
             Geo {
                 cab,
                 panel,
@@ -1609,7 +1772,19 @@ fn place(a: Amp, g: &Geo, detail: Detail) -> (Vec<(It, Pos2)>, f32) {
     };
     let unit = (x1 - x0) / sum(&keep);
     let d = (unit * 0.74).min(p.height() * kh).max(8.0);
-    let y = if dr.above {
+    let y = if matches!(
+        a,
+        Amp::Twin | Amp::Mark | Amp::Hiwatt | Amp::Slo | Amp::Orange | Amp::Tang | Amp::Gk
+    ) {
+        // (the knobs and their names together in the middle of the strip, under a stripe when it has one, P61 R3)
+        let stripe = if matches!(a, Amp::Gk | Amp::Hiwatt) {
+            0.07
+        } else {
+            0.0
+        };
+        let off = d * 0.16;
+        p.center().y + p.height() * stripe + if dr.above { off } else { -off }
+    } else if dr.above {
         p.center().y + p.height() * 0.12
     } else {
         p.center().y - p.height() * 0.09
@@ -1748,8 +1923,9 @@ pub(super) fn body(b: &Block, r: Rect, l: &Layout, ppp: f32) -> Image {
     // the covering
     match a {
         Amp::Tweed => {
+            let tweed = weave(Cloth::Tweed, 1.0, cv.s);
             cv.pattern(c, g.rad, |x, y| {
-                let d = cloth(Cloth::Tweed, x, y, 1.0);
+                let d = tweed.at(x, y);
                 let e = (x.min(w - x).min(y).min(h - y) / (w.min(h) * 0.12)).clamp(0.0, 1.0);
                 let burn = (1.0 - e).powf(1.5) * 0.55;
                 let lit = 0.08 * (1.0 - y / h * 3.0).max(0.0);
@@ -1758,9 +1934,9 @@ pub(super) fn body(b: &Block, r: Rect, l: &Layout, ppp: f32) -> Image {
             });
         }
         Amp::Ac30 => {
-            let k = g.k;
+            let basket = weave(Cloth::Basket, g.k, cv.s);
             cv.pattern(c, g.rad, move |x, y| {
-                let d = cloth(Cloth::Basket, x, y, k);
+                let d = basket.at(x, y);
                 let s = 0.05 * (1.0 - y / h * 4.0).max(0.0) - 0.1 * ((y / h - 0.7) * 3.0).max(0.0);
                 [d[0] + s, d[1] + s, d[2] + s, 1.0]
             });
@@ -1768,21 +1944,22 @@ pub(super) fn body(b: &Block, r: Rect, l: &Layout, ppp: f32) -> Image {
         Amp::Twin => cv.pattern(c, g.rad, tolex(0x151515, 0.9, h)),
         Amp::Mesa => cv.pattern(c, g.rad, tolex(0x101010, 1.8, h)),
         // (the flip-top's blue check vinyl, the orange head's orange tolex)
-        Amp::B15 => cv.pattern(c, g.rad, |x, y| {
-            let d = cloth(Cloth::BlueCheck, x, y, 1.0);
-            let s = 0.05 * (1.0 - y / h * 4.0).max(0.0) - 0.12 * ((y / h - 0.7) * 3.0).max(0.0);
-            [d[0] + s, d[1] + s, d[2] + s, 1.0]
-        }),
+        Amp::B15 => {
+            let check = weave(Cloth::BlueCheck, 1.0, cv.s);
+            cv.pattern(c, g.rad, |x, y| {
+                let d = check.at(x, y);
+                let s = 0.05 * (1.0 - y / h * 4.0).max(0.0) - 0.12 * ((y / h - 0.7) * 3.0).max(0.0);
+                [d[0] + s, d[1] + s, d[2] + s, 1.0]
+            })
+        }
         Amp::Orange | Amp::Tang => cv.pattern(c, g.rad, tolex(0xd8661a, 1.1, h)),
-        // (the SLO's snakeskin: dark scales over the black)
+        // (bottle green: the Surrey was one more black box, P61 R3 D1082)
+        Amp::Hiwatt => cv.pattern(c, g.rad, tolex(0x17382a, 1.2, h)),
+        // (the SLO's snakeskin, over the frame and the whole front)
         Amp::Slo => cv.pattern(c, g.rad, move |x, y| {
-            let (sx, sy) = (x / 7.0, y / 5.0 + 0.5 * (x / 7.0).floor());
-            let (fx, fy) = (sx.fract() - 0.5, sy.fract() - 0.5);
-            let e = (fx * fx * 1.6 + fy * fy).sqrt();
-            let base = 0.09 + 0.05 * vnoise(sx.floor(), sy.floor(), 11);
-            let v = base * (1.25 - e) + if e > 0.46 { -0.04 } else { 0.0 };
-            let s = 0.05 * (1.0 - y / h * 4.0).max(0.0);
-            [v + s, v * 0.95 + s, v * 0.85 + s, 1.0]
+            let d = snakeskin(x, y, w * 0.0195);
+            let k = 0.92 + 0.1 * (1.0 - y / h * 3.0).max(0.0) - 0.3 * ((y / h - 0.6) * 2.5).clamp(0.0, 1.0);
+            [d[0] * k, d[1] * k, d[2] * k, 1.0]
         }),
         _ => cv.pattern(c, g.rad, tolex(0x121212, 1.3, h)),
     }
@@ -1819,6 +1996,7 @@ pub(super) fn body(b: &Block, r: Rect, l: &Layout, ppp: f32) -> Image {
     let pr = if a == Amp::Tweed { 5.0 } else { 2.5 };
     cv.shadow(p.translate(vec2(0.0, 1.5)), pr, 2.0, 0.5);
     let ph = p.height();
+    let ps = cv.s;
     match a {
         Amp::Twin => {
             cv.rr_v(
@@ -1840,7 +2018,8 @@ pub(super) fn body(b: &Block, r: Rect, l: &Layout, ppp: f32) -> Image {
                     ],
                     y / ph,
                 );
-                let hl = if x.rem_euclid(3.0) < 1.0 { 0.04 } else { -0.01 };
+                let (m, f) = lines(x, 3.0, ps);
+                let hl = f * if m < 1.0 { 0.04 } else { -0.01 };
                 [d[0] + hl, d[1] + hl, d[2] + hl, 1.0]
             });
             let sr = (ph * 0.045).clamp(1.5, 4.5);
@@ -1868,8 +2047,8 @@ pub(super) fn body(b: &Block, r: Rect, l: &Layout, ppp: f32) -> Image {
                     ],
                     y / ph,
                 );
-                let m = y.rem_euclid(2.5);
-                let hl = if m < 0.5 {
+                let (m, f) = lines(y, 2.5, ps);
+                let hl = f * if m < 0.5 {
                     0.06
                 } else if m < 1.2 {
                     -0.04
@@ -1903,8 +2082,8 @@ pub(super) fn body(b: &Block, r: Rect, l: &Layout, ppp: f32) -> Image {
         Amp::Jcm => {
             cv.pattern(p, pr, |_, y| {
                 let d = sample(&[(0.0, 0xd9bc70), (0.45, 0xc9a653), (1.0, 0xb8953f)], y / ph);
-                let m = y.rem_euclid(2.5);
-                let hl = if m < 0.5 {
+                let (m, f) = lines(y, 2.5, ps);
+                let hl = f * if m < 0.5 {
                     0.1
                 } else if m < 1.0 {
                     -0.05
@@ -1926,8 +2105,8 @@ pub(super) fn body(b: &Block, r: Rect, l: &Layout, ppp: f32) -> Image {
         Amp::Svt => {
             cv.pattern(p, pr, |_, y| {
                 let d = sample(&[(0.0, 0xe2e5e7), (0.45, 0xc7cbcf), (1.0, 0xb3b8bd)], y / ph);
-                let m = y.rem_euclid(2.0);
-                let hl = if m < 0.5 {
+                let (m, f) = lines(y, 2.0, ps);
+                let hl = f * if m < 0.5 {
                     0.12
                 } else if m < 1.0 {
                     -0.04
@@ -1951,7 +2130,8 @@ pub(super) fn body(b: &Block, r: Rect, l: &Layout, ppp: f32) -> Image {
             // brushed steel, darker than the SVT's, with no stripe
             cv.pattern(p, pr, |_, y| {
                 let d = sample(&[(0.0, 0xd3d7db), (0.5, 0xb6bbc0), (1.0, 0x9ea4aa)], y / ph);
-                let hl = if y.rem_euclid(2.0) < 0.5 { 0.08 } else { 0.0 };
+                let (m, f) = lines(y, 2.0, ps);
+                let hl = f * if m < 0.5 { 0.08 } else { 0.0 };
                 [d[0] + hl, d[1] + hl, d[2] + hl, 1.0]
             });
             cv.rr_stroke(p.shrink(1.5), 2.0, 0.8, 0x2b3c66, 0.7);
@@ -2004,9 +2184,14 @@ pub(super) fn body(b: &Block, r: Rect, l: &Layout, ppp: f32) -> Image {
             cv.rr_stroke(p.shrink(1.5), 2.0, 0.8, 0xffffff, 0.12);
         }
         Amp::Slo => {
-            // a polished chrome panel
-            cv.chrome(p, pr);
-            cv.rr_stroke(p.shrink(1.0), 2.0, 0.8, 0x2e3236, 0.7);
+            // a dark brushed panel in a chrome frame
+            cv.pattern(p, pr, |x, y| {
+                let d = sample(&[(0.0, 0x3b3d41), (0.35, 0x292a2d), (1.0, 0x18191b)], y / ph);
+                let g = (vnoise(x / 26.0, y / 0.4, 3) - 0.5) * 0.04;
+                [d[0] + g, d[1] + g, d[2] + g, 1.0]
+            });
+            cv.rr_stroke(p, pr, 2.0, 0xc9cdd1, 1.0);
+            cv.rr_stroke(p.shrink(1.6), pr, 0.8, 0x000000, 0.8);
         }
         Amp::Hiwatt => {
             // the grey panel, white print, a white rule along the top
@@ -2194,9 +2379,9 @@ pub(super) fn body(b: &Block, r: Rect, l: &Layout, ppp: f32) -> Image {
         }
         Amp::Mesa => {
             let tq = g.band;
-            let k = g.k * 0.8;
+            let tread = weave(Cloth::Tread, g.k * 0.8, cv.s);
             cv.pattern(tq, 2.0, move |x, y| {
-                let d = cloth(Cloth::Tread, x, y, k);
+                let d = tread.at(x, y);
                 let sheen = 0.3 * (1.0 - (((x + y * 0.5) / tq.width() - 0.4) / 0.18).abs()).max(0.0);
                 let s = 0.1 * (1.0 - y / tq.height()) - 0.18 * (y / tq.height());
                 [d[0] + sheen + s, d[1] + sheen + s, d[2] + sheen + s, 1.0]
@@ -2208,7 +2393,7 @@ pub(super) fn body(b: &Block, r: Rect, l: &Layout, ppp: f32) -> Image {
             let inner = v.shrink(v.height() * 0.12);
             let ih = inner.height();
             cv.pattern(inner, 0.0, |x, y| {
-                let m = x.rem_euclid(3.5);
+                let m = lines(x, 3.5, ps).0;
                 let d = rgbf(if m < 2.0 {
                     0x141517
                 } else if m < 2.8 {
@@ -2234,7 +2419,17 @@ pub(super) fn body(b: &Block, r: Rect, l: &Layout, ppp: f32) -> Image {
             blue_plate(&mut cv, svt_plate(gq));
         }
         Amp::Gk => {
-            grille(&mut cv, gq, 2.0, Cloth::BlackWeave, g.k);
+            heatsink(&mut cv, gq);
+            let q = gk_plate(gq);
+            cv.shadow(q.translate(vec2(0.0, 2.0)), 3.0, 4.0, 0.6);
+            cv.rr_v(q, 3.0, &[(0.0, 0x232427, 1.0), (1.0, 0x0a0a0b, 1.0)]);
+            cv.rr_stroke(q, 3.0, 1.0, 0x6d7278, 0.8);
+            cv.rr(
+                Rect::from_min_size(q.min + vec2(0.0, q.height() * 0.14), vec2(3.0, q.height() * 0.72)),
+                1.0,
+                0xe2491f,
+                1.0,
+            );
             corners_metal(&mut cv, c, (w.min(h) * 0.085).clamp(6.0, 16.0), false);
         }
         Amp::Orange => {
@@ -2253,21 +2448,61 @@ pub(super) fn body(b: &Block, r: Rect, l: &Layout, ppp: f32) -> Image {
             corners_metal(&mut cv, c, (w.min(h) * 0.085).clamp(6.0, 16.0), false);
         }
         Amp::Slo => {
-            cv.rr_stroke(gq.expand(2.0), 2.5, 2.0, 0xc9cdd1, 1.0);
-            grille(&mut cv, gq, 2.0, Cloth::BlackWeave, g.k);
+            // the skin runs on over the front, set in chrome piping, the name on a black plate
+            let edge = gq.expand(2.0);
+            cv.rr_stroke(edge.translate(vec2(0.0, 1.5)), 2.5, 3.0, 0x000000, 0.5);
+            cv.rr_stroke(edge, 2.5, 2.0, 0xc9cdd1, 1.0);
+            let q = snake_plate(gq);
+            cv.shadow(q.translate(vec2(0.0, 2.0)), 3.0, 4.0, 0.6);
+            cv.rr_v(
+                q,
+                3.0,
+                &[(0.0, 0x2b2c30, 1.0), (0.5, 0x141517, 1.0), (1.0, 0x08080a, 1.0)],
+            );
+            cv.rr_stroke(q, 3.0, 1.6, 0xd6dadd, 1.0);
             corners_metal(&mut cv, c, (w.min(h) * 0.085).clamp(6.0, 16.0), true);
         }
         Amp::Hiwatt => {
-            cv.rr_stroke(gq.expand(1.5), 2.5, 1.4, 0x8d9297, 0.9);
+            cv.rr_stroke(gq.expand(2.0), 2.5, 2.4, 0xe6dcbf, 1.0);
             grille(&mut cv, gq, 2.0, Cloth::BlackWeave, g.k);
             // the name plate across the grille's middle
             let q = hiwatt_plate(gq);
             cv.shadow(q.translate(vec2(0.0, 1.5)), 2.0, 2.0, 0.5);
-            cv.rr_v(q, 2.0, &[(0.0, 0x26272a, 1.0), (1.0, 0x0b0b0c, 1.0)]);
-            cv.rr_stroke(q, 2.0, 1.0, 0xe6e6e2, 0.9);
+            cv.rr_v(q, 2.0, &[(0.0, 0xf4ecd6, 1.0), (1.0, 0xd9cdab, 1.0)]);
+            cv.rr_stroke(q, 2.0, 1.0, 0x0d1f17, 0.9);
+            cv.rr_stroke(q.shrink(2.5), 1.5, 0.8, 0x17382a, 0.8);
         }
     }
     cv.image()
+}
+
+/// The Silicon 800's front: a black extruded heatsink, its fins upright, a dull heat low between them.
+fn heatsink(cv: &mut Cv, q: Rect) {
+    let (w, h, s) = (q.width(), q.height(), cv.s);
+    // (a fin a whole number of pixels: they stay even)
+    let n = (h * 0.095 * s).round().max(5.0);
+    cv.pattern(q, 2.0, |x, y| {
+        let t = ((x * s).floor() + 0.5).rem_euclid(n) / n;
+        let lit = 1.0 - 0.55 * y / h;
+        let d = if t < 1.0 / n {
+            rgbf(0x878d95).map(|v| v * lit)
+        } else if t < 0.55 {
+            let k = (t / 0.55).sqrt();
+            let (a, b) = (rgbf(0x43474d), rgbf(0x24262a));
+            [0, 1, 2].map(|i| (a[i] + (b[i] - a[i]) * k) * lit)
+        } else {
+            let mid = 1.0 - ((x / w - 0.5) * 1.7).powi(2);
+            let heat = ((y / h).powi(3) * 0.62 * mid).clamp(0.0, 1.0);
+            let (a, b) = (rgbf(0x060607), rgbf(0xc23a12));
+            [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * heat)
+        };
+        [d[0], d[1], d[2], 1.0]
+    });
+    cv.rr_stroke(q, 2.0, 1.4, 0x000000, 0.7);
+}
+
+fn gk_plate(gq: Rect) -> Rect {
+    Rect::from_center_size(gq.center(), vec2(gq.width() * 0.32, gq.height() * 0.52))
 }
 
 fn tweed_plate(gq: Rect) -> Rect {
@@ -2275,6 +2510,52 @@ fn tweed_plate(gq: Rect) -> Rect {
         pos2(gq.center().x, gq.min.y + gq.height() * 0.07),
         vec2(gq.width() * 0.5, (gq.height() * 0.2).clamp(10.0, 34.0)),
     )
+}
+
+fn snake_plate(gq: Rect) -> Rect {
+    Rect::from_center_size(
+        gq.center(),
+        vec2(gq.width() * 0.4, (gq.height() * 0.36).clamp(12.0, 56.0)),
+    )
+}
+
+/// Python skin at (x, y): overlapping pointed scales `s` wide, dark-ringed blotches and pale halos wandering over a
+/// grey ground.
+fn snakeskin(x: f32, y: f32, s: f32) -> [f32; 3] {
+    let mix =
+        |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] { std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t) };
+    let step = |a: f32, b: f32, v: f32| {
+        let t = ((v - a) / (b - a)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let (pale, mid, dark) = (rgbf(0xbdb4a1), rgbf(0x776d5f), rgbf(0x1b1815));
+    let row_h = s * 0.62;
+    let row = (y / row_h).floor();
+    // (each row's scales lie over the row above)
+    for r in [row + 1.0, row, row - 1.0, row - 2.0] {
+        let off = if r.rem_euclid(2.0) < 0.5 { 0.0 } else { 0.5 };
+        let (cx, cy) = (((x / s - off).round() + off) * s, (r + 0.5) * row_h);
+        let (u, v) = ((x - cx) / (s * 0.5), (y - cy) / row_h);
+        let d = u.abs().powf(1.45) + v.abs().powf(1.45);
+        if d >= 0.97 {
+            continue;
+        }
+        // the marking, half of it stepped scale by scale
+        let (qx, qy) = (x + (cx - x) * 0.55, y + (cy - y) * 0.55);
+        let wander = |seed: u32| vnoise(qx / (s * 4.2), qy / (s * 4.2), seed) - 0.5;
+        let by = (qy + wander(6) * s * 5.0) / (s * 11.0);
+        let bx = (qx + wander(5) * s * 6.0) / (s * 17.0) + 0.5 * by.floor().rem_euclid(2.0);
+        let q = ((bx.rem_euclid(1.0) - 0.5) * 2.0).hypot((by.rem_euclid(1.0) - 0.5) * 1.7);
+        let mut c = mix(mid, dark, 0.2);
+        c = mix(c, dark, step(0.28, 0.42, q));
+        c = mix(c, pale, step(0.62, 0.74, q));
+        c = mix(c, mix(mid, pale, 0.45), step(0.86, 1.05, q));
+        let own = 0.86 + 0.26 * vnoise((cx / s * 2.0).round(), r, 9);
+        let lit = (0.98 - 0.2 * (u * 0.4 + v * 0.75) - 0.55 * step(0.55, 0.97, d)) * own;
+        let shine = 0.1 * (-((u + 0.2) / 0.42).powi(2) - ((v + 0.42) / 0.16).powi(2)).exp();
+        return c.map(|n| n * lit + shine);
+    }
+    rgbf(0x0b0a09)
 }
 
 fn hiwatt_plate(gq: Rect) -> Rect {
@@ -2399,11 +2680,19 @@ pub(super) fn corners_metal(cv: &mut Cv, c: Rect, s: f32, chrome: bool) {
     }
 }
 
+/// The smallest a number round a knob is printed (screen pixels). Smaller, in a small window, they ran into each other and
+/// into a smudge: the ticks stand by themselves (P63.6).
+const NUMBER_PX: f32 = 7.0;
+
+fn readable(p: &Painter, size: f32) -> bool {
+    size * p.pixels_per_point() >= NUMBER_PX
+}
+
 /// A knob's printed scale on the panel: numbers where the knob is big enough, else ticks or dots.
 fn scale(p: &Painter, a: Amp, c: Pos2, d: f32, kd: &KnobDef, ink: Color32, room: f32) {
     let r = d * 0.5;
-    let big = d >= 28.0 && room >= d * 1.75;
     let fs = (d * 0.16).clamp(5.0, 10.0);
+    let big = d >= 28.0 && room >= d * 1.75 && readable(p, fs);
     let num = |s: &str, pos: Pos2| {
         text::draw(p, s, pos, Align2::CENTER_CENTER, Style::new(fs, 700, ink), None);
     };
@@ -2465,6 +2754,143 @@ fn scale(p: &Painter, a: Amp, c: Pos2, d: f32, kd: &KnobDef, ink: Color32, room:
     }
 }
 
+/// Print an open amp's names, all of a kind at one size (each with the knob whose value stands in its place while it's
+/// turned).
+fn say(p: &Painter, a: Amp, g: &Geo, l: &Layout, d: f32, b: &Block, said: Vec<(Name, Option<usize>)>) {
+    let ppp = p.pixels_per_point();
+    let q = g.panel;
+    let mut keep: Vec<Keep> = l
+        .knobs
+        .iter()
+        .map(|&(_, c, d)| Keep::Disc(c, d * 0.5 * 1.24))
+        .chain(l.faders.iter().map(|f| Keep::Box(f.1)))
+        .chain(
+            l.choices
+                .iter()
+                .map(|c| Keep::Box(c.1.shrink2(vec2(c.1.width() * 0.1, 0.0)))),
+        )
+        .chain([Keep::Disc(l.led, d * 0.34), Keep::Box(l.switch)])
+        .collect();
+    if matches!(a, Amp::Svt | Amp::Gk | Amp::Hiwatt) {
+        // (the stripe along the top)
+        let top = Rect::from_min_max(q.min, pos2(q.max.x, q.min.y + q.height() * 0.155));
+        keep.push(Keep::Box(top));
+    }
+    if a == Amp::Ac30 {
+        // (the end of the group round the last two knobs)
+        let end = l.knobs.iter().map(|k| k.1.x).fold(q.min.x, f32::max) + d * 0.72;
+        keep.push(Keep::Box(Rect::from_x_y_ranges(end..=end + 1.0, q.y_range())));
+    }
+    let inside = q.shrink(q.height() * 0.05);
+    let gap = 1.5 / ppp;
+    let (names, turned): (Vec<Name>, Vec<Option<usize>>) = said.into_iter().unzip();
+    let mut set = names::settle(p.ctx(), names.clone(), &keep, inside, gap);
+    let least = |s: &[names::Set]| s.iter().map(|n| n.size).fold(f32::INFINITY, f32::min);
+    if least(&set) * names::CAP * ppp < 9.0 && names.iter().any(|n| n.style != Lettering::Condensed) {
+        // (wide letters in a small window: the panel in condensed ones, if they come out clearly bigger or whole)
+        let whole = names.iter().zip(&set).all(|(n, s)| n.text == s.name.text);
+        let slim = names
+            .into_iter()
+            .map(|n| Name {
+                style: Lettering::Condensed,
+                ..n
+            })
+            .collect();
+        let slim = names::settle(p.ctx(), slim, &keep, inside, gap);
+        if least(&slim) > least(&set) * 1.15 || !whole {
+            set = slim;
+        }
+    }
+    for (n, k) in set.iter().zip(turned) {
+        match k {
+            None => names::print(p, n),
+            Some(k) => {
+                text::draw(
+                    p,
+                    &b.def().knobs[k].text(b.v[k]),
+                    n.rect.center(),
+                    Align2::CENTER_CENTER,
+                    Style::new(n.size.min(n.name.want), 800, n.name.color),
+                    None,
+                );
+            }
+        }
+    }
+}
+
+/// A name printed on a small amp's panel: where, its size (of the knobs' names'), and the room it has.
+struct Small {
+    text: &'static str,
+    at: Pos2,
+    share: f32,
+    room: f32,
+    /// The height it has, from its control to the panel's edge.
+    tall: f32,
+    /// Its knob's value stands in its place.
+    turned: bool,
+}
+
+/// The smallest a name is printed on a small panel (its font's size in the window's pixels).
+const NAME_PX: f32 = 6.5;
+/// The air between such a name and the panel's edge or its control.
+const EDGE: f32 = 1.0;
+
+/// Print a small amp's names: all of them alike, as large as the tightest has room for, in shorter words or narrower
+/// letters where that makes them read. If they still don't, none: a panel with some of its knobs named looked broken
+/// (P63.6). True: they're there.
+fn tell(p: &Painter, panel: Rect, all: &[Small], ls: f32, ink: Color32, letters: Lettering) -> bool {
+    let (ctx, ppp) = (p.ctx(), p.pixels_per_point());
+    let forms: [fn(&str) -> &str; 3] = [|s| s, super::abbrev, super::abbrev2];
+    let mut best: Option<(f32, Lettering, fn(&str) -> &str)> = None;
+    for style in [letters, Lettering::Condensed] {
+        if best.is_some_and(|b| b.0 * ppp >= NAME_PX) {
+            break;
+        }
+        let want = ls * if style == Lettering::Condensed { 1.3 } else { 1.0 };
+        for form in forms {
+            let fits = |n: &Small| {
+                let across = n.room / names::breadth(ctx, form(n.text), style).max(0.1);
+                across.min((n.tall - 2.0 * EDGE) / names::CAP) / n.share
+            };
+            let z = all.iter().map(fits).fold(want, f32::min);
+            // (a shorter word has to be worth it)
+            if best.is_none_or(|b| z > b.0 * 1.12) {
+                best = Some((z, style, form));
+            }
+        }
+    }
+    let Some((z, style, form)) = best.filter(|b| b.0 * ppp >= NAME_PX) else {
+        return false;
+    };
+    for n in all.iter().filter(|n| !n.turned) {
+        let (text, size) = (form(n.text), z * n.share);
+        let box_ = vec2(names::breadth(ctx, text, style), names::CAP) * size;
+        // (on the panel, whole: over its edge a name was lost in the cloth or ran into the maker's)
+        let on = panel.shrink(EDGE + box_.y * 0.5);
+        let at = pos2(n.at.x, n.at.y.clamp(on.min.y, on.max.y.max(on.min.y)));
+        names::print(
+            p,
+            &names::Set {
+                name: Name {
+                    text: text.to_string(),
+                    short: String::new(),
+                    at,
+                    side: Align::Center,
+                    grow: Grow::Both,
+                    own: size,
+                    want: size,
+                    color: ink,
+                    style,
+                    group: 0,
+                },
+                size,
+                rect: Rect::from_center_size(at, box_),
+            },
+        );
+    }
+    true
+}
+
 /// What's drawn live over the body: knobs, switches, the jewel, labels, the logos.
 pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Detail, hot: Hot) {
     let def = b.def();
@@ -2484,6 +2910,33 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
             c.y + dd * 0.5 + if dd >= 30.0 { ls * 1.3 } else { ls * 0.9 }
         }
     };
+    // (an open unit's names are sized together by their room, after the loop: P61 R3)
+    let open = detail == Detail::Full;
+    let mut said: Vec<(Name, Option<usize>)> = Vec::new();
+    // (and a small one's: the knobs', then what else is on the panel, then a graphic EQ's frequencies)
+    let (mut small, mut rest, mut hz): (Vec<Small>, Vec<Small>, Vec<Small>) = Default::default();
+    let kst = if dr.letters == Lettering::Condensed {
+        1.3
+    } else {
+        1.0
+    };
+    let want = names::wanted(g.cab.size(), ls * kst, p.pixels_per_point());
+    // (`up`: the name is over its control and grows up; `share`: its size, of the knobs' names')
+    let name = |text: &str, pos: Pos2, share: f32, up: bool| {
+        let own = ls * kst * share;
+        Name {
+            text: text.to_string(),
+            short: super::abbrev(text).to_string(),
+            at: pos + vec2(0.0, if up { 0.36 } else { -0.36 } * own),
+            side: Align::Center,
+            grow: if up { Grow::Up } else { Grow::Down },
+            own,
+            want: want * share,
+            color: ink,
+            style: dr.letters,
+            group: (share * 10.0) as u32,
+        }
+    };
     let room = if its.len() > 1 {
         let n = its.len();
         (its[n - 1].1.x - its[0].1.x) / (n - 1) as f32
@@ -2499,6 +2952,18 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
             .filter(|&dx| dx > 1.0)
             .fold(f32::INFINITY, f32::min);
         let room = room.min(near * 0.9);
+        let small_name = |text: &'static str, at: Pos2, share: f32, room: f32| Small {
+            text,
+            at,
+            share,
+            room,
+            tall: if at.y < c.y {
+                c.y - d * 0.5 - g.panel.min.y
+            } else {
+                g.panel.max.y - c.y - d * 0.5
+            },
+            turned: false,
+        };
         match it {
             It::K(i) => {
                 let Some(&(_, kc, kd_)) = l.knobs.iter().find(|k| k.0 == i) else {
@@ -2514,8 +2979,13 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
                 };
                 knob(p, kc, kd_, u, kind);
                 let pos = pos2(kc.x, ly(kc, kd_));
-                if hot.active == Some(i) || hot.hover == Some(i) {
+                let turned = hot.active == Some(i) || hot.hover == Some(i);
+                if turned {
                     p.circle_stroke(kc, kd_ * 0.5 + 3.0, Stroke::new(1.6, th.accent));
+                }
+                if open {
+                    said.push((name(kd.label, pos, 1.0, dr.above), turned.then_some(i)));
+                } else if turned {
                     text::draw(
                         p,
                         &kd.text(b.v[i]),
@@ -2524,8 +2994,12 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
                         Style::new(ls + 1.5, 800, ink),
                         None,
                     );
+                    small.push(Small {
+                        turned: true,
+                        ..small_name(kd.label, pos, 1.0, room)
+                    });
                 } else {
-                    lab(p, kd.label, pos, Align2::CENTER_CENTER, ls, ink, room, dr.letters);
+                    small.push(small_name(kd.label, pos, 1.0, room));
                 }
             }
             It::Tog(i) => {
@@ -2558,32 +3032,41 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
                     [nub.left_top() + vec2(1.0, 1.0), nub.right_top() + vec2(-1.0, 1.0)],
                     Stroke::new(0.8, ca(0xffffff, 0.25)),
                 );
-                lab(
-                    p,
-                    "ON",
-                    pos2(q.center().x, plate.min.y - ls * 0.8),
-                    Align2::CENTER_CENTER,
-                    ls * 0.8,
-                    ink,
-                    room,
-                    dr.letters,
-                );
+                let on_at = pos2(q.center().x, plate.min.y - ls * 0.8);
+                if open {
+                    let at = pos2(
+                        q.center().x,
+                        if dr.above {
+                            plate.max.y + ls * 0.9
+                        } else {
+                            ly(c, d)
+                        },
+                    );
+                    said.push((name("ON", on_at, 0.8, true), None));
+                    said.push((name(def.knobs[i].label, at, 1.0, false), None));
+                    if hot.hover == Some(i) {
+                        p.rect_stroke(
+                            plate.expand(2.5),
+                            3.0,
+                            Stroke::new(1.5, th.accent),
+                            egui::StrokeKind::Outside,
+                        );
+                    }
+                    continue;
+                }
+                rest.push(small_name("ON", on_at, 0.8, room));
                 // (its name under it when the names are over the controls: "ON" is over it)
                 let name_y = if dr.above {
                     plate.max.y + ls * 0.9
                 } else {
                     ly(c, d)
                 };
-                lab(
-                    p,
+                small.push(small_name(
                     def.knobs[i].label,
                     pos2(q.center().x, name_y),
-                    Align2::CENTER_CENTER,
-                    ls,
-                    ink,
+                    1.0,
                     (room * 1.2).min(near),
-                    dr.letters,
-                );
+                ));
                 if hot.hover == Some(i) {
                     p.rect_stroke(
                         plate.expand(2.5),
@@ -2596,20 +3079,21 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
             It::Jewel => match a {
                 Amp::Jcm => {
                     rocker(p, c, d * 0.5, d * 0.72, Some(0xc0191f), b.on);
-                    if full {
-                        lab(
-                            p,
-                            "MAINS",
-                            pos2(c.x, ly(c, d)),
-                            Align2::CENTER_CENTER,
-                            ls * 0.8,
-                            ink,
-                            room,
-                            dr.letters,
-                        );
+                    if full && open {
+                        said.push((name("MAINS", pos2(c.x, ly(c, d)), 0.8, dr.above), None));
+                    } else if full {
+                        rest.push(small_name("MAINS", pos2(c.x, ly(c, d)), 0.8, room));
                     }
                 }
-                _ => jewel(p, c, d * if a == Amp::Twin { 0.72 } else { 0.62 }, dr.jewel, b.on),
+                // (dark print: a light panel)
+                _ => jewel(
+                    p,
+                    c,
+                    d * if a == Amp::Twin { 0.72 } else { 0.62 },
+                    dr.jewel,
+                    b.on,
+                    rgbf(dr.ink)[0] < 0.4,
+                ),
             },
             It::Standby => {
                 let q = l.switch;
@@ -2629,17 +3113,10 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
                     }
                     _ => bat(p, q.center() + vec2(0.0, d * 0.08), d * 0.42, b.on),
                 }
-                if full {
-                    lab(
-                        p,
-                        "STANDBY",
-                        pos2(q.center().x, ly(c, d)),
-                        Align2::CENTER_CENTER,
-                        ls * 0.8,
-                        ink,
-                        room,
-                        dr.letters,
-                    );
+                if full && open {
+                    said.push((name("STANDBY", pos2(q.center().x, ly(c, d)), 0.8, dr.above), None));
+                } else if full {
+                    rest.push(small_name("STANDBY", pos2(q.center().x, ly(c, d)), 0.8, room));
                 }
                 if hot.switch {
                     p.rect_stroke(
@@ -2655,70 +3132,60 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
                     a if a.head() => rocker(p, c, d * 0.5, d * 0.72, Some(0xc8231d), b.on),
                     _ => bat(p, c + vec2(0.0, d * 0.08), d * 0.42, true),
                 }
-                lab(
-                    p,
-                    "POWER",
-                    pos2(c.x, ly(c, d)),
-                    Align2::CENTER_CENTER,
-                    ls * 0.8,
-                    ink,
-                    room,
-                    dr.letters,
-                );
+                if open {
+                    said.push((name("POWER", pos2(c.x, ly(c, d)), 0.8, dr.above), None));
+                    continue;
+                }
+                rest.push(small_name("POWER", pos2(c.x, ly(c, d)), 0.8, room));
             }
-            It::Jacks(_) => lab(
-                p,
+            It::Jacks(_) | It::Fuse if open => {
+                let t = if it == It::Fuse { "FUSE" } else { "INPUT" };
+                said.push((name(t, pos2(c.x, ly(c, d)), 0.8, dr.above), None));
+            }
+            It::Jacks(_) => rest.push(small_name(
                 "INPUT",
                 pos2(c.x, ly(c, d)),
-                Align2::CENTER_CENTER,
-                ls * 0.8,
-                ink,
+                0.8,
                 (room * 1.2).min(near),
-                dr.letters,
-            ),
-            It::Fuse => lab(
-                p,
-                "FUSE",
-                pos2(c.x, ly(c, d)),
-                Align2::CENTER_CENTER,
-                ls * 0.8,
-                ink,
-                room,
-                dr.letters,
-            ),
+            )),
+            It::Fuse => rest.push(small_name("FUSE", pos2(c.x, ly(c, d)), 0.8, room)),
             It::Mode(i) => {
                 // the Rectifier's three-way mode switch (P41.2): the lever where the knob is, its position lit
                 let pos = b.v[i].round().clamp(0.0, 2.0) as i32;
                 let lever = c + vec2(-d * 0.2, 0.0);
                 toggle3(p, lever, d * 0.42, pos - 1);
                 let x = c.x + d * 0.04;
+                // (8 px capitals in an open unit, as far as its three rows have room)
+                let z = if open {
+                    (ls * 0.72).max((7.4 / names::CAP / p.pixels_per_point()).min(d * 0.3) / 1.3)
+                } else {
+                    ls * 0.72
+                };
+                // (clear of the next knob's dots)
+                let next = l
+                    .knobs
+                    .iter()
+                    .map(|k| k.1.x - k.2 * 0.66)
+                    .filter(|&kx| kx > x)
+                    .fold(x + d, f32::min);
                 for (k, s) in ["RAW", "VINTAGE", "MODERN"].iter().enumerate() {
                     lab(
                         p,
                         s,
-                        pos2(x, c.y + (k as f32 - 1.0) * ls * 1.15),
+                        pos2(x, c.y + (k as f32 - 1.0) * (ls * 1.15).max(z * 1.35)),
                         Align2::LEFT_CENTER,
-                        ls * 0.72,
+                        z,
                         if k as i32 == pos {
                             Color32::WHITE
                         } else {
                             c32(0x8a8a8a)
                         },
-                        d,
+                        next - x,
                         dr.letters,
                     );
                 }
                 if full {
-                    lab(
-                        p,
-                        def.knobs[i].label,
-                        pos2(c.x, ly(c, d)),
-                        Align2::CENTER_CENTER,
-                        ls,
-                        ink,
-                        room,
-                        dr.letters,
-                    );
+                    small.push(small_name(def.knobs[i].label, pos2(c.x, ly(c, d)), 1.0, room));
                 }
                 if hot.hover == Some(i) {
                     p.rect_stroke(
@@ -2763,6 +3230,10 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
                     );
                     let hot_here = hot.active == Some(i) || hot.hover == Some(i);
                     let pos = pos2(tr.center().x, tr.max.y + ls * 0.95);
+                    if open {
+                        // (a value is wider than its slider: 0.8 of a name's size, as the frequencies)
+                        said.push((name(kd.label, pos, 0.8, false), hot_here.then_some(i)));
+                    }
                     if hot_here {
                         p.rect_stroke(
                             tr.expand(2.5),
@@ -2770,25 +3241,22 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
                             Stroke::new(1.4, th.accent),
                             egui::StrokeKind::Outside,
                         );
-                        text::draw(
-                            p,
-                            &kd.text(b.v[i]),
-                            pos,
-                            Align2::CENTER_CENTER,
-                            Style::new(ls, 800, ink),
-                            None,
-                        );
-                    } else {
-                        lab(
-                            p,
-                            kd.label,
-                            pos,
-                            Align2::CENTER_CENTER,
-                            ls * 0.8,
-                            ink,
-                            (tr.width() * 3.0).min(step),
-                            dr.letters,
-                        );
+                        if !open {
+                            text::draw(
+                                p,
+                                &kd.text(b.v[i]),
+                                pos,
+                                Align2::CENTER_CENTER,
+                                Style::new(ls, 800, ink),
+                                None,
+                            );
+                        }
+                    }
+                    if !open {
+                        hz.push(Small {
+                            turned: hot_here,
+                            ..small_name(kd.label, pos, 1.0, (tr.width() * 3.0).min(step))
+                        });
                     }
                 }
             }
@@ -2955,7 +3423,7 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
                     ),
                     Amp::Tang => logo(
                         p,
-                        "TANGERINE",
+                        "CLEMENTINE",
                         c,
                         Align2::CENTER_CENTER,
                         d * 0.3,
@@ -2971,7 +3439,7 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
                             c - vec2(0.0, d * 0.1),
                             Align2::CENTER_CENTER,
                             d * 0.26,
-                            c32(0x141414),
+                            c32(0xe9e6dc),
                             mw,
                             Lettering::Heavy,
                         );
@@ -2981,7 +3449,7 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
                             c + vec2(0.0, d * 0.18),
                             Align2::CENTER_CENTER,
                             ls * 0.6,
-                            c32(0x141414),
+                            c32(0xe9e6dc),
                             mw,
                             Lettering::Condensed,
                         );
@@ -2991,6 +3459,12 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
             }
             It::Gap(_) => {}
         }
+    }
+    if open {
+        say(p, a, &g, l, d, b, said);
+    } else if tell(p, g.panel, &small, ls, ink, dr.letters) {
+        tell(p, g.panel, &rest, ls, ink, dr.letters);
+        tell(p, g.panel, &hz, ls * 0.8, ink, dr.letters);
     }
     if a == Amp::Ac30 && detail == Detail::Full {
         // the groups' titles, on the copper over their boxes
@@ -3004,7 +3478,7 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
                 .collect();
             if let (Some(lo), Some(hi)) = (xs.first(), xs.last()) {
                 let pos = pos2((lo + hi) * 0.5, g.panel.min.y + g.panel.height() * 0.16);
-                let fs = ls * 0.8;
+                let fs = (ls * 0.8).max((8.0 / 0.72 / p.pixels_per_point()).min(d * 0.3));
                 let tw = text::width(p.ctx(), name, Style::caps(fs, ink)) + 6.0;
                 p.rect_filled(
                     Rect::from_center_size(pos, vec2(tw, fs * 1.3)),
@@ -3119,11 +3593,11 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
             logo(
                 p,
                 "SILICON 800",
-                gq.min + vec2(gq.width() * 0.05, gq.height() * 0.12),
-                Align2::LEFT_TOP,
-                (gq.height() * 0.2).clamp(7.0, 30.0),
+                gk_plate(gq).center() + vec2(1.5, 0.0),
+                Align2::CENTER_CENTER,
+                (gq.height() * 0.34).clamp(7.0, 34.0),
                 c32(0xeeeeee),
-                gq.width() * 0.5,
+                gk_plate(gq).width() * 0.86,
                 Lettering::Heavy,
                 true,
             );
@@ -3144,7 +3618,7 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
         Amp::Tang => {
             logo(
                 p,
-                "TANGERINE",
+                "CLEMENTINE",
                 gq.center(),
                 Align2::CENTER_CENTER,
                 (gq.height() * 0.3).clamp(8.0, 40.0),
@@ -3172,24 +3646,24 @@ pub(super) fn controls(p: &Painter, r: Rect, b: &Block, l: &Layout, detail: Deta
             logo(
                 p,
                 def.name,
-                gq.center(),
+                snake_plate(gq).center(),
                 Align2::CENTER_CENTER,
-                (gq.height() * 0.28).clamp(8.0, 36.0),
-                c32(0xd6dadd),
-                gq.width() * 0.75,
+                (snake_plate(gq).height() * 0.72).clamp(8.0, 40.0),
+                c32(0xe4e7ea),
+                snake_plate(gq).width() * 0.88,
                 Lettering::Condensed,
                 true,
             );
         }
         Amp::Hiwatt => {
             let q = hiwatt_plate(gq);
-            logo(
+            super::lettering(
                 p,
                 "Surrey",
                 q.center(),
                 Align2::CENTER_CENTER,
-                q.height() * 0.7,
-                c32(0xf2f2ee),
+                q.height() * 0.78,
+                c32(0x17382a),
                 q.width() * 0.9,
                 Lettering::Script,
                 false,
@@ -3223,8 +3697,13 @@ pub(super) fn board_size(b: &Block) -> Vec2 {
         Amp::Ac30 => vec2(312.0, 206.0),
         Amp::Plexi | Amp::Jcm => vec2(330.0, 128.0),
         Amp::Mesa => vec2(326.0, 132.0),
-        Amp::Svt | Amp::B15 | Amp::Gk | Amp::Orange => vec2(300.0, 160.0),
-        Amp::Slo | Amp::Tang | Amp::Hiwatt => vec2(320.0, 160.0),
+        Amp::Svt | Amp::B15 => vec2(300.0, 160.0),
+        // (P61 R3: a low wide solid-state box, a square orange one, a tall Surrey; they were one size)
+        Amp::Gk => vec2(330.0, 118.0),
+        Amp::Orange => vec2(286.0, 166.0),
+        Amp::Slo => vec2(320.0, 150.0),
+        Amp::Tang => vec2(330.0, 146.0),
+        Amp::Hiwatt => vec2(326.0, 170.0),
         Amp::Mark => vec2(360.0, 170.0),
     }
 }
@@ -3235,7 +3714,46 @@ mod tests {
 
     use super::*;
 
-    /// Every amp and cab control has a spot on the face the mouse can find (the editor's, the tile's and, for
+    /// P61 R3 (M3): a cloth drawn small has no slow pattern of its own: every 12 px square of it is about as light as
+    /// every other (read point by point the silver cloth's differed by a fifth), and it keeps its threads drawn big.
+    #[test]
+    fn a_small_cloth_has_no_tartan() {
+        for c in [
+            Cloth::SilverTurq,
+            Cloth::TweedGrille,
+            Cloth::SaltPepper,
+            Cloth::BlackWeave,
+            Cloth::BasketTan,
+            Cloth::Cane,
+            Cloth::Tweed,
+            Cloth::BlueCheck,
+            Cloth::Holes,
+        ] {
+            for k in [0.33f32, 0.5, 0.61, 0.7, 0.93, 1.1, 1.37] {
+                let w = weave(c, k, 1.0);
+                let lum = |x: usize, y: usize| w.at(x as f32 + 0.5, y as f32 + 0.5).iter().sum::<f32>() / 3.0;
+                let block = |bx: usize, by: usize| {
+                    let n = 12;
+                    (0..n * n)
+                        .map(|i| lum(bx * n + i % n, by * n + i / n))
+                        .sum::<f32>()
+                        / (n * n) as f32
+                };
+                let all: Vec<f32> = (0..64).map(|i| block(i % 8, i / 8)).collect();
+                let (lo, hi) = all
+                    .iter()
+                    .fold((f32::MAX, f32::MIN), |a, &v| (a.0.min(v), a.1.max(v)));
+                // (a repeat of 5 px and more isn't a whole number of times in 12)
+                assert!(hi - lo < 0.08, "{c:?} at {k}: {lo} to {hi}");
+            }
+        }
+        let big = weave(Cloth::SilverTurq, 4.0, 1.0);
+        let v: Vec<f32> = big.px.iter().map(|p| p[1]).collect();
+        let (lo, hi) = v.iter().fold((1.0f32, 0.0f32), |a, &v| (a.0.min(v), a.1.max(v)));
+        assert!(hi - lo > 0.2, "{lo} to {hi}");
+    }
+
+    /// Every amp and cab control has a spot on the face the mouse can find (the open unit's, the tile's and, for
     /// amps, the board's), inside the face.
     #[test]
     fn every_control_has_a_spot() {
@@ -3267,7 +3785,7 @@ mod tests {
                         def.id
                     );
                 }
-                // the back panel stays off the face (the editor's Back panel shows it)
+                // the back panel stays off the face (the room's Back panel shows it)
                 for (i, _) in def.back_knobs() {
                     let found = l.knobs.iter().any(|k| k.0 == i)
                         || l.choices.iter().any(|k| k.0 == i)

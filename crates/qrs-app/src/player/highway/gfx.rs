@@ -53,7 +53,7 @@ pub struct Pen<'a> {
     pub v: &'a View,
     /// The song's note material's colours (skin.rs).
     pub pal: &'a Pal,
-    /// The note material's atlas (6 gems in a row, low E first), when the skin is loaded.
+    /// The note material's atlas (8 gems in a row, as `pal`), when the skin is loaded.
     pub gems: Option<TextureId>,
     /// The note boxes' size (P43.3: Settings > Display, 1.0 = RS's).
     pub gem: f32,
@@ -68,6 +68,12 @@ pub struct Pen<'a> {
 }
 
 impl Pen<'_> {
+    /// String s's colour (an index in `pal`): E A D G B e in the game's own, a 7- or 8-string's extra low strings in
+    /// the two after them (P62.18; they wrapped round to red and yellow, and shifted every other string's).
+    pub fn si(&self, s: i32) -> usize {
+        qrs_ui::theme::string_slot(s.max(0) as usize, self.v.n_str)
+    }
+
     /// Light `c` at strength k: added on a dark stage; on a light one, `c` deepened to read on it, laid on.
     pub fn light(&self, c: Color32, k: f32) -> Color32 {
         if self.ink { ink(c, k) } else { add(c, k) }
@@ -520,76 +526,90 @@ pub static LIGHT_FLOOR: FloorPal = FloorPal {
     hump_a: 0.7,
 };
 
-// Colours, low E (string 0) first. Measured on RS (research/spec 02, 04, 05), sRGB as decoded.
+// Colours, low E (string 0) first, then a 7-string's low B (teal) and an 8-string's low F# (silver), P62.18. Measured on RS (research/spec 02, 04, 05), sRGB as decoded.
 
 /// The game's own string hues (`ActorGuitarString.EnabledColors`).
-pub const STR_GAME: [Color32; 6] = [
+pub const STR_GAME: [Color32; 8] = [
     rgb(255, 0, 0),
     rgb(255, 255, 0),
     rgb(0, 31, 255),
     rgb(255, 138, 48),
     rgb(0, 255, 46),
     rgb(144, 102, 234),
+    rgb(0, 225, 205),
+    rgb(200, 212, 228),
 ];
 /// Gems (02 §1): rim (outline core), face top / middle / bottom, top face.
-pub const RIM: [Color32; 6] = [
+pub const RIM: [Color32; 8] = [
     rgb(255, 170, 154),
     rgb(255, 250, 144),
     rgb(206, 255, 254),
     rgb(254, 212, 142),
     rgb(207, 255, 172),
     rgb(255, 178, 255),
+    rgb(176, 255, 244),
+    rgb(255, 255, 255),
 ];
-pub const FACE_TOP: [Color32; 6] = [
+pub const FACE_TOP: [Color32; 8] = [
     rgb(199, 24, 5),
     rgb(237, 171, 0),
     rgb(3, 126, 237),
     rgb(226, 107, 13),
     rgb(67, 165, 38),
     rgb(150, 29, 184),
+    rgb(0, 150, 140),
+    rgb(176, 186, 200),
 ];
-pub const FACE_MID: [Color32; 6] = [
+pub const FACE_MID: [Color32; 8] = [
     rgb(180, 26, 8),
     rgb(226, 155, 5),
     rgb(8, 104, 199),
     rgb(220, 97, 0),
     rgb(42, 146, 25),
     rgb(145, 31, 183),
+    rgb(0, 130, 122),
+    rgb(150, 160, 176),
 ];
-pub const FACE_BOT: [Color32; 6] = [
+pub const FACE_BOT: [Color32; 8] = [
     rgb(133, 17, 7),
     rgb(170, 100, 3),
     rgb(14, 90, 166),
     rgb(159, 85, 3),
     rgb(8, 113, 28),
     rgb(111, 23, 130),
+    rgb(0, 98, 94),
+    rgb(104, 114, 130),
 ];
-pub const TOP_FACE: [Color32; 6] = [
+pub const TOP_FACE: [Color32; 8] = [
     rgb(106, 18, 8),
     rgb(137, 86, 5),
     rgb(6, 80, 150),
     rgb(150, 70, 5),
     rgb(7, 104, 30),
     rgb(106, 23, 112),
+    rgb(0, 88, 84),
+    rgb(96, 106, 122),
 ];
 /// Strings lit (04 §1.2); active = 0.8 of it, inactive 0.3.
-pub const STR_LIT: [Color32; 6] = [
+pub const STR_LIT: [Color32; 8] = [
     rgb(228, 74, 70),
     rgb(211, 176, 23),
     rgb(28, 150, 210),
     rgb(241, 149, 29),
     rgb(64, 181, 26),
     rgb(185, 62, 206),
+    rgb(0, 190, 172),
+    rgb(176, 188, 206),
 ];
 /// A note material's colours: strings and stems, gem faces, rims, lit strings (low E first).
 pub struct Pal {
-    pub str_game: [Color32; 6],
-    pub rim: [Color32; 6],
-    pub face_top: [Color32; 6],
-    pub face_mid: [Color32; 6],
-    pub face_bot: [Color32; 6],
-    pub top_face: [Color32; 6],
-    pub str_lit: [Color32; 6],
+    pub str_game: [Color32; 8],
+    pub rim: [Color32; 8],
+    pub face_top: [Color32; 8],
+    pub face_mid: [Color32; 8],
+    pub face_bot: [Color32; 8],
+    pub top_face: [Color32; 8],
+    pub str_lit: [Color32; 8],
 }
 
 /// RS's measured colours (the highway without its skin).
@@ -613,6 +633,8 @@ pub static BAKELITE: Pal = Pal {
         rgb(242, 132, 58),
         rgb(62, 176, 100),
         rgb(160, 96, 226),
+        rgb(40, 190, 180),
+        rgb(196, 206, 220),
     ],
     rim: [
         rgb(235, 215, 215),
@@ -621,6 +643,8 @@ pub static BAKELITE: Pal = Pal {
         rgb(245, 225, 210),
         rgb(215, 235, 220),
         rgb(230, 215, 240),
+        rgb(205, 240, 235),
+        rgb(240, 244, 250),
     ],
     face_top: [
         rgb(170, 52, 60),
@@ -629,6 +653,8 @@ pub static BAKELITE: Pal = Pal {
         rgb(244, 140, 70),
         rgb(46, 130, 80),
         rgb(140, 70, 200),
+        rgb(30, 160, 152),
+        rgb(196, 204, 214),
     ],
     face_mid: [
         rgb(122, 22, 34),
@@ -637,6 +663,8 @@ pub static BAKELITE: Pal = Pal {
         rgb(232, 112, 28),
         rgb(18, 90, 46),
         rgb(94, 34, 144),
+        rgb(10, 120, 114),
+        rgb(164, 172, 184),
     ],
     face_bot: [
         rgb(80, 14, 22),
@@ -645,6 +673,8 @@ pub static BAKELITE: Pal = Pal {
         rgb(170, 76, 16),
         rgb(10, 58, 28),
         rgb(62, 20, 98),
+        rgb(6, 80, 76),
+        rgb(110, 118, 130),
     ],
     top_face: [
         rgb(100, 20, 28),
@@ -653,6 +683,8 @@ pub static BAKELITE: Pal = Pal {
         rgb(190, 92, 24),
         rgb(14, 74, 38),
         rgb(78, 28, 120),
+        rgb(8, 96, 92),
+        rgb(126, 134, 146),
     ],
     str_lit: [
         rgb(232, 104, 96),
@@ -661,6 +693,8 @@ pub static BAKELITE: Pal = Pal {
         rgb(250, 158, 92),
         rgb(96, 200, 128),
         rgb(184, 130, 240),
+        rgb(80, 212, 200),
+        rgb(206, 214, 226),
     ],
 };
 
@@ -673,6 +707,8 @@ pub static TUBE: Pal = Pal {
         rgb(228, 156, 96),
         rgb(160, 184, 104),
         rgb(184, 138, 176),
+        rgb(92, 196, 178),
+        rgb(206, 206, 200),
     ],
     rim: [
         rgb(240, 200, 185),
@@ -681,6 +717,8 @@ pub static TUBE: Pal = Pal {
         rgb(245, 215, 190),
         rgb(220, 230, 195),
         rgb(230, 205, 225),
+        rgb(200, 236, 228),
+        rgb(244, 244, 238),
     ],
     face_top: [
         rgb(214, 116, 92),
@@ -689,6 +727,8 @@ pub static TUBE: Pal = Pal {
         rgb(232, 174, 109),
         rgb(173, 190, 126),
         rgb(184, 142, 174),
+        rgb(100, 186, 170),
+        rgb(214, 214, 208),
     ],
     face_mid: [
         rgb(184, 86, 62),
@@ -697,6 +737,8 @@ pub static TUBE: Pal = Pal {
         rgb(212, 144, 79),
         rgb(143, 160, 96),
         rgb(154, 112, 144),
+        rgb(70, 156, 140),
+        rgb(184, 184, 178),
     ],
     face_bot: [
         rgb(120, 56, 40),
@@ -705,6 +747,8 @@ pub static TUBE: Pal = Pal {
         rgb(138, 94, 51),
         rgb(93, 104, 62),
         rgb(100, 73, 94),
+        rgb(46, 102, 92),
+        rgb(120, 120, 116),
     ],
     top_face: [
         rgb(138, 64, 46),
@@ -713,6 +757,8 @@ pub static TUBE: Pal = Pal {
         rgb(159, 108, 59),
         rgb(107, 120, 72),
         rgb(115, 84, 108),
+        rgb(52, 116, 104),
+        rgb(138, 138, 132),
     ],
     str_lit: [
         rgb(240, 130, 108),
@@ -721,18 +767,15 @@ pub static TUBE: Pal = Pal {
         rgb(244, 180, 122),
         rgb(186, 208, 130),
         rgb(208, 164, 200),
+        rgb(120, 214, 196),
+        // (darker than the boxes: a light stage turns a near-white and the mauve above to one slate, `deepen`)
+        rgb(150, 156, 160),
     ],
 };
 
 /// Gaussian core σ and halo τ per string (gaps).
-pub const STR_SIGMA: [f32; 6] = [0.052, 0.039, 0.040, 0.036, 0.027, 0.030];
-pub const STR_TAU: [f32; 6] = [0.27, 0.25, 0.17, 0.23, 0.20, 0.26];
-
-/// A string's colour index: the six game colours, a 7th string wrapping round to the first (red beside the top
-/// string's purple, so its lane reads as its own).
-pub fn si(s: i32) -> usize {
-    s.max(0) as usize % 6
-}
+pub const STR_SIGMA: [f32; 8] = [0.052, 0.039, 0.040, 0.036, 0.027, 0.030, 0.052, 0.054];
+pub const STR_TAU: [f32; 8] = [0.27, 0.25, 0.17, 0.23, 0.20, 0.26, 0.27, 0.27];
 
 #[cfg(test)]
 mod tests {

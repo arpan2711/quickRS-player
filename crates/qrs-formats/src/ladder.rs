@@ -202,8 +202,11 @@ impl Ladder {
             p.link = None;
         }
         let mut throughout: Vec<Vec<i32>> = Vec::new();
-        for (k, (brk, list)) in linked.iter().enumerate() {
-            let ids: Vec<i32> = list.iter().copied().filter(|&id| id >= 0).collect();
+        // (a file's lists, held to a size that stays quick to work through, P61)
+        let mut left = crate::limits::MAX_LINKED;
+        for (k, (brk, list)) in linked.iter().enumerate().take(crate::limits::MAX_PHRASES) {
+            let ids: Vec<i32> = list.iter().copied().filter(|&id| id >= 0).take(left).collect();
+            left -= ids.len();
             let top = self
                 .phrases
                 .iter()

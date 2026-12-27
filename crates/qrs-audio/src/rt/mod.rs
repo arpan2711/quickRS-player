@@ -10,13 +10,12 @@
 //! replaced leave through a "trash" queue so they're freed elsewhere. State for other threads is published in
 //! `Shared` (atomics, a seqlock for the clock, the capture ring).
 
+pub mod beat;
 pub mod click;
 pub mod input;
-pub mod jam;
 pub mod onset;
 pub mod output;
 pub mod record;
-pub mod rewind;
 pub mod ring;
 
 use std::sync::Arc;
@@ -24,6 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::clock::{AtomicF32, ClockCell};
 use crate::decode::SongBuffer;
+use crate::riff::Riff;
 pub use onset::Onset;
 pub use ring::CaptureRing;
 
@@ -51,22 +51,18 @@ impl Duplex {
         let frames = (inp.len() / in_ch).min(out.len() / out_ch);
         let max = self.input.max_block().min(self.output.max_block());
         let rate = self.output.rate as f64;
-        // the guitar's round trip: played (captured, less the input's latency) to heard (played, plus the output's)
-        let trip = (play_ns as f64 + self.output.extra_latency * 1e9)
-            - (capture_ns as f64 - self.input.extra_latency * 1e9);
-        self.output.guitar_delay = (trip.max(0.0) * 1e-9 * rate).round() as u64;
         let mut f = 0;
         while f < frames {
             let n = (frames - f).min(max);
             let dt = (f as f64 / rate * 1e9) as u64;
-            let (wet, dry) =
-                self.input
-                    .process_block(&inp[f * in_ch..(f + n) * in_ch], in_ch, capture_ns + dt);
+            let guitar = self
+                .input
+                .process_block(&inp[f * in_ch..(f + n) * in_ch], in_ch, capture_ns + dt);
             self.output.process_block(
                 &mut out[f * out_ch..(f + n) * out_ch],
                 out_ch,
                 play_ns + dt,
-                Some((wet, dry)),
+                Some(guitar),
             );
             f += n;
         }
@@ -89,10 +85,20 @@ pub struct Shared {
     pub ch_peaks: [AtomicF32; MAX_IN_CHANNELS],
     pub in_channels: AtomicU32,
     pub out_peak: AtomicF32,
+    /// The level (RMS) of what goes into the rig: the live guitar, or the riff held in its place (P63).
+    pub fed_level: AtomicF32,
+    /// The riff held: 0 when there is none, else `RiffAt` packed.
+    pub riff_at: AtomicU64,
+    /// The pieces of the running board and how loud each comes out: `uid << 32 | peak` (an f32's bits), 0 for none.
+    pub pieces: [AtomicU64; crate::board::MAX_BLOCKS],
     /// The guitar's peak after the tone (the pedalboard's output meter).
     pub tone_peak: AtomicF32,
+    /// How far the board's limiter turns the guitar down (dB, 0 or more), falling back as the peaks do.
+    pub tone_limit: AtomicF32,
     /// Input callbacks whose guitar channel reached full scale (the interface clipping), counted up.
     pub in_clips: AtomicU32,
+    /// Output samples that went into the soft clip's knee (the mix clipping, P58.10), counted up.
+    pub out_clips: AtomicU32,
     /// Frames into the playing buffer.
     pub frame: AtomicU64,
     pub playing: AtomicBool,
@@ -100,8 +106,9 @@ pub struct Shared {
     /// Playing, but the slowed-down audio for this spot isn't ready yet.
     pub buffering: AtomicBool,
     pub previewing: AtomicBool,
-    /// Frames into the preview clip.
-    pub preview_pos: AtomicU64,
+    /// Seconds into the preview clip as heard: on past its length once a looped one has gone round (the reader
+    /// takes the clip's length off).
+    pub preview_clock: ClockCell,
     pub preview_len: AtomicU64,
     /// The id of the clip playing (0 = none).
     pub preview_id: AtomicU64,
@@ -114,19 +121,15 @@ pub struct Shared {
     pub late: AtomicU32,
     /// Times the monitor cushion ran dry (two-device mode).
     pub mon_gaps: AtomicU32,
-    /// Callback counts and the last callback times: a stream that stops calling back has died.
+    /// Callback counts: a stream that stops calling back has died.
     pub in_callbacks: AtomicU64,
     pub out_callbacks: AtomicU64,
-    pub last_in_ns: AtomicU64,
-    pub last_out_ns: AtomicU64,
     /// Worst callback work time (ns) since the last reset, for the bench and the status page.
     pub max_work_ns: AtomicU64,
     /// The newest `OutCmd::Mark` the output has applied, stored after the clock that shows it (Release).
     pub seek_mark: AtomicU64,
-    /// When the newest guitar sample the input handed on was played (ns; the looper's round trip from it).
-    pub in_newest_ns: AtomicU64,
-    /// The jam: its beat clock and the looper's state.
-    pub jam: jam::JamShared,
+    /// The beat (`beat.rs`) as a clock: `song_time` is the beat heard at `wall_ns`.
+    pub beat: ClockCell,
 }
 
 impl Shared {
@@ -139,14 +142,19 @@ impl Shared {
             ch_peaks: Default::default(),
             in_channels: AtomicU32::new(0),
             out_peak: AtomicF32::default(),
+            fed_level: AtomicF32::default(),
+            riff_at: AtomicU64::new(0),
+            pieces: Default::default(),
             tone_peak: AtomicF32::default(),
+            tone_limit: AtomicF32::default(),
             in_clips: AtomicU32::new(0),
+            out_clips: AtomicU32::new(0),
             frame: AtomicU64::new(0),
             playing: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             buffering: AtomicBool::new(false),
             previewing: AtomicBool::new(false),
-            preview_pos: AtomicU64::new(0),
+            preview_clock: ClockCell::default(),
             preview_len: AtomicU64::new(0),
             preview_id: AtomicU64::new(0),
             preview_started: AtomicU64::new(0),
@@ -154,18 +162,53 @@ impl Shared {
             mon_gaps: AtomicU32::new(0),
             in_callbacks: AtomicU64::new(0),
             out_callbacks: AtomicU64::new(0),
-            last_in_ns: AtomicU64::new(0),
-            last_out_ns: AtomicU64::new(0),
             max_work_ns: AtomicU64::new(0),
             late: AtomicU32::new(0),
             seek_mark: AtomicU64::new(0),
-            in_newest_ns: AtomicU64::new(0),
-            jam: jam::JamShared::default(),
+            beat: ClockCell::default(),
         }
+    }
+
+    pub(crate) fn clear_pieces(&self) {
+        for p in &self.pieces {
+            p.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// The input is closed: no callback writes these now, and their last values would stand (the tuner would go on
+    /// reading a level).
+    pub(crate) fn input_gone(&self) {
+        self.in_level.set(0.0);
+        self.fed_level.set(0.0);
+        self.clear_pieces();
     }
 
     pub(crate) fn note_work(&self, ns: u64) {
         self.max_work_ns.fetch_max(ns, Ordering::Relaxed);
+    }
+}
+
+/// Where a held riff is (P63), in samples at the input's rate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RiffAt {
+    pub at: usize,
+    pub len: usize,
+    /// The live guitar goes to the rig for now.
+    pub aside: bool,
+}
+
+impl RiffAt {
+    /// One word, so a reader never sees one riff's place in another's length.
+    pub fn pack(self) -> u64 {
+        u64::from(self.aside) << 63 | (self.len as u64 & 0x7fff_ffff) << 32 | self.at as u64 & 0xffff_ffff
+    }
+
+    pub fn unpack(v: u64) -> Option<RiffAt> {
+        (v != 0).then_some(RiffAt {
+            at: (v & 0xffff_ffff) as usize,
+            len: (v >> 32 & 0x7fff_ffff) as usize,
+            aside: v >> 63 == 1,
+        })
     }
 }
 
@@ -267,9 +310,24 @@ pub trait ToneProcessor: Send {
     fn board(&mut self, cmd: crate::board::BoardCmd) -> Option<Box<dyn crate::board::Pedal>> {
         cmd.into_pedal()
     }
+    /// The most a board's limiter turned down since this was last asked (dB, 0 or more).
+    fn limited_db(&mut self) -> f32 {
+        0.0
+    }
+    /// Each piece's uid and the peak it put out since this was last asked (P63); `MAX_BLOCKS` at most, the rest left as
+    /// they are. How many there are.
+    fn pieces(&mut self, _out: &mut [(u32, f32); crate::board::MAX_BLOCKS]) -> usize {
+        0
+    }
     /// A pedal the board let go of while processing (a removed block whose tail has died), for the trash.
     fn trash(&mut self) -> Option<Box<dyn crate::board::Pedal>> {
         None
+    }
+    /// Changed away from (P58.9): from now on fade the guitar out of the delays and reverbs over
+    /// `board::SPILL_MS` and let them ring out, running only them. False (and nothing changes) when nothing would
+    /// ring: then the tone is crossfaded out as it always was.
+    fn spill(&mut self) -> bool {
+        false
     }
 }
 
@@ -288,7 +346,13 @@ pub enum OutCmd {
     /// Play at `speed` of the original tempo from this stretched buffer (None = the original), keeping the position.
     Speed(f64, Option<Arc<StretchBuffer>>),
     SongGain(f32),
+    /// The song's even-level cut (P57.15, D731) as a gain, times the song's gain: glides there (true) or jumps (false,
+    /// for a song not playing yet).
+    SongLevel(f32, bool),
     GuitarGain(f32),
+    /// The master volume (P57.14, D730): what's heard, after the sum and before the soft clip; recordings are
+    /// tapped before it.
+    MasterGain(f32),
     Monitor(bool),
     Preview {
         clip: Arc<Clip>,
@@ -301,19 +365,50 @@ pub enum OutCmd {
     },
     /// The guitar from another device (two-device mode): its cushion, or None when that input went away.
     Cushion(Option<Box<output::Cushion>>),
-    /// The metronome, drums, backing, looper and Rewind.
-    Jam(jam::JamCmd),
+    /// The click or the drum loop two Settings pages play.
+    Beat(beat::BeatCmd),
     /// Copy what's played into this record tap (None: stop).
     Record(Option<Arc<record::RecordTap>>),
     /// The click on the song's beats (None: off).
     SongClick(Option<Arc<click::SongClick>>),
 }
 
+/// How a tone comes in for the one before it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ToneFade {
+    /// The rig you're on, changed: 30 ms, straight across.
+    #[default]
+    Edit,
+    /// Another rig put on (P63): 120 ms, each side at -4.5 dB half way, so two unlike rigs keep their loudness as they
+    /// cross (straight across they dip up to 3 dB; at -3 dB two alike would swell by 3). Longer, two driven rigs smear.
+    Rig,
+}
+
+impl ToneFade {
+    pub fn secs(self) -> f32 {
+        match self {
+            ToneFade::Edit => 0.03,
+            ToneFade::Rig => 0.12,
+        }
+    }
+
+    /// The gains (going, coming) at `w` of the way (0 to 1).
+    #[inline]
+    pub fn gains(self, w: f32) -> (f32, f32) {
+        // (x to the 3/4)
+        let g = |x: f32| x.sqrt() * x.sqrt().sqrt();
+        match self {
+            ToneFade::Edit => (1.0 - w, w),
+            ToneFade::Rig => (g(1.0 - w), g(w)),
+        }
+    }
+}
+
 /// Commands for the input side.
 pub enum InCmd {
     /// Which input channel is the guitar (-1 = mix all).
     Channel(i32),
-    Tone(Option<Box<dyn ToneProcessor>>),
+    Tone(Option<Box<dyn ToneProcessor>>, ToneFade),
     /// New knob values for the running tone.
     ToneParams(crate::tone::ToneParams),
     /// A change to the running pedalboard.
@@ -325,8 +420,15 @@ pub enum InCmd {
     OnsetFloor(f32),
     /// The input is a bass: its own pluck detector (D176).
     OnsetBass(bool),
-    /// Hand the guitar (dry and toned) to the output even with monitoring off (for the looper and Rewind).
+    /// Hand the guitar to the output even with monitoring off (for a recording).
     Feed(bool),
+    /// Hold a riff (P63), at this input's rate: the rig hears it, from this sample on, instead of the live guitar.
+    /// None: let go.
+    Riff(Option<Arc<Riff>>, usize),
+    /// The riff steps aside (true) or comes back.
+    RiffAside(bool),
+    /// The riff steps aside by itself when you play, until this many seconds after your last note (0: it doesn't).
+    RiffGivesWay(f32),
 }
 
 /// Buffers on their way out of an audio thread, to be freed by the control thread.
@@ -337,11 +439,9 @@ pub enum Trash {
     Tone(Box<dyn ToneProcessor>),
     Pedal(Box<dyn crate::board::Pedal>),
     Cushion(Box<output::Cushion>),
-    Kit(Arc<crate::jam::DrumKit>),
-    Backing(Arc<crate::jam::BackingClip>),
-    LoopStore(Box<jam::LoopStore>),
-    Rewind(Arc<rewind::RewindRing>),
+    Kit(Arc<crate::beat::Kit>),
     Record(Arc<record::RecordTap>),
+    Riff(Arc<Riff>),
     SongClick(Arc<click::SongClick>),
 }
 
@@ -374,6 +474,164 @@ impl Ramp {
         self.value = self.target;
         (start, step)
     }
+}
+
+/// A gain that glides to its target over a fixed time, sample by sample, whatever the block size (the monitored
+/// guitar switched on or off, P58.7).
+#[derive(Clone, Copy, Debug)]
+pub struct Fader {
+    pub value: f32,
+    pub target: f32,
+    step: f32,
+}
+
+impl Fader {
+    /// At `v`, gliding a full step (0 to 1) in `secs`.
+    pub fn new(v: f32, rate: u32, secs: f32) -> Fader {
+        Fader {
+            value: v,
+            target: v,
+            step: 1.0 / (rate.max(1) as f32 * secs).max(1.0),
+        }
+    }
+
+    #[inline]
+    pub fn tick(&mut self) -> f32 {
+        let v = self.value;
+        self.value = if v < self.target {
+            (v + self.step).min(self.target)
+        } else if v > self.target {
+            (v - self.step).max(self.target)
+        } else {
+            v
+        };
+        v
+    }
+
+    /// At its target (and staying there).
+    pub fn settled(&self) -> bool {
+        self.value == self.target
+    }
+
+    /// Settled at nothing: whatever it scales can be skipped.
+    pub fn silent(&self) -> bool {
+        self.value == 0.0 && self.target == 0.0
+    }
+}
+
+/// Takes the step out of a signal that jumps (a guitar stream that stops, starts or skips, P58.7): the difference
+/// between the last sample out and the new first one is added back and glides to nothing over a couple of ms, so
+/// the waveform bends instead of stepping. Nothing changes where the signal didn't jump.
+#[derive(Clone, Copy, Debug)]
+pub struct Declick {
+    last: f32,
+    offset: f32,
+    step: f32,
+    left: u32,
+    len: u32,
+    pending: bool,
+}
+
+impl Declick {
+    pub fn new(rate: u32, secs: f32) -> Declick {
+        Declick {
+            last: 0.0,
+            offset: 0.0,
+            step: 0.0,
+            left: 0,
+            len: ((rate as f32 * secs) as u32).max(1),
+            pending: false,
+        }
+    }
+
+    /// The next sample processed doesn't follow on from the last.
+    pub fn jump(&mut self) {
+        self.pending = true;
+    }
+
+    /// Still bending a jump back.
+    pub fn active(&self) -> bool {
+        self.left > 0
+    }
+
+    pub fn process(&mut self, x: &mut [f32]) {
+        let Some(&first) = x.first() else { return };
+        if self.pending {
+            self.pending = false;
+            self.offset = self.last - first;
+            self.left = self.len;
+            self.step = self.offset / self.len as f32;
+        }
+        for v in x.iter_mut() {
+            if self.left > 0 {
+                *v += self.offset;
+                self.offset -= self.step;
+                self.left -= 1;
+            }
+            self.last = *v;
+        }
+        if self.left == 0 {
+            self.offset = 0.0;
+        }
+    }
+}
+
+/// Peak meters fall this fast (dB a second) once their hold is over (P58.10, D884): the same whatever the buffer
+/// (they fell 5% a callback, so at 64 frames a pick seen a UI frame later read 5 dB low; at 480, 1 dB).
+pub const PEAK_RELEASE_DB: f32 = 20.0;
+/// And hold a peak this long first (seconds): every UI frame sees it.
+pub const PEAK_HOLD: f32 = 0.05;
+
+/// A peak meter's ballistics (P58.10): instant attack, held `PEAK_HOLD`, then falling `PEAK_RELEASE_DB` a second,
+/// counted in time rather than callbacks.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PeakMeter {
+    pub value: f32,
+    held: f32,
+}
+
+impl PeakMeter {
+    /// The fall over a block of `secs` (computed once a block for all the meters).
+    pub fn fall(secs: f32) -> f32 {
+        10f32.powf(-PEAK_RELEASE_DB * secs / 20.0)
+    }
+
+    /// A block's peak, the block lasting `secs`, `fall` from `fall(secs)`; returns what to show.
+    pub fn feed(&mut self, peak: f32, secs: f32, fall: f32) -> f32 {
+        if peak >= self.value {
+            self.value = peak;
+            self.held = PEAK_HOLD;
+        } else if self.held > 0.0 {
+            self.held -= secs;
+        } else {
+            self.value = (self.value * fall).max(peak);
+        }
+        self.value
+    }
+}
+
+thread_local! {
+    /// The dither's noise generator, one per thread (no allocation, no lock).
+    static DITHER: std::cell::Cell<u32> = const { std::cell::Cell::new(0x9E37_79B9) };
+}
+
+/// TPDF dither for a sample about to be cut to integers (P58.11, D885): the sum of two uniform noises, -1 to +1
+/// of the last bit (`lsb`), so the rounding error no longer follows the signal (a fade's tail, a quiet take).
+#[inline]
+pub fn tpdf(lsb: f32) -> f32 {
+    DITHER.with(|c| {
+        let mut x = c.get();
+        let mut next = || {
+            // (xorshift32)
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as f32 / 4_294_967_296.0
+        };
+        let d = next() - next();
+        c.set(x);
+        d * lsb
+    })
 }
 
 /// A streaming linear-interpolation resampler for the monitor path between two device rates (RT-safe).
@@ -417,7 +675,8 @@ impl LinearResampler {
         if let Some(&l) = x.last() {
             self.last = l;
         }
-        self.pos -= x.len() as f64;
+        // (`out` too small for this block: the rest is dropped, rather than left to index before `x` next time)
+        self.pos = (self.pos - x.len() as f64).max(-1.0);
         n
     }
 }
@@ -425,6 +684,18 @@ impl LinearResampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P61: a big block at a big ratio into too small an output used to leave the position before the input, and
+    /// the next call indexed it (2048 frames, 44.1 to 192 kHz).
+    #[test]
+    fn a_full_output_does_not_break_the_next_block() {
+        let mut r = LinearResampler::new(44100, 192000);
+        let mut out = [0.0f32; 4112];
+        for _ in 0..3 {
+            assert_eq!(r.process(&[0.25; 2048], &mut out), out.len());
+        }
+        assert!(out.iter().all(|v| (v - 0.25).abs() < 1e-6));
+    }
 
     #[test]
     fn stretch_buffer_readiness() {
@@ -475,6 +746,7 @@ mod tests {
                 monitor: true,
                 feed: false,
                 input_gain: 1.0,
+                board_trim_db: 0.0,
                 onset_floor: 0.0,
                 onset_bass: false,
                 max_block: 4096,
@@ -530,6 +802,60 @@ mod tests {
         let mut ob = vec![0.0f32; 2 * 4096];
         d.process(&big, 2, &mut ob, 2, 0, 0); // 85 ms of audio: done in far less
         assert_eq!(shared.late.load(Ordering::Relaxed), 2, "a quick board isn't late");
+    }
+
+    /// P56.1: the board's input trim is heard through the board only, reaches each new tone before it plays, and the
+    /// limiter's work shows in the meters.
+    #[test]
+    fn the_board_trim_outlives_a_tone_and_leaves_the_recording_alone() {
+        use crate::board::{Board, BoardCmd, make_board};
+        let shared = Arc::new(Shared::new(16));
+        let (mut ctx, crx) = rtrb::RingBuffer::new(16);
+        let (ttx, _trx) = rtrb::RingBuffer::new(16);
+        let (otx, _orx) = rtrb::RingBuffer::new(64);
+        let mut inp = input::InputSide::new(
+            input::InputConfig {
+                rate: 48000,
+                channel: 0,
+                monitor: true,
+                feed: false,
+                input_gain: 1.0,
+                board_trim_db: -6.0,
+                onset_floor: 0.0,
+                onset_bass: false,
+                max_block: 4096,
+            },
+            shared.clone(),
+            crx,
+            ttx,
+            otx,
+            input::MonitorSink::Duplex,
+            Some(make_board(&Board::default(), 48000)),
+        );
+        let x: Vec<f32> = (0..4096).map(|i| 0.5 * (i as f32 * 0.2).sin()).collect();
+        let peak = |v: &[f32]| v.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        let wet = inp.process_block(&x, 1, 0);
+        assert!((peak(wet) - 0.2506).abs() < 2e-3);
+        assert_eq!(shared.tone_limit.get(), 0.0);
+        // another tone (its crossfade over): still trimmed
+        let _ = ctx.push(InCmd::Tone(
+            Some(make_board(&Board::default(), 48000)),
+            ToneFade::Edit,
+        ));
+        inp.process_block(&x, 1, 0);
+        let wet = inp.process_block(&x, 1, 0);
+        assert!((peak(wet) - 0.2506).abs() < 2e-3, "{}", peak(wet));
+        // up by 12 dB: the limiter holds it, and says so
+        let _ = ctx.push(InCmd::Board(BoardCmd::InputTrim(12.0)));
+        for _ in 0..8 {
+            inp.process_block(&x, 1, 0);
+        }
+        let wet = inp.process_block(&x, 1, 0);
+        assert!(peak(wet) < 0.72, "{}", peak(wet));
+        let lim = shared.tone_limit.get();
+        assert!((lim - 9.0).abs() < 0.3, "{lim}");
+        // what plucks and scoring hear never moved
+        assert!((shared.in_peak.get() - 0.5).abs() < 3e-3);
     }
 
     #[test]

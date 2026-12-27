@@ -25,28 +25,10 @@ OUT = ROOT / "assets/setup"
 
 # (picture, shot, theme, crop box at 1440 x 900, width it's saved at)
 CROPS = [
-    # the guitar setup's level check, a meter and its verdict in words (Settings > Sound's guitar setup, step 4; P54.8:
-    # the calibration's dB sliders before, which the beginner's report found off-putting)
-    ("guitar", "95c_setup_level", "graphite", (386, 237, 1310, 469), 620),
-    # (and in Daylight: a light app shows light pictures, owner 2026-12-05)
-    ("guitar-daylight", "95c_setup_level", "daylight", (386, 237, 1310, 469), 620),
-    # Settings > Timing > Reduce delay (P35.4; under Calibrate timing since P54.5): Low-latency output (its TURBO
-    # badge), the buffer, the latency chip
-    ("latency", "20d_settings_low_latency", "graphite", (386, 388, 1310, 562), 620),
-    ("latency-daylight", "20d_settings_low_latency", "daylight", (386, 388, 1310, 562), 620),
-    # the note widget on its own
+    # the note widget on its own (and in Daylight: a light app shows light pictures, owner 2026-12-05). The other pages
+    # have drawings since P54.39a; their crops went in P62.12.
     ("widget", "41_note_widget", "graphite", (667, 120, 1400, 320), 620),
-    ("widget-daylight", "41_note_widget", "daylight", (667, 120, 1400, 320), 620),
-    # Settings > Library's song folders (the keys' "looked in" line, with this PC's paths, left out)
-    ("folders", "91_settings_library_folders", "graphite", (386, 130, 1166, 400), 600),
-    ("folders-daylight", "91_settings_library_folders", "daylight", (386, 130, 1166, 400), 600),
-    # the amp room as one screen (P37.1, P38.1): the chain and the open unit
-    ("room", "94_room", "graphite", (20, 85, 1420, 590), 620),
-    ("room-daylight", "94_room", "daylight", (20, 85, 1420, 590), 620),
-    # each theme: the sidebar and Home's first card
-    ("theme-midnight", "00_home", "midnight", (28, 25, 700, 470), 400),
-    ("theme-graphite", "00_home", "graphite", (28, 25, 700, 470), 400),
-    ("theme-daylight", "00_home", "daylight", (28, 25, 700, 470), 400),
+    ("widget-daylight", "41_note_widget", "daylight", (667, 114, 1400, 314), 620),
 ]
 BOXES = {c[0]: c[3] for c in CROPS}
 
@@ -108,7 +90,7 @@ def main():
     ap.add_argument("--scratch", default=r"C:\quickRS-shots")
     ap.add_argument("--keep", action="store_true", help="keep the scratch folder")
     ap.add_argument("--only-shots", action="store_true", help="take the screenshots, crop nothing")
-    ap.add_argument("--only", help="make only these pictures (comma-separated names, e.g. room-daylight)")
+    ap.add_argument("--only", help="make only these pictures (comma-separated names, e.g. widget-daylight)")
     a = ap.parse_args()
     scratch = Path(a.scratch)
     data = scratch_data(scratch)

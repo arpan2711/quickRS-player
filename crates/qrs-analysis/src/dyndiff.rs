@@ -203,10 +203,6 @@ impl Dd {
         self.groups.get(*self.of.get(i)?)
     }
 
-    pub fn group_index(&self, i: usize) -> Option<usize> {
-        self.of.get(i).copied()
-    }
-
     /// The level phrase iteration `i` shows: its group's, inside its own ladder.
     pub fn level(&self, i: usize) -> i32 {
         match (self.group(i), self.tops.get(i)) {

@@ -45,15 +45,24 @@ impl Config {
     }
 
     /// Write it back, two-space indented like the Python app (an error, writing nothing, when it couldn't be read
-    /// at start).
+    /// at start). In the app it's queued for the writer thread (`saver`), which tells and retries a failure.
     pub fn save(&self) -> std::io::Result<()> {
+        crate::saver::save(&self.path, self.text()?)
+    }
+
+    /// `save`, written before it returns: for the caller that says how it went.
+    pub fn save_now(&self) -> std::io::Result<()> {
+        write_atomic(&self.path, &self.text()?)
+    }
+
+    fn text(&self) -> std::io::Result<Vec<u8>> {
         if let Some(why) = &self.unreadable {
             return Err(std::io::Error::other(format!(
                 "config.json couldn't be read at start ({why}), so it isn't saved over"
             )));
         }
         let text = serde_json::to_string_pretty(&Value::Object(self.doc.clone())).unwrap_or_default();
-        write_atomic(&self.path, &text)
+        Ok(text.into_bytes())
     }
 
     /// The schema version this config.json was last brought up to (`config_version`; 0 for one written before
@@ -80,6 +89,13 @@ impl Config {
             ran = true;
         }
         ran
+    }
+
+    /// A new config.json (nothing in it from before): up to date with `steps` as it is, so its next start doesn't
+    /// take it for an older one and give it the defaults of then.
+    pub fn stamp(&mut self, steps: &[(i64, fn(&mut Config))]) {
+        let to = steps.iter().map(|s| s.0).max().unwrap_or(0);
+        self.set(CONFIG_VERSION_KEY, to.max(self.schema_version()));
     }
 
     pub fn get(&self, key: &str) -> Option<&Value> {
@@ -303,6 +319,20 @@ pub fn same_dir(a: &Path, b: &Path) -> bool {
     norm(a) == norm(b)
 }
 
+/// Whether `a` is somewhere inside `b` (Windows: any case, either slash).
+pub fn dir_inside(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| -> PathBuf {
+        let p: PathBuf = p.components().collect();
+        if cfg!(windows) {
+            p.to_string_lossy().to_lowercase().into()
+        } else {
+            p
+        }
+    };
+    let (a, b) = (norm(a), norm(b));
+    a != b && a.starts_with(&b)
+}
+
 /// A folder called dlc with RS2014 next to it.
 fn looks_like_rs_dlc(d: &Path) -> bool {
     d.file_name()
@@ -348,13 +378,22 @@ pub const SEARCH_RS_DLC: &str = "search_rocksmith_dlc";
 pub const RECORDINGS_DIR: &str = "recordings_dir";
 pub const TAKES_DIR: &str = "takes_dir";
 
+/// The user's Music folder, else Documents. None in a copy driven by a test (`QUICKRS_DRIVE`): what it records stays in its
+/// own data folder, never among the user's (P63).
+fn music_dir() -> Option<PathBuf> {
+    if std::env::var_os("QUICKRS_DRIVE").is_some() {
+        return None;
+    }
+    let user = directories::UserDirs::new()?;
+    user.audio_dir()
+        .or_else(|| user.document_dir())
+        .map(Path::to_path_buf)
+}
+
 /// The folder recordings go to unless you choose one: `quickRS Recordings` in your Music folder (Windows' Music,
 /// the Mac's ~/Music), else in Documents, else `<data>/recordings`.
 pub fn default_recordings_dir(data_root: &Path) -> PathBuf {
-    let user = directories::UserDirs::new();
-    let base = user
-        .as_ref()
-        .and_then(|u| u.audio_dir().or_else(|| u.document_dir()).map(Path::to_path_buf));
+    let base = music_dir();
     recordings_in(base.as_deref(), data_root)
 }
 
@@ -369,10 +408,7 @@ pub fn recordings_in(base: Option<&Path>, data_root: &Path) -> PathBuf {
 /// The songs folder the first-time setup offers when none is found (P23.14): `quickRS Songs` in Music (the Mac's
 /// ~/Music), else in Documents, else `<data>/songs`.
 pub fn default_songs_dir(data_root: &Path) -> PathBuf {
-    let user = directories::UserDirs::new();
-    let base = user
-        .as_ref()
-        .and_then(|u| u.audio_dir().or_else(|| u.document_dir()).map(Path::to_path_buf));
+    let base = music_dir();
     songs_in(base.as_deref(), data_root)
 }
 

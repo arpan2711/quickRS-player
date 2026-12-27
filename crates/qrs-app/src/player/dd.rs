@@ -181,8 +181,8 @@ impl DdState {
     ) -> DdState {
         let mut engine = Dd::new(&ladder);
         engine.auto = auto_on(cfg);
-        progress::flush(std::time::Duration::from_secs(2)); // (levels kept a moment ago are read back: round-3 E8)
-        let kept = progress::load_levels(progress, key).is_some_and(|(saved, _)| engine.restore(&saved));
+        // (levels kept a moment ago are read back: round-3 E8)
+        let kept = progress::latest_levels(progress, key).is_some_and(|(saved, _)| engine.restore(&saved));
         if !kept && engine.in_play() {
             let at = StartAt::from_config(cfg);
             let skill = (at == StartAt::Auto && !played_full)
@@ -336,9 +336,8 @@ impl PlayerView {
             && dd_speed_counts(self.speed())
             && !self.nbn
             && !self.continuous
-            && !self.in_lesson()
             && !self.take.as_ref().is_some_and(take::Session::going)
-            && !(self.practice.ladder_on && self.range().is_some())
+            && !(self.ladder_runs() && self.range().is_some())
     }
 
     /// Phrase iteration `i` as it was played: its notes hit, late or early, and all of them. A note still in its
@@ -367,6 +366,12 @@ impl PlayerView {
 
     /// A pass of phrase iteration `i` is in: the engine decides; a step asks for the chart ahead.
     fn dd_judge(&mut self, i: usize, now: f64) {
+        let Some((lo, hi)) = self.dd.as_ref().map(|d| d.window(i)) else {
+            return;
+        };
+        if self.scorer.unheard_in(lo, hi) || !self.heard.within(&self.scorer.groups, lo, hi) {
+            return; // (a guitar not heard in this phrase isn't a rough pass, D990)
+        }
         let pass = self.dd_tally(i, now);
         let Some(d) = self.dd.as_mut() else { return };
         let before = d.engine.save();
@@ -607,10 +612,6 @@ impl PlayerView {
         let kept = self.chart.gtimes.partition_point(|&t| t < seam);
         self.revealed.truncate(kept);
         self.revealed.resize(self.chart.glyphs.len(), false);
-        #[cfg(feature = "lessons")]
-        if let Some(c) = self.coach.as_mut() {
-            c.refit(&self.chart); // (the item's notes as the chart has them now)
-        }
         let dropped = self.scorer.rechart(&self.chart.arr, seam);
         self.relink_glyphs();
         self.judged_was = self.scorer.groups.iter().map(|g| g.state).collect();
@@ -670,7 +671,7 @@ impl PlayerView {
                 let held = self.dd_held();
                 let here = self.dd_here();
                 let Some((d, i)) = self.dd.as_mut().zip(here).filter(|(d, _)| d.engine.in_play()) else {
-                    self.say("This chart has one level: every note shows", "");
+                    self.say_no_levels();
                     return true;
                 };
                 if !held.is_empty() {
@@ -703,7 +704,11 @@ impl PlayerView {
             "dd_lock" => {
                 let here = self.dd_here();
                 let Some((d, i)) = self.dd.as_mut().zip(here).filter(|(d, i)| d.engine.top(*i) > 0) else {
-                    self.say("This phrase has one level", "");
+                    if self.levels_on {
+                        self.say("This phrase has one level", "");
+                    } else {
+                        self.say_no_levels();
+                    }
                     return true;
                 };
                 let on = !d.engine.locked(i);
@@ -744,6 +749,15 @@ impl PlayerView {
         true
     }
 
+    /// A key or a slider asked for a level where there's none to move.
+    pub(super) fn say_no_levels(&mut self) {
+        if self.levels_on {
+            self.say("This chart has one level: every note shows", "");
+        } else {
+            self.say(crate::experimental::LEVELS_OFF, crate::experimental::WHERE);
+        }
+    }
+
     /// Auto on or off (D581): the phrases' levels follow the passes and a loop's ladder steps its speed, then its
     /// level; off, both stay where they're put.
     pub(super) fn set_auto(&mut self, st: &mut crate::state::AppState, on: bool) {
@@ -752,12 +766,14 @@ impl PlayerView {
             d.engine.auto = on;
         }
         self.practice.ladder_on = on;
+        self.climb = None;
         self.practice.ladders.clear();
         self.say(
-            if on {
-                "Auto: the level and a loop's speed follow how you play"
-            } else {
-                "By hand: the level and the speed stay where you put them"
+            match (on, self.levels_on) {
+                (true, true) => "Auto: the level and a loop's speed follow how you play",
+                (false, true) => "By hand: the level and the speed stay where you put them",
+                (true, false) => "A loop's speed steps up after clean passes",
+                (false, false) => "A loop's speed stays where you put it",
             },
             "",
         );
@@ -857,6 +873,20 @@ impl PlayerView {
         }
     }
 
+    /// Every free phrase to `target` of its ladder from the next seek on: the chart on screen, and the run just
+    /// judged on it, stay as they are. False when nothing moved.
+    pub(super) fn dd_set_next(&mut self, target: f64) -> bool {
+        let Some(d) = self.dd.as_mut() else {
+            return false;
+        };
+        if !d.engine.set_all(target) {
+            return false;
+        }
+        d.dirty = true;
+        d.last = None;
+        true
+    }
+
     /// Keep the levels (when they changed): the song stopped, the part or the player is going.
     pub(super) fn dd_save(&mut self) {
         let key = self.history_key();
@@ -876,6 +906,32 @@ impl PlayerView {
 mod tests {
     use super::*;
     use qrs_formats::{LadderLevel, LadderPhrase, Note};
+
+    /// Round 2 L8: opening a part doesn't wait for the writer, and still reads back the levels kept a moment ago.
+    #[test]
+    fn opening_a_part_doesnt_wait_for_a_busy_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("progress.json");
+        let saved = qrs_analysis::dyndiff::Saved::default();
+        let _held = progress::hold_write();
+        qrs_library::saver::job(|| std::thread::sleep(std::time::Duration::from_millis(700)));
+        progress::store_levels_later(&path, "s|Lead", saved.clone(), 0.4, 0.0);
+        let t = std::time::Instant::now();
+        let _ = DdState::open(
+            ladder(),
+            Arrangement::new("Lead"),
+            &Config::default(),
+            &path,
+            "s|Lead",
+            false,
+        );
+        assert!(
+            t.elapsed() < std::time::Duration::from_millis(500),
+            "{:?}",
+            t.elapsed()
+        );
+        assert_eq!(progress::latest_levels(&path, "s|Lead"), Some((saved, 0.4)));
+    }
 
     fn ladder() -> Ladder {
         let phrase = |start: f64, id: i32, top: i32, hero: [i32; 3]| LadderPhrase {

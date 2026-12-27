@@ -1,5 +1,5 @@
 //! Pitch: the McLeod Pitch Method (the tuner and the note readout) and a harmonic-product-spectrum estimate.
-//! Port of rsplay/detect.py `mpm_pitch` / `estimate_pitch`.
+//! Port of rsplay/detect.py `mpm_pitch`.
 
 use crate::spectrum::Spectra;
 
@@ -96,39 +96,6 @@ pub fn pitch(sp: &mut Spectra, x: &[f32], rate: u32) -> (f64, f64) {
     mpm_pitch(sp, x, rate, 35.0, 1400.0, 0.9)
 }
 
-/// Rough monophonic pitch (MIDI number) by harmonic product spectrum.
-pub fn estimate_pitch(sp: &mut Spectra, x: &[f32], rate: u32) -> Option<f64> {
-    let (mag, binhz) = sp.spectrum(x, rate);
-    let n = mag.len() / 3;
-    let hps: Vec<f64> = (0..n).map(|i| mag[i] * mag[2 * i] * mag[3 * i]).collect();
-    let lo = (35.0 / binhz) as usize;
-    let hi = (n.saturating_sub(1)).min((1400.0 / binhz) as usize);
-    if hi <= lo {
-        return None;
-    }
-    let mut k = lo;
-    for i in lo..hi {
-        if hps[i] > hps[k] {
-            k = i;
-        }
-    }
-    if hps[k] <= 0.0 {
-        return None;
-    }
-    let mut kf = k as f64;
-    if k > 0 && k < mag.len() - 1 {
-        let (a, b, c) = (
-            (mag[k - 1] + 1e-12).ln(),
-            (mag[k] + 1e-12).ln(),
-            (mag[k + 1] + 1e-12).ln(),
-        );
-        let d = a - 2.0 * b + c;
-        kf += if d != 0.0 { 0.5 * (a - c) / d } else { 0.0 };
-    }
-    let f = kf * binhz;
-    (f > 0.0).then(|| hz_to_midi(f))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,10 +136,7 @@ mod tests {
     }
 
     #[test]
-    fn hps_estimate() {
-        let mut sp = Spectra::new();
-        let m = estimate_pitch(&mut sp, &pluck(110.0, 48000, 8192), 48000).unwrap();
-        assert!((m - 45.0).abs() < 0.3, "{m}");
+    fn notes_are_named() {
         assert_eq!(note_label(40.0), "E2");
         assert_eq!(note_label(61.0), "C#4");
     }

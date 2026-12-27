@@ -11,6 +11,7 @@ and dmg, the Linux AppImage and tar.gz). Checks, each PASS / FAIL / SKIP:
   layout     the Windows zip is flat (quickrs.exe, quickrs-cli.exe, README.txt, keys.example.json, make_shortcut.ps1,
              licences/), the Mac zip is quickRS.app/ alone, the tar.gz is quickRS-<ver>/ with its programs; no
              zip has a __MACOSX/ or ._name entry (D694), none carries keys.json or user data
+  user paths no program in a zip or the tar.gz names a user folder (the AppImage holds the tar.gz's programs)
   version    `quickrs --version` and `quickrs-cli --version` say <ver>
   selftest   the Windows exe's `--selftest` (a first start on a fresh data folder at a simulated screen: the window
              fitted to it, the setup's pages, then a song in the player, every frame's text checked; D697) at
@@ -144,6 +145,63 @@ def check_tar_layout(path, ver):
     say("layout linux tar.gz", "FAIL" if bad else "PASS", "; ".join(bad) or f"{len(names)} entries")
 
 
+# a user folder, as a path inside a program spells it: C:\Users\<name>\..., /Users/<name>/..., /home/<name>/...
+USER_DIR = re.compile(rb'(?i)(?:[A-Z]:[\\/]+Users[\\/]+|/Users/|/home/)[^\\/\x00"<>|:*?\r\n ][^\\/\x00"<>|:*?\r\n]{0,63}[\\/]')
+PROGRAMS = ("quickrs", "quickrs-cli", "quickrs.exe", "quickrs-cli.exe")
+
+
+def user_paths(data, user=None):
+    """The user folders a program's bytes name (panic texts, a pdb path), as written; `user`: also looked for as
+    UTF-16, the way a Windows resource would hold it."""
+    found = sorted({m.group().decode("latin1") for m in USER_DIR.finditer(data)})
+    if user and f"Users\\{user}".encode("utf-16-le") in data:
+        found.append(f"Users\\{user} (UTF-16)")
+    return found
+
+
+def check_user_paths(path, what):
+    """No program in a download names a user folder (P61 round 2, M3)."""
+    if not os.path.isfile(path):
+        say(f"user paths {what}", "SKIP", "no file")
+        return
+    if path.endswith(".zip"):
+        z = zipfile.ZipFile(path)
+        members = [(n, lambda n=n: z.read(n)) for n in z.namelist()]
+    else:
+        t = tarfile.open(path)
+        members = [(m.name, lambda m=m: t.extractfile(m).read()) for m in t.getmembers() if m.isfile()]
+    user = os.environ.get("USERNAME") or os.environ.get("USER")
+    programs = [(n, read) for n, read in members if n.replace("\\", "/").rsplit("/", 1)[-1] in PROGRAMS]
+    bad = []
+    for name, read in programs:
+        found = user_paths(read(), user)
+        if found:
+            # (the name itself isn't printed: this output gets pasted places)
+            shown = found[0].replace(user, "<you>") if user else found[0]
+            bad.append(f"{name}: {len(found)} (first: {shown})")
+    if not programs:
+        bad.append("no program found to look in")
+    say(f"user paths {what}", "FAIL" if bad else "PASS", "; ".join(bad) or f"{len(programs)} programs, none")
+
+
+LICENCES = ["quickRS.txt", "Manrope-OFL.txt", "Bravura-OFL.txt", "pedal-fonts-OFL.txt", "room-fonts-OFL.txt", "ww2ogg.txt",
+            "THIRD-PARTY-NOTICES.txt"]
+
+
+def check_licences(path, what):
+    """Every download carries the licence notices (the AppImage holds the same folder as the tar.gz)."""
+    if not os.path.isfile(path):
+        say(f"licences {what}", "SKIP", "no file")
+        return
+    if path.endswith(".zip"):
+        names = [n.replace("\\", "/") for n in zipfile.ZipFile(path).namelist()]
+    else:
+        names = tarfile.open(path).getnames()
+    have = {n.rsplit("/", 1)[-1] for n in names if "licences/" in n}
+    missing = [n for n in LICENCES if n not in have]
+    say(f"licences {what}", "FAIL" if missing else "PASS", f"missing {missing}" if missing else "all there")
+
+
 def run(cmd, env=None, timeout=200):
     e = dict(os.environ)
     e.update(env or {})
@@ -264,6 +322,9 @@ def main():
                      "keys.example.json", "make_shortcut.ps1", "licences"], "windows zip")
     check_zip_layout(os.path.join(dist, names["maczip"]), ["quickRS.app"], "mac zip")
     check_tar_layout(os.path.join(dist, names["tar"]), args.version)
+    for key, what in [("win", "windows zip"), ("maczip", "mac zip"), ("tar", "linux tar.gz")]:
+        check_licences(os.path.join(dist, names[key]), what)
+        check_user_paths(os.path.join(dist, names[key]), what)
     work = tempfile.mkdtemp(prefix="quickrs-release-check-")
     try:
         win = os.path.join(dist, names["win"])

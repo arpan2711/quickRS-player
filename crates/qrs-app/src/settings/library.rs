@@ -56,18 +56,53 @@ pub(super) fn text_box(
 ) -> egui::Response {
     let th = t();
     paint::inset(ui.painter(), rect, Some(12.0), 3.0, paint::Fill::Base);
+    // (egui paints a hint in its weak colour whatever the hint says: the caption ink, R2 M1, was 1.7:1)
+    let weak = ui.visuals().weak_text_color;
+    ui.visuals_mut().weak_text_color = Some(th.caption);
     let edit = egui::TextEdit::singleline(value)
         .id(key_box_id(which))
         .frame(egui::Frame::NONE)
         .font(egui::FontId::new(14.0, text::family(500)))
         .text_color(th.text)
-        .hint_text(egui::RichText::new(hint).color(th.caption))
+        .hint_text(hint)
         .desired_width(rect.width() - px(28.0));
     let inner = Rect::from_min_size(
         pos2(rect.min.x + px(14.0), centre_y(rect) - px(10.0)),
         vec2(rect.width() - px(28.0), px(20.0)),
     );
-    ui.put(inner, edit)
+    let resp = ui.put(inner, edit);
+    ui.visuals_mut().weak_text_color = weak;
+    resp
+}
+
+/// Unreadable files named at most; the rest are counted.
+const BAD_SHOWN: usize = 6;
+
+/// The song files that couldn't be read (one for each file), by name, with why in plain words. Songs that only
+/// wait for keys aren't among them.
+fn unread_files(songs: &[qrs_library::SongEntry]) -> Vec<(String, &'static str)> {
+    let mut seen = std::collections::HashSet::new();
+    songs
+        .iter()
+        .filter(|e| !e.error.is_empty() && !e.needs_keys && seen.insert(e.path.clone()))
+        .map(|e| {
+            let name = std::path::Path::new(&e.path)
+                .file_name()
+                .map_or_else(|| e.path.clone(), |n| n.to_string_lossy().into_owned());
+            let why = if e.size == 0 {
+                "the file is empty"
+            } else if e.error.contains(qrs_library::scan::SKIPPED) {
+                "quickRS stopped twice reading it (F5 tries again)"
+            } else if e.error == "no playable arrangements" {
+                "no guitar or bass part in it"
+            } else if e.retry {
+                "another program is using it (F5 tries again)"
+            } else {
+                "damaged, or not a song file"
+            };
+            (name, why)
+        })
+        .collect()
 }
 
 impl SettingsView {
@@ -89,7 +124,7 @@ impl SettingsView {
                 ),
                 _ => "from the environment".into(),
             };
-            let w = snap(keys.width().min(760.0));
+            let w = snap(keys.width());
             let (h, open) = self.fold(
                 ui,
                 keys.min.x,
@@ -112,7 +147,7 @@ impl SettingsView {
         let bottom = self.draw_convert_fold(ui, st, body.min.x, bottom + px(24.0), body);
         // the recordings folders, folded (P54.5: set once, if ever)
         let y = bottom + px(24.0);
-        let w = snap(body.width().min(760.0));
+        let w = snap(body.width());
         let (h, open) = self.fold(
             ui,
             body.min.x,
@@ -137,7 +172,7 @@ impl SettingsView {
         let ctx = ui.ctx().clone();
         let pad = px(22.0);
         let hh = Self::h_heading(&ctx);
-        let wd_all = snap(body.width().min(760.0));
+        let wd_all = snap(body.width());
         let l14 = line_h(&ctx, 14.0);
         let l12 = line_h(&ctx, 12.0);
         let row_h = l14 + px(4.0) + l12 + px(10.0) + px(52.0);
@@ -321,13 +356,14 @@ impl SettingsView {
         let dlc = self.dlc_found.get_or_insert_with(rs_dlc_dirs).clone();
         let row_h = px(46.0);
         let rows = st.dirs.len().max(1) as f32;
-        let wd_all = snap(body.width().min(760.0));
+        let wd_all = snap(body.width());
         let box_h = 2.0 * px(8.0) + rows * row_h;
         let both = st
             .groups
             .iter()
             .any(|g| g.has_psarc(&st.songs) && g.has_feedpak(&st.songs));
         let seg_h = px(44.0) + 2.0 * px(6.0);
+        let bad = unread_files(&st.songs);
         let prefer_h = if both {
             px(26.0) + hh + seg_h + px(10.0) + line_h(&ctx, 13.0)
         } else {
@@ -339,6 +375,13 @@ impl SettingsView {
                 wd_all,
                 pad + hh
                     + box_h
+                    + if bad.is_empty() {
+                        0.0
+                    } else {
+                        px(14.0)
+                            + line_h(&ctx, 13.0)
+                            + (bad.len().min(BAD_SHOWN + 1)) as f32 * line_h(&ctx, 12.0)
+                    }
                     + px(16.0)
                     + px(46.0)
                     + px(10.0)
@@ -354,7 +397,9 @@ impl SettingsView {
         );
         paint::card(&p, card, 24.0, false);
         let (x, wd) = (card.min.x + pad, card.width() - 2.0 * pad);
-        let found = format!("{} found", songs(st.groups.len()));
+        // (the songs you can see: a file that didn't read is listed below by name, D1080)
+        let listed = (0..st.groups.len()).filter(|&g| st.listed(g)).count();
+        let found = format!("{} found", songs(listed));
         let mut y = self.heading(
             &p,
             "SONG FOLDERS",
@@ -414,6 +459,39 @@ impl SettingsView {
             );
         }
         y = bx.max.y + px(16.0);
+        if !bad.is_empty() {
+            y = bx.max.y + px(14.0);
+            let head = match bad.len() {
+                1 => "1 file couldn't be read".to_string(),
+                n => format!("{n} files couldn't be read"),
+            };
+            let hs = Style::new(13.0, 700, th.text_2);
+            y = text::draw(&p, &head, pos2(x, y), Align2::LEFT_TOP, hs, Some(wd))
+                .max
+                .y;
+            let cs = Style::new(12.0, 500, th.caption);
+            let mut lines: Vec<String> = bad
+                .iter()
+                .take(BAD_SHOWN)
+                .map(|(name, why)| format!("{name}  ·  {why}"))
+                .collect();
+            if bad.len() > BAD_SHOWN {
+                lines.push(format!("and {} more", bad.len() - BAD_SHOWN));
+            }
+            for l in lines {
+                y = text::draw(
+                    &p,
+                    &text::fit(&ctx, &l, cs, wd),
+                    pos2(x, y),
+                    Align2::LEFT_TOP,
+                    cs,
+                    None,
+                )
+                .max
+                .y;
+            }
+            y += px(16.0);
+        }
         let bs = ButtonStyle {
             size: 14.0,
             r: Some(14.0),
@@ -472,8 +550,8 @@ impl SettingsView {
             x,
             y,
             wd,
-            "Expand & preview the selected song",
-            "bigger cover and the song's preview clip",
+            "Preview the selected song",
+            "opens its row: bigger cover, preview clip",
             st.config.bool("select_preview", true),
             "toggle:select_preview",
             "md",
@@ -493,6 +571,8 @@ impl SettingsView {
             );
             let seg = Rect::from_min_size(pos2(x, y), vec2(wd.min(px(420.0)), seg_h));
             let sel = usize::from(st.prefer() == Prefer::Feedpak);
+            let acts = vec!["prefer:psarc".to_string(), "prefer:feedpak".to_string()];
+            self.choice("prefer", seg, Some(sel), acts.clone());
             let (_, clicked) = widgets::segmented(
                 ui,
                 seg,
@@ -500,7 +580,7 @@ impl SettingsView {
                 &seg_opts(&["The psarc", "The feedpak"], sel),
             );
             if let Some(i) = clicked {
-                self.acts.push(format!("prefer:{}", ["psarc", "feedpak"][i]));
+                self.acts.push(acts[i].clone());
             }
             caption_lines(
                 &p,
@@ -522,7 +602,7 @@ impl SettingsView {
         let ctx = ui.ctx().clone();
         let pad = px(22.0);
         let hh = Self::h_heading(&ctx);
-        let wd_all = snap(body.width().min(760.0));
+        let wd_all = snap(body.width());
         let l13 = line_h(&ctx, 13.0);
         let l12 = line_h(&ctx, 12.0);
         let box_h = px(42.0);
@@ -605,7 +685,10 @@ impl SettingsView {
             ),
             KeyState::Missing => (
                 if waiting > 0 {
-                    format!("No keys yet: {waiting} psarc songs wait for them")
+                    match waiting {
+                        1 => "No keys yet: 1 psarc song waits for them".to_string(),
+                        n => format!("No keys yet: {n} psarc songs wait for them"),
+                    }
                 } else {
                     "No keys (not needed for feedpaks)".to_string()
                 },
@@ -668,6 +751,13 @@ impl SettingsView {
                 _ => &mut self.mac_in,
             };
             let resp = text_box(ui, r, which, value, "64 hex characters");
+            let ctl = super::cursor::Ctl::Text(key_box_id(which));
+            self.row(format!("box:{which}"), r, px(12.0), ctl);
+            let value = match which {
+                "psarc" => &mut self.psarc_in,
+                "sng" => &mut self.sng_in,
+                _ => &mut self.mac_in,
+            };
             if resp.changed()
                 && let Some(all) = keyfile::split_pasted(value)
             {
@@ -941,4 +1031,33 @@ fn rs_dlc_dirs() -> Vec<std::path::PathBuf> {
         return vec![d.into()];
     }
     qrs_library::config::rs_dlc_dirs()
+}
+
+#[cfg(test)]
+mod unread_tests {
+    /// D1080 (R4 M3): files that don't read are named with a plain reason, once each; locked psarcs aren't.
+    #[test]
+    fn files_that_dont_read_are_named() {
+        let e = |path: &str, size: u64, error: &str, needs_keys: bool| qrs_library::SongEntry {
+            path: path.into(),
+            size,
+            error: error.into(),
+            needs_keys,
+            ..Default::default()
+        };
+        let songs = vec![
+            e("x/good.psarc", 9, "", false),
+            e("x/locked.psarc", 9, "no key", true),
+            e("x/empty.psarc", 0, "bad header", false),
+            e("x/torn.feedpak", 9, "invalid Zip archive: thing", false),
+            e("x/torn.feedpak", 9, "invalid Zip archive: thing", false),
+        ];
+        assert_eq!(
+            super::unread_files(&songs),
+            vec![
+                ("empty.psarc".to_string(), "the file is empty"),
+                ("torn.feedpak".to_string(), "damaged, or not a song file"),
+            ]
+        );
+    }
 }

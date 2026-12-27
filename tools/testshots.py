@@ -4,6 +4,7 @@ build that rebuilds quickly, and before/after comparisons.
     python tools/testshots.py --shots 12f_tuner_arc,12f_tuner_needle --song "Love in an Elevator"
     python tools/testshots.py --shots 13l_highway --song Elevator --seq 60,60.5 --before --compare
     python tools/testshots.py --shots 13l_highway_full --set hw_full_score=false --judge hit --seq 60,60.5
+    python tools/testshots.py --shots 00_home,10_player --theme black
 
 What it does:
   - builds quickrs with the `fast` profile (target/fast; never touches target/release, the owner's shortcut), unless
@@ -31,7 +32,7 @@ LIB = ROOT.parent / "quickRS-testlib"
 SONGS = LIB / "songs"
 DATA = LIB / "data"
 KEYS = ROOT.parent / "rocksmith-player" / "keys.json"
-FAST = ROOT / "target" / "fast" / "quickrs.exe"
+FAST = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target") / "fast" / "quickrs.exe"
 OWNER = ROOT / "target" / "release" / "quickrs.exe"
 
 
@@ -71,8 +72,10 @@ def render(exe, out, a):
         env["QUICKRS_SHOT_SEQ"] = a.seq if ("," in a.seq or ":" in a.seq) else a.seq + ","
     if a.judge:
         env["QUICKRS_SHOT_JUDGE"] = a.judge
-    r = subprocess.run([str(exe), "--screenshots", str(out), "--size", a.size], env=env,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600)
+    cmd = [str(exe), "--screenshots", str(out), "--size", a.size] + (["--theme", a.theme] if a.theme else [])
+    r = subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=1800)
+    if r.returncode:
+        print(r.stderr.decode(errors="replace")[-2000:], file=sys.stderr)
     files = sorted(out.glob("*.png"))
     print(f"{exe.parent.name}: {len(files)} image(s) in {out}" + (f" (exit {r.returncode})" if r.returncode else ""))
     return files
@@ -115,6 +118,7 @@ def main():
     ap.add_argument("--judge", choices=["hit", "late", "early", "miss"])
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="config for this run only")
     ap.add_argument("--size", default="1600x900")
+    ap.add_argument("--theme", help="every shot in this theme (midnight, graphite, black, daylight), its variants left out")
     ap.add_argument("--out", help="where the images go (default: ../quickRS-testlib/shots/last)")
     ap.add_argument("--before", action="store_true", help="also render the owner's build (target/release)")
     ap.add_argument("--compare", action="store_true", help="before/after side by side (with --before)")

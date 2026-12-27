@@ -47,7 +47,7 @@ pub const POINTS: [(&str, &str); 3] = [
 
 /// The cost, in one quiet line.
 pub const QUIET: &str =
-    "quickRS's own amps play every song without any. Each capture uses about a fifth of a CPU core.";
+    "quickRS's models play every song without any. Each capture uses about a fifth of a CPU core.";
 
 /// The badge and the title after it; returns the bottom.
 pub fn title(p: &Painter, at: Pos2, size: f32, max_w: f32) -> f32 {
@@ -72,14 +72,33 @@ pub fn title(p: &Painter, at: Pos2, size: f32, max_w: f32) -> f32 {
 
 /// The words: what it is, the three points, the cost; `w` wide from `x`, from `y`. Returns the bottom.
 pub fn words(p: &Painter, x: f32, y: f32, w: f32, size: f32) -> f32 {
+    lay(p, x, y, w, size, true, true)
+}
+
+/// `words` kept above `max_y`, for a page whose keys come first (D1052): smaller, then without the cost's line.
+pub fn words_above(p: &Painter, x: f32, y: f32, w: f32, size: f32, max_y: f32) -> f32 {
+    let steps = [(0.0, true), (1.0, true), (2.0, true), (2.0, false)];
+    let (less, quiet) = steps
+        .into_iter()
+        .find(|&(less, quiet)| lay(p, x, y, w, size - less, quiet, false) <= max_y)
+        .unwrap_or((3.0, false));
+    lay(p, x, y, w, size - less, quiet, true)
+}
+
+fn lay(p: &Painter, x: f32, y: f32, w: f32, size: f32, quiet: bool, draw: bool) -> f32 {
     let th = t();
     let ctx = p.ctx().clone();
     let body = Style::new(size, 500, th.text_2);
     let mut y = y;
+    let line_of = |s: &str, at: Pos2, st: Style, max_w: Option<f32>| {
+        if draw {
+            text::draw(p, s, at, Align2::LEFT_TOP, st, max_w).max.y
+        } else {
+            at.y + text::line_height(&ctx, st)
+        }
+    };
     for line in text::wrap(&ctx, LEAD, body, w) {
-        y = text::draw(p, &line, pos2(x, y), Align2::LEFT_TOP, body, None)
-            .max
-            .y;
+        y = line_of(&line, pos2(x, y), body, None);
     }
     y += px(14.0);
     let bold = Style::new(size, 700, th.text);
@@ -87,22 +106,21 @@ pub fn words(p: &Painter, x: f32, y: f32, w: f32, size: f32) -> f32 {
     let ind = px(20.0);
     for (b, r) in POINTS {
         let lh = text::line_height(&ctx, bold);
-        paint::dot(p, pos2(x + px(5.0), y + lh / 2.0), px(3.0), th.text_3);
-        y = text::draw(p, b, pos2(x + ind, y), Align2::LEFT_TOP, bold, Some(w - ind))
-            .max
-            .y
-            + px(1.0);
+        if draw {
+            paint::dot(p, pos2(x + px(5.0), y + lh / 2.0), px(3.0), th.text_3);
+        }
+        y = line_of(b, pos2(x + ind, y), bold, Some(w - ind)) + px(1.0);
         for line in text::wrap(&ctx, r, rest, w - ind) {
-            y = text::draw(p, &line, pos2(x + ind, y), Align2::LEFT_TOP, rest, None)
-                .max
-                .y;
+            y = line_of(&line, pos2(x + ind, y), rest, None);
         }
         y += px(9.0);
     }
-    y += px(4.0);
-    let q = Style::new(size - 2.0, 500, th.caption);
-    for line in text::wrap(&ctx, QUIET, q, w) {
-        y = text::draw(p, &line, pos2(x, y), Align2::LEFT_TOP, q, None).max.y;
+    if quiet {
+        y += px(4.0);
+        let q = Style::new(size - 2.0, 500, th.caption);
+        for line in text::wrap(&ctx, QUIET, q, w) {
+            y = line_of(&line, pos2(x, y), q, None);
+        }
     }
     y
 }
@@ -200,7 +218,7 @@ pub fn art(p: &Painter, r: Rect) {
     let cy = faces.max.y + px(6.0);
     for (i, (top, sub)) in [
         ("A real amp", "played, recorded"),
-        ("Learnt", "neural network"),
+        ("Learnt", "neural net"),
         ("Plays like it", "in quickRS"),
     ]
     .into_iter()
@@ -224,7 +242,7 @@ pub fn art(p: &Painter, r: Rect) {
             Some(s.width()),
         );
     }
-    // MODELLED | NAM, as the amp room's switch shows it
+    // quickRS's gear and theirs, both in the amp room
     p.hline(
         strip.min.x..=strip.max.x,
         strip.min.y - px(7.0),
@@ -233,12 +251,12 @@ pub fn art(p: &Painter, r: Rect) {
     let pill_h = px(24.0);
     let cy = strip.center().y + px(3.0);
     let st = Style::caps(10.5, th.caption);
-    let mw = text::width(p.ctx(), "MODELLED", st) + px(20.0);
+    let mw = text::width(p.ctx(), "QUICKRS", st) + px(20.0);
     let m = Rect::from_min_size(pos2(strip.min.x, cy - pill_h / 2.0), vec2(mw, pill_h));
     paint::inset(p, m, Some(pill_h / 2.0), 1.5, paint::Fill::Base);
     text::caps(
         p,
-        "MODELLED",
+        "QUICKRS",
         m.center(),
         10.5,
         th.caption,
@@ -248,7 +266,7 @@ pub fn art(p: &Painter, r: Rect) {
     let nb = capmark::badge_lit(p, pos2(m.max.x + px(6.0), cy), Align2::LEFT_CENTER, 22.0);
     text::draw(
         p,
-        "compare in the amp room",
+        "side by side in the amp room",
         pos2(nb.max.x + px(14.0), cy),
         Align2::LEFT_CENTER,
         Style::new(12.0, 500, th.caption),
@@ -281,7 +299,8 @@ pub enum KeyAct {
 }
 
 /// The TONE3000 key, asked for where a pick needs it (D313): three short steps, the page's button, a box to paste it
-/// in and Save. `id` keeps two blocks' boxes apart. Returns the bottom and what was pressed.
+/// in and Save. `id` keeps two blocks' boxes apart. Returns the bottom, what was pressed, and where the page key,
+/// the box and Save are (the last only while it can be pressed), for Settings' cursor.
 pub fn key_block(
     ui: &mut Ui,
     id: &str,
@@ -289,7 +308,7 @@ pub fn key_block(
     y: f32,
     w: f32,
     key_in: &mut String,
-) -> (f32, Option<KeyAct>) {
+) -> (f32, Option<KeyAct>, [Option<Rect>; 3]) {
     let th = t();
     let ctx = ui.ctx().clone();
     let p = ui.painter().clone();
@@ -362,6 +381,7 @@ pub fn key_block(
         },
     )
     .clicked();
+    let save_at = clean.is_some().then_some(sr);
     if (save || enter)
         && let Some(k) = clean
     {
@@ -380,7 +400,7 @@ pub fn key_block(
         .max
         .y;
     }
-    (y, act)
+    (y, act, [Some(o), Some(fr), save_at])
 }
 
 /// The key block's act, done: the page opened, or the key saved to config.json (`tone3000_client_id`). Returns what

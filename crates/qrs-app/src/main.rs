@@ -7,7 +7,7 @@
 //!   quickrs --pdf SONG OUT.pdf   a song's tab as a PDF ([--part NAME] [--score tab|both|staff] [--png DIR])
 //!           [--size 1440x900]    (physical pixels)
 //!   quickrs --after-update PID   (the updater's restart: waits for the old app to close, P20.1)
-//!   quickrs --resume FILE        (a new dev build swapped in: opens where the old one was, D67; dev builds only)
+//!   quickrs --resume FILE        (a restart: a new dev build swapped in, D67, or a lost GPU, D968: opens where it was)
 //!   quickrs --version
 //!   quickrs --selftest [--screen 1366x768] [--songs DIR]   a first start on a fresh data folder (setup, then a song
 //!                                in the player) at a simulated screen, checked for text drawn blank; exit 0 = passed
@@ -28,34 +28,42 @@ mod captures;
 mod chrome;
 mod convert;
 mod covers;
+mod crash;
 mod devstatus;
-// (dev builds only: the shared builds have no `shots`, so a user's exe never swaps itself; round-3 E7, D622)
-#[cfg(feature = "shots")]
 mod devswap;
 mod dialogs;
 mod downloads;
+mod drawn;
 #[cfg(feature = "shots")]
 mod drive;
+mod endsession;
+mod experimental;
 #[cfg(feature = "shots")]
 mod gallery;
 mod gearindex;
 mod gpu;
 mod guitar_setup;
 mod home;
+mod inputguard;
 mod instance;
 mod keyfile;
 #[cfg(feature = "shots")]
 mod layoutcheck;
+#[cfg(feature = "shots")]
+mod levelbed;
 mod library;
 mod listen;
 mod loading;
+mod motion;
 mod namcheck;
 mod notewidget;
+#[cfg(feature = "shots")]
+mod opentime;
 mod pdf;
 mod pedalboard;
 mod pedalfaces;
+mod perf;
 mod picks;
-mod playcheck;
 mod player;
 mod preview;
 mod recording;
@@ -68,13 +76,29 @@ mod shortcut;
 mod shotclock;
 #[cfg(feature = "shots")]
 mod shots;
+mod sleep;
+mod songlevel;
 #[cfg(feature = "shots")]
 mod songtones;
+mod soundlinks;
 mod state;
+mod still;
+mod takepart;
+mod takesave;
+mod textfield;
 mod timing_cal;
+#[cfg(test)]
+mod tipcheck;
+#[cfg(feature = "shots")]
+mod tonecurves;
+#[cfg(feature = "shots")]
+mod tonemeasure;
 mod tones;
+#[cfg(feature = "shots")]
+mod tonesteps;
 mod transport;
 mod update;
+mod volume;
 mod whatsnew;
 // (without the `shots` feature: the harness's few calls from ordinary code, as nothing; D445)
 #[cfg(not(feature = "shots"))]
@@ -141,7 +165,7 @@ fn attach_console() {
 }
 
 /// The dev-only commands that run with no window (builds with the `shots` feature): `--nam-check DIR [N]`,
-/// `--song-tones DIR`, `--nam-calibrate`. None when the arguments ask for none of them.
+/// `--song-tones DIR`, `--tone-measure DIR`, `--tone-check DIR`, `--nam-calibrate`. None when the arguments ask for none of them.
 #[cfg(feature = "shots")]
 fn dev_command() -> Option<anyhow::Result<()>> {
     // (P33.7: the NAM picker checked on the library, no window)
@@ -151,6 +175,30 @@ fn dev_command() -> Option<anyhow::Result<()>> {
         let n = argv.get(i + 2).and_then(|s| s.parse().ok()).unwrap_or(60);
         return Some(namcheck::run(std::path::Path::new(out), n));
     }
+    // (P56: how the song tones really sound, measured, no window)
+    if let Some(i) = argv.iter().position(|a| a == "--tone-measure") {
+        let out = argv.get(i + 1).map(String::as_str).unwrap_or("tone-measure");
+        return Some(tonemeasure::run(std::path::Path::new(out)));
+    }
+    // (P61: how long songs take to open, the first time and again, no window)
+    if let Some(n) = argv.iter().position(|a| a == "--open-time") {
+        return Some(opentime::run(argv.get(n + 1..).unwrap_or(&[])));
+    }
+    // (P61: how big the loudness steps of every song's tone changes are, no window)
+    if let Some(i) = argv.iter().position(|a| a == "--tone-steps") {
+        let out = argv.get(i + 1).map(String::as_str).unwrap_or("tone-steps");
+        return Some(tonesteps::run(std::path::Path::new(out)));
+    }
+    // (P61 round 3: every tone's loudness against how hard it's picked, on recorded strings too, no window)
+    if let Some(i) = argv.iter().position(|a| a == "--tone-curves") {
+        let out = argv.get(i + 1).map(String::as_str).unwrap_or("tone-curves");
+        return Some(tonecurves::run(std::path::Path::new(out)));
+    }
+    // (P56.2: the song tones held to what they promise; not 0 when one breaks it)
+    if let Some(i) = argv.iter().position(|a| a == "--tone-check") {
+        let out = argv.get(i + 1).map(String::as_str).unwrap_or("tone-check");
+        return Some(tonemeasure::check(std::path::Path::new(out)));
+    }
     // (P38.2: every song tone in the library on our models and with NAM, no window)
     if let Some(i) = argv.iter().position(|a| a == "--song-tones") {
         let out = argv.get(i + 1).map(String::as_str).unwrap_or("song-tones");
@@ -159,11 +207,18 @@ fn dev_command() -> Option<anyhow::Result<()>> {
     if argv.iter().any(|a| a == "--nam-calibrate") {
         let data = qrs_library::paths::DataDir::locate();
         captures::init_quiet(&data.root, &qrs_library::Config::load(data.config()));
-        let n = namcheck::calibrate(true);
-        println!("nam-calibrate: {n} trims measured");
+        let n = namcheck::calibrate(true, 6);
+        println!("nam-calibrate: {n} captures measured");
         return Some(Ok(()));
     }
     None
+}
+
+/// This run's windows stay off every screen and take no focus (screenshots, drive mode).
+static OFFSCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn offscreen() -> bool {
+    OFFSCREEN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn main() -> anyhow::Result<()> {
@@ -180,6 +235,7 @@ fn main() -> anyhow::Result<()> {
     }
     // the log from the start, so a window that never opens still leaves a reason (P28.3)
     applog::init(qrs_library::paths::DataDir::locate().cache());
+    crash::note_panics();
     if std::env::args().len() > 1 {
         attach_console();
     }
@@ -192,9 +248,29 @@ fn main() -> anyhow::Result<()> {
     if argv.iter().any(|a| a == "--pdf") {
         return player::tab_pdf_cli(&argv);
     }
-    let args = app::Args::parse(std::env::args().skip(1))?;
-    // a new dev build swapped in (D67): where the old one was
+    // (P57.15: the even-level listening test, a window of its own; `-check`: no window, no devices)
     #[cfg(feature = "shots")]
+    if let Some(i) = argv
+        .iter()
+        .position(|a| a == "--levelbed" || a == "--levelbed-check")
+    {
+        let list = argv
+            .get(i + 1)
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| anyhow::anyhow!("{} LIST.json [--results OUT.json]", argv[i]))?;
+        let out = argv
+            .iter()
+            .position(|a| a == "--results")
+            .and_then(|j| argv.get(j + 1))
+            .map(std::path::PathBuf::from);
+        return if argv[i] == "--levelbed" {
+            levelbed::run(&list, out.as_deref())
+        } else {
+            levelbed::check(&list, out.as_deref())
+        };
+    }
+    let args = app::Args::parse(std::env::args().skip(1))?;
+    // a restart (a new dev build, D67; a lost GPU, D968): where the old one was
     let args = app::Args {
         resumed: args.resume.as_deref().and_then(devswap::take_resume),
         ..args
@@ -255,7 +331,6 @@ fn main() -> anyhow::Result<()> {
         .with_inner_size(size)
         .with_min_inner_size(min)
         .with_icon(icon());
-    #[cfg(feature = "shots")]
     if let Some(r) = &args.resumed {
         if let Some([x, y, w, h]) = r.window {
             viewport = viewport.with_position([x, y]).with_inner_size([w, h]);
@@ -269,7 +344,10 @@ fn main() -> anyhow::Result<()> {
     // (the self-test too, except on Linux: X11 draws no frames for a window off every screen, and it runs on a
     // virtual screen there anyway, Xvfb)
     let hidden_selftest = args.selftest && !cfg!(target_os = "linux");
-    if (drive::on() || hidden_selftest) && std::env::var("QUICKRS_DRIVE_SHOW").is_err() {
+    // Screenshot mode is always off-screen, whatever the environment says (D900; not on Linux: see above)
+    let shooting = args.screenshots.is_some() && !cfg!(target_os = "linux");
+    if shooting || ((drive::on() || hidden_selftest) && std::env::var("QUICKRS_DRIVE_SHOW").is_err()) {
+        OFFSCREEN.store(true, std::sync::atomic::Ordering::Relaxed);
         viewport = viewport
             .with_position([-30000.0, -30000.0])
             .with_active(false)
@@ -291,16 +369,56 @@ fn main() -> anyhow::Result<()> {
         applog::since_start_ms()
     ));
     let selftest = args.selftest;
-    eframe::run_native(
-        "quickRS",
-        opts,
-        Box::new(move |cc| Ok(Box::new(app::QuickRs::new(cc, args)))),
-    )
-    .map_err(|e| {
-        // (no window: started from a desktop, the log is the only place this shows. P28.3)
-        applog::write(&format!("couldn't open the window: {e}"));
-        anyhow::anyhow!("{e}")
-    })?;
+    let start = crash::Start {
+        silent: args.silent,
+        quiet: offscreen() || drive::on() || args.screenshots.is_some() || args.selftest,
+        resumed: args.resumed.clone(),
+    };
+    // (a lost GPU: a driver being updated or reset takes a moment to come back)
+    if let Some(r) = args.resumed.as_ref().filter(|r| r.gpu > 0) {
+        std::thread::sleep(std::time::Duration::from_secs(u64::from(r.gpu.min(3)) * 2));
+    }
+    let app: crash::Slot = Default::default();
+    let slot = app.clone();
+    // saves go to the writer thread from here (D971); written at exit, and before a log-off
+    qrs_library::saver::start();
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        eframe::run_native(
+            "quickRS",
+            opts,
+            Box::new(move |cc| {
+                *slot.borrow_mut() = Some(app::QuickRs::new(cc, args));
+                Ok(Box::new(crash::Shell(slot)))
+            }),
+        )
+    }));
+    // (before `_guard` lets the next quickRS read these files; anything saved after this is written at once)
+    qrs_library::saver::shutdown(std::time::Duration::from_secs(10));
+    // (after a panic or a lost device the app is left as it is: dropping it could panic again, and everything is
+    // saved first)
+    let cache = qrs_library::paths::DataDir::locate().cache();
+    let resumed_gpu = start.resumed.as_ref().is_some_and(|r| r.gpu > 0);
+    match ran {
+        _ if crash::gpu_failed() => {
+            crash::after_gpu(&app, &start, &cache);
+            std::process::exit(if matches!(ran, Ok(Ok(()))) { 0 } else { 101 });
+        }
+        Err(_) => {
+            crash::after_crash(&app, &start);
+            std::process::exit(101);
+        }
+        Ok(Err(e)) => {
+            // (no window: started from a desktop, the log is the only place this shows. P28.3)
+            applog::write(&format!("couldn't open the window: {e}"));
+            // (started again after a lost GPU that isn't back yet: once more, up to the third)
+            if resumed_gpu {
+                crash::after_gpu(&app, &start, &cache);
+            }
+            return Err(anyhow::anyhow!("{e}"));
+        }
+        Ok(Ok(())) => {}
+    }
+    drop(app.borrow_mut().take());
     if selftest {
         std::process::exit(app::selftest_exit_code());
     }
