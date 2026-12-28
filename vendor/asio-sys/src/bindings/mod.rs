@@ -371,6 +371,9 @@ static BUFFER_CALLBACK: Mutex<Vec<(BufferCallbackId, BufferCallback)>> = Mutex::
 /// Used to identify when to clear buffers.
 static CALLBACK_FLAG: AtomicU32 = AtomicU32::new(0);
 
+/// quickRS addition: the driver's system time as handed to the callbacks, see `SteadyTime`.
+static SYSTEM_TIME: SteadyTime = SteadyTime::new();
+
 /// Indicates that ASIOOutputReady should be called
 static CALL_OUTPUT_READY: AtomicBool = AtomicBool::new(false);
 static CURRENT_SAMPLE_RATE: AtomicU64 = AtomicU64::new(0);
@@ -1203,6 +1206,48 @@ fn asio_timestamp_to_nanos(ts: ai::ASIOTimeStamp) -> u64 {
     (ts.hi as u64) << 32 | ts.lo as u64
 }
 
+/// quickRS addition: a system time that doesn't take small steps back.
+///
+/// Some drivers (Focusrite USB ASIO) now and then report a time a little before the last one. cpal 0.18.2 takes any
+/// step back for the 49.7 day wrap of `timeGetTime()` and adds that much each time, so after some minutes its
+/// timestamps overflow (<https://github.com/RustAudio/cpal/issues/1393>). A small step back repeats the last time
+/// instead; a large one (the real wrap, another driver's clock) is passed on.
+struct SteadyTime(AtomicU64);
+
+impl SteadyTime {
+    /// Steps back up to this (ns) are the driver's jitter.
+    const JITTER_NS: u64 = 1_000_000_000;
+
+    const fn new() -> Self {
+        SteadyTime(AtomicU64::new(0))
+    }
+
+    /// The time to hand on for the one reported. (Called on the driver's one callback thread.)
+    fn next(&self, ns: u64) -> u64 {
+        let last = self.0.load(Ordering::Relaxed);
+        if ns < last && last - ns <= Self::JITTER_NS {
+            return last;
+        }
+        self.0.store(ns, Ordering::Relaxed);
+        ns
+    }
+}
+
+#[test]
+fn small_steps_back_in_the_system_time_are_held() {
+    let t = SteadyTime::new();
+    let s = 1_000_000_000u64;
+    assert_eq!(t.next(100 * s), 100 * s);
+    assert_eq!(t.next(100 * s - 300_000), 100 * s);
+    assert_eq!(t.next(100 * s - 100_000), 100 * s);
+    assert_eq!(t.next(100 * s + 1), 100 * s + 1);
+    // the 32-bit millisecond counter going round
+    let end = u32::MAX as u64 * 1_000_000;
+    assert_eq!(t.next(end), end);
+    assert_eq!(t.next(2_000_000), 2_000_000);
+    assert_eq!(t.next(3_000_000), 3_000_000);
+}
+
 /// Indicates the stream sample rate has changed.
 extern "C" fn sample_rate_did_change(s_rate: c_double) {
     let old_bits = CURRENT_SAMPLE_RATE.load(Ordering::Acquire);
@@ -1326,7 +1371,7 @@ extern "C" fn buffer_switch_time_info(
 
     let callback_info = CallbackInfo {
         buffer_index: double_buffer_index,
-        system_time: asio_timestamp_to_nanos(asio_time.time_info.system_time),
+        system_time: SYSTEM_TIME.next(asio_timestamp_to_nanos(asio_time.time_info.system_time)),
         callback_flag,
     };
     for &mut (_, ref mut bc) in bcs.iter_mut() {

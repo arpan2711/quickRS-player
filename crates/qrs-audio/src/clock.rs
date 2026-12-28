@@ -22,7 +22,9 @@ pub fn now_ns() -> u64 {
 /// clock never runs backwards, so one block whose reported delay jumps far ahead holds the picture still until real
 /// time catches up (a Mac tester's video: the whole window froze 0.35 s and 1.2 s and carried on without catching up,
 /// the sound fine). A block more than `TOLERANCE` off the running delay takes the running one; a new delay that keeps
-/// up for `ADOPT` blocks running (a real change: another device, Bluetooth) is taken. Real-time safe (no allocation).
+/// up for `ADOPT` blocks running (a real change: another device, Bluetooth) is taken. A delay over `MAX_NS` is never a
+/// real one, however long it lasts (RustAudio/cpal#1393: the song played on while its clock stood at 0:00). Real-time
+/// safe (no allocation).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SteadyLag {
     est: Option<f64>,
@@ -36,10 +38,18 @@ pub static LAG_JUMP_MAX_NS: AtomicU64 = AtomicU64::new(0);
 impl SteadyLag {
     pub const TOLERANCE_NS: f64 = 20e6;
     pub const ADOPT: u32 = 24;
+    /// No output is this far behind (ns): the backend's timestamps are broken.
+    pub const MAX_NS: f64 = 10e9;
 
     /// The delay (ns) to stamp this block with, from the one reported.
     pub fn delay(&mut self, reported_ns: u64) -> u64 {
         let raw = reported_ns as f64;
+        if raw > Self::MAX_NS {
+            let est = self.est.unwrap_or(0.0);
+            LAG_JUMPS.fetch_add(1, Ordering::Relaxed);
+            LAG_JUMP_MAX_NS.fetch_max((raw - est) as u64, Ordering::Relaxed);
+            return est as u64;
+        }
         let Some(est) = self.est else {
             self.est = Some(raw);
             return reported_ns;
@@ -168,6 +178,19 @@ mod tests {
         }
         assert_eq!(last, ms(180.0));
         assert_eq!(l.delay(ms(181.0)), ms(181.0));
+    }
+
+    /// Overflowed ASIO timestamps (RustAudio/cpal#1393) report a delay of centuries, block after block.
+    #[test]
+    fn an_impossible_delay_is_never_taken() {
+        let broken = 18_442_449_106_414_000_000;
+        let mut l = SteadyLag::default();
+        assert_eq!(l.delay(broken), 0, "from the first block");
+        assert_eq!(l.delay(12_000_000), 12_000_000);
+        for _ in 0..3 * SteadyLag::ADOPT {
+            assert_eq!(l.delay(broken), 12_000_000);
+        }
+        assert_eq!(l.delay(13_000_000), 13_000_000);
     }
 
     use super::*;

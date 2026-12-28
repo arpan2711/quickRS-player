@@ -94,6 +94,8 @@ incremental = true
 
 # asio-sys with one addition (D186, issue #1): a process can be told which ASIO drivers it may see and load, so
 # quickRS loads only drivers a helper process loaded safely first. Remove when upstream has something like it.
+# And one workaround: small steps back in a driver's clock aren't passed on, as cpal 0.18.2 takes each for a 49.7 day
+# wrap until its timestamps overflow and the song clock stands still. Remove when cpal has a fix (RustAudio/cpal#1393).
 [patch.crates-io]
 asio-sys = { path = "vendor/asio-sys" }
 # nam-rs 0.4.0 with NeuralAmpModelerCore's fast tanh (the NAM plugin's default) for its libm tanh: a capture costs
