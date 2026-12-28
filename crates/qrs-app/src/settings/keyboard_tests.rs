@@ -711,7 +711,7 @@ fn every_label_finds_its_own_setting_first() {
         ("rhythm notation", "Notation (S, N)"),
         ("chord names", "Chord names (K)"),
         ("compact rows", "Compact rows (C)"),
-        ("full screen", "Full screen (F)"),
+        ("full view", "Full view (F)"),
         ("adapt as i play", "Difficulty"),
         ("new songs start at", "Difficulty"),
         ("save as a lick", "Loop"),

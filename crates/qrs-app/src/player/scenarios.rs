@@ -2632,8 +2632,63 @@ fn row_h_foot(h: &H) -> f64 {
     row_h - h.p.tab.last_line_from_top()
 }
 
+/// The toolbar of the tab and of the highway has a key for full view (F: the tab or highway over the whole window) and
+/// one for full screen (F11: the window over the whole monitor), side by side; neither does the other's.
+#[test]
+fn full_view_and_full_screen_are_two_keys() {
+    for (hw_on, bar) in [(false, "tab-tool"), (true, "hw-tool")] {
+        for (w, ht) in [(980.0, 574.0), (1440.0, 900.0)] {
+            let mut h = H::new();
+            let ctx = h.st.ctx.clone();
+            qrs_ui::text::install(&ctx);
+            h.p.hw_on = hw_on;
+            h.settle();
+            draw_at(&mut h, w, ht, 2);
+            let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, ht));
+            // a click on a key: what it asked of the window
+            let click = |h: &mut H, id: &str| {
+                let key = ctx.read_response(egui::Id::new((bar, id))).expect("a key").rect;
+                assert!(area.contains_rect(key), "{bar} {id} at {w}x{ht}: {key:?}");
+                let at = key.center();
+                let button = |pressed| egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                let mut asked = Vec::new();
+                for events in [
+                    vec![egui::Event::PointerMoved(at)],
+                    vec![button(true)],
+                    vec![button(false)],
+                    vec![],
+                ] {
+                    let input = egui::RawInput {
+                        screen_rect: Some(area),
+                        time: Some(next_t()),
+                        events,
+                        ..Default::default()
+                    };
+                    let mut out = ctx.run_ui(input, |ui| h.p.ui(ui, &mut h.st, area));
+                    out.textures_delta.clear();
+                    asked.extend(out.viewport_output.into_values().flat_map(|v| v.commands));
+                }
+                asked.retain(|c| matches!(c, egui::ViewportCommand::Fullscreen(_)));
+                asked
+            };
+            assert_eq!(
+                click(&mut h, "window_full"),
+                [egui::ViewportCommand::Fullscreen(true)]
+            );
+            assert!(!h.p.tab_full, "full screen leaves the view as it was");
+            assert!(click(&mut h, "tab_full").is_empty());
+            assert!(h.p.tab_full);
+        }
+    }
+}
+
 /// P54.37: every control that moved still does what it did: the song card's back key, favourite star, part pill and
-/// speed knob; the tab's plate (view, size card, full screen); the keys' row in the footer (note by note, rec,
+/// speed knob; the tab's plate (view, size card, full view, full screen); the keys' row in the footer (note by note, rec,
 /// review); Esc still goes back to the library.
 #[test]
 fn every_moved_control_still_sends_its_act() {
@@ -2684,7 +2739,7 @@ fn every_moved_control_still_sends_its_act() {
     assert!(h.p.card_rect.contains_rect(back), "back in the song card");
     assert!(click(&mut h, back.center()).contains(&"library".to_string()));
     let tools = h.p.tools_rect;
-    // the plate: the view switch at its left, full screen at its right
+    // the plate: the view switch at its left, full view and full screen at its right
     let acts = click(&mut h, egui::pos2(tools.min.x + 20.0, tools.center().y));
     assert!(acts.contains(&"view".to_string()), "{acts:?}");
     h.p.hw_on = false;
@@ -2696,6 +2751,12 @@ fn every_moved_control_still_sends_its_act() {
     draw_at(&mut h, w, ht, 2);
     let tools = h.p.tools_rect;
     let acts = click(&mut h, egui::pos2(tools.max.x - 18.0, tools.center().y));
+    assert!(acts.contains(&"window_full".to_string()), "{acts:?}");
+    let full_view =
+        h.st.ctx
+            .read_response(egui::Id::new(("tab-tool", "tab_full")))
+            .unwrap();
+    let acts = click(&mut h, full_view.rect.center());
     assert!(acts.contains(&"tab_full".to_string()), "{acts:?}");
     h.p.tab_full = false;
     draw_at(&mut h, w, ht, 2);

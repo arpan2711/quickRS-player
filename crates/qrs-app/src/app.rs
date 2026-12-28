@@ -314,6 +314,8 @@ pub enum Screen {
 
 pub struct QuickRs {
     hwnd: Option<isize>,
+    /// The window opens as you left it (not in the test modes, nor for `--size` and `--screen`).
+    place: Option<crate::windowplace::WindowPlace>,
     /// A dialog's frosted backdrop wasn't captured in time: the dialog goes over the page as it is until it closes.
     dlg_gave_up: bool,
     /// The song being loaded opens paused (a double-click in the library).
@@ -468,6 +470,21 @@ impl QuickRs {
         let drive_audio = std::env::var("QUICKRS_DRIVE_AUDIO").is_ok_and(|v| v == "1");
         let mode = audio_mode(&args, crate::drive::on() && !drive_audio);
         let mut state = AppState::new(&cc.egui_ctx, mode);
+        // the window as you left it (a restart has put it where it was already)
+        let own_window = !(shooting
+            || args.gallery
+            || args.selftest
+            || crate::drive::on()
+            || args.size.is_some()
+            || args.screen.is_some());
+        let place = own_window.then(|| {
+            crate::windowplace::WindowPlace::open(
+                &state.data.cache(),
+                cc.winit_window().map(|w| &**w),
+                args.resumed.is_none(),
+            )
+        });
+        let fit = fit && !place.as_ref().is_some_and(|p| p.known());
         #[cfg(windows)]
         {
             // no `on_exit` at a log-off: the scan is told there (the files it is reading are not to blame)
@@ -501,6 +518,7 @@ impl QuickRs {
             resume_gpu: args.resumed.as_ref().map_or(0, |r| r.gpu),
             cap_drop: None,
             hwnd,
+            place,
             dlg_gave_up: false,
             open_paused: false,
             open_review: false,
@@ -1270,6 +1288,9 @@ impl eframe::App for QuickRs {
         self.apply_shot();
         self.fit_to_screen(&ctx);
         self.update_scale(&ctx);
+        if let Some(p) = &mut self.place {
+            p.follow(&ctx);
+        }
         // (not for screenshots: each shows its page as it ends up)
         if self.timed.1 && !self.shooting() {
             // (the player's art made ahead, D634)

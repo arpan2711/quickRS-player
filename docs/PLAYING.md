@@ -67,8 +67,8 @@ after a few seconds of playing. Click anywhere to jump there.
 * `Alt+←` `Alt+→` make bars narrower or wider; `Alt+↑` `Alt+↓` move the
   strings further apart or closer. `Alt+0` puts both back.
 * `C` compact rows: more rows on screen.
-* `F` full-screen tab: the whole window is tab. `F` or `Esc` leaves.
-  `F11` makes the window itself full screen.
+* `F` full view: the whole window is tab. `F` or `Esc` leaves.
+* `F11` full screen: the window covers the whole monitor. `F11` leaves.
 * `N` rhythm notation under the tab.
 * `S` sight reading: standard notation over each row of tab, then notation
   alone, then back to tab. Guitar is written on a treble clef an octave up, as
@@ -76,8 +76,8 @@ after a few seconds of playing. Click anywhere to jump there.
 * `A` / `Shift+A` next or previous part; `1`-`6` pick one.
 
 A small toolbar floats at the tab's top right: the *Tab | Highway* switch
-(`V`), *Tab size* and full screen. *Tab size* opens a card with zoom, bar
-width and string spacing; click a value to put it back.
+(`V`), *Tab size*, full view (`F`) and full screen (`F11`). *Tab size* opens a
+card with zoom, bar width and string spacing; click a value to put it back.
 
 ![The tab's toolbar with the Tab size card open](../screenshots/tab-tools.png)
 
@@ -87,7 +87,7 @@ TAB*:
 * *Written as*: tab, both, or notation (`S`).
 * *Lyrics under the notes* (`Y`): see [Lyrics](#lyrics).
 * *Rhythm notation* (`N`), *Chord names* as charted or in the key (`K`),
-  *Compact rows* (`C`), *Full screen* (`F`).
+  *Compact rows* (`C`), *Full view* (`F`).
 * *Bars the same width*: every bar of a row the same width, like a printed
   songbook, instead of wide bars for busy ones.
 * *Mark misses and timing*: whether played notes are marked on the tab.
@@ -96,13 +96,13 @@ TAB*:
 Point at a marked note (a bend, a slide, a palm mute, a harmonic) and a tip
 says what the mark means and how to play it.
 
-**Full screen.** In the full-screen tab your score and the Shapes panel float
+**Full view.** In the full view your score and the Shapes panel float
 over the tab as see-through cards, folded to small pills to begin with ("SCORE
 3,100 · 15%"). Click a pill to open its card. They stay clear of the row you're
 reading and the next one, and move to another corner when the rows come down
 to them.
 
-![The full-screen tab, with Shapes and the score floating at the foot](../screenshots/tab-full.png)
+![The tab's full view, with Shapes and the score floating at the foot](../screenshots/tab-full.png)
 
 
 ### The highway
@@ -122,12 +122,17 @@ On the highway's own toolbar:
   turning it up spreads them out but never makes them show up later), *Note
   size* (bigger or smaller; the camera moves closer or further) and *Camera*
   (livelier, as RS's, or steadier, holding a view as long as it can).
-* Full screen (`F`): the highway fills the whole window, with your score and
+* Full view (`F`): the highway fills the whole window, with your score and
   the Shapes panel floating along the top, clear of the notes.
+* Full screen (`F11`): the window covers the whole monitor.
 
 And from the keyboard: `↑` `↓` make the notes bigger or smaller, `I` puts low E
 at the bottom instead of the top, `K` shows chord names as charted or as
 numbers in the song's key, and `D` steps through the backgrounds.
+
+quickRS opens its window as you left it: the same place and size, maximized or
+full screen. If that place can't be reached any more (that monitor is gone, or
+the screen is smaller now), it opens at its usual size instead.
 
 Technique marks ride on the notes: hammer-ons and pull-offs (also to open
 strings), palm mutes, harmonics, taps, slides, bend arrows with their amount,
@@ -182,7 +187,7 @@ The **Shapes** card shows how to hold what's coming:
   single-note parts) uses quickRS's.
 
 Under a capo, shapes are drawn and named as you hold them ("A7sus4 · sounds
-B7sus4"). In the full-screen tab and highway the same thing is a floating
+B7sus4"). In the full view of the tab and highway the same thing is a floating
 panel.
 
 ![The Shapes card: the shape to hold now, and the next three](../screenshots/shapes.png)

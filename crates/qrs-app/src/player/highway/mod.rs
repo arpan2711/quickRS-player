@@ -120,9 +120,39 @@ pub struct Hud {
 }
 
 /// What the player should do after a frame of the highway: actions, and a tooltip to show.
+#[derive(Default)]
 pub struct HwOut {
     pub acts: Vec<&'static str>,
     pub tip: Option<(Tip, Pos2, Align2)>,
+}
+
+impl HwOut {
+    /// The window over the whole monitor (F11), on the tab's and the highway's toolbar (`bar`); lit while it is.
+    pub(super) fn full_screen_key(&mut self, ui: &Ui, r: Rect, bar: &str, tip_at: Pos2) {
+        let full = ui.ctx().input(|i| i.viewport().fullscreen == Some(true));
+        let resp = interact(ui, r, (bar, "window_full"), Sense::click());
+        let depth = if resp.is_pointer_button_down_on() {
+            4.0
+        } else {
+            3.0
+        };
+        let p = ui.painter();
+        paint::inset(p, r, None, depth, Fill::Base);
+        let ink = match (full, resp.hovered()) {
+            (true, _) => t().accent_ink,
+            (_, true) => t().text,
+            _ => t().caption,
+        };
+        icons::icon(p, Icon::Screen, mid(r), 13.0, ink);
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            let label = if full { "Leave full screen" } else { "Full screen" };
+            self.tip = Some((Tip::new(label).keys("F11"), tip_at, Align2::RIGHT_TOP));
+        }
+        if resp.clicked() {
+            self.acts.push("window_full");
+        }
+    }
 }
 
 /// A note as the highway draws it (from the tab's glyphs, so it shares the scorer's groups).
@@ -801,7 +831,7 @@ impl Highway {
 
     /// The highway's toolbar, floating at its top right like the tab's (calmer since P54.6, D221): the RS Highway key
     /// (back to the tab), one quiet "Highway" key whose card (`sizepop`, the player draws it) holds note speed, note
-    /// size and the camera, and full screen. Low E at the bottom, chord names and the background are in Controls ›
+    /// size and the camera, full view and full screen. Low E at the bottom, chord names and the background are in Controls ›
     /// View and Settings › Display (and on I, K, D). See-through at rest, solid while the pointer is on it or just
     /// after a change.
     fn tools(&mut self, ui: &mut Ui, well: Rect) -> HwOut {
@@ -825,7 +855,10 @@ impl Highway {
         };
         let width_with = |label: Option<&str>| {
             let kw = super::sizepop::key_w(&ctx, label);
-            (snap(2.0 * pad + rs_w + gap + kw + gap + lyr_gap + key), kw)
+            (
+                snap(2.0 * pad + rs_w + gap + kw + gap + lyr_gap + key + gap + key),
+                kw,
+            )
         };
         let (label, (w, kw)) = [Some(super::sizepop::HW_KEY), None]
             .into_iter()
@@ -928,7 +961,7 @@ impl Highway {
             }
             x = r.max.x + gap;
         }
-        // full screen
+        // full view
         {
             let r = Rect::from_min_size(ipos(x, cy - snap(key / 2.0)), Vec2::splat(key));
             let resp = interact(&tu, r, ("hw-tool", "tab_full"), Sense::click());
@@ -949,16 +982,19 @@ impl Highway {
             if resp.hovered() {
                 ctx.set_cursor_icon(CursorIcon::PointingHand);
                 let (label, k) = if self.full {
-                    ("Leave full screen", "F / Esc")
+                    ("Leave full view", "F / Esc")
                 } else {
-                    ("Full screen", "F")
+                    ("Full view: fills the window", "F")
                 };
                 out.tip = Some((Tip::new(label).keys(k), tip_at(r), Align2::RIGHT_TOP));
             }
             if resp.clicked() {
                 out.acts.push("tab_full");
             }
+            x = r.max.x + gap;
         }
+        let r = Rect::from_min_size(ipos(x, cy - snap(key / 2.0)), Vec2::splat(key));
+        out.full_screen_key(&tu, r, "hw-tool", tip_at(r));
         out
     }
 }

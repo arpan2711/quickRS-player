@@ -3223,16 +3223,10 @@ impl PlayerView {
                 st.config.set("tab_full", self.tab_full);
                 self.tab.jump = true;
                 if self.tab_full {
-                    self.say(
-                        if self.hw_on {
-                            "Full screen"
-                        } else {
-                            "Full-screen tab"
-                        },
-                        "F",
-                    );
+                    self.say("Full view", "F");
                 }
             }
+            "window_full" => crate::app::toggle_fullscreen(&st.ctx),
             "tab_score" => self.set_tab_score(st, self.tab_score.next()),
             "chord_numerals" => {
                 self.chord_numerals = !self.chord_numerals;
@@ -7707,7 +7701,7 @@ impl PlayerView {
         let rs_w = Self::rs_highway_w(ctx);
         let width_with = |label: Option<&str>| {
             let kw = sizepop::key_w(ctx, label);
-            (snap(2.0 * pad + rs_w + gap + kw + gap + key), kw)
+            (snap(2.0 * pad + rs_w + gap + kw + gap + key + gap + key), kw)
         };
         let (label, (w, kw)) = [Some(sizepop::TAB_KEY), None]
             .into_iter()
@@ -7720,7 +7714,7 @@ impl PlayerView {
     }
 
     /// The tab's toolbar (owner request, D31; calmer since P54.6, D221): the RS Highway key, one quiet "Tab size" key
-    /// that opens the zoom, bar width and string spacing in a card under it (`sizepop`), and full screen. Since
+    /// that opens the zoom, bar width and string spacing in a card under it (`sizepop`), full view and full screen. Since
     /// P54.37 (D547) it floats on the tab's top right on the highway's see-through plate (it had a row of its own
     /// over the tab, D135): see-through at rest, solid while the pointer is on it, just after a change or while the
     /// size card is open. In a narrow window the key's words go (its icon and chevron stay, named on hover). Compact
@@ -7785,7 +7779,7 @@ impl PlayerView {
             }
             x = r.max.x + gap;
         }
-        // full screen
+        // full view
         {
             let r = Rect::from_min_size(ipos(x, cy - snap(key / 2.0)), Vec2::splat(key));
             let resp = interact(&tu, r, ("tab-tool", "tab_full"), Sense::click());
@@ -7807,15 +7801,24 @@ impl PlayerView {
             if resp.hovered() {
                 ctx.set_cursor_icon(CursorIcon::PointingHand);
                 tip = Some(if self.tab_full {
-                    ("Leave full screen", "F / Esc", r)
+                    ("Leave full view", "F / Esc", r)
                 } else {
-                    ("Full-screen tab", "F", r)
+                    ("Full view: fills the window", "F", r)
                 });
             }
             if resp.clicked() {
                 self.acts.push("tab_full".into());
             }
+            x = r.max.x + gap;
         }
+        // full screen
+        let mut out = highway::HwOut::default();
+        let r = Rect::from_min_size(ipos(x, cy - snap(key / 2.0)), Vec2::splat(key));
+        out.full_screen_key(&tu, r, "tab-tool", ipos(r.max.x, plate.max.y + px(8.0)));
+        if out.tip.is_some() {
+            self.tip = out.tip;
+        }
+        self.acts.extend(out.acts.into_iter().map(String::from));
         if let Some((label, k, r)) = tip {
             self.tip = Some((
                 Tip::new(label).keys(k),
