@@ -100,6 +100,7 @@ mod transport;
 mod update;
 mod volume;
 mod whatsnew;
+mod windowplace;
 // (without the `shots` feature: the harness's few calls from ordinary code, as nothing; D445)
 #[cfg(not(feature = "shots"))]
 mod shots_off;

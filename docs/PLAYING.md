@@ -130,6 +130,10 @@ And from the keyboard: `↑` `↓` make the notes bigger or smaller, `I` puts lo
 at the bottom instead of the top, `K` shows chord names as charted or as
 numbers in the song's key, and `D` steps through the backgrounds.
 
+quickRS opens its window as you left it: the same place and size, maximized or
+full screen. If that place can't be reached any more (that monitor is gone, or
+the screen is smaller now), it opens at its usual size instead.
+
 Technique marks ride on the notes: hammer-ons and pull-offs (also to open
 strings), palm mutes, harmonics, taps, slides, bend arrows with their amount,
 and a white frame around an accented note. A small digit beside a note is the

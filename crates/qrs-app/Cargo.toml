@@ -29,6 +29,7 @@ qrs-library.workspace = true
 qrs-ui.workspace = true
 anyhow.workspace = true
 eframe.workspace = true
+winit.workspace = true
 image.workspace = true
 raw-window-handle.workspace = true
 chrono.workspace = true
