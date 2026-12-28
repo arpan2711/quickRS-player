@@ -168,9 +168,6 @@ phrase you struggled with; the notes left out are drawn faded on the tab. Turn
 it off there to see every note of every song, or press `Ctrl+↑` until this one is
 at 100%. See [Levels and the Teacher](PLAYING.md#levels-and-the-teacher).
 
-(On Linux, with 0.6.0, levels are on the *Teacher* tile and in Controls
-> *Practise*.)
-
 
 ### A feedpak plays only one instrument
 
@@ -238,8 +235,7 @@ Settings (`F2`) > *Timing*. Still off?
   notes earlier and `.` later, for that song only.
 * **The picture is ahead of or behind the sound**: Settings > *Timing* > *Screen*.
 
-More in [AUDIO-SETUP](AUDIO-SETUP.md#timing). (On Linux, with 0.6.0, use
-Settings > *Timing* > *Calibrate timing...* instead.)
+More in [AUDIO-SETUP](AUDIO-SETUP.md#timing).
 
 If what you play comes back to your ears too late to play along with, see
 *Turbo* in [AUDIO-SETUP](AUDIO-SETUP.md#asio-wasapi-and-turbo) (Windows).
@@ -261,7 +257,7 @@ you can tell whether a change helped.
 
 ### No sound, or no guitar, on Linux
 
-The Linux version is new, and sound is the part most likely to need work.
+The Linux version is young, and sound is the part most likely to need work.
 
 * In your desktop's sound settings, pick your interface as the input (and
   your speakers or headphones as the output). In quickRS, Settings (`F2`) >
@@ -338,8 +334,8 @@ When an update can't be installed, quickRS says why, and nothing is changed:
 
 * *"This release has no download for Mac yet"*: the Mac version of 0.7.0 came out
   a little after the Windows one. Try again: it's there now.
-* A release page with no Linux file on it: the Linux version is still 0.6.0. See
-  [UPDATING](UPDATING.md#on-linux-with-060).
+* A release page with no Linux file on it: the Linux version of 0.7.0 came out a
+  day after the Windows and Mac ones. Look again: it's there now.
 * *"Couldn't reach GitHub"*, *"The download was incomplete"*: try again in a
   while, or download the new version from the release page.
 * *"The update didn't match its checksum"*: the download was damaged on the

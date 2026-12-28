@@ -12,11 +12,9 @@ click.
 | [macOS](#macos) | macOS 11 or later, Apple silicon or Intel | `-macos-universal.dmg` |
 | [Linux](#linux) | 64-bit, Ubuntu 22.04+, Debian 12+, Fedora 36+ or newer (glibc 2.35) | `-linux-x86_64.AppImage` |
 
-The Windows and Mac versions are on the
+All of them are on the
 [latest release](https://github.com/arpan2711/quickRS-player/releases/latest)
-page, under *Assets*. **The Linux version is still 0.6.0**, on
-[the 0.6.0 release page](https://github.com/arpan2711/quickRS-player/releases/tag/v0.6.0).
-You also need your guitar or bass and a way to plug it
+page, under *Assets*. You also need your guitar or bass and a way to plug it
 in (RS's Real Tone Cable, an audio interface or a microphone), and RS 2014
 songs of your own: quickRS comes with no songs and no keys.
 
@@ -163,7 +161,7 @@ quickRS itself: Settings > Library.
 
 ### Linux
 
-The Linux version is new and early. It has been built and run on Ubuntu and
+The Linux version is still young. It has been built and run on Ubuntu and
 Debian, but it hasn't yet been tried on many real machines or audio
 interfaces, so please [report](TROUBLESHOOTING.md#reporting-a-bug) what works
 and what doesn't.
@@ -172,9 +170,8 @@ You need a 64-bit PC with a distribution from 2022 or later (glibc 2.35 or
 newer): Ubuntu 22.04+, Linux Mint 21+, Debian 12+, Fedora 36+, current Arch
 and their relatives. Any usual desktop with PipeWire or PulseAudio works.
 
-1. Open the [0.6.0 release](https://github.com/arpan2711/quickRS-player/releases/tag/v0.6.0)
-   (the newest for Linux) and download the file ending in
-   `-linux-x86_64.AppImage`.
+1. Open the [latest release](https://github.com/arpan2711/quickRS-player/releases/latest)
+   and download the file ending in `-linux-x86_64.AppImage`.
 2. Make it executable and run it:
 
    ```
@@ -216,7 +213,8 @@ What's different on Linux:
   keys file...* or type the keys in.
 * **Sound.** quickRS takes your guitar from the desktop's sound system: pick
   your interface as the input in your desktop's sound settings and leave
-  quickRS on *System default input*. Your interface may also be listed with
+  quickRS on *Automatic* (it takes a Real Tone Cable directly, whatever the
+  desktop's input is). Your interface may also be listed with
   *(direct)* after its name: that goes straight to the hardware, which can be
   quicker, but only while nothing else is using it. There is no ASIO, Turbo
   or JACK.
@@ -258,8 +256,6 @@ it is, and you can close it any time.
    Graphite, Black or Daylight), the note widget (a small always-on-top window
    with the note you play) and NAM captures (recordings of real amps and pedals
    to play through; the first download needs a free TONE3000 account).
-
-(The Linux version, still 0.6.0, calls the last page *Done*.)
 
 ![The first-time setup: Your songs](../screenshots/setup.png)
 

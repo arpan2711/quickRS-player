@@ -1,10 +1,5 @@
 Playing
 -------
-**On Linux?** This page describes quickRS 0.7.0, for Windows and Mac. The Linux
-version is still 0.6.0, where a few things look and
-work differently: read
-[this page as it was for 0.6.0](https://github.com/arpan2711/quickRS-player/blob/v0.6.0/docs/PLAYING.md).
-
 Pick a song in the library and press `Enter` (or `Shift+Enter` to pick the
 part). `Space` plays and pauses. `Esc` goes back to the library. Every button
 shows its key; `F1` (or `?`) shows every key on one sheet, and the

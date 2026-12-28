@@ -1,10 +1,5 @@
 Audio setup
 -----------
-**On Linux?** This page describes quickRS 0.7.0, for Windows and Mac. The Linux
-version is still 0.6.0, where the amp room, the
-timing and some of the names here are different: read
-[this page as it was for 0.6.0](https://github.com/arpan2711/quickRS-player/blob/v0.6.0/docs/AUDIO-SETUP.md).
-
 quickRS listens to your guitar to score your notes, drive note by note and
 ear mode, and record takes. It needs a guitar input and an output. Both are
 picked automatically; Settings (`F2`) > *Sound* shows what was
