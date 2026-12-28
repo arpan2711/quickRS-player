@@ -654,7 +654,12 @@ pub(super) const ENTRIES: &[Entry] = &[
         "tab, sheet music, rhythm, written as, rhythm notation",
     ),
     e("", VIEW, "Chord names (K)", "numerals, roman"),
-    e("", VIEW, "Full screen (F)", "bigger tab, see more of the tab"),
+    e(
+        "",
+        VIEW,
+        "Full view (F)",
+        "full screen, fill the window, bigger tab, see more of the tab",
+    ),
     e("", VIEW, "Compact rows (C)", "smaller rows, see more lines"),
     e(
         "",

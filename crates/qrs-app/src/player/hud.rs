@@ -379,7 +379,7 @@ pub(super) const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("1–6", "A part"),
             ("V", "Tab or highway"),
             ("S", "Written as: tab, both, notation"),
-            ("F", "Full-screen tab"),
+            ("F", "Full view: fills the window"),
             ("N", "Rhythm notation"),
             ("↑ ↓", "Zoom (highway: note size)"),
         ],
@@ -400,7 +400,7 @@ pub(super) const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
 pub(super) const MORE: &[(&str, &str)] = &[
     ("F2", "Settings"),
     ("F3", "The amp room"),
-    ("F11", "Full-screen window"),
+    ("F11", "Full screen"),
     ("Shift ← →", "Back, forward a second"),
     ("Shift −", "Back 5 seconds"),
     ("Ctrl Shift ↑ ↓", "Phrase harder, easier"),

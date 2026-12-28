@@ -1537,7 +1537,7 @@ impl PlayerView {
                 add(self.nota.show && !self.tab_score.staff(), "rhythm");
                 add(self.chord_numerals, "chords in the key");
                 add(self.tab.compact, "compact");
-                add(self.tab_full, "full screen");
+                add(self.tab_full, "full view");
             }
             ViewFold::Highway => {
                 add(true, &format!("{} background", self.highway.backdrop.label()));
@@ -1726,7 +1726,7 @@ impl PlayerView {
         self.switch_row(
             ui,
             Rect::from_min_max(pos2(lx, yy), pos2(rx, yy + row_h)),
-            "Full screen",
+            "Full view",
             "F",
             "",
             full,

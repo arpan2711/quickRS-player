@@ -117,7 +117,7 @@ AI model, no upload, and the same take always gets the same answer. See
 
 * **Tab or highway.** The part as pages of tab with rhythm notation, standard
   notation if you like (`S`), or RS's 3D note highway (`V`). Lead, rhythm and
-  bass are a key apart. Full screen (`F`) is all tab or all highway. 7- and
+  bass are a key apart. Full view (`F`) is all tab or all highway. 7- and
   8-string songs show every string.
 * **Loops and slowing down.** Drag across bars on the tab to loop them
   (right-click a bar for more), `L` loops the section, and `-` and `=` take the
@@ -211,7 +211,7 @@ In a song:
 | `,` `.` / `Ctrl+,` `Ctrl+.` | This song's chart sync / your guitar's latency |
 | `R` / `Shift+R` | Record what you hear (again: pause) / stop and save |
 | `A` / `Shift+A`, `1`-`6` | Next / previous part, a part |
-| `V` / `F` | Tab or highway / full screen |
+| `V` / `F` | Tab or highway / full view |
 | `S` | Tab, tab and notation, notation |
 | `↑` `↓` | Zoom the tab, or the highway's note size |
 | `C` / `N` / `K` | Compact rows / rhythm notation / chord names as charted or in the key |
