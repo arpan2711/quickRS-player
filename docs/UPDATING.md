@@ -6,13 +6,8 @@ licks and saved sounds live in the
 Updating replaces the program and leaves them alone, and quickRS makes a
 [backup](INSTALL.md#backups) of them before each update.
 
-**The Linux version is still
-[0.6.0](https://github.com/arpan2711/quickRS-player/releases/tag/v0.6.0)**:
-see [On Linux with 0.6.0](#on-linux-with-060).
-
 * [The updater (Windows and Mac)](#the-updater-windows-and-mac)
 * [Linux](#linux)
-* [On Linux with 0.6.0](#on-linux-with-060)
 * [After updating to 0.7.0](#after-updating-to-070)
 * [Coming from 0.5 or older](#coming-from-05-or-older)
 * [By hand](#by-hand)
@@ -98,16 +93,8 @@ browser:
 Your settings and scores are in `~/.local/share/quickrs`, so the new version
 finds them.
 
-
-### On Linux with 0.6.0
-
-quickRS may tell you about 0.7.0, but there's no Linux version of it to install
-yet. Stay on 0.6.0 and press *Skip this version*: you'll still be told about the
-next one. If you press *Update now* anyway, it opens the release page and says to
-download the new AppImage there. There isn't one, so just close the page.
-
-To install quickRS again meanwhile, use the
-[0.6.0 release page](https://github.com/arpan2711/quickRS-player/releases/tag/v0.6.0).
+If you pressed *Skip this version* when 0.7.0 had no Linux download yet,
+Settings (`F2`) > *About* > *Offer it again* brings it back.
 
 
 ### After updating to 0.7.0

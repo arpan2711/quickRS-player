@@ -1,7 +1,7 @@
 quickRS
 -------
 
-[**⬇ Download**](https://github.com/arpan2711/quickRS-player/releases/latest) for [Windows](docs/INSTALL.md#windows) or [Mac](docs/INSTALL.md#macos) · [0.6.0 for Linux](https://github.com/arpan2711/quickRS-player/releases/tag/v0.6.0) · [Help](docs/TROUBLESHOOTING.md) · [Report a bug](https://github.com/arpan2711/quickRS-player/issues) · [**☕ Support it**](https://ko-fi.com/arpanmitra)
+[**⬇ Download**](https://github.com/arpan2711/quickRS-player/releases/latest) for [Windows](docs/INSTALL.md#windows), [Mac](docs/INSTALL.md#macos) or [Linux](docs/INSTALL.md#linux) · [Help](docs/TROUBLESHOOTING.md) · [Report a bug](https://github.com/arpan2711/quickRS-player/issues) · [**☕ Support it**](https://ko-fi.com/arpanmitra)
 
 quickRS is a free practice player for the RS 2014 songs you already own. You
 play along with your real guitar or bass, and it shows the song as scrolling
@@ -48,10 +48,8 @@ kept, backups) and [Troubleshooting](docs/TROUBLESHOOTING.md).
 refuses the app the first time: [Installing on a Mac](docs/INSTALL.md#macos)
 shows how to open it. The Mac version has had less testing than the Windows one.
 
-**Linux:** the newest version is still 0.6.0, on the
-[0.6.0 release page](https://github.com/arpan2711/quickRS-player/releases/tag/v0.6.0).
-It doesn't have the new amp room yet, and a few of the keys below differ (`F1`
-shows yours).
+**Linux:** download the AppImage, make it executable and run it:
+[Installing on Linux](docs/INSTALL.md#linux) has the steps.
 
 * **Mac** (macOS 11 or later, Apple silicon and Intel): download the file
   ending **`-macos-universal.dmg`**, open it and drag quickRS to Applications.
@@ -61,7 +59,7 @@ shows yours).
   [Installing on a Mac](docs/INSTALL.md#macos).
 * **Linux** (64-bit; Ubuntu 22.04+, Debian 12+, Fedora 36+ or newer):
   download the file ending **`-linux-x86_64.AppImage`**, make it executable
-  (`chmod +x quickRS-*.AppImage`) and run it. It's new: it hasn't been tried
+  (`chmod +x quickRS-*.AppImage`) and run it. It hasn't been tried
   on many real machines yet, and it can't update itself (it tells you when
   there's a new version to download). See
   [Installing on Linux](docs/INSTALL.md#linux).

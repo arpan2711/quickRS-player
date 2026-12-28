@@ -1,7 +1,7 @@
 quickRS for Linux
 =================
 
-A practice player for your own RS 2014 songs, played with your real guitar or bass. The Linux version is new: it
+A practice player for your own RS 2014 songs, played with your real guitar or bass. The Linux version is young: it
 has been built and run on Ubuntu and Debian, but not yet tried on many real machines or audio interfaces. Please
 tell us how it goes on yours (section 8).
 
@@ -97,12 +97,12 @@ Please tell us whether this made a difference (section 8).
 5. The first start
 ------------------
 The first-time setup opens, three pages: Your songs (your song folders and RS's keys), Your guitar (input, output,
-a level check, calibration and a short tune to play for the timing: about two minutes) and Done, whose EXTRAS card
-has the optional things (the look, the note widget, NAM captures). Settings (F2) > About runs it again;
+a level check, calibration and the open strings: about two minutes) and Play, which starts an easy song. Its EXTRAS
+card has the optional things (the look, the note widget, NAM captures). Settings (F2) > About runs it again;
 Settings (F2) > Sound > "Set up my guitar again" runs the guitar part alone.
 
-Songs open with every note, and nothing changes the level by itself. Turn on Auto in the Teacher tile and each
-phrase adapts as you play. To start new songs easier: Controls > Practise > "NEW SONGS START AT".
+Songs open with every note, and nothing changes that by itself. To have songs start easier and fill up as you play
+them well: Settings (F2) > Experimental > Difficulty levels.
 
 
 6. Updates

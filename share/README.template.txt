@@ -9,7 +9,7 @@ You need: Windows 10 or 11 (64-bit), your guitar (a Real Tone Cable, an audio in
 RS 2014 songs. quickRS comes with no songs and no keys.
 
 The full guide, with pictures: https://github.com/arpan2711/quickRS-player (the docs folder there). This zip is
-the Windows version; new versions come to Windows first, and that page links the newest one for Mac and Linux.
+the Windows version; the Mac and Linux ones are on that page's downloads.
 
 
 Start in 3 steps
