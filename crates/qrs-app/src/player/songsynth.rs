@@ -44,6 +44,8 @@ struct Key {
     /// `Chart::synth_hash`: the notes played.
     notes: u64,
     offset_ms: i64,
+    /// The recording's A4 (Hz): the synth is tuned with it, so moving the song to A440 moves both.
+    a4: i32,
     frames: usize,
     rate: u32,
 }
@@ -313,6 +315,7 @@ impl PlayerView {
             part: self.part_key.clone(),
             notes: hash,
             offset_ms: (self.offset * 1000.0).round() as i64,
+            a4: self.mixer.a4,
             frames,
             rate,
         })
@@ -467,7 +470,8 @@ impl PlayerView {
     fn synth_settled(&mut self, key: &Key) -> bool {
         let only_notes = self.song_synth.made.as_ref().is_some_and(|m| {
             let k = &m.key;
-            (&k.part, k.offset_ms, k.frames, k.rate) == (&key.part, key.offset_ms, key.frames, key.rate)
+            (&k.part, k.offset_ms, k.a4, k.frames, k.rate)
+                == (&key.part, key.offset_ms, key.a4, key.frames, key.rate)
         });
         if !only_notes || !self.transport.playing() {
             self.song_synth.settling = None;
@@ -500,6 +504,7 @@ impl PlayerView {
                 if let Some(v) = qrs_audio::synth::render_part(
                     &notes,
                     &opens,
+                    -super::songaudio::a4_semis(k.a4) as f64,
                     bass,
                     Some(tone),
                     k.rate,

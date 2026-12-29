@@ -32,6 +32,8 @@ pub const MIN_SPEED: f64 = 0.25;
 pub const MAX_SPEED: f64 = 1.5;
 /// Pitch shift range (semitones).
 pub const MAX_SEMITONES: i32 = 12;
+/// Room past `MAX_SEMITONES` for a recording tuned off A440, moved to it on top of a full shift (semitones).
+pub const MAX_RETUNE: f32 = 1.1;
 
 /// A stretcher for stereo at `rate`, transposed by `semitones`.
 /// The pitch shifter's analysis block and hop (seconds). The library's default (0.12 / 0.03) leaves a held tone up to
@@ -116,6 +118,8 @@ pub struct StretchJob {
     workers: Vec<JoinHandle<()>>,
 }
 
+const MAX_SHIFT: f32 = MAX_SEMITONES as f32 + MAX_RETUNE;
+
 impl StretchJob {
     /// Start stretching `song` to `speed`, beginning with the piece that plays song time `from`.
     pub fn start(song: Arc<SongBuffer>, speed: f64, from: f64) -> StretchJob {
@@ -124,7 +128,7 @@ impl StretchJob {
 
     /// As `start`, also shifting the pitch by `semitones` (speed 1 with a shift is a pitch shift alone).
     pub fn start_shifted(song: Arc<SongBuffer>, speed: f64, semitones: f32, from: f64) -> StretchJob {
-        let semitones = semitones.clamp(-(MAX_SEMITONES as f32), MAX_SEMITONES as f32);
+        let semitones = semitones.clamp(-MAX_SHIFT, MAX_SHIFT);
         let speed = speed.clamp(MIN_SPEED, MAX_SPEED);
         let rate = song.rate;
         let in_frames = song.frames();

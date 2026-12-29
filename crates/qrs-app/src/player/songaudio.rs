@@ -7,6 +7,9 @@
 //! the pitch changed, the version playing keeps playing until the new one is ready at the playhead, so there's no
 //! gap. The tab stays as written; the scorer, the tuner's "this song" tuning and the selection synth follow the
 //! shift (DECISIONS D38).
+//!
+//! A recording tuned off A440 (`Mixer::a4`: 425 for one about 60 cents flat) is moved to A440 by the same job, on
+//! top of the semitones, so a guitar tuned to 440 is in tune with it.
 
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
@@ -21,12 +24,25 @@ use super::PlayerView;
 use crate::state::AppState;
 use crate::transport::Source;
 
+/// A4 as guitars and tuners have it (Hz).
+pub const A4: i32 = 440;
+/// The recordings' A4 that can be set: a semitone either way (past that, transpose).
+pub const A4_MIN: i32 = 415;
+pub const A4_MAX: i32 = 466;
+
+/// Semitones that move a recording tuned to `a4` Hz to A440 (0 at 440 exactly).
+pub fn a4_semis(a4: i32) -> f32 {
+    if a4 == A4 {
+        return 0.0;
+    }
+    (12.0 * (A4 as f64 / a4 as f64).log2()) as f32
+}
+
 /// Taps closer together than this build one version (as the speed keys).
 const SETTLE: f32 = 0.45;
 /// A mixer change waits this long for the next before the stems are summed.
 const REMIX_SETTLE: f32 = 0.12;
 
-#[derive(Default)]
 pub struct Mixer {
     /// A stemmed feedpak's stems, and how each sits in the mix.
     pub stems: Option<Arc<StemSet>>,
@@ -35,16 +51,39 @@ pub struct Mixer {
     remix_rx: Option<Receiver<SongBuffer>>,
     /// Semitones the song is shifted by.
     pub pitch: i32,
+    /// The A4 the recording is tuned to (Hz).
+    pub a4: i32,
     pitch_at: Option<Instant>,
     /// A new version (slowed and/or shifted) getting ready while the old one plays on.
     pending: Option<StretchJob>,
 }
 
+impl Default for Mixer {
+    fn default() -> Mixer {
+        Mixer {
+            stems: None,
+            mix: Vec::new(),
+            remix_at: None,
+            remix_rx: None,
+            pitch: 0,
+            a4: A4,
+            pitch_at: None,
+            pending: None,
+        }
+    }
+}
+
 impl Mixer {
+    /// Semitones the song's audio is moved by: the transposition, and the recording's A to 440.
+    pub fn shift(&self) -> f32 {
+        self.pitch as f32 + a4_semis(self.a4)
+    }
+
     /// The stems and the saved settings of a song being opened.
     pub fn new(stems: Option<Arc<StemSet>>, saved: &SongAudio) -> Mixer {
         let mut m = Mixer {
             pitch: saved.pitch.clamp(-MAX_SEMITONES, MAX_SEMITONES),
+            a4: saved.a4.unwrap_or(A4).clamp(A4_MIN, A4_MAX),
             ..Default::default()
         };
         if let Some(set) = &stems {
@@ -72,6 +111,7 @@ impl Mixer {
     fn saved(&self) -> SongAudio {
         let mut a = SongAudio {
             pitch: self.pitch,
+            a4: (self.a4 != A4).then_some(self.a4),
             ..Default::default()
         };
         if let Some(set) = &self.stems
@@ -158,7 +198,19 @@ impl PlayerView {
     pub(super) fn new_scorer(&self) -> qrs_analysis::Scorer {
         let mut s = qrs_analysis::Scorer::new(&self.chart.arr);
         s.transpose(self.mixer.pitch);
+        s.set_cent_offset(self.song_cents());
         s
+    }
+
+    /// How far off A440 the song sounds (cents): as its chart says, or on it once its A is set (the chart's whole
+    /// octaves stay: a bass part charted an octave off is so at any A).
+    pub(super) fn song_cents(&self) -> f64 {
+        let c = self.chart.arr.cent_offset;
+        if self.mixer.a4 == A4 {
+            c
+        } else {
+            (c / 1200.0).round() * 1200.0
+        }
     }
 
     /// Save the song's own settings: its pitch and mix, and its chart sync (`offset`), all kept together.
@@ -198,6 +250,30 @@ impl PlayerView {
         self.scorer.transpose(new);
         self.save_song_audio(st);
         self.say(format!("Pitch {}", pitch_long(new)), "");
+    }
+
+    /// The A the recording is tuned to (Hz): the song is moved to A440.
+    pub(super) fn change_a4(&mut self, st: &mut AppState, hz: i32) {
+        if self.engine().is_none() {
+            self.say("Pitch shift needs the audio engine", "");
+            return;
+        }
+        let hz = hz.clamp(A4_MIN, A4_MAX);
+        if hz == self.mixer.a4 {
+            return;
+        }
+        self.mixer.a4 = hz;
+        self.mixer.pitch_at = Some(Instant::now());
+        self.scorer.set_cent_offset(self.song_cents());
+        self.save_song_audio(st);
+        if hz == A4 {
+            self.say("Recording at A = 440 Hz", "");
+        } else {
+            self.say(
+                format!("Recording at A = {hz} Hz"),
+                "  \u{b7}  moved to match a guitar at 440",
+            );
+        }
     }
 
     /// The stem mixer's keys: `stem:on:i`, `stem:solo:i`, `stem:up:i`, `stem:down:i`, `stem:reset`.
@@ -274,14 +350,14 @@ impl PlayerView {
         if let Some(j) = self.mixer.pending.take() {
             j.cancel();
         }
-        if (speed - 1.0).abs() < 1e-6 && self.mixer.pitch == 0 {
+        if (speed - 1.0).abs() < 1e-6 && self.mixer.shift() == 0.0 {
             if let Some(job) = self.stretch.take() {
                 job.cancel();
             }
             e.set_speed(1.0, None);
             return;
         }
-        let job = StretchJob::start_shifted(song, speed, self.mixer.pitch as f32, e.position());
+        let job = StretchJob::start_shifted(song, speed, self.mixer.shift(), e.position());
         if immediate || (e.speed() - speed).abs() > 1e-6 {
             if let Some(old) = self.stretch.take() {
                 old.cancel();
@@ -388,6 +464,29 @@ impl PlayerView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recording_s_a_is_moved_to_440() {
+        let mut m = Mixer::default();
+        assert_eq!(m.shift(), 0.0, "440: the song as it is");
+        m.a4 = 425;
+        assert!((m.shift() - 0.6006).abs() < 1e-3, "{}", m.shift());
+        // with a transposition, both
+        m.pitch = 2;
+        assert!((m.shift() - 2.6006).abs() < 1e-3, "{}", m.shift());
+        for (hz, up) in [(A4_MIN, true), (A4_MAX, false)] {
+            let s = a4_semis(hz);
+            assert!(
+                (s > 0.0) == up && s.abs() < qrs_audio::stretch::MAX_RETUNE,
+                "{hz}: {s}"
+            );
+        }
+        // kept with the song, and only when it isn't 440
+        assert_eq!(m.saved().a4, Some(425));
+        assert_eq!(Mixer::new(None, &m.saved()).a4, 425);
+        m.a4 = A4;
+        assert_eq!(m.saved().a4, None);
+    }
 
     #[test]
     fn pitch_labels() {

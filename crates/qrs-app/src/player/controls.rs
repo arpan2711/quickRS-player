@@ -1179,7 +1179,8 @@ impl PlayerView {
         r.max.y
     }
 
-    /// PITCH: a stepper in semitones (its lit value goes back to the original pitch). Returns its bottom.
+    /// PITCH: a stepper in semitones (its lit value goes back to the original pitch), and at the right the A the
+    /// recording is tuned to. Returns its bottom.
     fn draw_pitch_card(&mut self, ui: &Ui, x: f32, y: f32, w: f32) -> f32 {
         let p = ui.painter().clone();
         let h = px(PAD) * 2.0 + px(26.0) + px(KEY_H);
@@ -1225,7 +1226,75 @@ impl PlayerView {
                 Tip::new("Transpose up a semitone").keys("Shift ↑"),
             ],
         );
+        self.draw_a4(ui, rx, yy);
         r.max.y
+    }
+
+    /// The A the recording is tuned to, its right edge at `rx`: "A = 425 Hz" in steps of 1 Hz, going on while a key
+    /// is held (set once, when it's let go). The lit value goes back to 440.
+    pub(super) fn draw_a4(&mut self, ui: &Ui, rx: f32, y: f32) {
+        use super::songaudio::{A4, A4_MAX, A4_MIN};
+        /// Seconds a key is held before it goes on by itself, and between its steps.
+        const HOLD: f64 = 0.4;
+        const STEP: f64 = 0.05;
+        let set = self.mixer.a4;
+        let shown = self.a4_hold.map_or(set, |h| h.0);
+        let value = format!("A = {shown} Hz");
+        let o = widgets::Stepper {
+            value: &value,
+            value_w: px(92.0),
+            down: "\u{2212}",
+            up: "+",
+            lit: shown != A4,
+            can_down: shown > A4_MIN,
+            can_up: shown < A4_MAX,
+            size: PillSize::Regular,
+        };
+        let h = px(o.size.h());
+        let w = widgets::stepper_width(o.size, o.value_w);
+        let r = Rect::from_min_size(pos2(snap(rx - w), snap(y + (px(KEY_H) - h) / 2.0)), vec2(w, h));
+        let resp = widgets::stepper(ui, r, "ctrl-a4", &o);
+        let (now, down, pressed) =
+            ui.input(|i| (i.time, i.pointer.primary_down(), i.pointer.primary_pressed()));
+        let way = match resp.hovered {
+            Some(widgets::StepPart::Down) => -1,
+            Some(widgets::StepPart::Up) => 1,
+            _ => 0,
+        };
+        if pressed && way != 0 {
+            self.a4_hold = Some((set, now + HOLD));
+        }
+        if down && let Some((hz, next)) = &mut self.a4_hold {
+            if way != 0 && now >= *next {
+                *hz = (*hz + way).clamp(A4_MIN, A4_MAX);
+                *next = now + STEP;
+            }
+            let wait = (*next - now).clamp(0.01, HOLD);
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(wait));
+        }
+        if !down {
+            // (held: what it got to; else a click's one step)
+            let to = match self.a4_hold.take() {
+                Some((hz, _)) if hz != set => Some(hz),
+                _ if resp.down => Some(set - 1),
+                _ if resp.up => Some(set + 1),
+                _ if resp.reset => Some(A4),
+                _ => None,
+            };
+            if let Some(hz) = to {
+                self.acts.push(format!("a4:{hz}"));
+            }
+        }
+        if let Some(part) = resp.hovered {
+            let tip = Tip::new("The A the recording is tuned to");
+            let tip = match part {
+                widgets::StepPart::Value if shown != A4 => tip.how(&[(Gesture::Click, "back to 440 Hz")]),
+                _ => tip.note("Set it for a song that sounds out of tune with a guitar tuned to 440 Hz"),
+            };
+            let at = resp.rects.get(part as usize).copied().unwrap_or(r);
+            self.tip = Some((tip, pos2(at.center().x, r.min.y - px(6.0)), Align2::CENTER_BOTTOM));
+        }
     }
 
     /// STEMS: one row each (level, solo, on) and "As the pack sets them". Returns its bottom.

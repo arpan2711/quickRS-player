@@ -151,12 +151,14 @@ pub struct StemSetting {
     pub solo: bool,
 }
 
-/// A song's own audio settings (P20.3): its pitch shift (semitones), for a stemmed feedpak its stem mix by stem id
+/// A song's own audio settings (P20.3): its pitch shift (semitones), the A its recording is tuned to, for a stemmed feedpak its stem mix by stem id
 /// (empty: the pack's own mix), and its chart sync (ms, + notes later than the music: for a song charted out of step
 /// with its own music; this song only, never the player's latency).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SongAudio {
     pub pitch: i32,
+    /// The recording's A4 in Hz (None: the usual 440).
+    pub a4: Option<i32>,
     pub stems: BTreeMap<String, StemSetting>,
     pub sync_ms: i32,
     /// The chart sync was set by the results card's "Fix this song" (once a song: offered again only after it's
@@ -169,13 +171,17 @@ pub const SYNC_MAX_MS: i32 = 500;
 
 impl SongAudio {
     pub fn is_default(&self) -> bool {
-        self.pitch == 0 && self.stems.is_empty() && self.sync_ms == 0 && !self.sync_fixed
+        self.pitch == 0 && self.a4.is_none() && self.stems.is_empty() && self.sync_ms == 0 && !self.sync_fixed
     }
 
     fn from_json(v: &Value) -> Option<SongAudio> {
         let m = v.as_object()?;
         let mut a = SongAudio {
             pitch: m.get("pitch").and_then(Value::as_i64).unwrap_or(0).clamp(-24, 24) as i32,
+            a4: m
+                .get("a4")
+                .and_then(Value::as_i64)
+                .map(|hz| hz.clamp(400, 480) as i32),
             sync_ms: m
                 .get("sync_ms")
                 .and_then(Value::as_i64)
@@ -208,6 +214,9 @@ impl SongAudio {
         let mut m = Map::new();
         if self.pitch != 0 {
             m.insert("pitch".into(), json!(self.pitch));
+        }
+        if let Some(hz) = self.a4 {
+            m.insert("a4".into(), json!(hz));
         }
         if self.sync_ms != 0 {
             m.insert("sync_ms".into(), json!(self.sync_ms));
@@ -1063,6 +1072,13 @@ mod tests {
         assert_eq!(UserData::load(&p).song_audio("b.psarc|"), synced);
         let far = SongAudio::from_json(&json!({"sync_ms": 9000})).unwrap();
         assert_eq!(far.sync_ms, SYNC_MAX_MS);
+        // and the A its recording is tuned to
+        let tuned = SongAudio {
+            a4: Some(425),
+            ..Default::default()
+        };
+        u.set_song_audio("b.psarc|", tuned.clone());
+        assert_eq!(UserData::load(&p).song_audio("b.psarc|"), tuned);
         u.set_song_audio("b.psarc|", SongAudio::default());
         u.set_song_audio("a.feedpak|", SongAudio::default());
         let back = UserData::load(&p);

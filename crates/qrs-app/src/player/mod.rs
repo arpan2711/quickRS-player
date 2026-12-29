@@ -1192,6 +1192,8 @@ pub struct PlayerView {
     ctrl_max: f32,
     /// The controls' difficulty slider while it's dragged: where it will go.
     diff_preview: Option<f64>,
+    /// The recording's A as its held − or + key has it so far, and when it next steps (egui's clock).
+    a4_hold: Option<(i32, f64)>,
     panel_scroll: f32,
     panel_max: f32,
     panel_rect: Rect,
@@ -1638,6 +1640,7 @@ impl PlayerView {
             ctrl_hw_at: 0.0,
             ctrl_max: 0.0,
             diff_preview: None,
+            a4_hold: None,
             panel_scroll: 0.0,
             panel_max: 0.0,
             panel_rect: Rect::NOTHING,
@@ -1776,9 +1779,10 @@ impl PlayerView {
         if let Some(e) = p.transport.engine() {
             let _ = e.take_onsets(); // plucks before the song started don't count
         }
-        if p.mixer.pitch != 0 {
+        if p.mixer.shift() != 0.0 {
             // the song's saved pitch shift: its version starts now, during the count-in
             p.scorer.transpose(p.mixer.pitch);
+            p.scorer.set_cent_offset(p.song_cents());
             p.restretch(1.0, true);
         }
         p.tab.zoom = (st.config.f64(TAB_ZOOM, 1.0) as f32).clamp(0.5, 2.5);
@@ -2335,15 +2339,8 @@ impl PlayerView {
                 self.transport.pause();
             }
             if let Some(song) = self.transport.song().cloned() {
-                self.synth.start_track(
-                    song,
-                    a,
-                    b,
-                    self.offset,
-                    speed,
-                    self.mixer.pitch as f32,
-                    self.sel_loop,
-                );
+                self.synth
+                    .start_track(song, a, b, self.offset, speed, self.mixer.shift(), self.sel_loop);
             }
             return;
         }
@@ -3691,6 +3688,8 @@ impl PlayerView {
         {
             controls::set_ctrl_tab(&mut st.config, tab);
             self.ctrl_scroll = 0.0;
+        } else if let Some(v) = name.strip_prefix("a4:").and_then(|v| v.parse::<i32>().ok()) {
+            self.change_a4(st, v);
         } else if let Some(v) = name
             .strip_prefix("speed_set:")
             .and_then(|v| v.parse::<f64>().ok())
@@ -4325,10 +4324,7 @@ impl PlayerView {
         if !self.transport.playing() || self.tuner_lock.is_some() || self.tuner_custom.is_some() {
             return None;
         }
-        Some(
-            self.drift
-                .in_song(midi, &self.due_notes(), self.chart.arr.cent_offset),
-        )
+        Some(self.drift.in_song(midi, &self.due_notes(), self.song_cents()))
     }
 
     /// A guitar out of tune is told so, once a song (the tuner's reading against the notes the chart has around now:
@@ -4353,7 +4349,7 @@ impl PlayerView {
         let expected = self.due_notes();
         self.drift.hear(midi, &expected);
         if !self.drift_said
-            && let Some((text, tail)) = self.drift.warning_for(self.chart.arr.cent_offset)
+            && let Some((text, tail)) = self.drift.warning_for(self.song_cents())
         {
             self.drift_said = true;
             let inst = self.instrument;
@@ -5031,6 +5027,8 @@ impl PlayerView {
         self.toast_keys.clear();
         self.shortcuts = false;
         self.mixer.pitch = 0;
+        self.mixer.a4 = songaudio::A4;
+        self.a4_hold = None;
         self.summary_dismissed = false;
         // (each shot's dock comes in as it'll stand, not easing from the last shot's)
         self.dock_tab.hide();
@@ -5062,7 +5060,7 @@ impl PlayerView {
         self.aside = match page {
             Some(
                 Page::PlayerControls
-                | Page::PlayerAt("controls_sound" | "controls_view" | "controls_view_hw"),
+                | Page::PlayerAt("controls_sound" | "controls_a4" | "controls_view" | "controls_view_hw"),
             ) => Aside::Controls,
             _ => Aside::Tiles,
         };
@@ -5676,6 +5674,7 @@ impl PlayerView {
                 }
                 // the header's transpose stepper moved (P23.12): the tuning shown as it sounds now
                 "transpose2" => self.mixer.pitch = 2,
+                "controls_a4" => self.mixer.a4 = 425,
                 // the score tile on a streak of n (P37.7)
                 // the score tile on a streak of n (P37.7), about three notes in four hit so the arc is long
                 // (`streakfold_`: with the card folded, P62.8)
@@ -7030,6 +7029,13 @@ impl PlayerView {
                 .note("The tab stays as written")
                 .how(&[(Gesture::Click, "back to the original pitch")]),
                 widgets::StepPart::Value => Tip::new("Original pitch: the tab stays as written"),
+            };
+            let tip = match self.mixer.a4 {
+                songaudio::A4 => tip,
+                hz if part == widgets::StepPart::Value => {
+                    tip.note(format!("Its recording, at A = {hz} Hz, is moved to 440"))
+                }
+                _ => tip,
             };
             self.tip = Some((
                 tip,
@@ -9080,7 +9086,7 @@ impl PlayerView {
         match prog {
             Some(pr) if self.pending_speed.is_none() => {
                 // (how far it has got is the bar's to say: a second % reads as the speed again, D1049)
-                let words = if pct == 100 && self.mixer.pitch != 0 {
+                let words = if pct == 100 && self.mixer.shift() != 0.0 {
                     "Shifting the pitch\u{2026}".to_string()
                 } else if pct as f64 > self.speed_was * 100.0 {
                     format!("Speeding up to {pct}%\u{2026}")

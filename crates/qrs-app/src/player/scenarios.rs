@@ -3947,3 +3947,95 @@ fn y_switches_the_lyrics_of_the_view_in_front() {
     h.key_with(Key::Y, Modifiers::SHIFT);
     assert!(h.p.hw_lyrics, "Shift Y, the highway's key before");
 }
+
+/// A song recorded at A = 425 Hz is moved to 440 on top of its transposition, judged at concert pitch, and kept with
+/// the song; back at 440 it's the song as it was, its chart's own offset in force again.
+#[test]
+fn a_song_off_a440_is_moved_to_it() {
+    let mut off = part();
+    off.cent_offset = -60.0;
+    let mut h = H::with_part(|_| {}, off);
+    assert_eq!((h.p.mixer.shift(), h.p.song_cents()), (0.0, -60.0));
+    h.act("a4:425");
+    assert!((h.p.mixer.shift() - 0.6006).abs() < 1e-3);
+    assert_eq!(h.p.song_cents(), 0.0);
+    assert_eq!(h.p.scorer.shift(), 0, "the notes stay the chart's");
+    assert_eq!(h.p.sounding_tuning_name(), "E Standard");
+    let sid = h.p.sid.clone();
+    assert_eq!(h.st.userdata.song_audio(&sid).a4, Some(425));
+    h.p.restretch(1.0, true);
+    let job = h.p.stretch.as_ref().expect("a moved version");
+    assert!((job.semitones - 0.6006).abs() < 1e-3, "{}", job.semitones);
+    // both at once, and past the transposition's own limit
+    h.act("pitch_to:12");
+    h.p.restretch(1.0, true);
+    let job = h.p.stretch.as_ref().expect("a moved version");
+    assert!((job.semitones - 12.6006).abs() < 1e-3, "{}", job.semitones);
+    h.act("pitch0");
+    h.act("a4:9000");
+    assert_eq!(h.p.mixer.a4, super::songaudio::A4_MAX);
+    h.act("a4:440");
+    h.p.restretch(1.0, true);
+    assert!(h.p.stretch.is_none(), "the song itself");
+    assert_eq!(h.p.song_cents(), -60.0);
+    assert!(h.st.userdata.song_audio(&sid).is_default());
+}
+
+/// The A's keys: a click is 1 Hz, a held key goes on and sets it once let go, a click on the lit value is 440 again.
+#[test]
+fn the_a_s_keys_step_and_go_on_while_held() {
+    let mut h = H::new();
+    let ctx = egui::Context::default();
+    qrs_ui::text::install(&ctx);
+    let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 100.0));
+    let mut time = 0.0;
+    let mut frame = |h: &mut H, dt: f64, events: Vec<Event>| {
+        time += dt;
+        let input = egui::RawInput {
+            screen_rect: Some(area),
+            max_texture_side: Some(16384),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| h.p.draw_a4(ui, 390.0, 40.0));
+        out.textures_delta.clear();
+        let acts = std::mem::take(&mut h.p.acts);
+        for a in &acts {
+            h.act(a);
+        }
+        acts.len()
+    };
+    let y = 55.0;
+    let (minus, value) = (egui::pos2(390.0 - 145.0, y), egui::pos2(390.0 - 80.0, y));
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let at = |h: &H| h.p.mixer.a4;
+    frame(&mut h, 0.02, vec![Event::PointerMoved(minus)]);
+    frame(&mut h, 0.02, vec![]);
+    // a click
+    frame(&mut h, 0.02, vec![button(minus, true)]);
+    frame(&mut h, 0.05, vec![button(minus, false)]);
+    frame(&mut h, 0.02, vec![]);
+    assert_eq!(at(&h), 439);
+    // held for a second: nothing set until it's let go, then once
+    frame(&mut h, 0.5, vec![button(minus, true)]);
+    let mut acts = 0;
+    for _ in 0..50 {
+        acts += frame(&mut h, 0.02, vec![]);
+    }
+    assert_eq!((acts, at(&h)), (0, 439));
+    acts = frame(&mut h, 0.02, vec![button(minus, false)]) + frame(&mut h, 0.02, vec![]);
+    assert_eq!(acts, 1);
+    assert!((422..=434).contains(&at(&h)), "{}", at(&h));
+    // the lit value
+    frame(&mut h, 0.5, vec![Event::PointerMoved(value)]);
+    frame(&mut h, 0.02, vec![button(value, true)]);
+    frame(&mut h, 0.05, vec![button(value, false)]);
+    frame(&mut h, 0.02, vec![]);
+    assert_eq!(at(&h), 440);
+}
