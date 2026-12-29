@@ -213,7 +213,7 @@ impl QuickRs {
                 ("controls_tab", "practise".into()),
                 ("tiles", serde_json::json!([["board", false]])),
             ],
-            shots::Page::PlayerAt("controls_sound") => vec![
+            shots::Page::PlayerAt("controls_sound" | "controls_a4") => vec![
                 ("controls_tab", "sound".into()),
                 ("tiles", serde_json::json!([["board", false]])),
             ],

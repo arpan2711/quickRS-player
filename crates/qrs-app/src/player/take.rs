@@ -971,7 +971,7 @@ impl PlayerView {
         }
         let song = self.transport.song().cloned();
         let offset = self.offset;
-        let semis = self.mixer.pitch as f32;
+        let semis = self.mixer.shift();
         let (tx, rx) = std::sync::mpsc::channel();
         let rate = timing.rate;
         let _ = std::thread::Builder::new()

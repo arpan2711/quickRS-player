@@ -371,6 +371,7 @@ fn a_whole_part_on_the_song_s_clock_is_all_right() {
         let x = render_part(
             &notes_of(&a),
             &a.open_string_midi(),
+            0.0,
             a.is_bass,
             None,
             RATE,

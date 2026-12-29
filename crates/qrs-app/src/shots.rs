@@ -148,7 +148,7 @@ impl Shots {
         }
         // the Python app's shots (tools/parity/py_shots.py), in its order and with its names, then quickRS's own
         let mid = ThemeName::Midnight;
-        let py: [(&str, Page); 43] = [
+        let py: [(&str, Page); 44] = [
             ("00_home", Page::Home),
             ("01_library", Page::Library),
             ("02_library_selected", Page::LibrarySelected),
@@ -175,6 +175,7 @@ impl Shots {
             ("13h_back_tip", Page::PlayerAt("back_tip")),
             ("14_controls", Page::PlayerControls),
             ("14b_controls_sound", Page::PlayerAt("controls_sound")),
+            ("14e_controls_a4", Page::PlayerAt("controls_a4")),
             ("15_paused", Page::PlayerAt("paused")),
             ("16_toast", Page::PlayerAt("toast")),
             ("17_slowing_down", Page::PlayerAt("slowing")),

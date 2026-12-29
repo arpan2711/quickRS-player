@@ -391,6 +391,7 @@ pub fn render(
     let ok = pluck_notes(
         &sel,
         opens,
+        0.0,
         start,
         o.speed,
         o.bass,
@@ -494,6 +495,7 @@ fn dry_strings(
         &sel,
         opens,
         0.0,
+        0.0,
         1.0,
         bass,
         rate,
@@ -511,12 +513,13 @@ fn dry_strings(
 }
 
 /// Plucks each of `sel` (in time order) into `add(sample, value)`: a note at chart time t lands at
-/// (t - start) / speed seconds (a chord's notes strummed). `progress` (if any) counts up to 1000 as it goes. False
+/// (t - start) / speed seconds (a chord's notes strummed), `tune` semitones off its pitch. `progress` (if any) counts up to 1000 as it goes. False
 /// if cancelled.
 #[allow(clippy::too_many_arguments)]
 fn pluck_notes(
     sel: &[&SynthNote],
     opens: &[i32],
+    tune: f64,
     start: f64,
     speed: f64,
     bass: bool,
@@ -570,7 +573,7 @@ fn pluck_notes(
             dur = dur.min(0.22);
         }
         let dur_s = (dur / speed).max(0.03);
-        let f = midi_hz(note_pitch(g, opens));
+        let f = midi_hz(note_pitch(g, opens) + tune);
         let legato = tech.has(Techs::HAMMER_ON) || tech.has(Techs::PULL_OFF) || tech.has(Techs::TAP);
         let (mut t60, mut bright, mut gain) = if bass {
             if tech.has(Techs::SLAP) || tech.has(Techs::POP) {
@@ -944,14 +947,15 @@ pub fn render_mono(
 }
 
 /// A whole part on the synth, to play in place of the song's guitar (P23.11): mono at `rate`, `frames` long, chart
-/// time t at sample (t + offset) x rate (`offset` = song time - chart time), at the chart's tempo, through `tone`
-/// (dry when None). Unlike `render` it has no length limit and doesn't loop; it's left at about guitar-input level
+/// time t at sample (t + offset) x rate (`offset` = song time - chart time), at the chart's tempo, `tune` semitones
+/// off A440 (a recording's own tuning), through `tone` (dry when None). Unlike `render` it has no length limit and doesn't loop; it's left at about guitar-input level
 /// (the dry peak at 0.35 before the tone) for the caller to set against the song. `progress` counts to 1000.
 /// None if cancelled. Off the audio thread (it allocates the whole part).
 #[allow(clippy::too_many_arguments)]
 pub fn render_part(
     notes: &[SynthNote],
     opens: &[i32],
+    tune: f64,
     bass: bool,
     tone: Option<ToneParams>,
     rate: u32,
@@ -967,6 +971,7 @@ pub fn render_part(
     let ok = pluck_notes(
         &sel,
         opens,
+        tune,
         -offset,
         1.0,
         bass,
@@ -1193,7 +1198,10 @@ mod tests {
         let opens = [40, 45, 50, 55, 59, 64];
         let (cancel, prog) = (AtomicBool::new(false), AtomicU32::new(0));
         let frames = 75 * rate as usize;
-        let out = render_part(&notes, &opens, false, None, rate, frames, 0.5, &cancel, &prog).unwrap();
+        let out = render_part(
+            &notes, &opens, 0.0, false, None, rate, frames, 0.5, &cancel, &prog,
+        )
+        .unwrap();
         assert_eq!(out.len(), frames, "as long as the song");
         assert_eq!(prog.load(Ordering::Relaxed), 1000);
         let first = out.iter().position(|v| v.abs() > 1e-3).unwrap();
@@ -1207,9 +1215,22 @@ mod tests {
         let (f, _) = qrs_analysis::pitch::pitch(&mut sp, xf, rate);
         assert!((1200.0 * (f / midi_hz(47.0)).log2()).abs() < 10.0, "{f}");
         assert!(out.iter().all(|v| v.is_finite() && v.abs() < 1.0));
+        // tuned with a recording at A = 425 Hz
+        let tune = 12.0 * (425.0f64 / 440.0).log2();
+        let low = render_part(
+            &notes, &opens, tune, false, None, rate, frames, 0.5, &cancel, &prog,
+        )
+        .unwrap();
+        let (f, _) = qrs_analysis::pitch::pitch(&mut sp, &low[at..at + 8192], rate);
+        assert!((1200.0 * (f / midi_hz(47.0 + tune)).log2()).abs() < 10.0, "{f}");
         // cancelled: nothing
         cancel.store(true, Ordering::Relaxed);
-        assert!(render_part(&notes, &opens, false, None, rate, frames, 0.5, &cancel, &prog).is_none());
+        assert!(
+            render_part(
+                &notes, &opens, 0.0, false, None, rate, frames, 0.5, &cancel, &prog
+            )
+            .is_none()
+        );
     }
 
     #[test]

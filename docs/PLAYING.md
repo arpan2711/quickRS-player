@@ -477,6 +477,14 @@ so you can play a song in E standard along with a record tuned down a half
 step. Pitch shift works together with slow-down. A change takes a moment: the
 old version plays until the new one is ready.
 
+**A song that isn't tuned to A = 440 Hz.** Some recordings sit between two
+semitones, so a guitar in tune sounds out of tune with them. Set the A the
+recording is tuned to at the right of the *PITCH* card, from 415 to 466 Hz:
+`−` and `+` move it by 1 Hz, and go on while you hold them. quickRS moves the
+song to A = 440 Hz, so your guitar and the tuner stay at 440. For example, a
+song in D standard at A = 425 Hz plays in D standard at 440. It adds to the
+transposition; a click on the lit value goes back to 440.
+
 ![The pitch on the song card: as written, and two semitones up](../screenshots/transpose.png)
 
 **Stems.** A feedpak can carry the song as separate stems: guitar, bass,
@@ -488,7 +496,7 @@ pack's own mix (when the pack has a full mixdown, that plays then).
 
 Psarcs have one mixed track, so they have pitch but no stems.
 
-The pitch and the mix are remembered per song.
+The pitch, the recording's A and the mix are remembered per song.
 
 
 ### What's switched on
