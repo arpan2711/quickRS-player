@@ -43,6 +43,10 @@ const SHIFT_HOP: f32 = 0.05;
 /// of going chipmunk or "Darth". config.json `pitch_formants` (default on), so it can be compared by ear.
 static KEEP_FORMANTS: AtomicBool = AtomicBool::new(true);
 
+/// The lowest fundamental (Hz) the formant analysis may find. In a full mix its guess often falls to nearly 0; the
+/// envelope then follows single partials, and the original key is heard through the shifted song.
+const FORMANT_FLOOR: f32 = 100.0;
+
 /// Whether pitch shifts started from now on keep the formants.
 pub fn set_keep_formants(on: bool) {
     KEEP_FORMANTS.store(on, Ordering::Relaxed);
@@ -69,6 +73,7 @@ fn transpose(s: &mut signalsmith_stretch::Stretch, rate: u32, semitones: f32, fo
         s.set_transpose_factor_semitones(semitones, Some(8000.0 / rate as f32));
         // the spectral envelope where it was, the partials moved under it
         s.set_formant_factor(1.0, formants);
+        s.set_formant_floor(FORMANT_FLOOR / rate as f32);
     }
 }
 
@@ -567,6 +572,57 @@ mod tests {
                 "{st}: formants kept to {on:.1} dB (moved: {off:.1})"
             );
         }
+    }
+
+    /// A chord (E minor, six strings) shifted down 2 semitones with the formants kept: none of the original's partials
+    /// is left in it.
+    #[test]
+    fn a_shifted_chord_leaves_nothing_of_the_original_key() {
+        let rate = 48000u32;
+        let r = rate as f64;
+        let notes = [82.4f64, 123.6, 164.8, 196.0, 246.9, 329.6];
+        let partials: Vec<f64> = notes
+            .iter()
+            .flat_map(|f| (1..60).map(move |h| f * h as f64))
+            .collect();
+        let x: Vec<f32> = (0..4 * rate as usize)
+            .flat_map(|i| {
+                let t = i as f64 / r;
+                let v: f64 = notes
+                    .iter()
+                    .flat_map(|f| (1..60).map(move |h| (f * h as f64, h as f64)))
+                    .map(|(f, h)| (std::f64::consts::TAU * f * t + h).sin() / h)
+                    .sum();
+                [v as f32 * 0.05; 2]
+            })
+            .collect();
+        // the power at `f` over the middle second (Hann)
+        let power = |y: &[f32], f: f64| -> f64 {
+            let (a, n) = (rate as usize * 3 / 2, rate as usize);
+            let (mut re, mut im) = (0.0, 0.0);
+            for i in 0..n {
+                let w = 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / n as f64).cos();
+                let (s, c) = (std::f64::consts::TAU * f * i as f64 / r).sin_cos();
+                re += y[2 * (a + i)] as f64 * w * c;
+                im += y[2 * (a + i)] as f64 * w * s;
+            }
+            re * re + im * im
+        };
+        let k = 2f64.powf(-2.0 / 12.0);
+        let low = |f: &f64| *f < 1200.0;
+        let shifted: Vec<f64> = partials.iter().map(|f| f * k).filter(low).collect();
+        let original: Vec<f64> = partials
+            .iter()
+            .copied()
+            .filter(low)
+            .filter(|f| shifted.iter().all(|s| (s - f).abs() > 8.0))
+            .collect();
+        assert!(original.len() > 10);
+        let y = stretch_clip_with(&x, rate, 1.0, -2.0, true);
+        let sum = |at: &[f64]| at.iter().map(|&f| power(&y, f)).sum::<f64>();
+        let db = 10.0 * (sum(&original) / sum(&shifted)).log10();
+        println!("original key {db:.1} dB under the shifted one");
+        assert!(db < -55.0, "{db:.1} dB"); // (without `FORMANT_FLOOR`: -38)
     }
 
     #[test]
