@@ -200,6 +200,24 @@ impl PlayerView {
         self.say(format!("Pitch {}", pitch_long(new)), "");
     }
 
+    /// Whether a shifted song keeps its formants (for every song): the one playing is shifted again.
+    pub(super) fn toggle_keep_formants(&mut self, st: &mut AppState) {
+        let on = !qrs_audio::stretch::keep_formants();
+        qrs_audio::stretch::set_keep_formants(on);
+        st.config.set(crate::state::PITCH_FORMANTS_KEY, on);
+        if self.mixer.pitch != 0 && self.engine().is_some() {
+            self.mixer.pitch_at = Some(Instant::now());
+        }
+        self.say(
+            if on {
+                "Voices keep their sound in a transposed song"
+            } else {
+                "Voices change with the pitch"
+            },
+            "",
+        );
+    }
+
     /// The stem mixer's keys: `stem:on:i`, `stem:solo:i`, `stem:up:i`, `stem:down:i`, `stem:reset`.
     pub(super) fn stem_action(&mut self, st: &mut AppState, what: &str) {
         let Some(set) = self.mixer.stems.clone() else {

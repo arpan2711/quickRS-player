@@ -477,6 +477,11 @@ so you can play a song in E standard along with a record tuned down a half
 step. Pitch shift works together with slow-down. A change takes a moment: the
 old version plays until the new one is ready.
 
+*Keep voices natural* in the same card is on by default: a transposed voice
+stays the same voice. Off, voices and instruments get higher and thinner or
+deeper with the pitch, as when a record plays faster or slower. It applies to
+every song.
+
 ![The pitch on the song card: as written, and two semitones up](../screenshots/transpose.png)
 
 **Stems.** A feedpak can carry the song as separate stems: guitar, bass,

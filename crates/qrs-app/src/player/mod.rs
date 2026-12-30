@@ -3630,6 +3630,7 @@ impl PlayerView {
             }
             "pitch+" => self.change_pitch(st, 1),
             "pitch-" => self.change_pitch(st, -1),
+            "keep_formants" => self.toggle_keep_formants(st),
             "pitch0" => self.change_pitch(st, 0),
             _ => return false,
         }

@@ -638,7 +638,7 @@ pub(super) const ENTRIES: &[Entry] = &[
         "",
         SOUND,
         "Pitch and tuning",
-        "transpose, drop d, another tuning, semitone, capo",
+        "transpose, drop d, another tuning, semitone, capo, keep voices natural, formants",
     ),
     e(
         "",

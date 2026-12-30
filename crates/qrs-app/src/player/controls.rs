@@ -1179,10 +1179,12 @@ impl PlayerView {
         r.max.y
     }
 
-    /// PITCH: a stepper in semitones (its lit value goes back to the original pitch). Returns its bottom.
+    /// PITCH: a stepper in semitones (its lit value goes back to the original pitch), and whether voices keep
+    /// their sound in a shifted song. Returns its bottom.
     fn draw_pitch_card(&mut self, ui: &Ui, x: f32, y: f32, w: f32) -> f32 {
         let p = ui.painter().clone();
-        let h = px(PAD) * 2.0 + px(26.0) + px(KEY_H);
+        let row_h = px(52.0);
+        let h = px(PAD) * 2.0 + px(26.0) + px(KEY_H) + px(6.0) + row_h;
         let r = Rect::from_min_size(pos2(x, y), vec2(w, h));
         card(&p, r);
         let (lx, rx) = (x + px(PAD), r.max.x - px(PAD));
@@ -1224,6 +1226,17 @@ impl PlayerView {
                 },
                 Tip::new("Transpose up a semitone").keys("Shift ↑"),
             ],
+        );
+        let yy = yy + px(KEY_H) + px(6.0);
+        self.switch_row(
+            ui,
+            Rect::from_min_max(pos2(lx, yy), pos2(rx, yy + row_h)),
+            "Keep voices natural",
+            "",
+            "off: they get higher or deeper with the song",
+            qrs_audio::stretch::keep_formants(),
+            "keep_formants",
+            true,
         );
         r.max.y
     }

@@ -262,8 +262,7 @@ impl AppState {
             a.engine.set_guitar_gain(config.f64("guitar_volume", 0.8) as f32);
             a.engine
                 .set_master_gain(config.f64(crate::volume::MASTER_KEY, 1.0) as f32);
-            // a pitch shift keeps the song's formants unless config.json says `"pitch_formants": false` (P58.4,
-            // D803: there to compare by ear)
+            // a pitch shift keeps the song's formants unless that's off (P58.4, D803; Controls > Sound > PITCH)
             qrs_audio::stretch::set_keep_formants(config.bool(PITCH_FORMANTS_KEY, true));
             // (off until the input is known, `input_profile`: it may be a microphone)
             a.engine.set_monitor(false);
