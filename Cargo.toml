@@ -99,3 +99,5 @@ asio-sys = { path = "vendor/asio-sys" }
 # nam-rs 0.4.0 with NeuralAmpModelerCore's fast tanh (the NAM plugin's default) for its libm tanh: a capture costs
 # about a quarter less CPU (P54.39f, D639). The only change is in src/wavenet/activation.rs.
 nam-rs = { path = "vendor/nam-rs" }
+# (a floor under the pitch its formant analysis detects: without it a transposed song lets the original key through)
+signalsmith-stretch = { path = "vendor/signalsmith-stretch" }
